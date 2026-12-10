@@ -1,0 +1,32 @@
+{
+  "name": "@dsh-mygo/dsh-session-import",
+  "version": "0.1.0",
+  "description": "Multi-source read-only session importer (Pi, Pi Desktop, OpenCode, Claude Code, Codex, DSH) targeting DSH v4 JSONL/Zstd persistence.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./src": "./src/index.ts",
+    "./core": "./lib/core/engine.js",
+    "./providers": "./lib/providers/index.js",
+    "./client": "./lib/client/index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "entry": "./lib/client/index.js",
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/session-import.test.mjs"
+  }
+}

@@ -450,3 +450,118 @@ func TestWriteUserProviderPatchConcurrentAcrossSymlinkAliasNoLostUpdates(t *test
 		}
 	}
 }
+
+func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
+	backend := newMockDSHBackend(t)
+	defer backend.Close()
+
+	cfg, _ := config.Defaults()
+	cfg.DSHHome = t.TempDir()
+
+	srv, err := Start(context.Background(), Options{
+		AppConfig:  cfg,
+		BackendURL: backend.URL,
+		TokenURL:   backend.URL + "/?token=boot-token-abc123",
+		PickDirectory: func(ctx context.Context, title string) (string, error) {
+			return "/tmp/bridged-folder", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.Start() error = %v", err)
+	}
+	defer srv.Close(context.Background())
+
+	bridgeURL := srv.BaseURL() + "/__dsh_mygo/api/bridge-config"
+
+	// 1. Missing X-DSH-MyGo-Bridge custom header -> 403.
+	resp, err := http.Get(bridgeURL)
+	if err != nil {
+		t.Fatalf("GET bridge-config without header: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing bridge header status = %d, want 403", resp.StatusCode)
+	}
+
+	// 2. Cross-site Sec-Fetch-Site -> 403.
+	crossSiteReq, _ := http.NewRequest(http.MethodGet, bridgeURL, nil)
+	crossSiteReq.Header.Set(BridgeHeaderName, "1")
+	crossSiteReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossSiteResp, err := http.DefaultClient.Do(crossSiteReq)
+	if err != nil {
+		t.Fatalf("cross-site bridge-config: %v", err)
+	}
+	crossSiteResp.Body.Close()
+	if crossSiteResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site Sec-Fetch-Site status = %d, want 403", crossSiteResp.StatusCode)
+	}
+
+	// 3. Top-level navigate mode -> 403.
+	navReq, _ := http.NewRequest(http.MethodGet, bridgeURL, nil)
+	navReq.Header.Set(BridgeHeaderName, "1")
+	navReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	navReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	navResp, err := http.DefaultClient.Do(navReq)
+	if err != nil {
+		t.Fatalf("navigate bridge-config: %v", err)
+	}
+	navResp.Body.Close()
+	if navResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("navigate Sec-Fetch-Mode status = %d, want 403", navResp.StatusCode)
+	}
+
+	// 4. Hostile Referer -> 403.
+	badRefReq, _ := http.NewRequest(http.MethodGet, bridgeURL, nil)
+	badRefReq.Header.Set(BridgeHeaderName, "1")
+	badRefReq.Header.Set("Referer", "https://attacker.example/exploit")
+	badRefResp, err := http.DefaultClient.Do(badRefReq)
+	if err != nil {
+		t.Fatalf("bad referer bridge-config: %v", err)
+	}
+	badRefResp.Body.Close()
+	if badRefResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("hostile Referer status = %d, want 403", badRefResp.StatusCode)
+	}
+
+	// 5. Valid same-origin plugin request -> 200 with CSRF token & capabilities.
+	okReq, _ := http.NewRequest(http.MethodGet, bridgeURL, nil)
+	okReq.Header.Set(BridgeHeaderName, "1")
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	okReq.Header.Set("Sec-Fetch-Mode", "cors")
+	okReq.Header.Set("Referer", srv.BaseURL()+"/settings")
+	okResp, err := http.DefaultClient.Do(okReq)
+	if err != nil {
+		t.Fatalf("valid bridge-config: %v", err)
+	}
+	var cfgBody struct {
+		OK           bool            `json:"ok"`
+		CSRFToken    string          `json:"csrfToken"`
+		Capabilities map[string]bool `json:"capabilities"`
+	}
+	if err := json.NewDecoder(okResp.Body).Decode(&cfgBody); err != nil {
+		okResp.Body.Close()
+		t.Fatalf("decode bridge-config JSON: %v", err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || !cfgBody.OK || cfgBody.CSRFToken != srv.CSRFToken() || !cfgBody.Capabilities["pickDirectory"] {
+		t.Fatalf("unexpected bridge-config response: status=%d body=%+v", okResp.StatusCode, cfgBody)
+	}
+
+	// 6. Bootstrapped CSRF token unlocks POST /__dsh_mygo/api/pick-directory.
+	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_mygo/api/pick-directory", strings.NewReader(`{"title":"Import"}`))
+	pickReq.Header.Set("Content-Type", "application/json")
+	pickReq.Header.Set(CSRFHeaderName, cfgBody.CSRFToken)
+	pickResp, err := http.DefaultClient.Do(pickReq)
+	if err != nil {
+		t.Fatalf("pick-directory after bridge bootstrap: %v", err)
+	}
+	var pickBody struct {
+		OK   bool   `json:"ok"`
+		Path string `json:"path"`
+	}
+	_ = json.NewDecoder(pickResp.Body).Decode(&pickBody)
+	pickResp.Body.Close()
+	if pickResp.StatusCode != http.StatusOK || !pickBody.OK || pickBody.Path != "/tmp/bridged-folder" {
+		t.Fatalf("pick-directory mismatch: status=%d body=%+v", pickResp.StatusCode, pickBody)
+	}
+}

@@ -1,0 +1,285 @@
+/**
+ * Pi Coding Agent provider (v1-v3 tree-structured JSONL).
+ *
+ * Scans `PI_CODING_AGENT_SESSION_DIR` or `~/.pi/agent/sessions/--<path>--/*.jsonl`,
+ * reconstructs the active leaf-to-root main chain via `id`/`parentId`, and links
+ * tool results via `toolCallId`.
+ * @module @dsh-mygo/dsh-session-import/providers/pi
+ */
+
+import { basename, dirname, join } from 'node:path'
+import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import type {
+  DiscoveredSession,
+  NormalizedMessage,
+  NormalizedToolCall,
+  ProviderScanContext,
+  SessionProvider,
+} from '../core/types.ts'
+import { deriveTitle, extractTextAndReasoning, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
+
+/** Decode Pi's `--<encoded-path>--` folder name back into a workspace path. */
+export function decodePiDirName(folderName: string): string | undefined {
+  if (!folderName.startsWith('--') || !folderName.endsWith('--') || folderName.length <= 4) {
+    return undefined
+  }
+  const inner = folderName.slice(2, -2)
+  if (inner.length === 0) return undefined
+  // Windows drive pattern e.g. C--Users-alice-proj
+  const winDrive = /^([A-Za-z])--(.*)$/.exec(inner)
+  if (winDrive) {
+    return `${winDrive[1]}:\\${winDrive[2]!.replace(/-/g, '\\')}`
+  }
+  return `/${inner.replace(/-/g, '/')}`
+}
+
+interface PiEntry {
+  readonly id: string
+  readonly parentId?: string
+  readonly type: string
+  readonly timestamp: number
+  readonly raw: Record<string, unknown>
+}
+
+/**
+ * Trace the active main branch from the active leaf back to root via `parentId`,
+ * supporting Pi JSONL schema v1 (linear/implicit parent) and v2-v3 (explicit tree).
+ */
+export function tracePiMainChain(records: readonly Record<string, unknown>[]): {
+  readonly header?: Record<string, unknown>
+  readonly chain: readonly Record<string, unknown>[]
+} {
+  let header: Record<string, unknown> | undefined
+  const entries: PiEntry[] = []
+  const byId = new Map<string, PiEntry>()
+  const parentSet = new Set<string>()
+  let explicitLeafId: string | undefined
+
+  for (let idx = 0; idx < records.length; idx += 1) {
+    const rec = records[idx]!
+    const type = typeof rec.type === 'string' ? rec.type : ''
+    if (type === 'session') {
+      header = rec
+      if (typeof rec.leafId === 'string' && rec.leafId.length > 0) {
+        explicitLeafId = rec.leafId
+      }
+      continue
+    }
+    if (type === 'branch_active' || type === 'leaf') {
+      if (typeof rec.leafId === 'string' && rec.leafId.length > 0) {
+        explicitLeafId = rec.leafId
+      }
+      continue
+    }
+
+    const id = typeof rec.id === 'string' && rec.id.length > 0 ? rec.id : `implicit-${idx}`
+    const prevId = entries.length > 0 ? entries[entries.length - 1]!.id : undefined
+    const parentId = typeof rec.parentId === 'string' && rec.parentId.length > 0
+      ? rec.parentId
+      : (rec.parentId === null ? undefined : (typeof rec.id === 'string' ? undefined : prevId))
+    const ts = normalizeTimestamp(rec.timestamp ?? rec.createdAt, idx)
+    const entry: PiEntry = { id, parentId, type, timestamp: ts, raw: rec }
+    entries.push(entry)
+    byId.set(id, entry)
+    if (parentId) parentSet.add(parentId)
+  }
+
+  if (entries.length === 0) {
+    return { header, chain: [] }
+  }
+
+  // Pick active leaf: explicit leafId > last leaf in file order (preferring latest timestamp among leaves).
+  let activeLeaf: PiEntry | undefined
+  if (explicitLeafId && byId.has(explicitLeafId)) {
+    activeLeaf = byId.get(explicitLeafId)
+  } else {
+    const leaves = entries.filter((e) => !parentSet.has(e.id))
+    const candidates = leaves.length > 0 ? leaves : entries
+    activeLeaf = candidates.reduce((best, cur) => (cur.timestamp >= best.timestamp ? cur : best), candidates[0]!)
+  }
+
+  // Traceback from active leaf to root with cycle protection.
+  const chain: Record<string, unknown>[] = []
+  const seen = new Set<string>()
+  let cursor: PiEntry | undefined = activeLeaf
+  while (cursor && !seen.has(cursor.id)) {
+    seen.add(cursor.id)
+    chain.push(cursor.raw)
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined
+  }
+  chain.reverse()
+  return { header, chain }
+}
+
+function parsePiMessages(chain: readonly Record<string, unknown>[]): NormalizedMessage[] {
+  const messages: NormalizedMessage[] = []
+  const toolNameByCallId = new Map<string, string>()
+
+  for (const rec of chain) {
+    const type = typeof rec.type === 'string' ? rec.type : ''
+    const ts = normalizeTimestamp(rec.timestamp ?? rec.createdAt, Date.now())
+
+    // Pi v2/v3 wraps chat payloads under `message`; v1 may place `role`/`content` directly on the entry.
+    const payload = (type === 'message' && rec.message && typeof rec.message === 'object')
+      ? (rec.message as Record<string, unknown>)
+      : rec
+
+    const roleRaw = typeof payload.role === 'string' ? payload.role.toLowerCase() : ''
+
+    if (roleRaw === 'user') {
+      const { text } = extractTextAndReasoning(payload.content)
+      if (text.length > 0) {
+        messages.push({ role: 'user', content: text, timestamp: ts })
+      }
+      continue
+    }
+
+    if (roleRaw === 'system') {
+      const { text } = extractTextAndReasoning(payload.content)
+      if (text.length > 0) {
+        messages.push({ role: 'system', content: text, timestamp: ts })
+      }
+      continue
+    }
+
+    if (roleRaw === 'assistant') {
+      const { text, reasoning } = extractTextAndReasoning(payload.content)
+      const toolCalls: NormalizedToolCall[] = []
+
+      // Tool calls can appear in content blocks (Pi v2/v3) or `toolCalls` array (Pi v1).
+      if (Array.isArray(payload.content)) {
+        for (const block of payload.content) {
+          if (!block || typeof block !== 'object') continue
+          const b = block as Record<string, unknown>
+          if (b.type === 'toolCall' || b.type === 'tool_use' || b.type === 'tool_call') {
+            const callId = String(b.id ?? b.toolCallId ?? b.callId ?? '')
+            const name = String(b.name ?? 'tool')
+            const argsRaw = b.arguments ?? b.input ?? {}
+            const args = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw)
+            if (callId) {
+              toolNameByCallId.set(callId, name)
+              toolCalls.push({ callId, name, arguments: args })
+            }
+          }
+        }
+      }
+      if (Array.isArray(payload.toolCalls)) {
+        for (const tc of payload.toolCalls) {
+          if (!tc || typeof tc !== 'object') continue
+          const t = tc as Record<string, unknown>
+          const callId = String(t.id ?? t.callId ?? t.toolCallId ?? '')
+          const name = String(t.name ?? 'tool')
+          const argsRaw = t.arguments ?? {}
+          const args = typeof argsRaw === 'string' ? argsRaw : JSON.stringify(argsRaw)
+          if (callId) {
+            toolNameByCallId.set(callId, name)
+            toolCalls.push({ callId, name, arguments: args })
+          }
+        }
+      }
+
+      if (text.length > 0 || reasoning || toolCalls.length > 0) {
+        messages.push({
+          role: 'assistant',
+          content: text,
+          ...(reasoning ? { reasoning } : {}),
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          timestamp: ts,
+        })
+      }
+      continue
+    }
+
+    if (roleRaw === 'toolresult' || roleRaw === 'tool_result' || roleRaw === 'tool' || type === 'tool_result') {
+      const callId = String(payload.toolCallId ?? payload.callId ?? payload.tool_call_id ?? '')
+      if (!callId) continue
+      const toolName = String(payload.toolName ?? payload.name ?? toolNameByCallId.get(callId) ?? 'tool')
+      const { text } = extractTextAndReasoning(payload.content ?? payload.output ?? payload.result)
+      messages.push({
+        role: 'tool',
+        content: text,
+        timestamp: ts,
+        toolResult: {
+          callId,
+          name: toolName,
+          content: text,
+          isError: Boolean(payload.isError ?? payload.error),
+        },
+      })
+    }
+  }
+
+  return messages
+}
+
+export const piProvider: SessionProvider = {
+  id: 'pi',
+
+  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
+    const rootDir = ctx.customDir
+      ?? (ctx.env.PI_CODING_AGENT_SESSION_DIR?.trim()
+        || join(ctx.homeDir, '.pi', 'agent', 'sessions'))
+
+    const files = await walkFilesSafely(rootDir, (_full, name) => name.endsWith('.jsonl'))
+    const sessions: DiscoveredSession[] = []
+
+    for (const filePath of files) {
+      try {
+        const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
+        const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
+        if (badLines > 0) {
+          ctx.warnings.push({
+            source: 'pi',
+            path: filePath,
+            message: `Skipped ${badLines} malformed JSONL line(s)`,
+          })
+        }
+        if (records.length === 0) continue
+
+        // Require at least a Pi session header or tree-shaped entries so non-Pi JSONL in custom dirs isn't misclassified.
+        const hasPiMarkers = records.some((r) =>
+          r.type === 'session'
+          || (r.type === 'message' && typeof r.message === 'object')
+          || typeof r.parentId === 'string'
+          || r.parentId === null,
+        )
+        if (!hasPiMarkers) continue
+
+        const { header, chain } = tracePiMainChain(records)
+        const messages = parsePiMessages(chain)
+        if (messages.length === 0) continue
+
+        const parentFolder = basename(dirname(filePath))
+        const cwd = (typeof header?.cwd === 'string' && header.cwd.length > 0)
+          ? header.cwd
+          : decodePiDirName(parentFolder)
+        const sourceSessionId = (typeof header?.id === 'string' && header.id.length > 0)
+          ? header.id
+          : basename(filePath, '.jsonl')
+        const createdAt = normalizeTimestamp(header?.timestamp ?? header?.createdAt, messages[0]!.timestamp)
+        const updatedAt = messages[messages.length - 1]!.timestamp
+        const title = deriveTitle(header?.title ?? header?.name, messages, sourceSessionId)
+
+        sessions.push({
+          source: 'pi',
+          sourceSessionId,
+          title,
+          ...(cwd ? { cwd } : {}),
+          createdAt,
+          updatedAt,
+          sourcePaths: [filePath],
+          messages,
+          metadata: { formatVersion: header?.version ?? 1 },
+        })
+      } catch (err) {
+        ctx.warnings.push({
+          source: 'pi',
+          path: filePath,
+          message: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+
+    return sessions
+  },
+}

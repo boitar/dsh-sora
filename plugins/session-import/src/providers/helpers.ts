@@ -1,0 +1,110 @@
+/**
+ * Shared parsing utilities for session import providers.
+ * @module @dsh-mygo/dsh-session-import/providers/helpers
+ */
+
+import type { NormalizedMessage } from '../core/types.ts'
+
+/** Normalize epoch seconds, epoch milliseconds, or ISO string into epoch ms. */
+export function normalizeTimestamp(raw: unknown, fallback: number = Date.now()): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    // Values below 1e11 are treated as epoch seconds.
+    return raw < 1e11 ? Math.trunc(raw * 1000) : Math.trunc(raw)
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const asNum = Number(raw)
+    if (Number.isFinite(asNum) && asNum > 0) {
+      return asNum < 1e11 ? Math.trunc(asNum * 1000) : Math.trunc(asNum)
+    }
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed
+    }
+  }
+  return fallback
+}
+
+/** Flatten string or structured content blocks into plain text + optional reasoning text. */
+export function extractTextAndReasoning(content: unknown): {
+  readonly text: string
+  readonly reasoning?: string
+} {
+  if (typeof content === 'string') {
+    return { text: content }
+  }
+  if (Array.isArray(content)) {
+    const textParts: string[] = []
+    const reasoningParts: string[] = []
+    for (const part of content) {
+      if (typeof part === 'string') {
+        textParts.push(part)
+        continue
+      }
+      if (!part || typeof part !== 'object') continue
+      const rec = part as Record<string, unknown>
+      const type = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
+      if (type === 'thinking' || type === 'reasoning') {
+        const thought = rec.thinking ?? rec.reasoning ?? rec.text ?? rec.content
+        if (typeof thought === 'string' && thought.length > 0) {
+          reasoningParts.push(thought)
+        }
+        continue
+      }
+      if (type === 'text' || type === 'output_text' || type === 'input_text' || type === '') {
+        const val = rec.text ?? rec.content ?? rec.value
+        if (typeof val === 'string' && val.length > 0) {
+          textParts.push(val)
+        }
+      }
+    }
+    return {
+      text: textParts.join('\n').trim(),
+      ...(reasoningParts.length > 0 ? { reasoning: reasoningParts.join('\n').trim() } : {}),
+    }
+  }
+  if (content && typeof content === 'object') {
+    const rec = content as Record<string, unknown>
+    if (typeof rec.text === 'string') return { text: rec.text }
+    if (typeof rec.content === 'string') return { text: rec.content }
+  }
+  return { text: '' }
+}
+
+/** Derive a concise human-readable title from explicit title or first user message. */
+export function deriveTitle(explicit: unknown, messages: readonly NormalizedMessage[], fallback: string): string {
+  if (typeof explicit === 'string' && explicit.trim().length > 0) {
+    return explicit.trim().slice(0, 120)
+  }
+  const firstUser = messages.find((m) => m.role === 'user' && m.content.trim().length > 0)
+  if (firstUser) {
+    const firstLine = firstUser.content.trim().split(/\r?\n/)[0] ?? ''
+    if (firstLine.length > 0) {
+      return firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine
+    }
+  }
+  return fallback
+}
+
+/** Parse UTF-8 JSONL safely, skipping empty lines and recording malformed line count. */
+export function parseJsonlRecords(text: string): {
+  readonly records: Record<string, unknown>[]
+  readonly badLines: number
+} {
+  const records: Record<string, unknown>[] = []
+  let badLines = 0
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    try {
+      const parsed = JSON.parse(line)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        records.push(parsed as Record<string, unknown>)
+      } else {
+        badLines += 1
+      }
+    } catch {
+      badLines += 1
+    }
+  }
+  return { records, badLines }
+}

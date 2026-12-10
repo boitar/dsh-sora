@@ -1,0 +1,281 @@
+/**
+ * OpenCode SQLite provider backed by Node 24 native `node:sqlite` (read-only).
+ *
+ * Scans `OPENCODE_DATA/opencode.db`, `~/.local/share/opencode/opencode.db`, or
+ * `%LOCALAPPDATA%\opencode\opencode.db`. Inspects `PRAGMA table_info(session)`
+ * to tolerate schema evolution, imports only top-level sessions (`WHERE parent_id IS NULL`),
+ * and skips synthetic `compaction` prompts as well as `step-start` / `step-finish` parts.
+ * @module @dsh-mygo/dsh-session-import/providers/opencode
+ */
+
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { isValidSqliteFile, walkFilesSafely } from '../core/security.ts'
+import type {
+  DiscoveredSession,
+  NormalizedMessage,
+  NormalizedToolCall,
+  ProviderScanContext,
+  SessionProvider,
+} from '../core/types.ts'
+import { deriveTitle, normalizeTimestamp } from './helpers.ts'
+
+function tableExists(db: DatabaseSync, table: string): boolean {
+  const row = db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`)
+    .get(table) as { name?: string } | undefined
+  return row?.name === table
+}
+
+function getColumns(db: DatabaseSync, table: string): Set<string> {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(table)) return new Set()
+  const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name?: string }>
+  return new Set(rows.map((r) => String(r.name ?? '')))
+}
+
+function safeJsonParse(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>
+      }
+    } catch {
+      return {}
+    }
+  }
+  return {}
+}
+
+async function resolveOpenCodeDbs(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.customDir) {
+    return walkFilesSafely(ctx.customDir, (_full, name) => name === 'opencode.db' || name.endsWith('.db'))
+  }
+  const candidates: string[] = []
+  if (ctx.env.OPENCODE_DATA?.trim()) {
+    candidates.push(join(ctx.env.OPENCODE_DATA.trim(), 'opencode.db'))
+  }
+  candidates.push(join(ctx.homeDir, '.local', 'share', 'opencode', 'opencode.db'))
+  if (ctx.env.LOCALAPPDATA?.trim()) {
+    candidates.push(join(ctx.env.LOCALAPPDATA.trim(), 'opencode', 'opencode.db'))
+  }
+  return [...new Set(candidates)]
+}
+
+function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSession[] {
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    if (!tableExists(db, 'session')) return []
+
+    const sessionCols = getColumns(db, 'session')
+    if (!sessionCols.has('id')) return []
+
+    // Dynamic column selection via PRAGMA table_info(session) for version compatibility.
+    const selectCols = ['id']
+    for (const col of ['title', 'directory', 'cwd', 'parent_id', 'time_created', 'time_updated', 'created_at', 'updated_at']) {
+      if (sessionCols.has(col)) selectCols.push(col)
+    }
+
+    const whereClause = sessionCols.has('parent_id') ? 'WHERE parent_id IS NULL' : ''
+    const orderCol = sessionCols.has('time_updated')
+      ? 'time_updated'
+      : (sessionCols.has('time_created') ? 'time_created' : (sessionCols.has('created_at') ? 'created_at' : 'rowid'))
+
+    const sessionRows = db
+      .prepare(`SELECT ${selectCols.join(', ')} FROM session ${whereClause} ORDER BY ${orderCol} DESC`)
+      .all() as Array<Record<string, unknown>>
+
+    if (sessionRows.length === 0 || !tableExists(db, 'message')) return []
+
+    const msgCols = getColumns(db, 'message')
+    if (!msgCols.has('id') || !msgCols.has('session_id')) return []
+
+    const msgOrderCol = msgCols.has('time_created')
+      ? 'time_created'
+      : (msgCols.has('created_at') ? 'created_at' : 'rowid')
+    const msgStmt = db.prepare(`SELECT * FROM message WHERE session_id = ? ORDER BY ${msgOrderCol} ASC, rowid ASC`)
+
+    const hasPartTable = tableExists(db, 'part')
+    const partCols = hasPartTable ? getColumns(db, 'part') : new Set<string>()
+    const partOrderCol = partCols.has('time_created')
+      ? 'time_created'
+      : (partCols.has('created_at') ? 'created_at' : 'rowid')
+    const partStmt = hasPartTable && partCols.has('message_id')
+      ? db.prepare(`SELECT * FROM part WHERE message_id = ? ORDER BY ${partOrderCol} ASC, rowid ASC`)
+      : undefined
+
+    const sessions: DiscoveredSession[] = []
+
+    for (const sRow of sessionRows) {
+      const sessionId = String(sRow.id ?? '')
+      if (!sessionId) continue
+
+      const msgRows = msgStmt.all(sessionId) as Array<Record<string, unknown>>
+      const messages: NormalizedMessage[] = []
+
+      for (const mRow of msgRows) {
+        const msgData = safeJsonParse(mRow.data)
+        const role = String(mRow.role ?? msgData.role ?? '').toLowerCase()
+        const msgType = String(mRow.type ?? msgData.type ?? '').toLowerCase()
+        const isCompactionMsg = msgType === 'compaction'
+          || Boolean(msgData.summary)
+          || Boolean(mRow.summary)
+          || Boolean(msgData.compaction)
+        if (isCompactionMsg) continue
+
+        const ts = normalizeTimestamp(
+          mRow.time_created ?? mRow.created_at ?? (msgData.time as { created?: unknown } | undefined)?.created,
+          Date.now(),
+        )
+
+        const textParts: string[] = []
+        const reasoningParts: string[] = []
+        const toolCalls: NormalizedToolCall[] = []
+        const toolResults: NormalizedMessage[] = []
+
+        if (partStmt) {
+          const parts = partStmt.all(String(mRow.id)) as Array<Record<string, unknown>>
+          let sawCompactionPart = false
+          for (const pRow of parts) {
+            const pData = safeJsonParse(pRow.data)
+            const pType = String(pRow.type ?? pData.type ?? '').toLowerCase()
+
+            // Skip step lifecycle markers and synthetic compaction prompts.
+            if (pType === 'step-start' || pType === 'step-finish') continue
+            if (pType === 'compaction') {
+              sawCompactionPart = true
+              continue
+            }
+            if (Boolean(pData.synthetic) && String(pData.text ?? '').toLowerCase().includes('compaction')) {
+              sawCompactionPart = true
+              continue
+            }
+
+            if (pType === 'text') {
+              const text = String(pData.text ?? pRow.text ?? '')
+              if (text.trim().length > 0) textParts.push(text)
+              continue
+            }
+
+            if (pType === 'reasoning' || pType === 'thinking') {
+              const thought = String(pData.text ?? pData.reasoning ?? pData.thinking ?? '')
+              if (thought.trim().length > 0) reasoningParts.push(thought)
+              continue
+            }
+
+            if (pType === 'tool' || pType === 'tool-invocation' || pType === 'tool_call') {
+              const callId = String(pData.callID ?? pData.callId ?? pData.id ?? pRow.id ?? '')
+              const name = String(pData.tool ?? pData.name ?? 'tool')
+              const stateObj = (pData.state && typeof pData.state === 'object')
+                ? (pData.state as Record<string, unknown>)
+                : pData
+              const inputRaw = stateObj.input ?? pData.args ?? pData.arguments ?? {}
+              const args = typeof inputRaw === 'string' ? inputRaw : JSON.stringify(inputRaw)
+              if (callId) {
+                toolCalls.push({ callId, name, arguments: args })
+                const outputRaw = stateObj.output ?? stateObj.error ?? pData.output
+                if (outputRaw !== undefined && outputRaw !== null) {
+                  const outputStr = typeof outputRaw === 'string' ? outputRaw : JSON.stringify(outputRaw)
+                  toolResults.push({
+                    role: 'tool',
+                    content: outputStr,
+                    timestamp: ts,
+                    toolResult: {
+                      callId,
+                      name,
+                      content: outputStr,
+                      isError: stateObj.status === 'error' || Boolean(stateObj.error),
+                    },
+                  })
+                }
+              }
+            }
+          }
+          if (sawCompactionPart && textParts.length === 0 && toolCalls.length === 0) {
+            continue
+          }
+        } else {
+          const directText = String(msgData.text ?? msgData.content ?? mRow.content ?? '')
+          if (directText.trim().length > 0) textParts.push(directText)
+        }
+
+        const joinedText = textParts.join('\n').trim()
+        const joinedReasoning = reasoningParts.join('\n').trim()
+
+        if (role === 'user') {
+          if (joinedText.length > 0) {
+            messages.push({ role: 'user', content: joinedText, timestamp: ts })
+          }
+        } else if (role === 'assistant') {
+          if (joinedText.length > 0 || joinedReasoning.length > 0 || toolCalls.length > 0) {
+            messages.push({
+              role: 'assistant',
+              content: joinedText,
+              ...(joinedReasoning.length > 0 ? { reasoning: joinedReasoning } : {}),
+              ...(toolCalls.length > 0 ? { toolCalls } : {}),
+              timestamp: ts,
+            })
+          }
+          messages.push(...toolResults)
+        } else if (role === 'system' && joinedText.length > 0) {
+          messages.push({ role: 'system', content: joinedText, timestamp: ts })
+        }
+      }
+
+      if (messages.length === 0) continue
+
+      const cwdRaw = sRow.directory ?? sRow.cwd
+      const cwd = typeof cwdRaw === 'string' && cwdRaw.length > 0 ? cwdRaw : undefined
+      const createdAt = normalizeTimestamp(sRow.time_created ?? sRow.created_at, messages[0]!.timestamp)
+      const updatedAt = normalizeTimestamp(sRow.time_updated ?? sRow.updated_at, messages[messages.length - 1]!.timestamp)
+      const title = deriveTitle(sRow.title, messages, sessionId)
+
+      sessions.push({
+        source: 'opencode',
+        sourceSessionId: sessionId,
+        title,
+        ...(cwd ? { cwd } : {}),
+        createdAt,
+        updatedAt,
+        sourcePaths: [dbPath],
+        messages,
+      })
+    }
+
+    return sessions
+  } catch (err) {
+    ctx.warnings.push({
+      source: 'opencode',
+      path: dbPath,
+      message: err instanceof Error ? err.message : String(err),
+    })
+    return []
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+export const opencodeProvider: SessionProvider = {
+  id: 'opencode',
+
+  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
+    const candidates = await resolveOpenCodeDbs(ctx)
+    const sessions: DiscoveredSession[] = []
+
+    for (const dbPath of candidates) {
+      const valid = await isValidSqliteFile(dbPath, ctx.maxFileBytes * 8, ctx.customDir)
+      if (!valid) continue
+      sessions.push(...readOpenCodeDb(dbPath, ctx))
+    }
+
+    return sessions
+  },
+}

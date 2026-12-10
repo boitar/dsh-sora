@@ -1,0 +1,190 @@
+/**
+ * DSH native session archive provider (`.jsonl` and `.jsonl.zstd`).
+ *
+ * Scans `$DSH_HOME/sessions/` or a user-selected backup directory, decompresses
+ * `.jsonl.zstd` via Node 24 native `node:zlib` (`zstdDecompressSync`), and preserves
+ * header `sessionId` so the deduplication layer prevents duplicate mounting.
+ * @module @dsh-mygo/dsh-session-import/providers/dsh
+ */
+
+import { basename, dirname, join } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
+import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import type {
+  DiscoveredSession,
+  NormalizedMessage,
+  NormalizedToolCall,
+  ProviderScanContext,
+  SessionProvider,
+} from '../core/types.ts'
+import { deriveTitle, extractTextAndReasoning, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
+
+function isZstdBuffer(buf: Buffer): boolean {
+  return buf.length >= 4 && buf[0] === 0x28 && buf[1] === 0xb5 && buf[2] === 0x2f && buf[3] === 0xfd
+}
+
+function parseDshLogRecords(
+  records: readonly Record<string, unknown>[],
+  filePath: string,
+): DiscoveredSession | undefined {
+  if (records.length === 0) return undefined
+  const first = records[0]!
+  if (first.type !== 'session' || typeof first.id !== 'string' || typeof first.version !== 'number') {
+    return undefined
+  }
+
+  const sessionId = first.id
+  const cwd = typeof first.cwd === 'string' && first.cwd.length > 0 ? first.cwd : undefined
+  const createdAt = normalizeTimestamp(first.createdAt, Date.now())
+  let explicitTitle: string | undefined
+  const messages: NormalizedMessage[] = []
+
+  for (let i = 1; i < records.length; i += 1) {
+    const ev = records[i]!
+    const evType = typeof ev.type === 'string' ? ev.type : ''
+    const ts = normalizeTimestamp(ev.time ?? ev.timestamp, createdAt + i)
+    const data = (ev.data && typeof ev.data === 'object') ? (ev.data as Record<string, unknown>) : {}
+
+    if (evType === 'session/title') {
+      if (typeof data.title === 'string' && data.title.trim().length > 0) {
+        explicitTitle = data.title.trim()
+      }
+      continue
+    }
+
+    if (evType === 'user/message') {
+      const { text } = extractTextAndReasoning(data.content ?? (data.message as { content?: unknown } | undefined)?.content)
+      if (text.length > 0) {
+        messages.push({ role: 'user', content: text, timestamp: ts })
+      }
+      continue
+    }
+
+    if (evType === 'system/message') {
+      const msgObj = (data.message && typeof data.message === 'object')
+        ? (data.message as Record<string, unknown>)
+        : data
+      const { text } = extractTextAndReasoning(msgObj.content)
+      if (text.length > 0) {
+        messages.push({ role: 'system', content: text, timestamp: ts })
+      }
+      continue
+    }
+
+    if (evType === 'assistant/message') {
+      const msgObj = (data.message && typeof data.message === 'object')
+        ? (data.message as Record<string, unknown>)
+        : data
+      const { text, reasoning: extractedReasoning } = extractTextAndReasoning(msgObj.content)
+      const reasoning = typeof msgObj.reasoning === 'string' && msgObj.reasoning.length > 0
+        ? msgObj.reasoning
+        : extractedReasoning
+      const toolCalls: NormalizedToolCall[] = []
+      if (Array.isArray(msgObj.toolCalls)) {
+        for (const tc of msgObj.toolCalls) {
+          if (!tc || typeof tc !== 'object') continue
+          const t = tc as Record<string, unknown>
+          const callId = String(t.id ?? t.callId ?? '')
+          const name = String(t.name ?? 'tool')
+          const args = typeof t.arguments === 'string' ? t.arguments : JSON.stringify(t.arguments ?? {})
+          if (callId) toolCalls.push({ callId, name, arguments: args })
+        }
+      }
+      if (text.length > 0 || reasoning || toolCalls.length > 0) {
+        messages.push({
+          role: 'assistant',
+          content: text,
+          ...(reasoning ? { reasoning } : {}),
+          ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          timestamp: ts,
+        })
+      }
+      continue
+    }
+
+    if (evType === 'tool/result') {
+      const msgObj = (data.message && typeof data.message === 'object')
+        ? (data.message as Record<string, unknown>)
+        : data
+      const callId = String(msgObj.toolCallId ?? msgObj.callId ?? data.callId ?? '')
+      if (!callId) continue
+      const { text } = extractTextAndReasoning(msgObj.content ?? data.content)
+      messages.push({
+        role: 'tool',
+        content: text,
+        timestamp: ts,
+        toolResult: {
+          callId,
+          name: String(msgObj.toolName ?? msgObj.name ?? 'tool'),
+          content: text,
+          isError: Boolean(msgObj.isError ?? data.isError),
+        },
+      })
+    }
+  }
+
+  if (messages.length === 0) return undefined
+
+  const updatedAt = messages[messages.length - 1]!.timestamp
+  return {
+    source: 'dsh',
+    sourceSessionId: sessionId || basename(dirname(filePath)),
+    title: deriveTitle(explicitTitle, messages, sessionId),
+    ...(cwd ? { cwd } : {}),
+    createdAt,
+    updatedAt,
+    sourcePaths: [filePath],
+    messages,
+    metadata: { sourceFormatVersion: first.version },
+  }
+}
+
+export const dshProvider: SessionProvider = {
+  id: 'dsh',
+
+  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
+    const rootDir = ctx.customDir ?? join(ctx.dshHome, 'sessions')
+    const files = await walkFilesSafely(
+      rootDir,
+      (_full, name) => name.endsWith('.jsonl') || name.endsWith('.jsonl.zstd'),
+    )
+
+    // Prefer newest generation (e.g. session.v4.jsonl.zstd) when multiple generations coexist for the same sessionId.
+    const bySessionId = new Map<string, { version: number; session: DiscoveredSession }>()
+
+    for (const filePath of files) {
+      try {
+        const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
+        const plain = (filePath.endsWith('.zstd') || isZstdBuffer(raw))
+          ? Buffer.from(zstdDecompressSync(raw))
+          : raw
+        const { records, badLines } = parseJsonlRecords(plain.toString('utf8'))
+        if (badLines > 0) {
+          ctx.warnings.push({
+            source: 'dsh',
+            path: filePath,
+            message: `Skipped ${badLines} malformed JSONL line(s)`,
+          })
+        }
+        const session = parseDshLogRecords(records, filePath)
+        if (!session) continue
+
+        const ver = typeof session.metadata?.sourceFormatVersion === 'number'
+          ? session.metadata.sourceFormatVersion
+          : 0
+        const prev = bySessionId.get(session.sourceSessionId)
+        if (!prev || ver >= prev.version) {
+          bySessionId.set(session.sourceSessionId, { version: ver, session })
+        }
+      } catch (err) {
+        ctx.warnings.push({
+          source: 'dsh',
+          path: filePath,
+          message: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+
+    return [...bySessionId.values()].map((v) => v.session)
+  },
+}

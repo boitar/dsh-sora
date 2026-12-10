@@ -152,7 +152,9 @@ func DiscoverRuntime(opts Options) (Discovery, error) {
 	} else if d.RuntimeDir != "" {
 		for _, rel := range []string{
 			filepath.Join("dsh", "bin", "dsh.mjs"),
+			filepath.Join("dsh", "lib", "bin.js"),
 			filepath.Join("dsh", "dist", "bin.js"),
+			filepath.Join("dsh", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"),
 			filepath.Join("dsh", "node_modules", "@deepseek-ai", "dsh", "bin", "dsh.mjs"),
 			filepath.Join("dsh", "node_modules", "@deepseek-ai", "dsh", "dist", "bin.js"),
 			filepath.Join("dsh", "index.js"),

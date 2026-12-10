@@ -20,6 +20,26 @@ All dependencies and referenced designs are used in strict accordance with their
 - License: MIT
 - Usage: Architectural reference for the loopback cookie-exchanging reverse proxy pattern that keeps launch tokens out of WebView URLs; re-implemented cleanly from scratch in Go.
 
+## Built-in Plugins & Offline Skin Ecosystem
+
+### double-coding-lab/dsh-session-import
+- Repository: https://github.com/double-coding-lab/dsh-session-import
+- License: MIT
+- Usage: Architectural inspiration for separating data-driven session providers, core normalization/deduplication, and client settings UI in `@dsh-mygo/dsh-session-import`; implemented cleanly from scratch targeting DSH v4 JSONL/Zstd persistence and Node 24 native `node:sqlite` + `node:zlib`.
+
+### orxz/deepseek-harness-themes
+- Repository: https://github.com/orxz/deepseek-harness-themes
+- License: MIT
+- Usage: Inspiration for curated pure CSS-token color schemes in `@dsh-mygo/dsh-offline-skins`; authored cleanly with zero dependency on removed `@deepseek-ai/dsh-client-runtime`.
+
+### zhu1090093659/dsh-skins
+- Repository: https://github.com/zhu1090093659/dsh-skins
+- License: BSD-3-Clause
+- Usage: Five curated offline skin packages (`blue-fantasy`, `whale-song`, `blueprint`, `crt-phosphor`, `maid-atelier`) pinned by commit SHA and SHA-256 checksums in `plugins/offline-skins/skins.lock.json` and fetched/verified at package build time (not committed as binary assets in Git).
+
+### @linxin666/dsh-client-ui-skin-center (v0.4.24)
+- Usage: Local `$DSH_HOME/skins/<id>/skin.json` v2 manifest and scoped stylesheet compatibility contract in `@dsh-mygo/dsh-offline-skins` (strictly offline; all remote marketplace endpoints disabled).
+
 ## Go Dependencies
 
 - `gopkg.in/yaml.v3` — MIT / Apache-2.0 (YAML v3 parsing and serialization for `.credentials.yaml` and profile patch files)

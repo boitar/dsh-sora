@@ -30,6 +30,9 @@ const (
 	SetupPath = "/__dsh_mygo/setup"
 	// CSRFHeaderName is required on all mutating /__dsh_mygo/api/* endpoints.
 	CSRFHeaderName = "X-DSH-MyGo-CSRF"
+	// BridgeHeaderName is a non-simple custom header required by same-origin DSH
+	// frontend plugins when bootstrapping the desktop shell CSRF token.
+	BridgeHeaderName = "X-DSH-MyGo-Bridge"
 )
 
 // Options configures the local authenticating loopback proxy.
@@ -283,6 +286,25 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	switch r.URL.Path {
+	case "/__dsh_mygo/api/bridge-config":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
+		w.Header().Set("Vary", "Origin, Sec-Fetch-Site, Sec-Fetch-Mode")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"csrfToken": s.csrfToken,
+			"capabilities": map[string]bool{
+				"pickDirectory": s.opts.PickDirectory != nil,
+			},
+		})
+		return
+
 	case "/__dsh_mygo/api/state":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -532,6 +554,30 @@ func (s *Server) validateCSRF(r *http.Request) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(got), []byte(s.csrfToken)) == 1
+}
+
+// validateSameOriginBridge guards the desktop-shell bridge bootstrap endpoint so
+// only same-origin JavaScript inside the DSH WebView (never cross-site requests,
+// top-level navigations, or simple CORS requests) can obtain the session CSRF token.
+func (s *Server) validateSameOriginBridge(r *http.Request) bool {
+	if strings.TrimSpace(r.Header.Get(BridgeHeaderName)) != "1" {
+		return false
+	}
+	if sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")); sfs != "" && !strings.EqualFold(sfs, "same-origin") {
+		return false
+	}
+	if sfm := strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")); sfm != "" {
+		if !strings.EqualFold(sfm, "cors") && !strings.EqualFold(sfm, "same-origin") {
+			return false
+		}
+	}
+	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
+		u, err := url.Parse(ref)
+		if err != nil || !s.validateOrigin(u.Scheme+"://"+u.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) validateHost(hostHeader string) bool {

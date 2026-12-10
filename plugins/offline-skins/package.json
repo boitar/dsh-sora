@@ -1,0 +1,32 @@
+{
+  "name": "@dsh-mygo/dsh-offline-skins",
+  "version": "0.1.0",
+  "description": "Zero-outbound offline theme & skin adapter for DSH MyGo with 10 lightweight CSS token themes, skin-center v2 compatibility, and native titlebar theme-color sync.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./src": "./src/index.ts",
+    "./themes": "./lib/themes.js",
+    "./client": "./lib/client/index.js",
+    "./skins.lock.json": "./skins.lock.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "entry": "./lib/client/index.js",
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/offline-skins.test.mjs"
+  }
+}

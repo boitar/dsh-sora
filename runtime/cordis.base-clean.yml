@@ -127,3 +127,16 @@
     compactionRetries: 2
     maxOverflowRetries: 1
     auto: true
+
+# ── 8. Built-in DSH MyGo core plugins (minimal & standard baseline) ──────────
+- id: dsh-mygo-session-import
+  name: '@dsh-mygo/dsh-session-import'
+  config:
+    compression: zstd
+    maxFileBytes: 67108864
+
+- id: dsh-mygo-offline-skins
+  name: '@dsh-mygo/dsh-offline-skins'
+  config:
+    offlineOnly: true
+    defaultTheme: catppuccin-mocha

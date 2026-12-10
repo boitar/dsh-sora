@@ -1,0 +1,159 @@
+/**
+ * Shared types for the multi-source DSH MyGo session importer.
+ * @module @dsh-mygo/dsh-session-import/core/types
+ */
+
+export type ImportSourceId =
+  | 'pi'
+  | 'pi-desktop'
+  | 'opencode'
+  | 'claude-code'
+  | 'codex'
+  | 'dsh'
+
+export type ImportStatus = 'new' | 'appendable' | 'imported'
+
+export interface NormalizedToolCall {
+  readonly callId: string
+  readonly name: string
+  readonly arguments: string
+}
+
+export interface NormalizedToolResult {
+  readonly callId: string
+  readonly name?: string
+  readonly content: string
+  readonly isError?: boolean
+}
+
+export interface NormalizedMessage {
+  readonly role: 'user' | 'assistant' | 'system' | 'tool'
+  readonly content: string
+  readonly reasoning?: string
+  readonly timestamp: number
+  readonly toolCalls?: readonly NormalizedToolCall[]
+  readonly toolResult?: NormalizedToolResult
+}
+
+export interface DiscoveredSession {
+  readonly source: ImportSourceId
+  readonly sourceSessionId: string
+  readonly title: string
+  readonly cwd?: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly sourcePaths: readonly string[]
+  readonly messages: readonly NormalizedMessage[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+export interface ScannedSessionItem {
+  readonly key: string
+  readonly source: ImportSourceId
+  readonly sourceSessionId: string
+  readonly title: string
+  readonly cwd?: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly messageCount: number
+  readonly existingCount: number
+  readonly status: ImportStatus
+  readonly targetSessionId?: string
+  readonly sourcePaths: readonly string[]
+}
+
+export interface ScanWarning {
+  readonly source: ImportSourceId
+  readonly path?: string
+  readonly message: string
+}
+
+export interface ScanResult {
+  readonly items: readonly ScannedSessionItem[]
+  readonly warnings: readonly ScanWarning[]
+  readonly countsBySource: Readonly<Record<ImportSourceId, number>>
+  readonly countsByStatus: Readonly<Record<ImportStatus, number>>
+}
+
+export interface ProviderScanContext {
+  readonly homeDir: string
+  readonly dshHome: string
+  readonly env: Readonly<Record<string, string | undefined>>
+  readonly platform: NodeJS.Platform
+  readonly customDir?: string
+  readonly maxFileBytes: number
+  readonly warnings: ScanWarning[]
+}
+
+export interface SessionProvider {
+  readonly id: ImportSourceId
+  scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]>
+}
+
+export interface SessionFormatHeaderV4 {
+  readonly type: 'session'
+  readonly version: 4
+  readonly id: string
+  readonly createdAt: number
+  readonly cwd?: string
+  readonly isSeeded: false
+  readonly delegationDepth: 0
+}
+
+export interface SessionFormatEventV4 {
+  readonly type: string
+  readonly seq: number
+  readonly time: number
+  readonly data: unknown
+}
+
+export interface HostSessionPersistence {
+  createSession?(header: SessionFormatHeaderV4, events: readonly SessionFormatEventV4[]): Promise<void>
+  appendEvents?(sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void>
+  attachSession?(sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void>
+  hasSession?(sessionId: string): Promise<boolean>
+}
+
+export interface ImportBatchOptions {
+  readonly dshHome: string
+  readonly keys?: readonly string[]
+  readonly compression?: 'zstd' | 'none'
+  readonly hostPersistence?: HostSessionPersistence
+}
+
+export interface ImportItemResult {
+  readonly key: string
+  readonly source: ImportSourceId
+  readonly sourceSessionId: string
+  readonly targetSessionId: string
+  readonly action: 'imported' | 'appended' | 'skipped' | 'failed'
+  readonly addedMessages: number
+  readonly totalMessages: number
+  readonly artifactPath?: string
+  readonly error?: string
+}
+
+export interface ImportBatchResult {
+  readonly results: readonly ImportItemResult[]
+  readonly summary: {
+    readonly imported: number
+    readonly appended: number
+    readonly skipped: number
+    readonly failed: number
+  }
+}
+
+export interface DedupIndexEntry {
+  readonly source: ImportSourceId
+  readonly sourceSessionId: string
+  readonly targetSessionId: string
+  readonly messageCount: number
+  readonly prefixHash: string
+  readonly lastSeq: number
+  readonly updatedAt: number
+}
+
+export interface DedupIndexFile {
+  readonly schemaVersion: 1
+  readonly entries: Record<string, DedupIndexEntry>
+}

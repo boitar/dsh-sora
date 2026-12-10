@@ -38,7 +38,7 @@
   },
   "profiles": {
     "minimal": {
-      "description": "Lean zero-telemetry core with built-in session import readiness and curated offline themes.",
+      "description": "Lean zero-telemetry core with built-in multi-source session import and curated offline themes/skins.",
       "basePatch": "runtime/cordis.base-clean.yml",
       "features": [
         "zero-telemetry",
@@ -46,12 +46,36 @@
         "offline-themes",
         "session-import-ready"
       ],
+      "builtinPlugins": [
+        {
+          "name": "@dsh-mygo/dsh-session-import",
+          "path": "plugins/session-import",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-mygo/dsh-offline-skins",
+          "path": "plugins/offline-skins",
+          "license": "MIT"
+        }
+      ],
       "communityPlugins": []
     },
     "standard": {
       "description": "Minimal core plus pinned, compatibility-verified community productivity plugins.",
       "extends": "minimal",
       "basePatch": "runtime/cordis.base-clean.yml",
+      "builtinPlugins": [
+        {
+          "name": "@dsh-mygo/dsh-session-import",
+          "path": "plugins/session-import",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-mygo/dsh-offline-skins",
+          "path": "plugins/offline-skins",
+          "license": "MIT"
+        }
+      ],
       "communityPlugins": [
         {
           "name": "dsh-basics-panel",
