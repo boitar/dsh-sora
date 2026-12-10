@@ -401,6 +401,7 @@ async function run() {
             self.assertEqual(res, {"libJsPatched": True, "srcTsPatched": False})
 
     def test_compile_and_install_builtin_plugin_emits_js_files(self) -> None:
+        import subprocess
         from build_common import find_host_node24
 
         host_node = find_host_node24()
@@ -410,10 +411,192 @@ async function run() {
         with tempfile.TemporaryDirectory() as tmp:
             dest_nm = Path(tmp) / "node_modules"
             dest_nm.mkdir()
-            for rel in ("plugins/session-import", "plugins/offline-skins"):
+            for rel in ("plugins/brand", "plugins/session-import", "plugins/offline-skins"):
                 out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
+                pkg = json.loads((out / "package.json").read_text(encoding="utf-8"))
                 self.assertTrue((out / "lib" / "index.js").is_file(), f"missing lib/index.js in {out}")
-                self.assertTrue((out / "lib" / "client" / "index.js").is_file(), f"missing lib/client/index.js in {out}")
+                client_export = pkg.get("exports", {}).get("./client")
+                self.assertEqual(client_export, "./lib/client.js", f"unexpected ./client export in {rel}")
+                client_js = out / "lib" / "client.js"
+                self.assertTrue(client_js.is_file(), f"missing lib/client.js in {out}")
+
+                # Execute the generated window.__ModuleLoader__.load() factory contract under Node 24.
+                verify_js = (
+                    "import { readFileSync } from 'node:fs';"
+                    "import vm from 'node:vm';"
+                    "let loaded = null;"
+                    "const sandbox = { window: { __ModuleLoader__: { load(entry) { loaded = entry; } } }, globalThis: {} };"
+                    "sandbox.globalThis = sandbox;"
+                    f"vm.runInNewContext(readFileSync({json.dumps(str(client_js))}, 'utf8'), sandbox);"
+                    "if (!loaded || typeof loaded.id !== 'string' || typeof loaded.factory !== 'function') {"
+                    "  throw new Error('Invalid __ModuleLoader__.load payload');"
+                    "}"
+                    "const mod = loaded.factory((spec) => ({ __mock: spec }));"
+                    "if (typeof mod.apply !== 'function') throw new Error('Client factory missing apply()');"
+                )
+                subprocess.run(
+                    [str(host_node), "--input-type=module", "-e", verify_js],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+
+    def test_client_bundler_rejects_local_imports_escaping_src_root(self) -> None:
+        import subprocess
+        from build_common import find_host_node24
+
+        host_node = find_host_node24()
+        if host_node is None:
+            self.skipTest("Node >= 24.9.0 not available on host")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside.ts"
+            outside.write_text("export const secret = 1;\n", encoding="utf-8")
+
+            # Case 1: relative `../../outside.ts` import escaping srcRoot
+            plug1 = root / "plug1"
+            (plug1 / "src" / "client").mkdir(parents=True)
+            (plug1 / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "@test/escape-rel",
+                        "version": "0.0.1",
+                        "type": "module",
+                        "exports": {".": "./src/index.ts", "./client": "./src/client/index.ts"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (plug1 / "src" / "index.ts").write_text("export const ok = true;\n", encoding="utf-8")
+            (plug1 / "src" / "client" / "index.ts").write_text(
+                "import { secret } from '../../../outside.ts';\nexport const apply = () => secret;\n",
+                encoding="utf-8",
+            )
+            dest_nm = root / "nm1"
+            dest_nm.mkdir()
+            with self.assertRaises(subprocess.CalledProcessError):
+                compile_and_install_builtin_plugin(plug1, dest_nm, host_node)
+
+            # Case 2: symlink inside src/ pointing outside srcRoot
+            plug2 = root / "plug2"
+            (plug2 / "src" / "client").mkdir(parents=True)
+            (plug2 / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "@test/escape-sym",
+                        "version": "0.0.1",
+                        "type": "module",
+                        "exports": {".": "./src/index.ts", "./client": "./src/client/index.ts"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (plug2 / "src" / "index.ts").write_text("export const ok = true;\n", encoding="utf-8")
+            (plug2 / "src" / "client" / "linked.ts").symlink_to(outside)
+            (plug2 / "src" / "client" / "index.ts").write_text(
+                "import { secret } from './linked.ts';\nexport const apply = () => secret;\n",
+                encoding="utf-8",
+            )
+            dest_nm2 = root / "nm2"
+            dest_nm2.mkdir()
+            with self.assertRaises(subprocess.CalledProcessError):
+                compile_and_install_builtin_plugin(plug2, dest_nm2, host_node)
+
+    def test_upstream_ui_patches_success_idempotency_and_missing_anchor_fail_closed(self) -> None:
+        from build_common import (
+            patch_remove_preview_badge,
+            patch_remove_welcome_notice,
+            patch_ui_plugin_manager_offline,
+        )
+
+        # 1. patch_ui_plugin_manager_offline
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "ui-pm"
+            (pkg / "lib").mkdir(parents=True)
+            (pkg / "src" / "client").mkdir(parents=True)
+            (pkg / "lib" / "index.js").write_text(
+                "export const Config = z.object({ registryProbeEnabled: z.boolean().default(true), });\n"
+                "class S { async probe() { return 'https://registry.npmjs.org'; } }\n",
+                encoding="utf-8",
+            )
+            (pkg / "src" / "index.ts").write_text(
+                "export const Config = z.object({ registryProbeEnabled: z.boolean().default(true), });\n"
+                "class S { private async probe(): Promise<string | null> { return null; } }\n",
+                encoding="utf-8",
+            )
+            (pkg / "lib" / "client.js").write_text(
+                "const msg = `can damage DeepSeek Harness or leak data`;\n",
+                encoding="utf-8",
+            )
+            res1 = patch_ui_plugin_manager_offline(pkg, brand_name="CustomApp")
+            self.assertEqual(res1, {"libJsPatched": True, "srcTsPatched": True})
+            self.assertIn("default(false)", (pkg / "lib" / "index.js").read_text(encoding="utf-8"))
+            self.assertIn("CustomApp", (pkg / "lib" / "client.js").read_text(encoding="utf-8"))
+            self.assertNotIn("DeepSeek Harness", (pkg / "lib" / "client.js").read_text(encoding="utf-8"))
+            # Idempotent second run
+            res2 = patch_ui_plugin_manager_offline(pkg, brand_name="CustomApp")
+            self.assertEqual(res2, {"libJsPatched": False, "srcTsPatched": False})
+            # Missing anchor in lib fails hard
+            (pkg / "lib" / "index.js").write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_ui_plugin_manager_offline(pkg)
+            # Missing anchor in src fails hard
+            (pkg / "lib" / "index.js").write_text(
+                "export const Config = z.object({ registryProbeEnabled: z.boolean().default(true), });\n"
+                "class S { async probe() { return null; } }\n",
+                encoding="utf-8",
+            )
+            (pkg / "src" / "index.ts").write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_ui_plugin_manager_offline(pkg)
+
+        # 2. patch_remove_welcome_notice
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "ui-models"
+            (pkg / "lib").mkdir(parents=True)
+            (pkg / "src" / "client").mkdir(parents=True)
+            (pkg / "lib" / "client.js").write_text(
+                "function apply(ctx){if(!(`dshDesktop`in globalThis))ctx.slots.inject(`settings.onboarding`,"
+                "()=>ctx.slots.register({name:`settings.onboarding`,id:`welcome-notice`,"
+                "order:-100,inject:welcomeInjected},WelcomeNotice));}\n",
+                encoding="utf-8",
+            )
+            (pkg / "src" / "client" / "index.ts").write_text(
+                "export function apply(ctx: any) {\n"
+                "  if (!('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding', () => ctx.slots.register({\n"
+                "    name: 'settings.onboarding',\n"
+                "    id: 'welcome-notice',\n"
+                "    order: -100,\n"
+                "    inject: welcomeInjected,\n"
+                "  }, WelcomeNotice))\n}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(patch_remove_welcome_notice(pkg), {"libJsPatched": True, "srcTsPatched": True})
+            self.assertEqual(patch_remove_welcome_notice(pkg), {"libJsPatched": False, "srcTsPatched": False})
+            (pkg / "lib" / "client.js").write_text("export {};\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_remove_welcome_notice(pkg)
+
+        # 3. patch_remove_preview_badge
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "ui-conv"
+            (pkg / "lib").mkdir(parents=True)
+            (pkg / "src" / "client" / "skeleton").mkdir(parents=True)
+            (pkg / "lib" / "client.js").write_text(
+                "const x=[a,(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})];\n",
+                encoding="utf-8",
+            )
+            (pkg / "src" / "client" / "skeleton" / "EmptyHero.tsx").write_text(
+                "export const H = () => (\n"
+                "            <span className={css.previewBadge}>{t('hero.preview')}</span>\n"
+                ");\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(patch_remove_preview_badge(pkg), {"libJsPatched": True, "srcTsPatched": True})
+            self.assertEqual(patch_remove_preview_badge(pkg), {"libJsPatched": False, "srcTsPatched": False})
+            (pkg / "src" / "client" / "skeleton" / "EmptyHero.tsx").write_text("export const H = () => null;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_remove_preview_badge(pkg)
 
 
 if __name__ == "__main__":

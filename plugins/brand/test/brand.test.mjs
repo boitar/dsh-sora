@@ -9,6 +9,7 @@ import {
   BrandName,
   apply as applyClient,
   inject,
+  resolveLocale,
   t,
 } from '../src/client/index.ts'
 
@@ -138,5 +139,9 @@ describe('@dsh-mygo/dsh-brand', () => {
     } finally {
       delete globalThis.__DSH_TEST_REACT__
     }
+
+    assert.equal(resolveLocale('fr-FR'), 'en')
+    assert.equal(resolveLocale('de'), 'en')
+    assert.equal(resolveLocale('zh-CN'), 'zh')
   })
 })

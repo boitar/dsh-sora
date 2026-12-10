@@ -204,6 +204,8 @@ export class SessionImportEngine {
               newMessages: delta,
               startSeq: entry.lastSeq + 1,
               compression,
+              cwd: session.cwd,
+              source: session.source,
               hostPersistence: options.hostPersistence,
             })
             await updateDedupIndexLocked(options.dshHome, (cur) =>

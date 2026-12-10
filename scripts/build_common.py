@@ -809,12 +809,13 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
 
 # ── Offline plugin-manager & RC preview notice surgical runtime patches ───────
 
-def patch_ui_plugin_manager_offline(pkg_dir: Path) -> dict[str, bool]:
+def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyGo") -> dict[str, bool]:
     """
     Keep `@deepseek-ai/dsh-client-ui-plugin-manager`'s local plugin management and
     configuration UI intact while completely disabling public npm/npmmirror ping
     probes (`https://registry.npmjs.org/-/ping` and `https://registry.npmmirror.com/-/ping`)
-    in BOTH `lib/index.js` and `src/index.ts`.
+    in BOTH `lib/index.js` and `src/index.ts`, and replacing residual upstream
+    product naming in the Add Plugin safety guide with `brand_name`.
     """
     lib_js = pkg_dir / "lib" / "index.js"
     if not lib_js.is_file():
@@ -865,6 +866,18 @@ def patch_ui_plugin_manager_offline(pkg_dir: Path) -> dict[str, bool]:
                 ts_text = ts_text.replace(old, new, 1)
             src_ts.write_text(ts_text, encoding="utf-8")
             src_patched = True
+
+    safe_brand = (brand_name or "DSH MyGo").strip().replace("`", "").replace("${", "")
+    client_js = pkg_dir / "lib" / "client.js"
+    if client_js.is_file():
+        c_text = client_js.read_text(encoding="utf-8")
+        if "DeepSeek Harness" in c_text:
+            client_js.write_text(c_text.replace("DeepSeek Harness", safe_brand), encoding="utf-8")
+    locales_ts = pkg_dir / "src" / "client" / "locales.ts"
+    if locales_ts.is_file():
+        l_text = locales_ts.read_text(encoding="utf-8")
+        if "DeepSeek Harness" in l_text:
+            locales_ts.write_text(l_text.replace("DeepSeek Harness", safe_brand), encoding="utf-8")
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
 

@@ -52,11 +52,35 @@ RT_GROUP_ICON = 14
 LANG_EN_US = 0x0409
 
 
+def resolve_contained_overlay_path(overlay_root: Path, raw_rel: str, *, field_name: str = "brand.brandLogoPath") -> Path:
+    """
+    Resolve a relative path strictly inside `overlay_root`, rejecting absolute paths,
+    `..` traversal, and symlinks pointing outside `overlay_root`.
+    """
+    ov_root = overlay_root.resolve()
+    rel_text = raw_rel.strip()
+    if not rel_text or "\x00" in rel_text:
+        raise ValueError(f"Invalid empty or NUL {field_name} in overlay")
+    candidate_rel = Path(rel_text)
+    if candidate_rel.is_absolute() or (len(rel_text) >= 2 and rel_text[1] == ":"):
+        raise ValueError(f"Overlay {field_name} must be a relative path inside the overlay directory: {raw_rel!r}")
+    resolved = (ov_root / candidate_rel).resolve()
+    try:
+        resolved.relative_to(ov_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Overlay {field_name} escapes overlay directory ({ov_root}): {raw_rel!r} -> {resolved}"
+        ) from exc
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Overlay {field_name} does not exist: {resolved}")
+    return resolved
+
+
 def resolve_brand_svg(repo_dir: Path, overlay_dir: Path | None = None) -> Path:
     """
     Resolve brand SVG with priority:
-      1. `brand.brandLogoPath` inside `<overlay>/overlay.json` (relative to overlay_dir or absolute)
-      2. `<overlay>/icon.svg`
+      1. `brand.brandLogoPath` inside `<overlay>/overlay.json` (must be relative & contained inside overlay_dir)
+      2. `<overlay>/icon.svg` (must be contained inside overlay_dir)
       3. Open-source default `assets/brand/dsh-mygo-logo.svg`
     """
     if overlay_dir is not None:
@@ -65,23 +89,14 @@ def resolve_brand_svg(repo_dir: Path, overlay_dir: Path | None = None) -> Path:
         if ov_json.is_file():
             try:
                 data = json.loads(ov_json.read_text(encoding="utf-8"))
-                logo_raw = (data.get("brand") or {}).get("brandLogoPath")
-                if isinstance(logo_raw, str) and logo_raw.strip():
-                    logo_path = Path(logo_raw.strip())
-                    if not logo_path.is_absolute():
-                        logo_path = (ov_root / logo_path).resolve()
-                    else:
-                        logo_path = logo_path.resolve()
-                    if not logo_path.is_file():
-                        raise FileNotFoundError(
-                            f"Overlay brand.brandLogoPath does not exist: {logo_path}"
-                        )
-                    return logo_path
             except json.JSONDecodeError:
-                pass
+                data = {}
+            logo_raw = (data.get("brand") or {}).get("brandLogoPath")
+            if isinstance(logo_raw, str) and logo_raw.strip():
+                return resolve_contained_overlay_path(ov_root, logo_raw, field_name="brand.brandLogoPath")
         cand = ov_root / "icon.svg"
-        if cand.is_file():
-            return cand
+        if cand.exists():
+            return resolve_contained_overlay_path(ov_root, "icon.svg", field_name="icon.svg")
     default_svg = repo_dir.resolve() / DEFAULT_SVG_REL
     if not default_svg.is_file():
         raise FileNotFoundError(f"Default brand SVG not found: {default_svg}")

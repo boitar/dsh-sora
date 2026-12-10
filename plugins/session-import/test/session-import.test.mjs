@@ -9,6 +9,7 @@ import { zstdCompressSync } from 'node:zlib'
 import {
   SessionImportEngine,
   appendV4SessionMessages,
+  apply,
   assertSafeSubpath,
   buildV4Events,
   buildV4Header,
@@ -22,7 +23,7 @@ import {
   withPathLock,
 } from '../src/index.ts'
 import { DesktopShellBridge } from '../src/client/bridge.ts'
-import { SESSION_IMPORT_MESSAGES, t } from '../src/client/locales.ts'
+import { SESSION_IMPORT_MESSAGES, resolveLocale, t } from '../src/client/locales.ts'
 
 async function makeTempSandbox() {
   const root = await mkdtemp(join(tmpdir(), 'dsh-mygo-session-import-'))
@@ -256,7 +257,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
       const afterAppend = await readV4SessionFile(impAppend.results[0].artifactPath)
       const userEvents = afterAppend.events.filter((e) => e.type === 'user/message')
       assert.equal(userEvents.length, 2)
-      assert.equal(userEvents[1].data.content, 'Now bump to 1.2.4')
+      assert.deepEqual(userEvents[1].data.content, [{ type: 'text', text: 'Now bump to 1.2.4' }])
 
       // Test DSH backup provider with target sessionId collision protection
       const scanDsh = await engine.scan({
@@ -416,8 +417,8 @@ describe('@dsh-mygo/dsh-session-import', () => {
     try {
       const outsideDir = join(root, 'outside-target')
       await mkdir(outsideDir, { recursive: true })
-      await mkdir(join(dshHome, 'sessions'), { recursive: true })
-      await symlink(outsideDir, join(dshHome, 'sessions', 'hijacked-session'))
+      await mkdir(join(dshHome, 'sessions', '_no-cwd'), { recursive: true })
+      await symlink(outsideDir, join(dshHome, 'sessions', '_no-cwd', 'hijacked-session'))
 
       const session = {
         source: 'pi',
@@ -478,7 +479,9 @@ describe('@dsh-mygo/dsh-session-import', () => {
       )
 
       const finalLog = await readV4SessionFile(created.artifactPath)
-      const userMsgs = finalLog.events.filter((e) => e.type === 'user/message').map((e) => e.data.content)
+      const userMsgs = finalLog.events
+        .filter((e) => e.type === 'user/message')
+        .map((e) => (Array.isArray(e.data.content) ? e.data.content[0]?.text : e.data.content))
       assert.equal(userMsgs.length, 1 + appendCount, `expected ${1 + appendCount} user messages, got ${userMsgs.length}`)
       for (let i = 0; i < appendCount; i += 1) {
         assert.ok(userMsgs.includes(`concurrent-msg-${i}`), `missing concurrent-msg-${i}`)
@@ -636,5 +639,225 @@ describe('@dsh-mygo/dsh-session-import', () => {
       ),
     )
     assert.equal(maxInFlight, 1, 'concurrent callers on same key must never overlap')
+  })
+
+  it('enforces strict fail-closed owner auth on Host HTTP routes across all 5 cases', async () => {
+    const { Readable } = await import('node:stream')
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const invokeRoute = async (connectionSvc, method, path, bodyObj = {}) => {
+        let registeredHandler = null
+        const dispose = apply(
+          {
+            webServer: {
+              register(route) {
+                registeredHandler = route.handler
+                return () => {}
+              },
+            },
+            ...(connectionSvc !== undefined ? { connection: connectionSvc } : {}),
+          },
+          { dshHome },
+        )
+        try {
+          assert.ok(registeredHandler, 'expected route handler to be registered')
+          const rawBody = method === 'POST' ? JSON.stringify(bodyObj) : ''
+          const req = Readable.from(rawBody ? [Buffer.from(rawBody, 'utf8')] : [])
+          req.method = method
+          req.url = path
+          req.headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+          let statusCode = 0
+          let responseBody = ''
+          const res = {
+            writeHead(code) { statusCode = code },
+            end(chunk) { responseBody += chunk ? String(chunk) : '' },
+          }
+          await registeredHandler(req, res)
+          return { statusCode, body: JSON.parse(responseBody) }
+        } finally {
+          dispose()
+        }
+      }
+
+      // Case 1: missing connection service -> fail-closed 503
+      const c1 = await invokeRoute(undefined, 'POST', '/api/dsh-mygo/session-import/scan', { sources: ['pi'] })
+      assert.equal(c1.statusCode, 503)
+      assert.equal(c1.body.ok, false)
+
+      // Case 2: admit() rejects with 401 -> 401
+      const c2 = await invokeRoute({ admit: () => ({ rejection: 401 }) }, 'POST', '/api/dsh-mygo/session-import/scan', { sources: ['pi'] })
+      assert.equal(c2.statusCode, 401)
+
+      // Case 3: admit() rejects with 403 -> 403
+      const c3 = await invokeRoute({ admit: () => ({ rejection: 403 }) }, 'POST', '/api/dsh-mygo/session-import/import', {})
+      assert.equal(c3.statusCode, 403)
+
+      // Case 4a: principal.kind === 'guest' -> 403
+      const c4a = await invokeRoute(
+        { admit: () => ({ peer: { principal: { kind: 'guest' } } }) },
+        'POST',
+        '/api/dsh-mygo/session-import/import',
+        {},
+      )
+      assert.equal(c4a.statusCode, 403)
+
+      // Case 4b: principal.kind === undefined -> MUST be rejected 403 (no fail-open)
+      const c4b = await invokeRoute(
+        { admit: () => ({ peer: { principal: {} } }) },
+        'POST',
+        '/api/dsh-mygo/session-import/scan',
+        { sources: ['pi'] },
+      )
+      assert.equal(c4b.statusCode, 403)
+
+      // Case 5: principal.kind === 'owner' -> 200 OK
+      const c5 = await invokeRoute(
+        { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        'GET',
+        '/api/dsh-mygo/session-import/health',
+      )
+      assert.equal(c5.statusCode, 200)
+      assert.equal(c5.body.ok, true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('writes 3-tier project/session layout with independent Zstd header frame and attaches via WorkspaceRegistry', async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const projPath = join(root, 'my-project')
+      await mkdir(projPath, { recursive: true })
+      const sess = {
+        source: 'codex',
+        sourceSessionId: 'cx-3tier-1',
+        title: 'Build 3-tier layout',
+        cwd: projPath,
+        createdAt: 1735005000000,
+        updatedAt: 1735005001000,
+        sourcePaths: [],
+        messages: [
+          { role: 'user', content: 'Explain the layout', timestamp: 1735005000000 },
+          { role: 'assistant', content: 'It uses 3 tiers.', reasoning: 'check format.ts', timestamp: 1735005001000 },
+        ],
+      }
+
+      const persisted = await persistNewV4Session({
+        dshHome,
+        targetSessionId: 'imp-3tier-1',
+        session: sess,
+        compression: 'zstd',
+      })
+      assert.ok(persisted.artifactPath.includes(`${join('sessions', '--')}`), `expected 3-tier --project-- dir, got ${persisted.artifactPath}`)
+      assert.ok(persisted.artifactPath.endsWith(join('imp-3tier-1', 'session.v4.jsonl.zstd')))
+
+      // Verify raw bytes contain two concatenated Zstd magic headers (0x28 0xb5 0x2f 0xfd):
+      // Frame 1 = standalone header line, Frame 2 = events.
+      const rawBytes = await readFile(persisted.artifactPath)
+      const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+      const firstIdx = rawBytes.indexOf(magic)
+      const secondIdx = rawBytes.indexOf(magic, firstIdx + 4)
+      assert.equal(firstIdx, 0, 'first Zstd frame must start at offset 0')
+      assert.ok(secondIdx > 4, 'second Zstd frame must follow independent header frame')
+
+      const decoded = await readV4SessionFile(persisted.artifactPath)
+      assert.equal(decoded.header.cwd, projPath)
+      assert.equal(decoded.events[0].type, 'turn/start')
+      assert.ok(decoded.events.some((e) => e.type === 'system/message' && e.surfaceOp === 'append'))
+      assert.ok(decoded.events.some((e) => e.type === 'user/message' && e.surfaceOp === 'append'))
+      assert.ok(decoded.events.some((e) => e.type === 'turn/end' && e.data?.reason?.kind === 'completed'))
+      assert.ok(decoded.events.some((e) => e.type === 'session/title' && e.data?.source?.kind === 'user'))
+
+      // Verify native DSH handle-based sessionPersistence + workspaceRegistry integration
+      const createdHeaders = []
+      const appendedBatches = []
+      const attachedToWs = []
+      let flushed = false
+      let closed = false
+      const { Readable } = await import('node:stream')
+      const codexDir = join(root, 'custom-codex')
+      await mkdir(codexDir, { recursive: true })
+      await writeFile(
+        join(codexDir, 'rollout-live.jsonl'),
+        [
+          JSON.stringify({ type: 'session_meta', timestamp: 1735006000000, payload: { id: 'cx-live', cwd: projPath } }),
+          JSON.stringify({ type: 'response_item', timestamp: 1735006001000, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context><cwd>/tmp</cwd></environment_context>' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: 1735006002000, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '# AGENTS.md instructions for repo\nFollow rules.' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: 1735006003000, payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Real human question about Go proxy' }] } }),
+          JSON.stringify({ type: 'response_item', timestamp: 1735006004000, payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Here is the explanation.' }] } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      let handler = null
+      const dispose = apply(
+        {
+          webServer: { register(r) { handler = r.handler; return () => {} } },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+          sessionPersistence: {
+            async create(header) {
+              createdHeaders.push(header)
+              return {
+                async append(evs) { appendedBatches.push(evs) },
+                async flush() { flushed = true },
+                async close() { closed = true },
+              }
+            },
+            async stat() { return null },
+          },
+          workspaceRegistry: {
+            list() { return [] },
+            async resolveByPath() { return undefined },
+            async create(p) {
+              return {
+                id: 'ws-1',
+                path: p,
+                async attachSession(sid) { attachedToWs.push({ path: p, sid }) },
+              }
+            },
+          },
+        },
+        { dshHome },
+      )
+
+      const postJson = async (path, bodyObj) => {
+        const req = Readable.from([Buffer.from(JSON.stringify(bodyObj), 'utf8')])
+        req.method = 'POST'
+        req.url = path
+        req.headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+        let code = 0
+        let raw = ''
+        await handler(req, { writeHead(c) { code = c }, end(ch) { raw += ch ? String(ch) : '' } })
+        return { code, body: JSON.parse(raw) }
+      }
+
+      try {
+        const scanResp = await postJson('/api/dsh-mygo/session-import/scan', { sources: ['codex'], customDir: codexDir })
+        assert.equal(scanResp.code, 200)
+        assert.equal(scanResp.body.items.length, 1)
+        // P1-4: Codex title must skip <environment_context> & # AGENTS.md and use the real human prompt!
+        assert.equal(scanResp.body.items[0].title, 'Real human question about Go proxy')
+
+        const impResp = await postJson('/api/dsh-mygo/session-import/import', { keys: [scanResp.body.items[0].key] })
+        assert.equal(impResp.code, 200)
+        assert.equal(impResp.body.summary.imported, 1)
+        assert.equal(createdHeaders.length, 1)
+        assert.equal(appendedBatches.length, 1)
+        assert.equal(flushed, true)
+        assert.equal(closed, true)
+        assert.equal(attachedToWs.length, 1)
+        assert.equal(attachedToWs[0].sid, impResp.body.results[0].targetSessionId)
+      } finally {
+        dispose()
+      }
+
+      // P2: resolveLocale non-zh/en fallback to 'en'
+      assert.equal(resolveLocale('fr-FR'), 'en')
+      assert.equal(resolveLocale('de'), 'en')
+      assert.equal(resolveLocale('zh-CN'), 'zh')
+      assert.equal(resolveLocale('en-US'), 'en')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

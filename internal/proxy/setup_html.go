@@ -4,16 +4,48 @@ import (
 	"fmt"
 	"html"
 	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 )
 
-const brandLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0B0D11"/><stop offset="100%" stop-color="#181B22"/></linearGradient><linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient><linearGradient id="fish" x1="15%" y1="12%" x2="90%" y2="88%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="70%" stop-color="#ECEFF4"/><stop offset="100%" stop-color="#CFD5DF"/></linearGradient></defs><rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/><rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="url(#rim)" stroke-width="1.5"/><path d="M22 57 C24 40, 44 29, 66 33 C76 35, 83 43, 89 51 C95 43, 102 37, 109 35 C106 45, 102 51, 97 56 C102 61, 106 67, 109 77 C101 75, 95 69, 89 61 C82 73, 67 81, 49 80 C33 79, 22 70, 22 57 Z" fill="url(#fish)"/><path d="M50 57 C56 65, 68 68, 77 63" fill="none" stroke="#0F1116" stroke-width="4.5" stroke-linecap="round"/><circle cx="38" cy="52" r="3.8" fill="#0E1015"/><circle cx="36.8" cy="50.8" r="1.1" fill="#FFFFFF"/><g transform="skewX(-9)"><rect x="53.2" y="91" width="4.6" height="8" rx="2.3" fill="#77B3D4"/><circle cx="55.5" cy="103.5" r="2.2" fill="#77B3D4"/><rect x="65.2" y="89" width="4.6" height="10" rx="2.3" fill="#EC7D95"/><circle cx="67.5" cy="103.5" r="2.2" fill="#EC7D95"/><rect x="77.2" y="87" width="4.6" height="12" rx="2.3" fill="#63C77C"/><circle cx="79.5" cy="103.5" r="2.2" fill="#63C77C"/><rect x="89.2" y="89" width="4.6" height="10" rx="2.3" fill="#EBC668"/><circle cx="91.5" cy="103.5" r="2.2" fill="#EBC668"/><rect x="101.2" y="91" width="4.6" height="8" rx="2.3" fill="#7E78B8"/><circle cx="103.5" cy="103.5" r="2.2" fill="#7E78B8"/></g></svg>`
+const defaultSetupLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0B0D11"/><stop offset="100%" stop-color="#181B22"/></linearGradient><linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient><linearGradient id="fish" x1="15%" y1="12%" x2="90%" y2="88%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="70%" stop-color="#ECEFF4"/><stop offset="100%" stop-color="#CFD5DF"/></linearGradient></defs><rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/><rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="url(#rim)" stroke-width="1.5"/><path d="M22 57 C24 40, 44 29, 66 33 C76 35, 83 43, 89 51 C95 43, 102 37, 109 35 C106 45, 102 51, 97 56 C102 61, 106 67, 109 77 C101 75, 95 69, 89 61 C82 73, 67 81, 49 80 C33 79, 22 70, 22 57 Z" fill="url(#fish)"/><path d="M50 57 C56 65, 68 68, 77 63" fill="none" stroke="#0F1116" stroke-width="4.5" stroke-linecap="round"/><circle cx="38" cy="52" r="3.8" fill="#0E1015"/><circle cx="36.8" cy="50.8" r="1.1" fill="#FFFFFF"/><g transform="skewX(-9)"><rect x="53.2" y="91" width="4.6" height="8" rx="2.3" fill="#77B3D4"/><circle cx="55.5" cy="103.5" r="2.2" fill="#77B3D4"/><rect x="65.2" y="89" width="4.6" height="10" rx="2.3" fill="#EC7D95"/><circle cx="67.5" cy="103.5" r="2.2" fill="#EC7D95"/><rect x="77.2" y="87" width="4.6" height="12" rx="2.3" fill="#63C77C"/><circle cx="79.5" cy="103.5" r="2.2" fill="#63C77C"/><rect x="89.2" y="89" width="4.6" height="10" rx="2.3" fill="#EBC668"/><circle cx="91.5" cy="103.5" r="2.2" fill="#EBC668"/><rect x="101.2" y="91" width="4.6" height="8" rx="2.3" fill="#7E78B8"/><circle cx="103.5" cy="103.5" r="2.2" fill="#7E78B8"/></g></svg>`
+
+const maxRuntimeLogoBytes = 256 * 1024
+
+// loadRuntimeLogoSVG loads an optional build-time custom SVG icon bundled at
+// `<runtimeDir>/app-logo.svg` (strictly regular file inside runtimeDir).
+func loadRuntimeLogoSVG(runtimeDir string) string {
+	if strings.TrimSpace(runtimeDir) == "" {
+		return ""
+	}
+	p := filepath.Join(runtimeDir, "app-logo.svg")
+	info, err := os.Lstat(p)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxRuntimeLogoBytes {
+		return ""
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return ""
+	}
+	text := strings.TrimSpace(string(raw))
+	lower := strings.ToLower(text)
+	if !strings.Contains(lower, "<svg") || strings.Contains(lower, "<script") {
+		return ""
+	}
+	return text
+}
 
 // renderSetupHTML produces a completely self-contained, zero-external-resource
 // HTML/CSS/JS onboarding page with adaptive light/dark theme and CSRF token.
-func renderSetupHTML(appName, csrfToken string) string {
+func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
 	escapedName := html.EscapeString(appName)
 	escapedCSRF := html.EscapeString(csrfToken)
-	faviconURI := "data:image/svg+xml;charset=utf-8," + url.PathEscape(brandLogoSVG)
+	logo := defaultSetupLogoSVG
+	if strings.TrimSpace(customLogoSVG) != "" {
+		logo = customLogoSVG
+	}
+	faviconURI := "data:image/svg+xml;charset=utf-8," + url.PathEscape(logo)
 	return fmt.Sprintf(`<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -109,6 +141,8 @@ func renderSetupHTML(appName, csrfToken string) string {
       border: 1px solid var(--border);
       border-radius: 999px;
       padding: 2px 10px;
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .subtitle {
       margin: 0 0 20px;
@@ -160,6 +194,8 @@ func renderSetupHTML(appName, csrfToken string) string {
       margin-top: 6px;
       font-size: 12px;
       color: var(--muted);
+      overflow-wrap: anywhere;
+      word-break: break-word;
     }
     .actions {
       display: flex;
@@ -209,15 +245,33 @@ func renderSetupHTML(appName, csrfToken string) string {
       margin: 10px 0;
     }
     .check-item {
+      min-width: 0;
       padding: 8px 10px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--card);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .check-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      min-width: 0;
+    }
+    .check-title {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .check-badge {
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .status-ok { color: var(--ok); font-weight: 600; }
     .status-no { color: var(--warn); font-weight: 600; }
     .status-err { color: var(--err); font-weight: 600; }
-    .diag-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
+    .diag-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); overflow-wrap: anywhere; word-break: break-word; }
     .msg { margin-top: 12px; font-size: 13px; min-height: 20px; }
     @media (max-width: 640px) {
       .grid { grid-template-columns: 1fr; }
@@ -355,11 +409,52 @@ func renderSetupHTML(appName, csrfToken string) string {
       presetEl.addEventListener('change', () => applyPreset(presetEl.value, false));
       skipBtn.addEventListener('click', () => { window.location.assign('/'); });
 
+      function localizeProbeText(text) {
+        if (!text) return '';
+        const raw = String(text);
+        const lower = raw.toLowerCase();
+        if (lower.includes('skipped because baseline')) {
+          return '因基础连通或鉴权未通过，已跳过此项检测';
+        }
+        if (lower.includes('proxyconnect')) {
+          return '无法通过当前代理连接网关，请检查系统代理或 Base URL 配置';
+        }
+        if (lower.includes('connection refused')) {
+          return '目标端口拒绝连接，请确认网关服务已启动且地址端口正确';
+        }
+        if (lower.includes('no such host') || lower.includes('lookup ')) {
+          return '域名无法解析，请检查内网 DNS 或改用网关 IP 地址';
+        }
+        if (lower.includes('context deadline exceeded') || lower.includes('client.timeout') || lower.includes('i/o timeout')) {
+          return '连接网关超时，请检查网络连通性或防火墙策略';
+        }
+        if (lower.includes('x509:') || lower.includes('tls:')) {
+          return 'TLS/HTTPS 证书校验失败，请检查内网根证书或协议地址';
+        }
+        if (lower.includes('eof')) {
+          return '连接被网关提前断开，请检查协议（HTTP/HTTPS）与路径';
+        }
+        if (lower.includes('unable to reach gateway endpoint')) {
+          return '无法连接到网关接口，请核对 Base URL、代理设置及目标服务状态。';
+        }
+        if (lower.includes('rejected the api key')) {
+          return '网关可连通但拒绝了当前 API Key（HTTP 401/403），请核对密钥。';
+        }
+        if (lower.includes('all compatibility checks passed')) {
+          return '全部兼容性探测项均已通过。';
+        }
+        if (lower.includes('accepts developer role')) return '支持 developer 角色消息';
+        if (lower.includes('accepts max_completion_tokens')) return '支持 max_completion_tokens 参数';
+        if (lower.includes('accepts chat_template_kwargs')) return '支持 chat_template_kwargs 思考开关';
+        if (lower.includes('accepts reasoning_effort')) return '支持 medium 档思考强度';
+        return raw;
+      }
+
       function renderCheck(title, check) {
         if (!check) return '';
         const cls = check.skipped ? 'hint' : (check.supported ? 'status-ok' : 'status-no');
         const label = check.skipped ? '跳过' : (check.supported ? '支持' : '不支持');
-        return '<div class="check-item"><div><strong>' + title + '</strong> · <span class="' + cls + '">' + label + '</span></div><div class="preset-desc"></div></div>';
+        return '<div class="check-item"><div class="check-head"><strong class="check-title">' + title + '</strong><span class="check-badge ' + cls + '">' + label + '</span></div><div class="preset-desc"></div></div>';
       }
 
       probeBtn.addEventListener('click', async () => {
@@ -421,14 +516,18 @@ func renderSetupHTML(appName, csrfToken string) string {
             const card = document.createElement('div');
             card.className = 'check-item';
             const top = document.createElement('div');
+            top.className = 'check-head';
+            const titleEl = document.createElement('strong');
+            titleEl.className = 'check-title';
+            titleEl.textContent = label;
             const st = document.createElement('span');
-            st.className = c && c.skipped ? 'hint' : (c && c.supported ? 'status-ok' : 'status-no');
+            st.className = 'check-badge ' + (c && c.skipped ? 'hint' : (c && c.supported ? 'status-ok' : 'status-no'));
             st.textContent = c && c.skipped ? '跳过' : (c && c.supported ? '支持' : '不支持');
-            top.innerHTML = '<strong>' + label + '</strong> · ';
+            top.appendChild(titleEl);
             top.appendChild(st);
             const detail = document.createElement('div');
             detail.className = 'preset-desc';
-            detail.textContent = (c && c.detail) || '';
+            detail.textContent = localizeProbeText((c && c.detail) || '');
             card.appendChild(top);
             card.appendChild(detail);
             grid.appendChild(card);
@@ -440,7 +539,7 @@ func renderSetupHTML(appName, csrfToken string) string {
             ul.className = 'diag-list';
             for (const d of data.diagnostics) {
               const li = document.createElement('li');
-              li.textContent = d;
+              li.textContent = localizeProbeText(d);
               ul.appendChild(li);
             }
             probePanel.appendChild(ul);

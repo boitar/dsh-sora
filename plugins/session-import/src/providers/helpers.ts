@@ -71,14 +71,70 @@ export function extractTextAndReasoning(content: unknown): {
   return { text: '' }
 }
 
-/** Derive a concise human-readable title from explicit title or first user message. */
+const SYSTEM_INJECTED_BLOCK_RE =
+  /<(environment_context|permissions(?:\s+[^>]*)?|user_instructions|instructions|collaboration_mode|turn_aborted|system-reminder|local-command-[a-z-]+)\b[^>]*>[\s\S]*?<\/\1>/gi
+
+const SYSTEM_INJECTED_LINE_PREFIXES = [
+  '<environment_context',
+  '</environment_context',
+  '<permissions',
+  '</permissions',
+  '<user_instructions',
+  '</user_instructions',
+  '<instructions',
+  '</instructions',
+  '<collaboration_mode',
+  '</collaboration_mode',
+  '<turn_aborted',
+  '<system-reminder',
+  '# agents.md',
+  'agents.md instructions for ',
+]
+
+/** Strip injected CLI harness context blocks from a user message to isolate the human prompt. */
+export function stripSystemInjectedBlocks(raw: string): string {
+  const withoutBlocks = raw.replace(SYSTEM_INJECTED_BLOCK_RE, ' ')
+  const lines = withoutBlocks.split(/\r?\n/)
+  const kept: string[] = []
+  let skippingAgentsMd = false
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const lower = trimmed.toLowerCase()
+    if (lower.startsWith('# agents.md') || lower.startsWith('agents.md instructions for ')) {
+      skippingAgentsMd = true
+      continue
+    }
+    if (skippingAgentsMd) {
+      if (trimmed.length === 0) continue
+      // Stop skipping once an explicit closing instruction tag or non-indented non-heading prompt follows
+      if (lower === '</instructions>' || lower === '</user_instructions>') {
+        skippingAgentsMd = false
+      }
+      continue
+    }
+    if (SYSTEM_INJECTED_LINE_PREFIXES.some((prefix) => lower.startsWith(prefix))) {
+      continue
+    }
+    if (trimmed.length > 0) {
+      kept.push(trimmed)
+    }
+  }
+  return kept.join('\n').trim()
+}
+
+/** Derive a concise human-readable title from explicit title or first non-system user message. */
 export function deriveTitle(explicit: unknown, messages: readonly NormalizedMessage[], fallback: string): string {
   if (typeof explicit === 'string' && explicit.trim().length > 0) {
-    return explicit.trim().slice(0, 120)
+    const cleanedExplicit = stripSystemInjectedBlocks(explicit)
+    if (cleanedExplicit.length > 0) {
+      return cleanedExplicit.split(/\r?\n/)[0]!.slice(0, 120)
+    }
   }
-  const firstUser = messages.find((m) => m.role === 'user' && m.content.trim().length > 0)
-  if (firstUser) {
-    const firstLine = firstUser.content.trim().split(/\r?\n/)[0] ?? ''
+  for (const msg of messages) {
+    if (msg.role !== 'user' || msg.content.trim().length === 0) continue
+    const cleaned = stripSystemInjectedBlocks(msg.content)
+    if (cleaned.length === 0) continue
+    const firstLine = cleaned.split(/\r?\n/)[0]?.trim() ?? ''
     if (firstLine.length > 0) {
       return firstLine.length > 80 ? `${firstLine.slice(0, 77)}...` : firstLine
     }

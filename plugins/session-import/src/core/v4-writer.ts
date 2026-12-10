@@ -2,14 +2,20 @@
  * Native DSH v0.2.2-rc.5 `session-persistence-jsonl` v4 serializer, compressor,
  * incremental appender, and read-back verifier.
  *
+ * Strictly writes the 3-tier layout expected by `@deepseek-ai/dsh-session-persistence-jsonl`:
+ *   `$DSH_HOME/sessions/--<encoded-workspace-path>--/<encoded-session-id>/session.v4.jsonl.zstd`
+ *   (or `$DSH_HOME/sessions/_no-cwd/<encoded-session-id>/session.v4.jsonl.zstd` when no cwd).
+ *
  * Uses Node >= 24.9.0 built-in `node:zlib` (`zstdCompressSync` / `zstdDecompressSync`)
- * with zero external native dependencies. When running inside a DSH host context,
- * prefers delegating to `hostPersistence` (`ctx.sessionPersistence` / `attachSession`).
+ * with zero external native dependencies, emitting an independent Zstd header frame
+ * matching `assertZstdHeaderFrame()`. When running inside a DSH host context,
+ * delegates to `hostPersistence` (`ctx.sessionPersistence` + `ctx.workspaceRegistry`).
  * @module @dsh-mygo/dsh-session-import/core/v4-writer
  */
 
+import { randomUUID } from 'node:crypto'
 import { readdir, rename, stat, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import {
   DEFAULT_MAX_FILE_BYTES,
@@ -24,6 +30,7 @@ import {
 import type {
   DiscoveredSession,
   HostSessionPersistence,
+  ImportSourceId,
   NormalizedMessage,
   SessionFormatEventV4,
   SessionFormatHeaderV4,
@@ -37,29 +44,119 @@ export function sessionsRootDir(dshHome: string): string {
   return join(dshHome, 'sessions')
 }
 
+/**
+ * Encode one path segment injectively, matching
+ * `@deepseek-ai/dsh-session-persistence-jsonl/src/format.ts#encodeSegment`.
+ */
+export function encodeSegment(raw: string): string {
+  if (raw.length === 0) throw new Error('cannot encode an empty path segment')
+  if (raw === '.') return '~002E'
+  if (raw === '..') return '~002E~002E'
+  let out = ''
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      out += ch
+    } else {
+      out += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+    }
+  }
+  return out
+}
+
+/**
+ * Build the readable project directory key for a workspace path, matching
+ * `@deepseek-ai/dsh-session-persistence-jsonl/src/format.ts#projectKey`.
+ */
+export function projectKey(cwd: string): string {
+  if (cwd.length === 0) throw new Error('cannot encode an empty project path')
+  let readable = ''
+  let separatorRun = false
+  for (let i = 0; i < cwd.length; i += 1) {
+    const code = cwd.charCodeAt(i)
+    const ch = String.fromCharCode(code)
+    if (ch === '/' || ch === '\\' || ch === ':') {
+      if (!separatorRun) readable += '-'
+      separatorRun = true
+    } else if (ch !== '~' && /^[A-Za-z0-9._-]$/.test(ch)) {
+      readable += ch
+      separatorRun = false
+    } else {
+      readable += '~' + code.toString(16).toUpperCase().padStart(4, '0')
+      separatorRun = false
+    }
+  }
+  const slug = readable.replace(/^-+/, '') || 'root'
+  return `--${slug.slice(0, 251)}--`
+}
+
+/**
+ * Resolve the project directory under `$DSH_HOME/sessions`, matching
+ * `@deepseek-ai/dsh-session-persistence-jsonl/src/format.ts#projectDir`.
+ */
+export function projectDir(root: string, cwd: string | undefined): string {
+  if (!cwd || cwd.trim().length === 0) return join(root, '_no-cwd')
+  return join(root, projectKey(cwd))
+}
+
+/**
+ * Compute the 3-tier session artifact path:
+ * `$DSH_HOME/sessions/<projectDir>/<encodedSessionId>/session.v4.jsonl(.zstd)`.
+ */
 export function sessionArtifactPath(
   dshHome: string,
   sessionId: string,
   compression: 'zstd' | 'none' = 'zstd',
+  cwd?: string,
 ): string {
-  const dirName = sanitizeSessionDirName(sessionId)
+  const safeId = sanitizeSessionDirName(sessionId)
+  const dirName = encodeSegment(safeId)
   const fileName = compression === 'zstd' ? V4_ZSTD_FILENAME : V4_PLAIN_FILENAME
-  return join(sessionsRootDir(dshHome), dirName, fileName)
+  const validCwd = cwd && isAbsolute(cwd) ? cwd : undefined
+  return join(projectDir(sessionsRootDir(dshHome), validCwd), dirName, fileName)
 }
 
-/** List all existing session directory IDs already mounted in `$DSH_HOME/sessions/`. */
+function isSessionArtifactFile(name: string): boolean {
+  return (
+    name === V4_ZSTD_FILENAME
+    || name === V4_PLAIN_FILENAME
+    || /\.jsonl(?:\.zstd)?$/.test(name)
+  )
+}
+
+/** List all existing session IDs mounted in `$DSH_HOME/sessions/` (3-tier project/session layout). */
 export async function listExistingTargetSessionIds(dshHome: string): Promise<Set<string>> {
   const ids = new Set<string>()
   const root = sessionsRootDir(dshHome)
-  let entries
+  let topEntries
   try {
-    entries = await readdir(root, { withFileTypes: true })
+    topEntries = await readdir(root, { withFileTypes: true })
   } catch {
     return ids
   }
-  for (const entry of entries) {
+  for (const entry of topEntries) {
     if (entry.isDirectory()) {
-      ids.add(entry.name)
+      const subPath = join(root, entry.name)
+      let children
+      try {
+        children = await readdir(subPath, { withFileTypes: true })
+      } catch {
+        continue
+      }
+      // Check if this directory is a 3-tier project dir (`--...--` or `_no-cwd`) containing session subdirs
+      let hasDirectArtifact = false
+      for (const child of children) {
+        if (child.isFile() && isSessionArtifactFile(child.name)) {
+          hasDirectArtifact = true
+        } else if (child.isDirectory()) {
+          ids.add(child.name)
+        }
+      }
+      // Also recognize legacy 2-tier dirs during dedup scans without ever writing 2-tier.
+      if (hasDirectArtifact) {
+        ids.add(entry.name)
+      }
     } else if (entry.isFile()) {
       const stripped = entry.name
         .replace(/\.v\d+\.jsonl\.zstd$/, '')
@@ -72,10 +169,61 @@ export async function listExistingTargetSessionIds(dshHome: string): Promise<Set
   return ids
 }
 
+/** Locate an existing v4 artifact for `sessionId` across all 3-tier project dirs (or preferred cwd). */
+export async function findExistingSessionArtifact(
+  dshHome: string,
+  sessionId: string,
+  preferredCompression: 'zstd' | 'none' = 'zstd',
+  cwd?: string,
+): Promise<{ readonly filePath: string; readonly compression: 'zstd' | 'none' } | undefined> {
+  const root = sessionsRootDir(dshHome)
+  const safeId = sanitizeSessionDirName(sessionId)
+  const encodedId = encodeSegment(safeId)
+  const fileOrder: readonly ('zstd' | 'none')[] = preferredCompression === 'zstd'
+    ? ['zstd', 'none']
+    : ['none', 'zstd']
+
+  // Fast path: check expected project dir for cwd first.
+  for (const comp of fileOrder) {
+    const candidate = sessionArtifactPath(dshHome, safeId, comp, cwd)
+    try {
+      const st = await stat(candidate)
+      if (st.isFile()) return { filePath: candidate, compression: comp }
+    } catch {
+      // Continue searching
+    }
+  }
+
+  // Scan all project directories under `$DSH_HOME/sessions/`.
+  let topEntries
+  try {
+    topEntries = await readdir(root, { withFileTypes: true })
+  } catch {
+    return undefined
+  }
+  for (const entry of topEntries) {
+    if (!entry.isDirectory()) continue
+    for (const comp of fileOrder) {
+      const fname = comp === 'zstd' ? V4_ZSTD_FILENAME : V4_PLAIN_FILENAME
+      const nested = join(root, entry.name, encodedId, fname)
+      try {
+        const st = await stat(nested)
+        if (st.isFile()) return { filePath: nested, compression: comp }
+      } catch {
+        // Continue
+      }
+    }
+  }
+  return undefined
+}
+
 export function buildV4Header(
   targetSessionId: string,
   session: DiscoveredSession,
+  overrideCwd?: string,
 ): SessionFormatHeaderV4 {
+  const chosenCwd = overrideCwd ?? session.cwd
+  const validCwd = typeof chosenCwd === 'string' && isAbsolute(chosenCwd) ? chosenCwd : undefined
   return {
     type: 'session',
     version: SESSION_FORMAT_VERSION_V4,
@@ -83,156 +231,221 @@ export function buildV4Header(
     createdAt: Number.isSafeInteger(session.createdAt) && session.createdAt >= 0
       ? session.createdAt
       : Date.now(),
-    ...(session.cwd ? { cwd: session.cwd } : {}),
+    ...(validCwd ? { cwd: validCwd } : {}),
     isSeeded: false,
     delegationDepth: 0,
   }
 }
 
 /**
- * Convert normalized messages into DSH v4 `SessionFormatEvent` records using
- * official `KNOWN_SESSION_EVENT_TYPES` (`session/title`, `turn/start`, `step/start`,
- * `user/message`, `assistant/message`, `system/message`, `tool/call`, `tool/result`,
- * `step/end`, `turn/end`).
+ * Convert normalized messages into DSH v0.2.2-rc.5 `SessionFormatEvent` records
+ * matching `Session.create()` and `@deepseek-ai/dsh-deepseek-chat-import/src/conversation.ts`:
+ *  - Turn 1 starts with a `system/message` head (empty or initial system text, `surfaceOp: 'append'`).
+ *  - Every `user/message` uses `{ id, role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }`
+ *    with `surfaceOp: 'append'`.
+ *  - Every `assistant/message` uses `{ turn, step, message: { id, role: 'assistant', content: ContentBlock[], source }, stream: [] }`
+ *    with `surfaceOp: 'append'`.
+ *  - Tool calls emit `tool/call` followed by `tool/result` (`role: 'tool'`, `surfaceOp: 'append'`, `sourceEventSeqs`).
+ *  - `turn/end` uses `{ turn, reason: { kind: 'completed' } }`.
+ *  - `session/title` uses `{ title, messageSeqs: [], source: { kind: 'user' } }`.
  */
 export function buildV4Events(
   messages: readonly NormalizedMessage[],
   options: {
     readonly title?: string
+    readonly source?: ImportSourceId | string
     readonly startSeq?: number
     readonly startTurn?: number
     readonly includeTitle?: boolean
+    readonly includeSystemHead?: boolean
   } = {},
 ): { readonly events: SessionFormatEventV4[]; readonly nextSeq: number } {
   let seq = options.startSeq ?? 0
   let turn = options.startTurn ?? 0
   const events: SessionFormatEventV4[] = []
+  const modelSource = {
+    kind: 'model' as const,
+    provider: 'session-import',
+    model: options.source ?? 'imported',
+  }
 
-  const firstTime = messages[0]?.timestamp ?? Date.now()
-  if (options.includeTitle && options.title && options.title.trim().length > 0) {
+  let currentTime = messages[0]?.timestamp ?? Date.now()
+  if (!Number.isSafeInteger(currentTime) || currentTime < 0) currentTime = Date.now()
+
+  const advanceTime = (rawTs: number | undefined): number => {
+    const candidate = Number.isSafeInteger(rawTs) && (rawTs as number) >= 0
+      ? (rawTs as number)
+      : currentTime
+    if (candidate > currentTime) currentTime = candidate
+    return currentTime
+  }
+
+  const pushEvent = (
+    ev: Omit<SessionFormatEventV4, 'seq' | 'time'>,
+    rawTs?: number,
+  ): number => {
+    const assignedSeq = seq++
     events.push({
-      type: 'session/title',
-      seq: seq++,
-      time: firstTime,
-      data: { title: options.title.trim() },
+      ...ev,
+      seq: assignedSeq,
+      time: advanceTime(rawTs),
     })
+    return assignedSeq
+  }
+
+  const shouldEmitSystemHead = options.includeSystemHead ?? ((options.startSeq ?? 0) === 0)
+  let systemHeadEmitted = !shouldEmitSystemHead
+  let titleEmitted = !(options.includeTitle && options.title && options.title.trim().length > 0)
+
+  // Collect leading system messages (before first user/assistant) into the single turn-1 system head
+  // because DSH rejects appending a system/message after conversation history.
+  const leadingSystemTexts: string[] = []
+  let firstConvIndex = 0
+  while (firstConvIndex < messages.length && messages[firstConvIndex]!.role === 'system') {
+    const txt = messages[firstConvIndex]!.content.trim()
+    if (txt.length > 0) leadingSystemTexts.push(txt)
+    firstConvIndex += 1
   }
 
   let turnOpen = false
   let step = 0
+  const callSeqById = new Map<string, number>()
 
   const openTurn = (ts: number): void => {
     if (turnOpen) return
     turn += 1
     step = 1
     turnOpen = true
-    events.push({
-      type: 'turn/start',
-      seq: seq++,
-      time: ts,
-      data: { turn },
-    })
-    events.push({
-      type: 'step/start',
-      seq: seq++,
-      time: ts,
-      data: { turn, step },
-    })
+    pushEvent({ type: 'turn/start', data: { turn } }, ts)
+    pushEvent({ type: 'step/start', data: { turn, step } }, ts)
+    if (!systemHeadEmitted) {
+      systemHeadEmitted = true
+      const sysContent = leadingSystemTexts.length > 0
+        ? [{ type: 'text', text: leadingSystemTexts.join('\n\n') }]
+        : []
+      pushEvent(
+        {
+          type: 'system/message',
+          data: {
+            turn,
+            step,
+            message: {
+              id: randomUUID(),
+              role: 'system',
+              content: sysContent,
+              source: { kind: 'system-prompt' },
+            },
+          },
+          surfaceOp: 'append',
+        },
+        ts,
+      )
+    }
   }
 
   const closeTurn = (ts: number): void => {
     if (!turnOpen) return
-    events.push({
-      type: 'step/end',
-      seq: seq++,
-      time: ts,
-      data: { turn, step },
-    })
-    events.push({
-      type: 'turn/end',
-      seq: seq++,
-      time: ts,
-      data: { turn, reason: 'completed' },
-    })
+    pushEvent({ type: 'step/end', data: { turn, step } }, ts)
+    pushEvent({ type: 'turn/end', data: { turn, reason: { kind: 'completed' } } }, ts)
     turnOpen = false
+    if (!titleEmitted && options.title && options.title.trim().length > 0) {
+      titleEmitted = true
+      pushEvent(
+        {
+          type: 'session/title',
+          data: {
+            title: options.title.trim(),
+            messageSeqs: [],
+            source: { kind: 'user' },
+          },
+        },
+        ts,
+      )
+    }
   }
 
-  for (const msg of messages) {
-    const ts = Number.isSafeInteger(msg.timestamp) && msg.timestamp >= 0 ? msg.timestamp : Date.now()
+  for (let i = firstConvIndex; i < messages.length; i += 1) {
+    const msg = messages[i]!
+    const ts = advanceTime(msg.timestamp)
 
     if (msg.role === 'system') {
-      openTurn(ts)
-      events.push({
-        type: 'system/message',
-        seq: seq++,
-        time: ts,
-        data: {
-          turn,
-          step,
-          message: { role: 'system', content: msg.content },
-        },
-      })
+      // Mid-conversation system messages cannot be appended as system/message in DSH v4;
+      // skip them safely to keep the session log strictly valid for Session.create().
       continue
     }
 
     if (msg.role === 'user') {
       if (turnOpen) closeTurn(ts)
       openTurn(ts)
-      events.push({
-        type: 'user/message',
-        seq: seq++,
-        time: ts,
-        data: {
-          role: 'user',
-          content: msg.content,
-          source: 'human',
-          timestamp: ts,
+      pushEvent(
+        {
+          type: 'user/message',
+          data: {
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: msg.content }],
+            source: { kind: 'user' },
+          },
+          surfaceOp: 'append',
         },
-      })
+        ts,
+      )
       continue
     }
 
     if (msg.role === 'assistant') {
       openTurn(ts)
-      const assistantMessage: Record<string, unknown> = {
-        role: 'assistant',
-        content: msg.content,
+      const contentBlocks: Array<Record<string, unknown>> = []
+      if (msg.reasoning && msg.reasoning.length > 0) {
+        contentBlocks.push({ type: 'reasoning', text: msg.reasoning })
       }
-      if (msg.reasoning) {
-        assistantMessage.reasoning = msg.reasoning
+      if (msg.content.length > 0 || (!msg.reasoning && (!msg.toolCalls || msg.toolCalls.length === 0))) {
+        contentBlocks.push({ type: 'text', text: msg.content })
       }
       if (msg.toolCalls && msg.toolCalls.length > 0) {
-        assistantMessage.toolCalls = msg.toolCalls.map((tc) => ({
-          id: tc.callId,
-          name: tc.name,
-          arguments: tc.arguments,
-        }))
+        for (const tc of msg.toolCalls) {
+          contentBlocks.push({
+            type: 'tool-call',
+            id: tc.callId,
+            name: tc.name,
+            arguments: tc.arguments,
+          })
+        }
       }
-      events.push({
-        type: 'assistant/message',
-        seq: seq++,
-        time: ts,
-        data: {
-          turn,
-          step,
-          message: assistantMessage,
-          stream: [],
+      pushEvent(
+        {
+          type: 'assistant/message',
+          data: {
+            turn,
+            step,
+            message: {
+              id: randomUUID(),
+              role: 'assistant',
+              content: contentBlocks,
+              source: modelSource,
+            },
+            stream: [],
+          },
+          surfaceOp: 'append',
         },
-      })
+        ts,
+      )
       if (msg.toolCalls) {
         for (const tc of msg.toolCalls) {
-          events.push({
-            type: 'tool/call',
-            seq: seq++,
-            time: ts,
-            data: {
-              turn,
-              step,
-              callId: tc.callId,
-              name: tc.name,
-              arguments: tc.arguments,
+          const callSeq = pushEvent(
+            {
+              type: 'tool/call',
+              data: {
+                turn,
+                step,
+                callId: tc.callId,
+                name: tc.name,
+                arguments: tc.arguments,
+              },
             },
-          })
+            ts,
+          )
+          callSeqById.set(tc.callId, callSeq)
         }
       }
       continue
@@ -240,45 +453,83 @@ export function buildV4Events(
 
     if (msg.role === 'tool' && msg.toolResult) {
       openTurn(ts)
-      events.push({
-        type: 'tool/result',
-        seq: seq++,
-        time: ts,
-        data: {
-          turn,
-          step,
-          message: {
-            role: 'toolResult',
-            toolCallId: msg.toolResult.callId,
-            toolName: msg.toolResult.name ?? 'tool',
-            content: msg.toolResult.content,
-            isError: Boolean(msg.toolResult.isError),
+      const callSeq = callSeqById.get(msg.toolResult.callId)
+      pushEvent(
+        {
+          type: 'tool/result',
+          data: {
+            turn,
+            step,
+            message: {
+              id: randomUUID(),
+              role: 'tool',
+              content: [{ type: 'text', text: msg.toolResult.content }],
+              isError: Boolean(msg.toolResult.isError),
+              source: { kind: 'tool', callId: msg.toolResult.callId },
+              toolCallId: msg.toolResult.callId,
+            },
           },
+          surfaceOp: 'append',
+          ...(callSeq !== undefined ? { sourceEventSeqs: [callSeq] } : {}),
         },
-      })
+        ts,
+      )
     }
   }
 
+  // If the entire session only contained leading system messages, emit one turn so the head is persisted.
+  if (!turnOpen && leadingSystemTexts.length > 0 && events.length === 0) {
+    openTurn(currentTime)
+  }
+
   if (turnOpen) {
-    const endTs = messages[messages.length - 1]?.timestamp ?? Date.now()
-    closeTurn(endTs)
+    closeTurn(currentTime)
+  }
+
+  if (!titleEmitted && options.title && options.title.trim().length > 0) {
+    titleEmitted = true
+    pushEvent(
+      {
+        type: 'session/title',
+        data: {
+          title: options.title.trim(),
+          messageSeqs: [],
+          source: { kind: 'user' },
+        },
+      },
+      currentTime,
+    )
   }
 
   return { events, nextSeq: seq }
 }
 
-/** Encode header + events into canonical NDJSON UTF-8 bytes, optionally Zstd-compressed. */
+/**
+ * Encode header + events into canonical NDJSON UTF-8 bytes, optionally Zstd-compressed.
+ *
+ * For `zstd`, emits an independent first Zstd frame containing ONLY the header line
+ * followed by a second Zstd frame for events, satisfying DSH's `assertZstdHeaderFrame()`.
+ */
 export function encodeV4Log(
   header: SessionFormatHeaderV4,
   events: readonly SessionFormatEventV4[],
   compression: 'zstd' | 'none' = 'zstd',
 ): Buffer {
-  const lines = [JSON.stringify(header)]
-  for (const ev of events) {
-    lines.push(JSON.stringify(ev))
+  const headerBuf = Buffer.from(`${JSON.stringify(header)}\n`, 'utf8')
+  const eventsBuf = events.length > 0
+    ? Buffer.from(`${events.map((ev) => JSON.stringify(ev)).join('\n')}\n`, 'utf8')
+    : Buffer.alloc(0)
+
+  if (compression !== 'zstd') {
+    return eventsBuf.length > 0 ? Buffer.concat([headerBuf, eventsBuf]) : headerBuf
   }
-  const ndjson = Buffer.from(`${lines.join('\n')}\n`, 'utf8')
-  return compression === 'zstd' ? Buffer.from(zstdCompressSync(ndjson)) : ndjson
+
+  const headerFrame = Buffer.from(zstdCompressSync(headerBuf))
+  if (eventsBuf.length === 0) {
+    return headerFrame
+  }
+  const eventsFrame = Buffer.from(zstdCompressSync(eventsBuf))
+  return Buffer.concat([headerFrame, eventsFrame])
 }
 
 /** Decode and verify a v4 `.jsonl` or `.jsonl.zstd` payload with bounded output & record caps. */
@@ -347,8 +598,9 @@ function sessionLockKey(dshHome: string, sessionId: string): string {
 
 /**
  * Persist a brand-new v4 session either through DSH's live host persistence
- * (`ctx.sessionPersistence` / `attachSession`) or directly to `$DSH_HOME/sessions/<id>/session.v4.jsonl.zstd`,
- * serialized per target session with symlink-safe directory validation and read-back verification.
+ * (`ctx.sessionPersistence` + `ctx.workspaceRegistry`) or directly to the 3-tier layout
+ * `$DSH_HOME/sessions/<projectDir>/<encodedId>/session.v4.jsonl.zstd`, serialized per
+ * target session with symlink-safe directory validation and read-back verification.
  */
 export async function persistNewV4Session(params: {
   readonly dshHome: string
@@ -358,10 +610,16 @@ export async function persistNewV4Session(params: {
   readonly hostPersistence?: HostSessionPersistence
 }): Promise<{ readonly artifactPath?: string; readonly lastSeq: number }> {
   return await withPathLock(sessionLockKey(params.dshHome, params.targetSessionId), async () => {
-    const header = buildV4Header(params.targetSessionId, params.session)
+    const resolvedCwd = params.hostPersistence?.resolveWorkspaceCwd
+      ? await params.hostPersistence.resolveWorkspaceCwd(params.session.cwd)
+      : params.session.cwd
+
+    const header = buildV4Header(params.targetSessionId, params.session, resolvedCwd)
     const { events, nextSeq } = buildV4Events(params.session.messages, {
       title: params.session.title,
+      source: params.session.source,
       includeTitle: true,
+      includeSystemHead: true,
       startSeq: 0,
       startTurn: 0,
     })
@@ -373,13 +631,14 @@ export async function persistNewV4Session(params: {
           source: params.session.source,
           sourceSessionId: params.session.sourceSessionId,
           title: params.session.title,
+          cwd: header.cwd,
         })
       }
       return { lastSeq: nextSeq - 1 }
     }
 
     const root = sessionsRootDir(params.dshHome)
-    const outPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression)
+    const outPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression, header.cwd)
     const payload = encodeV4Log(header, events, params.compression)
     const safeOutPath = await writeAtomicInRoot(root, outPath, payload)
 
@@ -394,6 +653,7 @@ export async function persistNewV4Session(params: {
         source: params.session.source,
         sourceSessionId: params.session.sourceSessionId,
         title: params.session.title,
+        cwd: header.cwd,
         artifactPath: safeOutPath,
       })
     }
@@ -412,40 +672,36 @@ export async function appendV4SessionMessages(params: {
   readonly newMessages: readonly NormalizedMessage[]
   readonly startSeq: number
   readonly compression: 'zstd' | 'none'
+  readonly cwd?: string
+  readonly source?: ImportSourceId | string
   readonly hostPersistence?: HostSessionPersistence
 }): Promise<{ readonly artifactPath?: string; readonly lastSeq: number }> {
   return await withPathLock(sessionLockKey(params.dshHome, params.targetSessionId), async () => {
     if (params.hostPersistence?.appendEvents) {
       const { events, nextSeq } = buildV4Events(params.newMessages, {
+        source: params.source,
         startSeq: params.startSeq,
         startTurn: Math.max(1, Math.floor(params.startSeq / 4) + 1),
         includeTitle: false,
+        includeSystemHead: false,
       })
       await params.hostPersistence.appendEvents(params.targetSessionId, events)
       return { lastSeq: nextSeq - 1 }
     }
 
-    // Locate existing v4 file (preferring requested compression, falling back to the other).
     const root = sessionsRootDir(params.dshHome)
-    const preferredPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression)
-    const altPath = sessionArtifactPath(
+    const found = await findExistingSessionArtifact(
       params.dshHome,
       params.targetSessionId,
-      params.compression === 'zstd' ? 'none' : 'zstd',
+      params.compression,
+      params.cwd,
     )
-
-    let existingPath = preferredPath
-    let compressionToWrite: 'zstd' | 'none' = params.compression
-    try {
-      await stat(preferredPath)
-    } catch {
-      await stat(altPath)
-      existingPath = altPath
-      compressionToWrite = existingPath.endsWith('.zstd') ? 'zstd' : 'none'
+    if (!found) {
+      throw new Error(`Existing v4 session artifact not found for ${params.targetSessionId}`)
     }
 
     // Ensure target path has no symlink redirection before reading & replacing.
-    const safeExistingPath = await ensureSafeWriteTarget(root, existingPath)
+    const safeExistingPath = await ensureSafeWriteTarget(root, found.filePath)
     const existing = await readV4SessionFile(safeExistingPath)
     const baseSeq = existing.events.length > 0 ? existing.events[existing.events.length - 1]!.seq + 1 : 0
     const maxTurn = existing.events.reduce((acc, ev) => {
@@ -456,13 +712,15 @@ export async function appendV4SessionMessages(params: {
     }, 0)
 
     const { events: appended, nextSeq } = buildV4Events(params.newMessages, {
+      source: params.source,
       startSeq: baseSeq,
       startTurn: maxTurn,
       includeTitle: false,
+      includeSystemHead: false,
     })
     const combined = [...existing.events, ...appended]
-    const payload = encodeV4Log(existing.header, combined, compressionToWrite)
-    const writtenPath = await writeAtomicInRoot(root, existingPath, payload)
+    const payload = encodeV4Log(existing.header, combined, found.compression)
+    const writtenPath = await writeAtomicInRoot(root, found.filePath, payload)
 
     const verified = await readV4SessionFile(writtenPath)
     if (verified.events.length !== combined.length) {

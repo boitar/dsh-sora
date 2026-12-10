@@ -1,19 +1,27 @@
 /**
  * Cordis host plugin entrypoint for `@dsh-mygo/dsh-session-import`.
  *
- * Exposes authenticated loopback HTTP endpoints on DSH's `webServer`
- * (`/api/dsh-mygo/session-import/scan` and `/api/dsh-mygo/session-import/import`)
- * and integrates with DSH's `ctx.sessionPersistence` / `attachSession` when
- * mounted inside a live host.
+ * Exposes strictly fail-closed, owner-authenticated loopback HTTP endpoints on
+ * DSH's `webServer` (`/api/dsh-mygo/session-import/scan` and `/import`) and
+ * integrates directly with DSH v0.2.2-rc.5 `sessionPersistence` (`create`/`open`),
+ * `workspaceRegistry` (`resolveByPath`/`create`/`attachSession`), and optional
+ * `projectionCache` (`coldSnapshot`) so imported sessions appear immediately in
+ * the sidebar and survive restarts cleanly.
  * @module @dsh-mygo/dsh-session-import
  */
 
-import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { mkdir, realpath, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { SessionImportEngine } from './core/engine.ts'
 import { DEFAULT_MAX_FILE_BYTES } from './core/security.ts'
-import type { HostSessionPersistence, ImportSourceId } from './core/types.ts'
+import type {
+  HostSessionPersistence,
+  ImportSourceId,
+  SessionFormatEventV4,
+  SessionFormatHeaderV4,
+} from './core/types.ts'
 
 export * from './core/types.ts'
 export * from './core/security.ts'
@@ -42,11 +50,50 @@ interface HostConnection {
   admit?(req: IncomingMessage):
     | { readonly rejection: number }
     | { readonly peer?: { readonly principal?: { readonly kind?: string } } }
-  requestRejection?(req: IncomingMessage): number | undefined
+}
+
+interface DshSessionHandleLike {
+  append(events: readonly SessionFormatEventV4[]): Promise<void>
+  flush(): Promise<void>
+  close(): Promise<void>
+  read?(offset?: number, length?: number): Promise<{ readonly events: readonly SessionFormatEventV4[] }>
+}
+
+interface DshSessionPersistenceLike {
+  create?(header: Record<string, unknown>): Promise<DshSessionHandleLike>
+  open?(id: string, access: 'read' | 'write'): Promise<DshSessionHandleLike>
+  stat?(id: string): Promise<unknown>
+  // Legacy / mock compatibility methods
+  createSession?(header: SessionFormatHeaderV4, events: readonly SessionFormatEventV4[]): Promise<void>
+  appendEvents?(sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void>
+  attachSession?(sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void>
+  hasSession?(sessionId: string): Promise<boolean>
+}
+
+interface DshWorkspaceEntityLike {
+  readonly id: string
+  readonly path: string
+  attachSession(sessionId: string): Promise<void>
+}
+
+interface DshWorkspaceRegistryLike {
+  list(): readonly DshWorkspaceEntityLike[]
+  resolveByPath(path: string): Promise<DshWorkspaceEntityLike | undefined>
+  create(path: string, title?: string): Promise<DshWorkspaceEntityLike>
+}
+
+interface DshProjectionCacheLike {
+  coldSnapshot?(
+    header: Record<string, unknown>,
+    inheritedEventCount: number,
+    events: readonly SessionFormatEventV4[],
+  ): unknown
 }
 
 export interface CordisHostContext {
-  readonly sessionPersistence?: HostSessionPersistence
+  readonly sessionPersistence?: DshSessionPersistenceLike
+  readonly workspaceRegistry?: DshWorkspaceRegistryLike
+  readonly projectionCache?: DshProjectionCacheLike
   readonly sessions?: {
     attachSession?: (sessionId: string, metadata?: Readonly<Record<string, unknown>>) => Promise<void>
   }
@@ -112,6 +159,45 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<st
   })
 }
 
+async function resolveExistingDirectory(candidate: string | undefined): Promise<string | undefined> {
+  if (!candidate || !isAbsolute(candidate)) return undefined
+  try {
+    const real = await realpath(candidate)
+    if ((await stat(real)).isDirectory()) return real
+  } catch {
+    // Missing or unreadable directory
+  }
+  return undefined
+}
+
+/**
+ * Strictly fail-closed owner authentication guard.
+ * Returns `null` when authorized as `'owner'`, or `{ status, error }` otherwise.
+ */
+export function enforceOwnerAdmission(
+  conn: HostConnection | undefined,
+  req: IncomingMessage,
+): { readonly status: number; readonly error: string } | null {
+  if (!conn || typeof conn.admit !== 'function') {
+    return { status: 503, error: 'Authentication service unavailable' }
+  }
+  const admission = conn.admit(req)
+  if (!admission || typeof admission !== 'object') {
+    return { status: 403, error: 'Forbidden' }
+  }
+  if ('rejection' in admission && typeof admission.rejection === 'number') {
+    return {
+      status: admission.rejection,
+      error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
+    }
+  }
+  const kind = admission.peer?.principal?.kind
+  if (kind !== 'owner') {
+    return { status: 403, error: 'Owner privilege required for session import' }
+  }
+  return null
+}
+
 export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig = {}): () => void {
   const engine = new SessionImportEngine()
   const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
@@ -123,10 +209,12 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   const safeGetService = <T>(sourceCtx: CordisHostContext, serviceName: string): T | undefined => {
     try {
       if (typeof sourceCtx.reflect?.get === 'function') {
-        return sourceCtx.reflect.get(serviceName) as T | undefined
+        const val = sourceCtx.reflect.get(serviceName)
+        if (val !== undefined) return val as T
       }
       if (typeof ctx.reflect?.get === 'function') {
-        return ctx.reflect.get(serviceName) as T | undefined
+        const val = ctx.reflect.get(serviceName)
+        if (val !== undefined) return val as T
       }
       if (!isCordisContext) {
         return (sourceCtx as Record<string, unknown>)[serviceName] as T | undefined
@@ -138,16 +226,116 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   const buildHostPersistence = (sourceCtx: CordisHostContext): HostSessionPersistence | undefined => {
-    const sp = safeGetService<HostSessionPersistence>(sourceCtx, 'sessionPersistence')
+    const sp = safeGetService<DshSessionPersistenceLike>(sourceCtx, 'sessionPersistence')
+    const wsReg = safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry')
+    const projCache = safeGetService<DshProjectionCacheLike>(sourceCtx, 'projectionCache')
     const sessionsSvc = safeGetService<{ attachSession?: (sessionId: string, metadata?: Readonly<Record<string, unknown>>) => Promise<void> }>(sourceCtx, 'sessions')
-    if (!sp && !sessionsSvc?.attachSession) return undefined
+
+    if (!sp && !wsReg && !sessionsSvc?.attachSession) return undefined
+
+    const resolveWorkspaceCwd = async (preferredCwd?: string): Promise<string> => {
+      const existingPreferred = await resolveExistingDirectory(preferredCwd)
+      if (existingPreferred) return existingPreferred
+
+      if (wsReg && typeof wsReg.list === 'function') {
+        for (const ws of wsReg.list()) {
+          const valid = await resolveExistingDirectory(ws.path)
+          if (valid) return valid
+        }
+      }
+
+      const fallbackDir = join(dshHome, 'imported-workspace')
+      await mkdir(fallbackDir, { recursive: true })
+      return await realpath(fallbackDir)
+    }
+
+    // Native DSH v0.2.2-rc.5 `SessionPersistence` (handle-based `create`/`open`/`stat`)
+    const hasNativePersistence = typeof sp?.create === 'function'
+
+    const createSession = hasNativePersistence
+      ? async (header: SessionFormatHeaderV4, events: readonly SessionFormatEventV4[]): Promise<void> => {
+          const dshHeader: Record<string, unknown> = {
+            version: header.version,
+            id: header.id,
+            createdAt: header.createdAt,
+            ...(header.cwd ? { cwd: header.cwd } : {}),
+            isSeeded: false,
+            delegationDepth: 0,
+          }
+          const handle = await sp!.create!(dshHeader)
+          try {
+            if (events.length > 0) {
+              await handle.append(events)
+            }
+            await handle.flush()
+          } finally {
+            await handle.close()
+          }
+          if (typeof projCache?.coldSnapshot === 'function') {
+            try {
+              projCache.coldSnapshot(dshHeader, 0, events)
+            } catch {
+              // Non-fatal projection cache warm failure
+            }
+          }
+        }
+      : sp?.createSession?.bind(sp)
+
+    const appendEvents = (hasNativePersistence && typeof sp?.open === 'function')
+      ? async (sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void> => {
+          if (events.length === 0) return
+          const handle = await sp!.open!(sessionId, 'write')
+          try {
+            let nextSeq = events[0]!.seq
+            if (typeof handle.read === 'function') {
+              const existing = await handle.read()
+              nextSeq = existing.events.length > 0
+                ? existing.events[existing.events.length - 1]!.seq + 1
+                : 0
+            }
+            const renumbered = events.map((ev, idx) => ({ ...ev, seq: nextSeq + idx }))
+            await handle.append(renumbered)
+            await handle.flush()
+          } finally {
+            await handle.close()
+          }
+        }
+      : sp?.appendEvents?.bind(sp)
+
+    const hasSession = (hasNativePersistence && typeof sp?.stat === 'function')
+      ? async (sessionId: string): Promise<boolean> => {
+          try {
+            const st = await sp!.stat!(sessionId)
+            return st !== undefined && st !== null
+          } catch {
+            return false
+          }
+        }
+      : sp?.hasSession?.bind(sp)
+
+    const attachSession = async (sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void> => {
+      if (wsReg && typeof wsReg.create === 'function') {
+        const cwdRaw = typeof metadata?.cwd === 'string' ? metadata.cwd : undefined
+        const cwd = await resolveWorkspaceCwd(cwdRaw)
+        const workspace = (await wsReg.resolveByPath(cwd)) ?? (await wsReg.create(cwd))
+        await workspace.attachSession(sessionId)
+        return
+      }
+      if (sp?.attachSession) {
+        await sp.attachSession(sessionId, metadata)
+        return
+      }
+      if (sessionsSvc?.attachSession) {
+        await sessionsSvc.attachSession(sessionId, metadata)
+      }
+    }
+
     return {
-      createSession: sp?.createSession?.bind(sp),
-      appendEvents: sp?.appendEvents?.bind(sp),
-      hasSession: sp?.hasSession?.bind(sp),
-      attachSession:
-        sp?.attachSession?.bind(sp)
-        ?? sessionsSvc?.attachSession?.bind(sessionsSvc),
+      resolveWorkspaceCwd,
+      ...(createSession ? { createSession } : {}),
+      ...(appendEvents ? { appendEvents } : {}),
+      ...(hasSession ? { hasSession } : {}),
+      attachSession,
     }
   }
 
@@ -193,27 +381,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       path: API_PREFIX_PATH,
       handler: async (req, res) => {
         try {
-          const conn = resolveConnection(wsCtx)
-          if (conn && typeof conn.admit === 'function') {
-            const admission = conn.admit(req)
-            if ('rejection' in admission) {
-              sendJson(res, admission.rejection, {
-                ok: false,
-                error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
-              })
-              return
-            }
-            const kind = admission.peer?.principal?.kind
-            if (kind !== undefined && kind !== 'owner') {
-              sendJson(res, 403, { ok: false, error: 'Owner privilege required for session import' })
-              return
-            }
-          } else if (conn && typeof conn.requestRejection === 'function') {
-            const rej = conn.requestRejection(req)
-            if (rej !== undefined) {
-              sendJson(res, rej, { ok: false, error: rej === 401 ? 'Unauthorized' : 'Forbidden' })
-              return
-            }
+          const authError = enforceOwnerAdmission(resolveConnection(wsCtx), req)
+          if (authError) {
+            sendJson(res, authError.status, { ok: false, error: authError.error })
+            return
           }
 
           const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
@@ -253,7 +424,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   if (isCordisContext) {
-    ctx.inject!(['webServer'], (child) => {
+    ctx.inject!(['webServer', 'connection'], (child) => {
       mountWebServer(child)
     })
   } else {

@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from brand_icons import resolve_contained_overlay_path
+
 SECRET_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}")
 INCOMPATIBLE_PLUGINS = {
     ("dsh-better-sidebar", "0.34.0-alpha"),
@@ -154,13 +156,9 @@ def apply_overlay(repo_dir: Path, overlay_dir: Path, out_dir: Path) -> dict[str,
     overlay_icon_svg: Path | None = None
     logo_raw = brand.get("brandLogoPath")
     if isinstance(logo_raw, str) and logo_raw.strip():
-        cand = Path(logo_raw.strip())
-        cand = (overlay_dir / cand).resolve() if not cand.is_absolute() else cand.resolve()
-        if not cand.is_file():
-            raise FileNotFoundError(f"Overlay brand.brandLogoPath not found: {cand}")
-        overlay_icon_svg = cand
-    elif (overlay_dir / "icon.svg").is_file():
-        overlay_icon_svg = overlay_dir / "icon.svg"
+        overlay_icon_svg = resolve_contained_overlay_path(overlay_dir, logo_raw, field_name="brand.brandLogoPath")
+    elif (overlay_dir / "icon.svg").exists():
+        overlay_icon_svg = resolve_contained_overlay_path(overlay_dir, "icon.svg", field_name="icon.svg")
 
     brand_override_lines: list[str] = []
     if isinstance(brand.get("appName"), str) and brand["appName"].strip():

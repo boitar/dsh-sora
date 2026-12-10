@@ -262,8 +262,9 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
-		_, _ = io.WriteString(w, renderSetupHTML(s.opts.AppConfig.AppName, s.csrfToken))
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+		logoSVG := loadRuntimeLogoSVG(s.opts.AppConfig.RuntimeDir)
+		_, _ = io.WriteString(w, renderSetupHTML(s.opts.AppConfig.AppName, s.csrfToken, logoSVG))
 		return
 	}
 

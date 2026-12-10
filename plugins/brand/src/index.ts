@@ -47,6 +47,12 @@ export interface BrandHostContext {
   readonly on?: (event: string, listener: (table: IndexInjection[]) => void) => (() => void) | void
 }
 
+/**
+ * Resolve the brand SVG icon from build-time trusted configuration.
+ * Custom SVGs are injected only at build/packaging time via local trusted
+ * overlay assets (`apply_overlay.py` / `brand_icons.py`); the `<svg` / `<script`
+ * guard below is a defense-in-depth sanity check, not a general-purpose XSS sanitizer.
+ */
 function resolveSvg(customSvg?: string): string {
   if (typeof customSvg === 'string') {
     const trimmed = customSvg.trim()

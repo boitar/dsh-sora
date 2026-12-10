@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
   BUILTIN_THEMES,
+  apply as applyHost,
   isBlockedMarketUrl,
   loadOfflineSkin,
   pickSkinThemeColor,
   renderAllBuiltinThemesCss,
+  rewriteSkinCssAssetUrls,
   sanitizeOfflineCss,
   scanOfflineSkins,
 } from '../src/index.ts'
@@ -17,23 +19,32 @@ import {
   OFFLINE_SKINS_MESSAGES,
   SKIN_STYLE_ELEMENT_ID,
   THEME_STYLE_ELEMENT_ID,
+  apply as applyClient,
   applyBuiltinTheme,
   applyOfflineSkin,
   createOfflineSafeFetch,
+  resolveLocale,
   t,
 } from '../src/client/index.ts'
 
 function createMockDocument() {
   const attrs = new Map()
+  const bodyAttrs = new Map()
   const children = []
   return {
     attrs,
+    bodyAttrs,
     children,
     documentElement: {
       style: {},
       setAttribute(k, v) { attrs.set(k, v) },
       removeAttribute(k) { attrs.delete(k) },
       getAttribute(k) { return attrs.get(k) ?? null },
+    },
+    body: {
+      setAttribute(k, v) { bodyAttrs.set(k, v) },
+      removeAttribute(k) { bodyAttrs.delete(k) },
+      hasAttribute(k) { return bodyAttrs.has(k) },
     },
     head: {
       querySelector(sel) {
@@ -253,5 +264,184 @@ describe('@dsh-mygo/dsh-offline-skins', () => {
     assert.equal(doc.head.querySelector(`style#${THEME_STYLE_ELEMENT_ID}`).textContent, '', 'built-in theme style must be cleared')
     assert.ok(doc.head.querySelector(`style#${SKIN_STYLE_ELEMENT_ID}`).textContent.includes('whale-song'))
     assert.equal(doc.head.querySelector('meta[name="theme-color"]').content, '#0b162c')
+  })
+
+  it('syncs body[data-ds-dark-theme] and sidebar tokens for dark/light themes and rewrites skin asset URLs', () => {
+    const doc = createMockDocument()
+    applyBuiltinTheme(doc, 'dracula')
+    assert.equal(doc.body.hasAttribute('data-ds-dark-theme'), true, 'dark theme must set data-ds-dark-theme on body')
+    const draculaCss = doc.head.querySelector(`style#${THEME_STYLE_ELEMENT_ID}`).textContent
+    assert.ok(draculaCss.includes('--dsw-specific-sidebar-fill: #21222c;'))
+    assert.ok(draculaCss.includes('body[data-ds-dark-theme]'))
+
+    applyBuiltinTheme(doc, 'catppuccin-latte')
+    assert.equal(doc.body.hasAttribute('data-ds-dark-theme'), false, 'light theme must clear data-ds-dark-theme on body')
+
+    // Asset URL rewriting: rewrites safe local relative URLs, blocks external & traversal URLs
+    const rawCss = `
+      body {
+        --frame: url(assets/maid-composer-frame-v4.webp);
+        --bg: url("./assets/scene dark.webp");
+        --remote: url("https://dsh-market.com/evil.png");
+        --trav: url("../../etc/passwd");
+        --frag: url(#clip);
+      }
+    `
+    const rewritten = rewriteSkinCssAssetUrls(rawCss, 'maid-atelier')
+    assert.ok(rewritten.includes('url("/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/maid-composer-frame-v4.webp")'))
+    assert.ok(rewritten.includes('url("/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/scene%20dark.webp")'))
+    assert.ok(!rewritten.includes('dsh-market.com'))
+    assert.ok(!rewritten.includes('etc/passwd'))
+    assert.ok(rewritten.includes('url(#clip)'))
+
+    // Non-zh/en locale falls back to 'en'
+    assert.equal(resolveLocale('fr-FR'), 'en')
+    assert.equal(resolveLocale('ja'), 'en')
+    assert.equal(resolveLocale('zh-CN'), 'zh')
+  })
+
+  it('enforces fail-closed owner auth and canonical containment on catalog & static skin asset routes', async () => {
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-mygo-skins-http-'))
+    try {
+      const outside = join(tmp, 'secret.webp')
+      await writeFile(outside, Buffer.from('SECRET'))
+      const skinsRoot = join(tmp, 'skins')
+      const skinDir = join(skinsRoot, 'maid-atelier')
+      await mkdir(join(skinDir, 'assets'), { recursive: true })
+      await writeFile(
+        join(skinDir, 'skin.json'),
+        JSON.stringify({
+          id: 'maid-atelier',
+          name: '深海女仆工坊',
+          nameEn: 'Abyssal Maid Atelier',
+          accent: '#c5a468',
+          contributes: {
+            stylesheet: 'skin.css',
+            backgroundMedia: {
+              dark: { type: 'image', src: 'assets/bg.webp', scrim: 'linear-gradient(#0002, #0004)' },
+            },
+          },
+        }),
+        'utf8',
+      )
+      await writeFile(join(skinDir, 'skin.css'), ':root { --art: url(assets/frame.webp); }', 'utf8')
+      const webpBytes = Buffer.from([0x52, 0x49, 0x46, 0x46, 0x00, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+      await writeFile(join(skinDir, 'assets', 'frame.webp'), webpBytes)
+      await writeFile(join(skinDir, 'assets', 'bg.webp'), webpBytes)
+      await symlink(outside, join(skinDir, 'assets', 'escaped.webp'))
+
+      const invoke = async (conn, urlPath) => {
+        const routes = []
+        const dispose = applyHost(
+          {
+            webServer: {
+              register(r) {
+                routes.push(r)
+                return () => {}
+              },
+            },
+            ...(conn !== undefined ? { connection: conn } : {}),
+          },
+          { dshHome: tmp, bundledSkinsDir: skinsRoot },
+        )
+        try {
+          const matched = routes.find((r) =>
+            r.kind === 'exact' ? r.path === urlPath : urlPath.startsWith(r.path),
+          )
+          assert.ok(matched, `no route matched ${urlPath}`)
+          let status = 0
+          let headers = {}
+          let bodyBuf = Buffer.alloc(0)
+          await matched.handler(
+            { method: 'GET', url: urlPath, headers: { host: '127.0.0.1:3080' } },
+            {
+              writeHead(code, hdrs = {}) { status = code; headers = hdrs },
+              end(chunk) {
+                if (chunk) bodyBuf = Buffer.concat([bodyBuf, Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk))])
+              },
+            },
+          )
+          return { status, headers, bodyBuf }
+        } finally {
+          dispose()
+        }
+      }
+
+      const ownerConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+      // 1. Missing connection -> 503 fail-closed
+      assert.equal((await invoke(undefined, '/api/dsh-mygo/offline-skins/catalog')).status, 503)
+      assert.equal((await invoke(undefined, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/frame.webp')).status, 503)
+      // 2. Non-owner / undefined principal -> 403
+      assert.equal((await invoke({ admit: () => ({ peer: { principal: {} } }) }, '/api/dsh-mygo/offline-skins/catalog')).status, 403)
+      assert.equal((await invoke({ admit: () => ({ rejection: 401 }) }, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/frame.webp')).status, 401)
+
+      // 3. Owner catalog returns rewritten asset URLs and backgroundMedia
+      const cat = await invoke(ownerConn, '/api/dsh-mygo/offline-skins/catalog')
+      assert.equal(cat.status, 200)
+      const payload = JSON.parse(cat.bodyBuf.toString('utf8'))
+      const maid = payload.skins.find((s) => s.id === 'maid-atelier')
+      assert.ok(maid.cssText.includes('/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/frame.webp'))
+      assert.equal(maid.backgroundMedia.dark.url, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/bg.webp')
+
+      // 4. Owner asset fetch returns 200 image/webp with exact bytes
+      const asset = await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/frame.webp')
+      assert.equal(asset.status, 200)
+      assert.equal(asset.headers['content-type'], 'image/webp')
+      assert.deepEqual(asset.bodyBuf, webpBytes)
+
+      // 5. Traversal & symlink escape blocked (403)
+      assert.equal((await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/..%2Fsecret.webp')).status, 403)
+      assert.equal((await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/escaped.webp')).status, 403)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('restores previously persisted offline skin across page reload (P1-3)', async () => {
+    const doc = createMockDocument()
+    const origStorage = globalThis.localStorage
+    const origFetch = globalThis.fetch
+    const store = new Map()
+    store.set('dsh-mygo:offline-skins:selection:v1', JSON.stringify({
+      kind: 'skin',
+      id: 'whale-song',
+      appearance: 'dark',
+    }))
+    globalThis.localStorage = {
+      getItem: (k) => store.get(k) ?? null,
+      setItem: (k, v) => { store.set(k, v) },
+    }
+    globalThis.fetch = async () => ({
+      ok: true,
+      async json() {
+        return {
+          skins: [{
+            id: 'whale-song',
+            name: '鲸吟',
+            nameEn: 'Whale Song',
+            accent: '#4d8fd4',
+            themeColorLight: '#eaf3fb',
+            themeColorDark: '#0b162c',
+            cssText: ':root { --whale: 1; }',
+            backgroundMedia: {
+              dark: { url: '/api/dsh-mygo/offline-skins/assets/whale-song/assets/whale-art.webp' },
+            },
+          }],
+        }
+      },
+    })
+    try {
+      const dispose = applyClient({ document: doc })
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(doc.documentElement.getAttribute('data-dsh-skin'), 'whale-song')
+      assert.equal(doc.body.hasAttribute('data-ds-dark-theme'), true)
+      assert.ok(doc.head.querySelector(`style#${SKIN_STYLE_ELEMENT_ID}`).textContent.includes('whale-art.webp'))
+      dispose()
+    } finally {
+      if (origStorage === undefined) delete globalThis.localStorage
+      else globalThis.localStorage = origStorage
+      if (origFetch === undefined) delete globalThis.fetch
+      else globalThis.fetch = origFetch
+    }
   })
 })

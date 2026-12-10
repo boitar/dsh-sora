@@ -17,6 +17,7 @@ import {
   applyOfflineSkin,
   createOfflineSafeFetch,
   SKIN_STYLE_ELEMENT_ID,
+  syncDshAppearance,
   syncThemeColorMeta,
   THEME_STYLE_ELEMENT_ID,
   type ClientSkinDescriptor,
@@ -119,10 +120,22 @@ function writeSelection(sel: PersistedSelection): void {
   }
 }
 
+function detectCurrentDomAppearance(doc?: MinimalDocumentLike): ThemeAppearance {
+  try {
+    if (doc?.body?.hasAttribute?.('data-ds-dark-theme')) return 'dark'
+    const attr = doc?.documentElement?.getAttribute?.('data-dsh-appearance')
+    if (attr === 'dark' || attr === 'light') return attr
+  } catch {
+    // Ignore DOM inspection errors
+  }
+  return 'light'
+}
+
 export function resetOfflineAppearance(doc: MinimalDocumentLike): void {
   doc.documentElement.removeAttribute('data-dsh-theme')
   doc.documentElement.removeAttribute('data-dsh-skin')
   doc.documentElement.removeAttribute('data-dsh-appearance')
+  doc.documentElement.removeAttribute('data-ds-theme-source')
   doc.documentElement.style.colorScheme = ''
   const tEl = doc.head.querySelector(`style#${THEME_STYLE_ELEMENT_ID}`) as { textContent: string | null } | null
   if (tEl) tEl.textContent = ''
@@ -172,6 +185,9 @@ const UI_CSS = `
   cursor: pointer;
   transition: background-color 120ms ease;
   text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dsh-mygo-os-btn:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
@@ -258,6 +274,12 @@ const UI_CSS = `
   border-radius: 12px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
   background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
+  min-width: 0;
+}
+.dsh-mygo-os-card strong {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dsh-mygo-os-card--active {
   border-color: var(--dsh-accent, #3b82f6);
@@ -317,14 +339,22 @@ function createInteractiveSkinsPanel(localeSvc?: LocaleServiceLike) {
     const locale = detectActiveLocale(localeSvc)
 
     const initial = readSelection()
+    const liveDoc = typeof document !== 'undefined' ? (document as unknown as MinimalDocumentLike) : undefined
     const [activeThemeId, setActiveThemeId] = React.useState<string | null>(
       initial?.kind === 'theme' ? initial.id : null,
     )
     const [activeSkinId, setActiveSkinId] = React.useState<string | null>(
       initial?.kind === 'skin' ? initial.id : null,
     )
-    const [appearance, setAppearance] = React.useState<ThemeAppearance>(initial?.appearance ?? 'dark')
-    const [themeColor, setThemeColor] = React.useState<string>('#1e1e2e')
+    const [appearance, setAppearance] = React.useState<ThemeAppearance>(
+      initial && initial.kind !== 'none'
+        ? initial.appearance
+        : detectCurrentDomAppearance(liveDoc),
+    )
+    const [themeColor, setThemeColor] = React.useState<string>(() => {
+      const meta = liveDoc?.head?.querySelector?.('meta[name="theme-color"]') as { content?: string } | null
+      return meta?.content && /^#[0-9a-f]{6}$/i.test(meta.content) ? meta.content : '#1e1e2e'
+    })
     const [localSkins, setLocalSkins] = React.useState<readonly ClientSkinDescriptor[]>([])
 
     React.useEffect(() => {
@@ -368,6 +398,9 @@ function createInteractiveSkinsPanel(localeSvc?: LocaleServiceLike) {
       if (activeSkinId) {
         const found = localSkins.find((s) => s.id === activeSkinId)
         if (found) handleSelectSkin(found, next)
+      } else if (!activeThemeId && typeof document !== 'undefined') {
+        syncDshAppearance(document as unknown as MinimalDocumentLike, next)
+        writeSelection({ kind: 'none', id: '', appearance: next })
       }
     }
 
@@ -623,6 +656,23 @@ export function apply(ctx: OfflineSkinsClientContext): () => void {
     const saved = readSelection()
     if (saved?.kind === 'theme' && saved.id) {
       applyBuiltinTheme(targetDoc, saved.id)
+    } else if (saved?.kind === 'skin' && saved.id) {
+      // P1-3: Asynchronously restore previously selected offline skin across page reloads.
+      if (typeof fetch === 'function') {
+        const safeFetch = createOfflineSafeFetch(fetch.bind(globalThis))
+        void safeFetch(resolveCatalogUrl(), { credentials: 'same-origin' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { skins?: ClientSkinDescriptor[] } | null) => {
+            if (!data || !Array.isArray(data.skins)) return
+            const matched = data.skins.find((s) => s.id === saved.id)
+            if (matched) {
+              applyOfflineSkin(targetDoc, matched, saved.appearance)
+            }
+          })
+          .catch(() => {
+            // Best-effort offline skin restore; ignore transient boot fetch failure.
+          })
+      }
     } else if (!isCordisClient && ctx.document && ctx.defaultTheme) {
       applyBuiltinTheme(ctx.document, ctx.defaultTheme)
     }

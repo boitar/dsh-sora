@@ -597,3 +597,51 @@ func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
 		t.Fatalf("cross-origin Origin with bridge header status = %d, want 403", crossOriginBridgeResp.StatusCode)
 	}
 }
+
+func TestSetupPageCSPAllowsDataURIImagesAndCustomRuntimeLogo(t *testing.T) {
+	backend := newMockDSHBackend(t)
+	defer backend.Close()
+
+	runtimeDir := t.TempDir()
+	customSVG := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="14" fill="#123456"/></svg>`
+	if err := os.WriteFile(filepath.Join(runtimeDir, "app-logo.svg"), []byte(customSVG), 0o644); err != nil {
+		t.Fatalf("write app-logo.svg: %v", err)
+	}
+
+	cfg, _ := config.Defaults()
+	cfg.DSHHome = t.TempDir()
+	cfg.RuntimeDir = runtimeDir
+
+	srv, err := Start(context.Background(), Options{
+		AppConfig:  cfg,
+		BackendURL: backend.URL,
+		TokenURL:   backend.URL + "/?token=boot-token-abc123",
+	})
+	if err != nil {
+		t.Fatalf("proxy.Start() error = %v", err)
+	}
+	defer srv.Close(context.Background())
+
+	resp, err := http.Get(srv.SetupURL())
+	if err != nil {
+		t.Fatalf("GET setup error = %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET setup status = %d, want 200", resp.StatusCode)
+	}
+	csp := resp.Header.Get("Content-Security-Policy")
+	if !strings.Contains(csp, "img-src 'self' data:") {
+		t.Fatalf("Setup CSP missing img-src 'self' data:, got %q", csp)
+	}
+	var bodyBuf bytes.Buffer
+	_, _ = bodyBuf.ReadFrom(resp.Body)
+	htmlBody := bodyBuf.String()
+	if !strings.Contains(htmlBody, "%23123456") {
+		t.Fatalf("Setup HTML did not embed custom runtime app-logo.svg data URI")
+	}
+	if !strings.Contains(htmlBody, "overflow-wrap: anywhere") {
+		t.Fatalf("Setup HTML missing overflow-wrap guard for probe cards")
+	}
+}

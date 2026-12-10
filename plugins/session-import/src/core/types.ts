@@ -105,6 +105,8 @@ export interface SessionFormatEventV4 {
   readonly seq: number
   readonly time: number
   readonly data: unknown
+  readonly surfaceOp?: 'append'
+  readonly sourceEventSeqs?: readonly number[]
 }
 
 export interface HostSessionPersistence {
@@ -112,6 +114,7 @@ export interface HostSessionPersistence {
   appendEvents?(sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void>
   attachSession?(sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void>
   hasSession?(sessionId: string): Promise<boolean>
+  resolveWorkspaceCwd?(preferredCwd?: string): Promise<string>
 }
 
 export interface ImportBatchOptions {

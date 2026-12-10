@@ -45,6 +45,41 @@ class BrandIconsTests(unittest.TestCase):
             )
             self.assertEqual(resolve_brand_svg(REPO_ROOT, ov), alt.resolve())
 
+    def test_resolve_brand_svg_rejects_escape_and_absolute_paths(self) -> None:
+        default_svg = resolve_brand_svg(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "outside.svg"
+            outside.write_text(default_svg.read_text(encoding="utf-8"), encoding="utf-8")
+            ov = root / "overlay"
+            ov.mkdir()
+
+            # 1. Parent traversal (`../outside.svg`) must be rejected.
+            (ov / "overlay.json").write_text(
+                '{"schemaVersion": 1, "brand": {"brandLogoPath": "../outside.svg"}}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "escapes overlay directory"):
+                resolve_brand_svg(REPO_ROOT, ov)
+
+            # 2. Absolute path must be rejected even if the file exists.
+            (ov / "overlay.json").write_text(
+                f'{{"schemaVersion": 1, "brand": {{"brandLogoPath": "{outside.as_posix()}"}}}}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "must be a relative path"):
+                resolve_brand_svg(REPO_ROOT, ov)
+
+            # 3. Symlink inside overlay pointing outside must be rejected.
+            symlink_svg = ov / "linked.svg"
+            symlink_svg.symlink_to(outside)
+            (ov / "overlay.json").write_text(
+                '{"schemaVersion": 1, "brand": {"brandLogoPath": "./linked.svg"}}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "escapes overlay directory"):
+                resolve_brand_svg(REPO_ROOT, ov)
+
     def test_windows_ico_and_coff_syso_structure(self) -> None:
         svg = resolve_brand_svg(REPO_ROOT)
         with tempfile.TemporaryDirectory() as tmp:

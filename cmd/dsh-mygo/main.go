@@ -60,6 +60,13 @@ func main() {
 		log.Fatalf("acquire single-instance lock: %v", err)
 	}
 
+	// Inspect first-run credential state BEFORE launching DSH, since DSH writes
+	// internal `records.client-connection/browser-session` entries on startup.
+	hasCredsAtBoot, _, credErr := credentials.HasAnyCredential(cfg.DSHHome, cfg.DefaultApiKeyEnv)
+	if credErr != nil {
+		log.Printf("warning: inspect credentials: %v", credErr)
+	}
+
 	bootCtx, cancelBoot := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancelBoot()
 
@@ -113,13 +120,8 @@ func main() {
 		log.Fatalf("start local auth proxy: %v", err)
 	}
 
-	hasCreds, _, credErr := credentials.HasAnyCredential(cfg.DSHHome, cfg.DefaultApiKeyEnv)
-	if credErr != nil {
-		log.Printf("warning: inspect credentials: %v", credErr)
-	}
-
 	startURL := proxySrv.BaseURL() + "/"
-	if cfg.OpenSetup || !hasCreds {
+	if cfg.OpenSetup || !hasCredsAtBoot {
 		startURL = proxySrv.SetupURL()
 	}
 

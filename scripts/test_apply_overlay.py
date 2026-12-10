@@ -119,6 +119,23 @@ class ApplyOverlayTests(unittest.TestCase):
             self.assertIn("- id: custom-plugin-row", cordis)
             self.assertIn("- id: extra-row", cordis)
 
+    def test_rejects_brand_logo_path_escapes_and_absolute_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            outside = root / "secret.svg"
+            outside.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="utf-8")
+            overlay_dir = root / "ov"
+            overlay_dir.mkdir()
+            (overlay_dir / "link.svg").symlink_to(outside)
+
+            for bad_path in ("../secret.svg", str(outside), "./link.svg"):
+                (overlay_dir / "overlay.json").write_text(
+                    json.dumps({"schemaVersion": 1, "brand": {"brandLogoPath": bad_path}}),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=f"expected rejection for {bad_path!r}"):
+                    apply_overlay(REPO_ROOT, overlay_dir, root / "staged")
+
 
 if __name__ == "__main__":
     unittest.main()

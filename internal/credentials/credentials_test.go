@@ -255,3 +255,34 @@ func TestSetRefConcurrentAcrossSymlinkAliasNoLostUpdates(t *testing.T) {
 		}
 	}
 }
+
+func TestHasAnyCredentialIgnoresSystemBrowserSessionRecord(t *testing.T) {
+	tmp := t.TempDir()
+	// DSH writes records.client-connection/browser-session on first boot even when
+	// no model API key has been configured yet.
+	raw := "version: 1\nrefs: {}\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n"
+	if err := os.WriteFile(Path(tmp), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write credentials: %v", err)
+	}
+
+	has, doc, err := HasAnyCredential(tmp, "NON_EXISTENT_MODEL_API_KEY_TEST")
+	if err != nil {
+		t.Fatalf("HasAnyCredential() error = %v", err)
+	}
+	if has {
+		t.Fatalf("expected HasAnyCredential=false when only client-connection/* system record exists, got true (doc=%+v)", doc)
+	}
+
+	// Non-system model record or ref must still count as configured.
+	rawWithProvider := raw + "  custom-provider/oauth:\n    kind: token\n"
+	if err := os.WriteFile(Path(tmp), []byte(rawWithProvider), 0o600); err != nil {
+		t.Fatalf("write provider record: %v", err)
+	}
+	has, _, err = HasAnyCredential(tmp, "NON_EXISTENT_MODEL_API_KEY_TEST")
+	if err != nil {
+		t.Fatalf("HasAnyCredential() error = %v", err)
+	}
+	if !has {
+		t.Fatalf("expected HasAnyCredential=true when a non-system record exists")
+	}
+}

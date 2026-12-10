@@ -154,6 +154,9 @@ const PANEL_CSS = `
   cursor: pointer;
   transition: background-color 120ms ease;
   text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dsh-mygo-si-btn:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));

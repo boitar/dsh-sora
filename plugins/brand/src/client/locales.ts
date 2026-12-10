@@ -54,8 +54,8 @@ export const BRAND_ABOUT_MESSAGES = {
 export type BrandAboutLocaleKey = keyof typeof BRAND_ABOUT_MESSAGES.en
 
 export function resolveLocale(raw?: string): SupportedLocale {
-  if (!raw) return 'zh'
-  return raw.toLowerCase().startsWith('en') ? 'en' : 'zh'
+  if (!raw) return 'en'
+  return raw.toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
 
 export function t(locale: SupportedLocale, key: BrandAboutLocaleKey): string {

@@ -50,9 +50,9 @@ export const SESSION_IMPORT_MESSAGES = {
     'errors.pickFailed': '目录选择失败：{reason}',
   },
   en: {
-    'panel.title': 'Session Import',
+    'panel.title': 'Import',
     'panel.subtitle': 'Read-only scan of local coding agent histories with SHA-256 deduplication and DSH v4 persistence.',
-    'sidebar.button': 'Import Sessions',
+    'sidebar.button': 'Import',
     'sidebar.tooltip': 'Import local histories from Pi, OpenCode, Claude Code, Codex CLI, or DSH backups',
     'modal.close': 'Close',
     'actions.scanAll': 'Scan All 6 Sources',
@@ -96,8 +96,8 @@ export const SESSION_IMPORT_MESSAGES = {
 export type SessionImportLocaleKey = keyof typeof SESSION_IMPORT_MESSAGES.en
 
 export function resolveLocale(raw?: string): SupportedLocale {
-  if (!raw) return 'zh'
-  return raw.toLowerCase().startsWith('en') ? 'en' : 'zh'
+  if (!raw) return 'en'
+  return raw.toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
 
 export function t(

@@ -124,8 +124,8 @@ if (emitted === 0) {
 """
 
 NODE_CLIENT_BUNDLE_SCRIPT = r"""
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, posix, relative, resolve } from 'node:path';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, posix, relative, resolve } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 
 const [pkgName, srcRootArg, entryRelArg, outFileArg] = process.argv.slice(1);
@@ -133,11 +133,21 @@ if (!pkgName || !srcRootArg || !entryRelArg || !outFileArg) {
   throw new Error('Usage: <pkgName> <srcRoot> <entryRel> <outFile>');
 }
 const srcRoot = resolve(srcRootArg);
+const srcRootReal = realpathSync(srcRoot);
 const entryPath = resolve(srcRoot, entryRelArg);
 const outFile = resolve(outFileArg);
 
-function toModId(absPath) {
-  return relative(srcRoot, absPath).split('\\').join('/');
+function assertInsideSrcRoot(candidateAbs, contextLabel) {
+  const realTarget = realpathSync(candidateAbs);
+  const rel = relative(srcRootReal, realTarget);
+  if (rel === '' || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
+    throw new Error(`Client bundler refused import escaping srcRoot (${srcRootReal}): ${contextLabel} -> ${realTarget}`);
+  }
+  return realTarget;
+}
+
+function toModId(realAbsPath) {
+  return relative(srcRootReal, realAbsPath).split('\\').join('/');
 }
 
 function parseSpecifiers(rawList) {
@@ -153,12 +163,13 @@ function parseSpecifiers(rawList) {
 
 const visited = new Map();
 
-function compileModule(absPath) {
-  const modId = toModId(absPath);
+function compileModule(absPath, label = absPath) {
+  const realAbsPath = assertInsideSrcRoot(absPath, label);
+  const modId = toModId(realAbsPath);
   if (visited.has(modId)) return modId;
   visited.set(modId, ''); // placeholder for cycle safety
 
-  const raw = readFileSync(absPath, 'utf8');
+  const raw = readFileSync(realAbsPath, 'utf8');
   let js = stripTypeScriptTypes(raw);
 
   // Remove empty type-only statements left by stripTypeScriptTypes
@@ -166,8 +177,8 @@ function compileModule(absPath) {
 
   const resolveDep = (spec) => {
     if (spec.startsWith('./') || spec.startsWith('../')) {
-      const targetAbs = resolve(dirname(absPath), spec);
-      const depId = compileModule(targetAbs);
+      const targetAbs = resolve(dirname(realAbsPath), spec);
+      const depId = compileModule(targetAbs, `${modId} -> ${spec}`);
       return `__localRequire(${JSON.stringify(depId)})`;
     }
     return `require(${JSON.stringify(spec)})`;
@@ -517,6 +528,29 @@ def prune_runtime_tree(runtime_dir: Path, platform: str) -> dict[str, int]:
                 if _should_remove_package_dir(entry.name):
                     _rm_dir(entry)
 
+    # 1b. Remove pruned optional/experimental packages from @deepseek-ai/dsh/package.json
+    # dependencies/optionalDependencies so the local Plugin Manager does not display
+    # broken red error rows for intentionally pruned offline packages.
+    dsh_cli_manifest = dsh_nm / "@deepseek-ai" / "dsh" / "package.json"
+    if dsh_cli_manifest.is_file():
+        try:
+            cli_pkg = json.loads(dsh_cli_manifest.read_text(encoding="utf-8"))
+            changed = False
+            for section in ("dependencies", "optionalDependencies"):
+                sec = cli_pkg.get(section)
+                if isinstance(sec, dict):
+                    for pkg_key in list(sec.keys()):
+                        if _should_remove_package_dir(pkg_key):
+                            del sec[pkg_key]
+                            changed = True
+            if changed:
+                dsh_cli_manifest.write_text(
+                    json.dumps(cli_pkg, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+        except json.JSONDecodeError:
+            pass
+
     # 2. Prune koffi multi-platform prebuilds except target (win32_x64 or darwin_arm64).
     koffi_keep = "win32_x64" if platform == "win32-x64" else "darwin_arm64"
     for koffi_build in dsh_nm.rglob("koffi/build/koffi"):
@@ -766,10 +800,17 @@ def build_runtime(
     if preset == "standard" and standard_cordis_path.is_file():
         cordis_text = cordis_text.rstrip() + "\n\n" + standard_cordis_path.read_text(encoding="utf-8").strip() + "\n"
 
+    overlay_brand_name = "DSH MyGo"
     overlay_stage: Path | None = None
     if overlay_dir is not None:
         overlay_stage = out_dir / ".overlay-stage"
         apply_overlay(repo_dir, overlay_dir, overlay_stage)
+        try:
+            staged_app_cfg = json.loads((overlay_stage / "app.json").read_text(encoding="utf-8"))
+            if isinstance(staged_app_cfg.get("appName"), str) and staged_app_cfg["appName"].strip():
+                overlay_brand_name = staged_app_cfg["appName"].strip()
+        except (OSError, json.JSONDecodeError):
+            pass
         overlay_plugins = json.loads((overlay_stage / "plugins.lock.json").read_text(encoding="utf-8"))
         # Merge overlay community plugins while honoring explicit --preset
         merged_comm = {p["name"]: p for p in community_plugins}
@@ -903,11 +944,13 @@ def build_runtime(
                 encoding="utf-8",
             )
 
-    # 5b. Replace shipped dsh-web-frontend favicon.svg & favicon-dark.svg with the brand SVG
-    # so even initial HTML fetches before client plugins execute show the new brand icon.
+    # 5b. Copy brand SVG to `<out>/app-logo.svg` (for the Go setup page) and replace
+    # shipped dsh-web-frontend favicon.svg & favicon-dark.svg so even initial HTML fetches
+    # before client plugins execute show the new brand icon.
+    brand_svg_path = resolve_brand_svg(repo_dir, overlay_dir)
+    shutil.copy2(brand_svg_path, out_dir / "app-logo.svg")
     web_fe_dist = dsh_nm / "@deepseek-ai" / "dsh-web-frontend" / "dist"
     if web_fe_dist.is_dir():
-        brand_svg_path = resolve_brand_svg(repo_dir, overlay_dir)
         for fav_name in ("favicon.svg", "favicon-dark.svg"):
             fav_target = web_fe_dist / fav_name
             if fav_target.exists() or fav_name == "favicon.svg":
@@ -929,7 +972,9 @@ def build_runtime(
     ]
     if not ui_pm_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-plugin-manager/lib/index.js")
-    ui_pm_patch_results = [patch_ui_plugin_manager_offline(p) for p in ui_pm_dirs]
+    ui_pm_patch_results = [
+        patch_ui_plugin_manager_offline(p, brand_name=overlay_brand_name) for p in ui_pm_dirs
+    ]
 
     ui_models_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-settings-models") if (p / "lib" / "client.js").is_file()

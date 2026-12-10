@@ -26,9 +26,9 @@ export const OFFLINE_SKINS_MESSAGES = {
     'themeColor.label': '当前标题栏同步色：{color}',
   },
   en: {
-    'panel.title': 'Appearance & Offline Skins',
+    'panel.title': 'Themes & Skins',
     'panel.subtitle': '100% local offline styling with online marketplace requests disabled and automatic native titlebar theme-color sync.',
-    'sidebar.button': 'Offline Skins',
+    'sidebar.button': 'Skins',
     'sidebar.tooltip': 'Switch between 10 lightweight themes and local offline skin bundles',
     'modal.close': 'Close',
     'badge.offlineOnly': 'Strict Offline Mode Active (Zero Outbound)',
@@ -48,8 +48,8 @@ export const OFFLINE_SKINS_MESSAGES = {
 export type OfflineSkinsLocaleKey = keyof typeof OFFLINE_SKINS_MESSAGES.en
 
 export function resolveLocale(raw?: string): SupportedLocale {
-  if (!raw) return 'zh'
-  return raw.toLowerCase().startsWith('en') ? 'en' : 'zh'
+  if (!raw) return 'en'
+  return raw.toLowerCase().startsWith('zh') ? 'zh' : 'en'
 }
 
 export function t(

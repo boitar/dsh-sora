@@ -286,16 +286,32 @@ func saveUnlocked(dshHome string, doc *Document) error {
 	return writeFileAtomic(Path(dshHome), encoded, 0o600)
 }
 
-// HasAnyCredential reports whether at least one credential is configured in
-// $DSH_HOME/.credentials.yaml (refs or records) or in any of the given
-// environment variable names.
+// isSystemConnectionRecord reports whether a `.credentials.yaml` records key
+// belongs to DSH's internal browser/client connection subsystem rather than a
+// user-configured model provider credential.
+func isSystemConnectionRecord(key string) bool {
+	return strings.HasPrefix(key, "client-connection/")
+}
+
+// HasAnyCredential reports whether at least one model/provider credential is
+// configured in $DSH_HOME/.credentials.yaml (refs or non-system records) or in
+// any of the given environment variable names.
+//
+// DSH writes `records.client-connection/browser-session` on startup for browser
+// auth cookies; those system records MUST NOT be treated as configured model
+// credentials, otherwise first-run setup is skipped when no API key exists.
 func HasAnyCredential(dshHome string, envNames ...string) (bool, *Document, error) {
 	doc, err := Load(dshHome)
 	if err != nil {
 		return false, nil, err
 	}
-	if len(doc.Refs) > 0 || len(doc.Records) > 0 {
+	if len(doc.Refs) > 0 {
 		return true, doc, nil
+	}
+	for k := range doc.Records {
+		if !isSystemConnectionRecord(k) {
+			return true, doc, nil
+		}
 	}
 	for _, env := range envNames {
 		if strings.TrimSpace(env) != "" && strings.TrimSpace(os.Getenv(env)) != "" {

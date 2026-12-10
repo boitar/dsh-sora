@@ -44,6 +44,8 @@ export interface SkinManifestV2 {
   }
 }
 
+export const API_ASSETS_PREFIX = '/api/dsh-mygo/offline-skins/assets'
+
 export interface LoadedOfflineSkin {
   readonly id: string
   readonly name: string
@@ -54,8 +56,8 @@ export interface LoadedOfflineSkin {
   readonly cssText: string
   readonly patchesCssText: string
   readonly backgroundMedia: {
-    readonly light?: { readonly filePath: string; readonly scrim?: string }
-    readonly dark?: { readonly filePath: string; readonly scrim?: string }
+    readonly light?: { readonly filePath: string; readonly relPath: string; readonly scrim?: string }
+    readonly dark?: { readonly filePath: string; readonly relPath: string; readonly scrim?: string }
   }
   readonly themeColorLight: string
   readonly themeColorDark: string
@@ -78,7 +80,7 @@ export function isBlockedMarketUrl(rawUrl: string): boolean {
 }
 
 /** Validate a relative asset path inside a skin directory (no traversal, no external URLs). */
-async function resolveSafeSkinAsset(skinDir: string, relAsset: string): Promise<string> {
+export async function resolveSafeSkinAsset(skinDir: string, relAsset: string): Promise<string> {
   if (!relAsset || relAsset.includes('\0') || isAbsolute(relAsset) || isBlockedMarketUrl(relAsset)) {
     throw new Error(`Refusing unsafe or remote skin asset path: ${relAsset}`)
   }
@@ -94,6 +96,55 @@ async function resolveSafeSkinAsset(skinDir: string, relAsset: string): Promise<
     throw new Error(`Skin asset is not a file: ${relAsset}`)
   }
   return realCand
+}
+
+/** Build the authenticated local API asset URL for a validated relative path inside a skin directory. */
+export function buildSkinAssetUrl(skinId: string, relPath: string, assetBasePrefix: string = API_ASSETS_PREFIX): string {
+  const cleanRel = relPath
+    .replace(/\\/g, '/')
+    .replace(/^\.\/+/, '')
+    .replace(/^\/+/, '')
+  const segments = cleanRel.split('/').filter((seg) => seg.length > 0 && seg !== '.')
+  if (segments.length === 0 || segments.some((seg) => seg === '..')) {
+    return 'none'
+  }
+  const encodedRel = segments.map((seg) => encodeURIComponent(seg)).join('/')
+  return `${assetBasePrefix.replace(/\/+$/, '')}/${encodeURIComponent(skinId)}/${encodedRel}`
+}
+
+/**
+ * Sanitize offline CSS and rewrite every safe local relative `url(...)`
+ * (e.g. `url(assets/foo.webp)` or `url("./assets/foo.webp")`) to the authenticated
+ * local asset route `/api/dsh-mygo/offline-skins/assets/<skinId>/<relPath>`.
+ * All remote (`http:`, `https:`, `//`), `dsh-market.com`, and traversal URLs stay blocked as `none`.
+ */
+export function rewriteSkinCssAssetUrls(
+  css: string,
+  skinId: string,
+  assetBasePrefix: string = API_ASSETS_PREFIX,
+): string {
+  const sanitized = sanitizeOfflineCss(css)
+  return sanitized.replace(
+    /url\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)/gi,
+    (fullMatch, rawArg: string) => {
+      if (!isSafeOfflineCssUrl(rawArg)) return 'none'
+      let unquoted = rawArg.trim()
+      if (
+        (unquoted.startsWith('"') && unquoted.endsWith('"'))
+        || (unquoted.startsWith("'") && unquoted.endsWith("'"))
+      ) {
+        unquoted = unquoted.slice(1, -1)
+      }
+      const decoded = decodeCssEscapes(unquoted).replace(/[\u0000-\u001f\u007f]/g, '').trim()
+      if (decoded.startsWith('#') || /^data:/i.test(decoded)) {
+        return fullMatch
+      }
+      // Strip optional query/hash from local relative file path when building route URL.
+      const [filePart] = decoded.split(/[?#]/)
+      const rewritten = buildSkinAssetUrl(skinId, filePart ?? '', assetBasePrefix)
+      return rewritten === 'none' ? 'none' : `url("${rewritten}")`
+    },
+  )
 }
 
 /** Decode CSS backslash escapes (CSS Syntax Level 3) to defeat obfuscated URL schemes. */
@@ -282,8 +333,8 @@ export async function loadOfflineSkin(skinDir: string): Promise<LoadedOfflineSki
   }
 
   const bgMedia: {
-    light?: { readonly filePath: string; readonly scrim?: string }
-    dark?: { readonly filePath: string; readonly scrim?: string }
+    light?: { readonly filePath: string; readonly relPath: string; readonly scrim?: string }
+    dark?: { readonly filePath: string; readonly relPath: string; readonly scrim?: string }
   } = {}
 
   for (const variant of ['light', 'dark'] as const) {
@@ -292,6 +343,7 @@ export async function loadOfflineSkin(skinDir: string): Promise<LoadedOfflineSki
       const assetPath = await resolveSafeSkinAsset(realSkinDir, media.src)
       bgMedia[variant] = {
         filePath: assetPath,
+        relPath: media.src.replace(/\\/g, '/').replace(/^\.\/+/, ''),
         ...(media.scrim ? { scrim: media.scrim } : {}),
       }
     }
