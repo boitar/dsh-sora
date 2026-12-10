@@ -41,10 +41,11 @@ type Options struct {
 
 // Discovery reports the resolved runtime asset locations.
 type Discovery struct {
-	RuntimeDir string
-	NodeBin    string
-	DSHEntry   string
-	PatchFile  string
+	RuntimeDir      string
+	NodeBin         string
+	DSHEntry        string
+	PatchFile       string
+	BundledSkillDir string
 }
 
 // LaunchInfo holds the parsed local backend endpoint and launch token.
@@ -188,6 +189,12 @@ func DiscoverRuntime(opts Options) (Discovery, error) {
 		}
 	}
 
+	if d.RuntimeDir != "" {
+		if skillsDir := resolveBundledSkillDir(d.RuntimeDir); skillsDir != "" {
+			d.BundledSkillDir = skillsDir
+		}
+	}
+
 	return d, nil
 }
 
@@ -212,7 +219,7 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	}
 
 	args := buildCommandArgs(disc, port, opts.ExtraArgs)
-	child, err := startPlatformProcess(disc.NodeBin, args, buildChildEnv(opts), "")
+	child, err := startPlatformProcess(disc.NodeBin, args, buildChildEnv(opts, disc.RuntimeDir), "")
 	if err != nil {
 		return nil, fmt.Errorf("harness: start node process: %w", err)
 	}
@@ -420,19 +427,50 @@ func buildCommandArgs(disc Discovery, port int, override []string) []string {
 	return args
 }
 
-func buildChildEnv(opts Options) []string {
+func buildChildEnv(opts Options, runtimeDir string) []string {
 	env := os.Environ()
 	if opts.DSHHome != "" {
 		env = setEnvVar(env, "DSH_HOME", opts.DSHHome)
 	}
 	env = setEnvVar(env, "DSH_TELEMETRY_DISABLED", "1")
 	env = setEnvVar(env, "NO_COLOR", "1")
+	if skillsDir := resolveBundledSkillDir(runtimeDir); skillsDir != "" && !hasNonEmptyEnvVar(env, "DSH_BUNDLED_SKILL_DIR") {
+		env = setEnvVar(env, "DSH_BUNDLED_SKILL_DIR", skillsDir)
+	}
 	for _, kv := range opts.ExtraEnv {
 		if k, v, ok := strings.Cut(kv, "="); ok {
 			env = setEnvVar(env, k, v)
 		}
 	}
 	return env
+}
+
+func resolveBundledSkillDir(runtimeDir string) string {
+	trimmed := strings.TrimSpace(runtimeDir)
+	if trimmed == "" {
+		return ""
+	}
+	skillsDir := filepath.Clean(filepath.Join(trimmed, "skills"))
+	if !isDir(skillsDir) {
+		return ""
+	}
+	return skillsDir
+}
+
+func hasNonEmptyEnvVar(env []string, key string) bool {
+	prefix := key + "="
+	for _, existing := range env {
+		var matched bool
+		if runtime.GOOS == "windows" {
+			matched = len(existing) >= len(prefix) && strings.EqualFold(existing[:len(prefix)], prefix)
+		} else {
+			matched = strings.HasPrefix(existing, prefix)
+		}
+		if matched {
+			return strings.TrimSpace(existing[len(prefix):]) != ""
+		}
+	}
+	return false
 }
 
 func setEnvVar(env []string, key, value string) []string {
@@ -472,6 +510,11 @@ func candidateRuntimeDirs(explicit string) []string {
 func isRegularFile(path string) bool {
 	st, err := os.Stat(path)
 	return err == nil && !st.IsDir()
+}
+
+func isDir(path string) bool {
+	st, err := os.Stat(path)
+	return err == nil && st.IsDir()
 }
 
 func waitForHTTPReady(ctx context.Context, baseURL string, exitCh <-chan struct{}) error {

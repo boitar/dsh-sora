@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 DSH MyGo builds upon and draws architectural inspiration from the following open-source projects.
-All dependencies and referenced designs are used in strict accordance with their respective licenses.
+All dependencies, bundled skills, and referenced designs are used in strict accordance with their respective licenses.
 
 ## Runtime & Desktop Shell
 
@@ -20,7 +20,7 @@ All dependencies and referenced designs are used in strict accordance with their
 - License: MIT
 - Usage: Architectural reference for the loopback cookie-exchanging reverse proxy pattern that keeps launch tokens out of WebView URLs; re-implemented cleanly from scratch in Go.
 
-## Built-in Plugins & Offline Skin Ecosystem
+## Built-in Plugins & Offline Visual System
 
 ### double-coding-lab/dsh-session-import
 - Repository: https://github.com/double-coding-lab/dsh-session-import
@@ -48,3 +48,67 @@ All dependencies and referenced designs are used in strict accordance with their
   - `dsh-better-sidebar@0.33.0` (MIT)
   - `@modusensus/dsh-mneme@0.18.1` (MIT) — Long-term memory engine configured in strict offline SQLite + FTS5 + Markdown mirror mode
   - `@weibaohui/dsh-continue@0.3.13` (MIT) — Local rule-based auto-resume engine
+  - `dsh-artifact@0.8.1` (MIT) — Split-pane HTML artifact viewer, visual slide deck editor with client-side `.pptx` export, and version history
+  - `dsh-auto-approve@0.8.0` (MIT) — `Sandboxed Auto` permission preset with classifier escalation review
+  - `dsh-rewind-plugin@0.26.0` (MIT) — Synchronized conversation and workspace file rewind
+  - `dsh-auto-paste@0.4.2` (MIT) — Large pasted text auto-save to workspace files with compact reference chips
+  - `dsh-annotation@0.1.11` (Apache-2.0; includes upstream `LICENSE`, `LICENSE-dsh-btw`, and `NOTICE`) — Selection annotation capsule and tool-free read-only side-question overlay, hardened at build time with a strict fail-closed HTTP 503 auth guard
+  - `dsh-composer-predictions@1.3.3` (MIT) — Composer Tab ghost-text predictions, draft continuations, and `Alt+Down` candidate cycling
+
+## Bundled Offline Skills (`runtime/skills.lock.json`)
+
+The following 10 zero-network skills are bundled into `<runtime>/skills/` and automatically exposed via `DSH_BUNDLED_SKILL_DIR`:
+
+1. **`ui-ux-pro-max`**
+   - Upstream: https://github.com/nextlevelbuilder/ui-ux-pro-max-skill (commit `95b29e8302d486bb41278b3e0d3602637d7e059a`)
+   - License: MIT
+   - Copyright: nextlevelbuilder
+   - Notes: Bundled with a zero-dependency Node 24 `scripts/search.mjs` runner so offline retrieval works on macOS and Windows without Python 3.
+
+2. **`taste-skill`**
+   - Upstream: https://github.com/Leonxlnx/taste-skill (commit `952435f63acece7d2fcb4b4d3c1786c1c43603e0`)
+   - License: MIT
+   - Copyright: Leonxlnx
+   - Notes: Core `SKILL.md` and `LICENSE` retained.
+
+3. **`impeccable`**
+   - Upstream: https://github.com/pbakaus/impeccable (commit `06493d77ec5f6cef2d6feca5d7d5f96ed4566f38`)
+   - License: Apache-2.0
+   - Copyright: Paul Bakaus (pbakaus)
+   - Notes: Retains `SKILL.md`, `agents/`, `reference/`, pure JS/JSON scripts, `LICENSE`, and `NOTICE.md`; excludes platform binaries (`scripts/bin/`).
+
+4. **`apple-hig`**
+   - Upstream: https://github.com/justinwetch/HIGAgentSkills (commit `2206ff935b4affa9ad249a5399a3e8e29f5f6edd`)
+   - License: MIT (retains both `LICENSE` and `NOTICE`)
+   - Copyright: Justin Wetch (justinwetch)
+   - Notes: Retains `SKILL.md`, `distilled/`, `references/`, `routing-index.md`, `process.md`, `commands/`, `LICENSE`, and `NOTICE`; excludes raw source archives (`docs/`, `sources/`, `tests/`).
+
+5. **`systematic-debugging`**
+   - Upstream: https://github.com/obra/superpowers (commit `22f0b463e7a5e579904dd6211a520321035526f7`)
+   - License: MIT
+   - Copyright: Jesse Vincent (obra)
+
+6. **`verification-before-completion`**
+   - Upstream: https://github.com/obra/superpowers (commit `22f0b463e7a5e579904dd6211a520321035526f7`)
+   - License: MIT
+   - Copyright: Jesse Vincent (obra)
+
+7. **`writing-plans`**
+   - Upstream: https://github.com/obra/superpowers (commit `22f0b463e7a5e579904dd6211a520321035526f7`)
+   - License: MIT
+   - Copyright: Jesse Vincent (obra)
+
+8. **`requesting-code-review`**
+   - Upstream: https://github.com/obra/superpowers (commit `22f0b463e7a5e579904dd6211a520321035526f7`)
+   - License: MIT
+   - Copyright: Jesse Vincent (obra)
+
+9. **`skill-creator`**
+   - Upstream: https://github.com/anthropics/skills (`skills/skill-creator`, commit `c82f95bc9d46711013adb11f692bcd915f559ce0`)
+   - License: Apache-2.0 (retains `LICENSE.txt`)
+   - Copyright: Anthropic
+
+10. **`security-code-review`**
+    - Source: First-party DSH MyGo skill (`runtime/skills/security-code-review/SKILL.md`)
+    - License: MIT
+    - Copyright: DSH MyGo Contributors

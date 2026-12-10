@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "description": "Pinned offline bundled skills (100% permissive MIT / Apache-2.0, zero network dependencies, zero platform-specific binaries).",
+  "skills": [
+    {
+      "name": "ui-ux-pro-max",
+      "source": "github",
+      "repo": "nextlevelbuilder/ui-ux-pro-max-skill",
+      "commit": "95b29e8302d486bb41278b3e0d3602637d7e059a",
+      "tarballSha256": "3ffd60375076d45903c6fc4a32f5d7ef0e9aa8ff68d9d9911b3320ea8a035674",
+      "license": "MIT",
+      "copyright": "nextlevelbuilder",
+      "subpath": ".claude/skills/ui-ux-pro-max",
+      "copyRootFiles": [
+        "LICENSE"
+      ],
+      "exclude": [
+        "scripts/tests",
+        "tests",
+        "__pycache__",
+        "*.pyc"
+      ],
+      "overlayFiles": [
+        {
+          "from": "runtime/skills/ui-ux-pro-max-node/search.mjs",
+          "to": "scripts/search.mjs"
+        }
+      ],
+      "rewriteSkillMd": "ui-ux-pro-max-node"
+    },
+    {
+      "name": "taste-skill",
+      "source": "github",
+      "repo": "Leonxlnx/taste-skill",
+      "commit": "952435f63acece7d2fcb4b4d3c1786c1c43603e0",
+      "tarballSha256": "a812a0c327958403cdaa703cd7aafa0519c41b65b764ee76efc832e58588a882",
+      "license": "MIT",
+      "copyright": "Leonxlnx",
+      "subpath": "skills/taste-skill",
+      "includeOnly": [
+        "SKILL.md"
+      ],
+      "copyRootFiles": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "impeccable",
+      "source": "github",
+      "repo": "pbakaus/impeccable",
+      "commit": "06493d77ec5f6cef2d6feca5d7d5f96ed4566f38",
+      "tarballSha256": "14810d7ddd8667d2aad9b3a686dd26243cb01f7854f1ee5b5db590ef96f2ccfa",
+      "license": "Apache-2.0",
+      "copyright": "Paul Bakaus (pbakaus)",
+      "subpath": ".dsh/skills/impeccable",
+      "extraSubpaths": [
+        {
+          "from": "plugin/agents",
+          "to": "agents"
+        }
+      ],
+      "copyRootFiles": [
+        "LICENSE",
+        "NOTICE.md"
+      ],
+      "exclude": [
+        "scripts/bin",
+        "bin",
+        "tests",
+        "__pycache__",
+        "*.pyc"
+      ]
+    },
+    {
+      "name": "apple-hig",
+      "source": "github",
+      "repo": "justinwetch/HIGAgentSkills",
+      "commit": "2206ff935b4affa9ad249a5399a3e8e29f5f6edd",
+      "tarballSha256": "77181c8b0b76ccb9d965bf9aa7860fa13694da8a20b08b1bdb4b91087dfd7992",
+      "license": "MIT",
+      "copyright": "Justin Wetch (justinwetch)",
+      "subpath": "",
+      "includeOnly": [
+        "SKILL.md",
+        "LICENSE",
+        "NOTICE",
+        "routing-index.md",
+        "process.md",
+        "distilled",
+        "references",
+        "commands"
+      ]
+    },
+    {
+      "name": "systematic-debugging",
+      "source": "github",
+      "repo": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "tarballSha256": "5f15e6bfa1b628ebabc84f88508b9652f5c7b8cb4529731e266006ba8f798976",
+      "license": "MIT",
+      "copyright": "Jesse Vincent (obra)",
+      "subpath": "skills/systematic-debugging",
+      "copyRootFiles": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "verification-before-completion",
+      "source": "github",
+      "repo": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "tarballSha256": "5f15e6bfa1b628ebabc84f88508b9652f5c7b8cb4529731e266006ba8f798976",
+      "license": "MIT",
+      "copyright": "Jesse Vincent (obra)",
+      "subpath": "skills/verification-before-completion",
+      "copyRootFiles": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "writing-plans",
+      "source": "github",
+      "repo": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "tarballSha256": "5f15e6bfa1b628ebabc84f88508b9652f5c7b8cb4529731e266006ba8f798976",
+      "license": "MIT",
+      "copyright": "Jesse Vincent (obra)",
+      "subpath": "skills/writing-plans",
+      "copyRootFiles": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "requesting-code-review",
+      "source": "github",
+      "repo": "obra/superpowers",
+      "commit": "22f0b463e7a5e579904dd6211a520321035526f7",
+      "tarballSha256": "5f15e6bfa1b628ebabc84f88508b9652f5c7b8cb4529731e266006ba8f798976",
+      "license": "MIT",
+      "copyright": "Jesse Vincent (obra)",
+      "subpath": "skills/requesting-code-review",
+      "copyRootFiles": [
+        "LICENSE"
+      ]
+    },
+    {
+      "name": "skill-creator",
+      "source": "github",
+      "repo": "anthropics/skills",
+      "commit": "c82f95bc9d46711013adb11f692bcd915f559ce0",
+      "tarballSha256": "062674b4487dead9dd9b4a3689129bed7fe967d5e63a688672cbb34f2d8758d8",
+      "license": "Apache-2.0",
+      "copyright": "Anthropic",
+      "subpath": "skills/skill-creator",
+      "exclude": [
+        "__pycache__",
+        "*.pyc"
+      ]
+    },
+    {
+      "name": "security-code-review",
+      "source": "local",
+      "path": "runtime/skills/security-code-review",
+      "license": "MIT",
+      "copyright": "DSH MyGo Contributors"
+    }
+  ]
+}

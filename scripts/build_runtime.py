@@ -25,11 +25,14 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,7 @@ from build_common import (
     find_host_node24,
     find_symlinks,
     inspect_binary_arch,
+    patch_dsh_annotation_fail_closed,
     patch_llm_pi_ai_package,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
@@ -306,6 +310,300 @@ writeFileSync(outFile, bundle, 'utf8');
 def _load_lock(repo_dir: Path) -> dict[str, Any]:
     lock_path = repo_dir / "runtime" / "upstream.lock.json"
     return json.loads(lock_path.read_text(encoding="utf-8"))
+
+
+def _load_skills_lock(repo_dir: Path) -> dict[str, Any]:
+    lock_path = repo_dir / "runtime" / "skills.lock.json"
+    if not lock_path.is_file():
+        return {"schemaVersion": 1, "skills": []}
+    return json.loads(lock_path.read_text(encoding="utf-8"))
+
+
+def _download_skill_tarball(repo: str, commit: str, expected_sha256: str, cache_dir: Path) -> Path:
+    skills_cache = cache_dir / "skills"
+    skills_cache.mkdir(parents=True, exist_ok=True)
+    slug_name = repo.split("/")[-1]
+    if repo == "anthropics/skills":
+        slug_name = "anthropics-skills"
+    tgz_path = skills_cache / f"{slug_name}-{commit[:12]}.tar.gz"
+    if tgz_path.is_file() and sha256_file(tgz_path) == expected_sha256:
+        return tgz_path
+
+    url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
+    tmp = tgz_path.with_suffix(tgz_path.suffix + f".tmp-{os.getpid()}")
+    req = urllib.request.Request(url, headers={"User-Agent": "dsh-mygo-builder/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+        actual_sha = sha256_file(tmp)
+        if actual_sha != expected_sha256:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 mismatch for skill tarball {repo}@{commit[:12]}: "
+                f"expected {expected_sha256}, got {actual_sha}"
+            )
+        tmp.replace(tgz_path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return tgz_path
+
+
+def _is_excluded_skill_rel(rel_posix: str, excludes: list[str]) -> bool:
+    parts = rel_posix.split("/")
+    for pattern in excludes:
+        pat = pattern.strip("/")
+        if not pat:
+            continue
+        if rel_posix == pat or rel_posix.startswith(pat + "/"):
+            return True
+        if "/" not in pat and any(fnmatch.fnmatch(part, pat) for part in parts):
+            return True
+        if fnmatch.fnmatch(rel_posix, pat):
+            return True
+    return False
+
+
+def _matches_include_only(rel_posix: str, includes: list[str]) -> bool:
+    for inc in includes:
+        norm = inc.strip("/")
+        if rel_posix == norm or rel_posix.startswith(norm + "/"):
+            return True
+    return False
+
+
+def _validate_safe_rel_path(rel_posix: str) -> Path:
+    if not rel_posix or rel_posix.startswith("/") or "\\" in rel_posix:
+        raise RuntimeError(f"Unsafe archive relative path in skill tarball: {rel_posix!r}")
+    rel = Path(rel_posix)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        raise RuntimeError(f"Path traversal detected in skill tarball: {rel_posix!r}")
+    return rel
+
+
+def _extract_tarball_subtree(
+    tf: tarfile.TarFile,
+    tar_root: str,
+    src_subpath: str,
+    dst_dir: Path,
+    *,
+    include_only: list[str] | None = None,
+    excludes: list[str] | None = None,
+) -> int:
+    prefix = f"{tar_root}/{src_subpath}".rstrip("/") + "/"
+    excluded = list(excludes or [])
+    written = 0
+    dst_root = dst_dir.resolve()
+    for member in tf.getmembers():
+        if not member.name.startswith(prefix):
+            continue
+        rel_posix = member.name[len(prefix):].strip("/")
+        if not rel_posix:
+            continue
+        if include_only and not _matches_include_only(rel_posix, include_only):
+            continue
+        if _is_excluded_skill_rel(rel_posix, excluded):
+            continue
+        if member.issym() or member.islnk():
+            raise RuntimeError(f"Refusing symlink/hardlink inside skill archive: {member.name}")
+        if not member.isfile():
+            continue
+        rel = _validate_safe_rel_path(rel_posix)
+        target = (dst_dir / rel).resolve()
+        try:
+            target.relative_to(dst_root)
+        except ValueError as exc:
+            raise RuntimeError(f"Skill extraction escaped destination root: {rel_posix}") from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        src_obj = tf.extractfile(member)
+        if src_obj is None:
+            continue
+        with src_obj, target.open("wb") as out_f:
+            shutil.copyfileobj(src_obj, out_f)
+        written += 1
+    return written
+
+
+def rewrite_ui_ux_pro_max_skill_md(text: str) -> str:
+    """
+    Rewrite `ui-ux-pro-max/SKILL.md` to prefer the zero-dependency bundled Node 24
+    `scripts/search.mjs` via relative paths (never `~/.agents/...`), ensuring
+    offline parity on Python-free Windows VDI environments.
+    """
+    out = text
+    out = re.sub(
+        r"python3?\s+~/\.agents/skills/ui-ux-pro-max/scripts/search\.py",
+        "node scripts/search.mjs",
+        out,
+    )
+    out = re.sub(r"python3?\s+scripts/search\.py", "node scripts/search.mjs", out)
+    out = out.replace("`scripts/search.py`", "`scripts/search.mjs`")
+    out = out.replace(
+        "If `python` is not found, try `python3`, then `py -3`. Requires Python 3.x, no external dependencies (see README for install instructions if Python is missing).",
+        "Runs offline with bundled Node 24 (`node scripts/search.mjs`, zero external dependencies, works identically on macOS and Windows without Python). Optional fallback if Python 3 is installed: `python3 scripts/search.py`.",
+    )
+    if "~/.agents/" in out:
+        raise RuntimeError("rewrite_ui_ux_pro_max_skill_md left forbidden ~/.agents/ path reference")
+    return out
+
+
+def bundle_skills(
+    *,
+    repo_dir: Path,
+    out_dir: Path,
+    cache_dir: Path,
+    skip_download: bool = False,
+) -> dict[str, Any]:
+    """
+    Materialize pinned offline skills from `runtime/skills.lock.json` into
+    `<out_dir>/skills/<skill-name>/`, verifying SHA-256 digests, valid YAML
+    frontmatter, 0 symlinks, and 0 native binaries.
+    """
+    lock = _load_skills_lock(repo_dir)
+    entries = list(lock.get("skills", []))
+    skills_root = out_dir / "skills"
+    if skills_root.exists():
+        shutil.rmtree(skills_root)
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    bundled_names: list[str] = []
+    tarball_cache: dict[tuple[str, str], Path] = {}
+
+    for entry in entries:
+        skill_name = entry["name"]
+        source = entry.get("source", "local")
+        dest_dir = skills_root / skill_name
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        if source == "local":
+            src_dir = (repo_dir / entry["path"]).resolve()
+            if not src_dir.is_dir():
+                raise FileNotFoundError(f"Local bundled skill directory missing: {src_dir}")
+            for root, dirs, files in os.walk(src_dir, followlinks=False):
+                cur = Path(root)
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", "tests")]
+                for fn in files:
+                    if fn.endswith(".pyc"):
+                        continue
+                    fp = cur / fn
+                    if fp.is_symlink():
+                        raise RuntimeError(f"Refusing symlink in local skill {skill_name}: {fp}")
+                    rel = fp.relative_to(src_dir)
+                    target = dest_dir / rel
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(fp, target)
+            bundled_names.append(skill_name)
+        elif source == "github":
+            if skip_download:
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                continue
+            repo = entry["repo"]
+            commit = entry["commit"]
+            expected_sha = entry["tarballSha256"]
+            cache_key = (repo, commit)
+            tgz_path = tarball_cache.get(cache_key)
+            if tgz_path is None:
+                tgz_path = _download_skill_tarball(repo, commit, expected_sha, cache_dir)
+                tarball_cache[cache_key] = tgz_path
+
+            with tarfile.open(tgz_path, "r:gz") as tf:
+                names = tf.getnames()
+                if not names:
+                    raise RuntimeError(f"Empty skill tarball: {tgz_path}")
+                tar_root = names[0].split("/")[0]
+
+                written = _extract_tarball_subtree(
+                    tf,
+                    tar_root,
+                    entry.get("subpath", ""),
+                    dest_dir,
+                    include_only=entry.get("includeOnly"),
+                    excludes=entry.get("exclude"),
+                )
+                if written == 0:
+                    raise RuntimeError(f"No files extracted for skill {skill_name} from {repo}@{commit[:12]}")
+
+                for extra in entry.get("extraSubpaths", []):
+                    _extract_tarball_subtree(
+                        tf,
+                        tar_root,
+                        extra["from"],
+                        dest_dir / extra["to"],
+                        excludes=entry.get("exclude"),
+                    )
+
+                for root_file in entry.get("copyRootFiles", []):
+                    member_name = f"{tar_root}/{root_file.lstrip('/')}"
+                    try:
+                        m = tf.getmember(member_name)
+                    except KeyError as exc:
+                        raise RuntimeError(
+                            f"Required license/notice file {root_file!r} missing in {repo}@{commit[:12]}"
+                        ) from exc
+                    if not m.isfile():
+                        raise RuntimeError(f"Expected regular file for {member_name}")
+                    dst_file = dest_dir / Path(root_file).name
+                    src_obj = tf.extractfile(m)
+                    if src_obj is not None:
+                        with src_obj, dst_file.open("wb") as out_f:
+                            shutil.copyfileobj(src_obj, out_f)
+
+            for ov in entry.get("overlayFiles", []):
+                src_ov = (repo_dir / ov["from"]).resolve()
+                if not src_ov.is_file():
+                    raise FileNotFoundError(f"Missing skill overlay file: {src_ov}")
+                dst_ov = dest_dir / ov["to"]
+                dst_ov.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_ov, dst_ov)
+
+            if entry.get("rewriteSkillMd") == "ui-ux-pro-max-node":
+                skill_md_path = dest_dir / "SKILL.md"
+                skill_md_path.write_text(
+                    rewrite_ui_ux_pro_max_skill_md(skill_md_path.read_text(encoding="utf-8")),
+                    encoding="utf-8",
+                )
+
+            bundled_names.append(skill_name)
+        else:
+            raise ValueError(f"Unsupported skill source {source!r} for {skill_name}")
+
+        # Verify SKILL.md exists and begins with YAML frontmatter
+        skill_md = dest_dir / "SKILL.md"
+        if not skill_md.is_file():
+            raise RuntimeError(f"Bundled skill {skill_name!r} is missing SKILL.md")
+        md_text = skill_md.read_text(encoding="utf-8")
+        if not md_text.lstrip().startswith("---"):
+            raise RuntimeError(f"Bundled skill {skill_name!r} SKILL.md is missing YAML frontmatter")
+
+    # Hard verification: 0 symlinks and 0 native binaries anywhere under `<out_dir>/skills/`
+    symlinks = find_symlinks(skills_root)
+    if symlinks:
+        raise RuntimeError(f"Bundled skills contain forbidden symlink(s): {symlinks[:5]}")
+
+    total_bytes = 0
+    file_count = 0
+    for root, _dirs, files in os.walk(skills_root, followlinks=False):
+        cur = Path(root)
+        for fn in files:
+            fp = cur / fn
+            low = fn.lower()
+            if low.endswith((".node", ".exe", ".dll", ".dylib", ".so")) or ".so." in low:
+                raise RuntimeError(f"Forbidden native binary in bundled skills: {fp.relative_to(skills_root)}")
+            arch = inspect_binary_arch(fp)
+            if arch != "unknown":
+                raise RuntimeError(
+                    f"Forbidden platform binary ({arch}) detected in bundled skills: {fp.relative_to(skills_root)}"
+                )
+            total_bytes += fp.stat().st_size
+            file_count += 1
+
+    return {
+        "count": len(bundled_names),
+        "skills": bundled_names,
+        "fileCount": file_count,
+        "totalBytes": total_bytes,
+    }
 
 
 def _resolve_npm_bin(host_node: Path) -> tuple[str, dict[str, str]]:
@@ -614,6 +912,7 @@ def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[
         "dsh_core": 0,
         "builtin_plugins": 0,
         "community_plugins": 0,
+        "bundled_skills": 0,
         "offline_skins": 0,
         "other": 0,
     }
@@ -629,6 +928,12 @@ def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[
         "dsh-better-sidebar",
         "@modusensus/dsh-mneme",
         "@weibaohui/dsh-continue",
+        "dsh-artifact",
+        "dsh-auto-approve",
+        "dsh-rewind-plugin",
+        "dsh-auto-paste",
+        "dsh-annotation",
+        "dsh-composer-predictions",
     }
 
     for current, _dirs, files in os.walk(runtime_dir, followlinks=False):
@@ -646,6 +951,8 @@ def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[
             parts = Path(rel).parts
             if parts and parts[0] == "node":
                 categories["node"] += sz
+            elif parts and parts[0] == "skills":
+                categories["bundled_skills"] += sz
             elif parts and parts[0] == "skins":
                 categories["offline_skins"] += sz
             elif len(parts) >= 3 and parts[0] == "dsh" and parts[1] == "node_modules":
@@ -748,7 +1055,12 @@ def build_runtime(
     overlay_stage: Path | None = None
     if overlay_dir is not None:
         overlay_stage = out_dir / ".overlay-stage"
-        apply_overlay(repo_dir, overlay_dir, overlay_stage)
+        std_text = (
+            standard_cordis_path.read_text(encoding="utf-8")
+            if (preset == "standard" and standard_cordis_path.is_file())
+            else None
+        )
+        apply_overlay(repo_dir, overlay_dir, overlay_stage, standard_cordis_text=std_text)
         try:
             staged_app_cfg = json.loads((overlay_stage / "app.json").read_text(encoding="utf-8"))
             if isinstance(staged_app_cfg.get("appName"), str) and staged_app_cfg["appName"].strip():
@@ -763,47 +1075,7 @@ def build_runtime(
                 merged_comm[p["name"]] = p
         if preset == "standard":
             community_plugins = list(merged_comm.values())
-        merged_overlay_cordis = (overlay_stage / "cordis.merged.yml").read_text(encoding="utf-8")
-        if preset == "standard" and standard_cordis_path.is_file():
-            # Insert standard preset plugin rows (like dsh-mneme & dsh-continue) unless already present in overlay.
-            standard_text = standard_cordis_path.read_text(encoding="utf-8").strip()
-            missing_std_ids = []
-            for std_id in ("basics-panel", "dsh-context", "genui", "better-sidebar", "dsh-mneme", "dsh-continue"):
-                if f"id: {std_id}" not in merged_overlay_cordis:
-                    missing_std_ids.append(std_id)
-            if missing_std_ids:
-                # If none of the standard ids were in overlay, append the whole standard patch;
-                # otherwise append only the missing rows cleanly.
-                if len(missing_std_ids) == 6:
-                    cordis_text = merged_overlay_cordis.rstrip() + "\n\n" + standard_text + "\n"
-                else:
-                    # Parse minimal row blocks from standard_text for only missing ids
-                    extra_blocks: list[str] = []
-                    cur_id: str | None = None
-                    cur_lines: list[str] = []
-                    for line in standard_text.splitlines():
-                        if line.startswith("    - id: "):
-                            if cur_id in missing_std_ids and cur_lines:
-                                extra_blocks.append("\n".join(cur_lines))
-                            cur_id = line.split("id:", 1)[1].strip()
-                            cur_lines = [line]
-                        elif cur_id is not None and (line.startswith("      ") or line == ""):
-                            cur_lines.append(line)
-                    if cur_id in missing_std_ids and cur_lines:
-                        extra_blocks.append("\n".join(cur_lines))
-                    if extra_blocks:
-                        cordis_text = (
-                            merged_overlay_cordis.rstrip()
-                            + "\n\n# ── Standard preset community plugins (auto-merged) ─────────────────────────\n- insert:\n"
-                            + "\n".join(extra_blocks)
-                            + "\n"
-                        )
-                    else:
-                        cordis_text = merged_overlay_cordis
-            else:
-                cordis_text = merged_overlay_cordis
-        else:
-            cordis_text = merged_overlay_cordis
+        cordis_text = (overlay_stage / "cordis.merged.yml").read_text(encoding="utf-8")
         shutil.rmtree(overlay_stage, ignore_errors=True)
 
     # 4. Install locked DSH web-app runtime closure via npmjs.org for exact target OS/CPU.
@@ -934,6 +1206,55 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-conversation/lib/client.js")
     preview_patch_results = [patch_remove_preview_badge(p) for p in ui_conv_dirs]
 
+    # 6c. Mandatory security hardening patch for `dsh-annotation`: fail-closed HTTP 503
+    # whenever the connection auth service is missing, incomplete, or throws.
+    annotation_dirs = [
+        p for p in dsh_nm.rglob("dsh-annotation") if (p / "lib" / "index.js").is_file()
+    ]
+    annotation_patch_results: list[dict[str, bool]] = []
+    if any(p["name"] == "dsh-annotation" for p in community_plugins) and not annotation_dirs:
+        raise RuntimeError("Installed standard runtime is missing dsh-annotation/lib/index.js")
+    for ann_dir in annotation_dirs:
+        annotation_patch_results.append(patch_dsh_annotation_fail_closed(ann_dir))
+    if annotation_dirs:
+        primary_ann_js = annotation_dirs[0] / "lib" / "index.js"
+        verify_ann_script = (
+            f"import * as mod from {json.dumps(primary_ann_js.as_uri())};"
+            "function invokeCase(ctxObj, reqObj) {"
+            "  let handler = null;"
+            "  const hostCtx = {"
+            "    ...ctxObj,"
+            "    effect(fn) { fn(); },"
+            "    webServer: { register(r) { handler = r.handler; return () => {}; } },"
+            "  };"
+            "  mod.apply(hostCtx);"
+            "  if (typeof handler !== 'function') throw new Error('missing route handler');"
+            "  let status = 200; const headers = {}; let body = '';"
+            "  const res = {"
+            "    set statusCode(v) { status = v; }, get statusCode() { return status; },"
+            "    setHeader(k, v) { headers[k.toLowerCase()] = v; },"
+            "    writeHead(s, h) { status = s; Object.assign(headers, h || {}); },"
+            "    end(b) { body = b ?? ''; },"
+            "    writableEnded: false,"
+            "  };"
+            "  handler(reqObj || { method: 'GET', headers: {} }, res);"
+            "  return { status, body: body ? JSON.parse(body) : null };"
+            "}"
+            "const c1 = invokeCase({ get: () => undefined });"
+            "if (c1.status !== 503 || c1.body?.error !== 'auth_service_unavailable') process.exit(11);"
+            "const c2 = invokeCase({ get: () => ({}) });"
+            "if (c2.status !== 503 || c2.body?.error !== 'auth_service_unavailable') process.exit(12);"
+            "const c3 = invokeCase({ get: () => ({ requestRejection() { throw new Error('boom'); } }) });"
+            "if (c3.status !== 503 || c3.body?.error !== 'auth_service_unavailable') process.exit(13);"
+            "const c4 = invokeCase({ get: () => ({ requestRejection: () => 401 }) });"
+            "if (c4.status !== 401 || c4.body?.error !== 'unauthorized') process.exit(14);"
+            "const c5 = invokeCase({ get: () => ({ requestRejection: () => 403 }) });"
+            "if (c5.status !== 403 || c5.body?.error !== 'forbidden') process.exit(15);"
+            "const c6 = invokeCase({ reflect: { get: () => ({ requestRejection: () => undefined }) } }, { method: 'GET', headers: {} });"
+            "if (c6.status !== 405) process.exit(16);"
+        )
+        subprocess.run([str(host_node), "--input-type=module", "-e", verify_ann_script], check=True)
+
     # Verify patched lib/index.js executes cleanly on host Node 24:
     # 1) Schemastery Config accepts set-only, delete-only, and full rules while rejecting invalid whenThinking.
     # 2) applyRequestBodyPatch mutates cloned payload accurately for all valid rule shapes.
@@ -962,10 +1283,15 @@ def build_runtime(
     )
     subprocess.run([str(host_node), "--input-type=module", "-e", verify_script], check=True)
 
-    # 7. Write merged cordis.base-clean.yml (image-heavy skin downloads removed in v0.2).
+    # 7. Write merged cordis.base-clean.yml and bundle 10 offline skills into `<out>/skills/`.
     (out_dir / "cordis.base-clean.yml").write_text(cordis_text, encoding="utf-8")
 
-    _ = skip_skins_download
+    skills_info = bundle_skills(
+        repo_dir=repo_dir,
+        out_dir=out_dir,
+        cache_dir=cache_dir,
+        skip_download=skip_skins_download,
+    )
     skins_info: dict[str, Any] = {"mode": "pure-css-minimal-shell", "bundledImageSkins": 0}
 
     # 8. Aggressive ultra-lean pruning.
@@ -990,7 +1316,9 @@ def build_runtime(
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
         "previewBadgeRemoved": preview_patch_results,
+        "dshAnnotationFailClosed": annotation_patch_results,
     }
+    size_report["skills"] = skills_info
     size_report["skins"] = skins_info
     size_report["pruneStats"] = prune_stats
     size_report["symlinksMaterialized"] = symlinks_materialized

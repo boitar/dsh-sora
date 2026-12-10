@@ -12,6 +12,7 @@ import { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri } from './logo.ts'
 export { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri }
 
 export const name = 'dsh-mygo-brand'
+export const BRAND_RELEASE_VERSION = 'v0.2.0'
 export const FAVICON_ROUTE_PATH = '/api/dsh-mygo/brand/favicon.svg'
 
 export interface BrandPluginConfig {
@@ -120,6 +121,7 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
           name: '__DSH_MYGO_BRAND__',
           value: {
             name: brandName,
+            version: BRAND_RELEASE_VERSION,
             svgDataUri,
             faviconPath: FAVICON_ROUTE_PATH,
             ...(defaultLocale ? { defaultLocale } : {}),

@@ -253,6 +253,13 @@ def audit_directory(
 
             # Native binary magic & foreign-platform checks
             ext = fpath.suffix.lower()
+            in_bundled_skills = "skills" in Path(rel).parts and "node_modules" not in Path(rel).parts
+            if in_bundled_skills:
+                skill_arch = inspect_binary_arch(fpath)
+                if skill_arch != "unknown" or ext in NATIVE_EXTS or ".so." in fname.lower():
+                    errors.append(
+                        f"[SKILL_NATIVE_BINARY] Platform binary ({skill_arch}) not allowed inside bundled skills: {rel}"
+                    )
             if platform == "win32-x64" and (ext in (".dylib", ".so") or ".so." in fname.lower()):
                 errors.append(f"[FOREIGN_BINARY] Non-Windows library in win32-x64 package: {rel}")
             elif platform == "darwin-arm64" and (ext in (".dll", ".exe", ".so") or ".so." in fname.lower()):

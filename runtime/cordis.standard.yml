@@ -1,5 +1,6 @@
 # DSH MyGo `standard` preset community plugins layer.
-# Merged after `runtime/cordis.base-clean.yml` when building `--preset standard`.
+# Merged after `runtime/cordis.base-clean.yml` (and before any private overlay
+# `extra.cordis.yml`) when building `--preset standard`.
 #
 # Offline safety guarantees:
 #   - `@modusensus/dsh-mneme` runs in pure local SQLite + FTS5 + Markdown mirror
@@ -8,6 +9,11 @@
 #     `embedModelMirror: ""`) so air-gapped startups never attempt HuggingFace or
 #     ONNX model downloads and emit zero network errors.
 #   - `@weibaohui/dsh-continue` runs purely locally on the host session event stream.
+#   - `dsh-auto-approve` defaults to `provider: null, model: null` (inherits active model).
+#   - `dsh-composer-predictions` leaves provider/model unset in the open-source preset
+#     so it uses the active session route at its lowest valid reasoning effort.
+#   - `dsh-annotation` is hardened at build time with a strict fail-closed HTTP 503
+#     auth guard on `/dsh-annotation/ask`.
 
 - insert:
     - id: basics-panel
@@ -40,3 +46,63 @@
         embedModelMirror: ''
     - id: dsh-continue
       name: '@weibaohui/dsh-continue'
+    - id: artifact
+      name: 'dsh-artifact'
+      inject: [tools]
+      config:
+        root: null
+        maxArtifactChars: 400000
+        maxVersionsPerArtifact: 20
+        promptSection: true
+        skill: true
+    - id: auto-approve
+      name: 'dsh-auto-approve'
+      config:
+        presetName: sandboxed-auto
+        provider: null
+        model: null
+        timeoutMs: 15000
+        extraDangerPatterns: []
+        dangerPatterns: null
+        trustedWriteRoots: []
+        trustDshHome: true
+        sessionMemory: true
+        sessionMemoryTtlMs: 1800000
+    - id: dsh-rewind-plugin
+      name: 'dsh-rewind-plugin'
+    - id: dsh-auto-paste
+      name: 'dsh-auto-paste'
+      config:
+        minChars: 500
+        maxBytes: 1048576
+    - id: annotation
+      name: 'dsh-annotation'
+    - id: composer-predictions
+      name: 'dsh-composer-predictions'
+      config:
+        delaySeconds: 1
+        maxOutputTokens: 220
+        timeoutMs: 20000
+        maxMessages: 10
+        maxChars: 8000
+        maxSuggestions: 3
+        maxToolNotes: 6
+
+# Add 4th `Sandboxed Auto` permission preset for `dsh-auto-approve`.
+- id: permission
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      sandboxed-auto:
+        sandbox: workspace-write
+        approval: ask
+        name: Sandboxed Auto
+        description: 保留工作区沙箱；例行升级由分类器一次性批准，危险或不确定时询问。Keeps the workspace sandbox; routine escalations are approved once by a classifier, dangerous or uncertain ones ask.
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never

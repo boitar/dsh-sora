@@ -72,7 +72,7 @@
       "communityPlugins": []
     },
     "standard": {
-      "description": "Minimal core plus pinned, offline-verified community productivity plugins (memory, auto-continue, context, genui, sidebar, basics-panel).",
+      "description": "Minimal core plus pinned, offline-verified community productivity plugins (memory, auto-continue, context, genui, sidebar, basics-panel, artifact, auto-approve, rewind, auto-paste, annotation, composer-predictions).",
       "extends": "minimal",
       "basePatch": "runtime/cordis.base-clean.yml",
       "standardPatch": "runtime/cordis.standard.yml",
@@ -127,6 +127,42 @@
           "version": "0.3.13",
           "license": "MIT",
           "notes": "Zero-dependency local auto-resume rule engine."
+        },
+        {
+          "name": "dsh-artifact",
+          "version": "0.8.1",
+          "license": "MIT",
+          "notes": "Split-pane HTML artifact viewer, visual slide deck editor with client-side .pptx export, and version history."
+        },
+        {
+          "name": "dsh-auto-approve",
+          "version": "0.8.0",
+          "license": "MIT",
+          "notes": "Adds 4th Sandboxed Auto permission preset with classifier escalation review (open-source default inherits active model)."
+        },
+        {
+          "name": "dsh-rewind-plugin",
+          "version": "0.26.0",
+          "license": "MIT",
+          "notes": "Synchronized conversation and workspace file rewind."
+        },
+        {
+          "name": "dsh-auto-paste",
+          "version": "0.4.2",
+          "license": "MIT",
+          "notes": "Auto-saves large pasted text into workspace files and inserts compact reference chips."
+        },
+        {
+          "name": "dsh-annotation",
+          "version": "0.1.11",
+          "license": "Apache-2.0",
+          "notes": "Selection annotation capsule and tool-free read-only side-question overlay (hardened with build-time fail-closed HTTP 503 auth patch)."
+        },
+        {
+          "name": "dsh-composer-predictions",
+          "version": "1.3.3",
+          "license": "MIT",
+          "notes": "Composer Tab ghost-text predictions, draft continuations, and Alt+Down candidate cycling."
         }
       ]
     }

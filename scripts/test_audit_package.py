@@ -142,6 +142,28 @@ class AuditPackageTests(unittest.TestCase):
             self.assertFalse(bad_addon["ok"])
             self.assertTrue(any("[ADDON_MOUNT]" in e for e in bad_addon["errors"]))
 
+    def test_detects_platform_binary_inside_bundled_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "pkg"
+            (pkg / "runtime" / "node").mkdir(parents=True)
+            (pkg / "runtime" / "node" / "node").write_bytes(make_macho64_bytes())
+            (pkg / "runtime" / "cordis.base-clean.yml").write_text(
+                (REPO_ROOT / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (pkg / "LICENSE").write_text((REPO_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
+            (pkg / "THIRD_PARTY_NOTICES.md").write_text(
+                (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            skill_bin = pkg / "runtime" / "skills" / "impeccable" / "scripts" / "bin" / "native-tool"
+            skill_bin.parent.mkdir(parents=True)
+            skill_bin.write_bytes(make_macho64_bytes())
+
+            rep = audit_target(pkg, "darwin-arm64", package_type="main")
+            self.assertFalse(rep["ok"])
+            self.assertTrue(any("[SKILL_NATIVE_BINARY]" in e for e in rep["errors"]), rep["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

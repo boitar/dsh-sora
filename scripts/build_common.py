@@ -969,3 +969,82 @@ def patch_remove_preview_badge(pkg_dir: Path) -> dict[str, bool]:
             src_patched = True
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+_DSH_ANNOTATION_FAIL_OPEN_ANCHOR = (
+    "function deniedByConnection(ctx, req, res) {\n"
+    "  let rejection;\n"
+    "  try {\n"
+    "    const connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection;\n"
+    "    rejection = connection && typeof connection.requestRejection === 'function'\n"
+    "      ? connection.requestRejection(req)\n"
+    "      : undefined;\n"
+    "  } catch {\n"
+    "    rejection = undefined;\n"
+    "  }\n"
+    "  if (!rejection) return false;\n"
+    "  res.statusCode = rejection;\n"
+    "  res.setHeader('content-type', 'application/json');\n"
+    "  res.end(JSON.stringify({ ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }));\n"
+    "  return true;\n"
+    "}"
+)
+
+_DSH_ANNOTATION_FAIL_CLOSED_REPLACEMENT = (
+    "function deniedByConnection(ctx, req, res) {\n"
+    "  /* dsh-mygo-annotation-fail-closed */\n"
+    "  let rejection;\n"
+    "  try {\n"
+    "    const connection = (ctx?.reflect && typeof ctx.reflect.get === 'function' ? ctx.reflect.get('connection') : undefined)\n"
+    "      ?? (typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection);\n"
+    "    if (!connection || typeof connection.requestRejection !== 'function') {\n"
+    "      res.statusCode = 503;\n"
+    "      res.setHeader('content-type', 'application/json');\n"
+    "      res.end(JSON.stringify({ ok: false, error: 'auth_service_unavailable' }));\n"
+    "      return true;\n"
+    "    }\n"
+    "    rejection = connection.requestRejection(req);\n"
+    "  } catch {\n"
+    "    res.statusCode = 503;\n"
+    "    res.setHeader('content-type', 'application/json');\n"
+    "    res.end(JSON.stringify({ ok: false, error: 'auth_service_unavailable' }));\n"
+    "    return true;\n"
+    "  }\n"
+    "  if (!rejection) return false;\n"
+    "  res.statusCode = rejection;\n"
+    "  res.setHeader('content-type', 'application/json');\n"
+    "  res.end(JSON.stringify({ ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }));\n"
+    "  return true;\n"
+    "}"
+)
+
+
+def patch_dsh_annotation_fail_closed(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Harden `dsh-annotation/lib/index.js` so `deniedByConnection` NEVER fails open
+    when the `connection` service is missing, `requestRejection` is unavailable,
+    or invoking it throws an exception. Always returns HTTP 503 JSON
+    `{ ok: false, error: 'auth_service_unavailable' }` instead.
+
+    Idempotent; raises FileNotFoundError if `lib/index.js` is absent and
+    RuntimeError if the expected upstream anchor cannot be found.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-annotation bundle missing: {lib_js}")
+
+    js_text = lib_js.read_text(encoding="utf-8")
+    marker = "/* dsh-mygo-annotation-fail-closed */"
+    if marker in js_text:
+        return {"libJsPatched": False}
+
+    normalized = js_text.replace("\r\n", "\n")
+    if _DSH_ANNOTATION_FAIL_OPEN_ANCHOR not in normalized:
+        raise RuntimeError(
+            f"Failed to patch dsh-annotation lib/index.js ({lib_js}): "
+            "deniedByConnection fail-open anchor not found"
+        )
+
+    patched = normalized.replace(_DSH_ANNOTATION_FAIL_OPEN_ANCHOR, _DSH_ANNOTATION_FAIL_CLOSED_REPLACEMENT, 1)
+    lib_js.write_text(patched, encoding="utf-8")
+    return {"libJsPatched": True}

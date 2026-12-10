@@ -138,3 +138,115 @@ func TestEncodeWindowsEnvBlock(t *testing.T) {
 		}
 	}
 }
+
+func envValue(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			return entry[len(prefix):], true
+		}
+	}
+	return "", false
+}
+
+func TestBuildChildEnvBundledSkillDir(t *testing.T) {
+	// Ensure outer host env doesn't interfere with subtests.
+	if prev, existed := os.LookupEnv("DSH_BUNDLED_SKILL_DIR"); existed {
+		t.Cleanup(func() { _ = os.Setenv("DSH_BUNDLED_SKILL_DIR", prev) })
+		_ = os.Unsetenv("DSH_BUNDLED_SKILL_DIR")
+	}
+
+	t.Run("injects when runtime skills dir exists", func(t *testing.T) {
+		rtDir := t.TempDir()
+		skillsDir := filepath.Join(rtDir, "skills")
+		if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+			t.Fatalf("mkdir skills: %v", err)
+		}
+
+		env := buildChildEnv(Options{RuntimeDir: rtDir}, rtDir)
+		got, ok := envValue(env, "DSH_BUNDLED_SKILL_DIR")
+		if !ok {
+			t.Fatalf("expected DSH_BUNDLED_SKILL_DIR to be injected")
+		}
+		if got != filepath.Clean(skillsDir) {
+			t.Fatalf("DSH_BUNDLED_SKILL_DIR = %q, want %q", got, filepath.Clean(skillsDir))
+		}
+	})
+
+	t.Run("omits when runtime skills dir does not exist", func(t *testing.T) {
+		rtDir := t.TempDir()
+		env := buildChildEnv(Options{RuntimeDir: rtDir}, rtDir)
+		if got, ok := envValue(env, "DSH_BUNDLED_SKILL_DIR"); ok && strings.TrimSpace(got) != "" {
+			t.Fatalf("expected DSH_BUNDLED_SKILL_DIR not to be injected, got %q", got)
+		}
+	})
+
+	t.Run("preserves external DSH_BUNDLED_SKILL_DIR env var", func(t *testing.T) {
+		rtDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(rtDir, "skills"), 0o755); err != nil {
+			t.Fatalf("mkdir skills: %v", err)
+		}
+		custom := filepath.Join(t.TempDir(), "custom-skills")
+		t.Setenv("DSH_BUNDLED_SKILL_DIR", custom)
+
+		env := buildChildEnv(Options{RuntimeDir: rtDir}, rtDir)
+		got, ok := envValue(env, "DSH_BUNDLED_SKILL_DIR")
+		if !ok || got != custom {
+			t.Fatalf("DSH_BUNDLED_SKILL_DIR = %q (ok=%v), want external %q", got, ok, custom)
+		}
+	})
+
+	t.Run("allows ExtraEnv override", func(t *testing.T) {
+		rtDir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(rtDir, "skills"), 0o755); err != nil {
+			t.Fatalf("mkdir skills: %v", err)
+		}
+		override := filepath.Join(t.TempDir(), "extra-skills")
+		env := buildChildEnv(Options{
+			RuntimeDir: rtDir,
+			ExtraEnv:   []string{"DSH_BUNDLED_SKILL_DIR=" + override},
+		}, rtDir)
+		got, ok := envValue(env, "DSH_BUNDLED_SKILL_DIR")
+		if !ok || got != override {
+			t.Fatalf("DSH_BUNDLED_SKILL_DIR = %q (ok=%v), want ExtraEnv %q", got, ok, override)
+		}
+	})
+
+	t.Run("DiscoverRuntime populates BundledSkillDir only when present", func(t *testing.T) {
+		rtDir := t.TempDir()
+		nodePath := filepath.Join(rtDir, "node", "node")
+		if err := os.MkdirAll(filepath.Dir(nodePath), 0o755); err != nil {
+			t.Fatalf("mkdir node: %v", err)
+		}
+		if err := os.WriteFile(nodePath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatalf("write node: %v", err)
+		}
+		entryPath := filepath.Join(rtDir, "dsh", "index.js")
+		if err := os.MkdirAll(filepath.Dir(entryPath), 0o755); err != nil {
+			t.Fatalf("mkdir dsh: %v", err)
+		}
+		if err := os.WriteFile(entryPath, []byte(""), 0o600); err != nil {
+			t.Fatalf("write entry: %v", err)
+		}
+
+		disc, err := DiscoverRuntime(Options{RuntimeDir: rtDir, NodeBin: nodePath, DSHEntry: entryPath})
+		if err != nil {
+			t.Fatalf("DiscoverRuntime() error = %v", err)
+		}
+		if disc.BundledSkillDir != "" {
+			t.Fatalf("expected empty BundledSkillDir before creating skills/, got %q", disc.BundledSkillDir)
+		}
+
+		skillsDir := filepath.Join(rtDir, "skills")
+		if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+			t.Fatalf("mkdir skills: %v", err)
+		}
+		disc, err = DiscoverRuntime(Options{RuntimeDir: rtDir, NodeBin: nodePath, DSHEntry: entryPath})
+		if err != nil {
+			t.Fatalf("DiscoverRuntime() error = %v", err)
+		}
+		if disc.BundledSkillDir != filepath.Clean(skillsDir) {
+			t.Fatalf("BundledSkillDir = %q, want %q", disc.BundledSkillDir, filepath.Clean(skillsDir))
+		}
+	})
+}

@@ -136,6 +136,43 @@ class ApplyOverlayTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"expected rejection for {bad_path!r}"):
                     apply_overlay(REPO_ROOT, overlay_dir, root / "staged")
 
+    def test_standard_cordis_precedes_overlay_extra_and_deduplicates_inserts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir = root / "ov"
+            overlay_dir.mkdir()
+            (overlay_dir / "overlay.json").write_text(
+                json.dumps({"schemaVersion": 1, "brand": {"appName": "CustomApp"}}),
+                encoding="utf-8",
+            )
+            (overlay_dir / "extra.cordis.yml").write_text(
+                "- id: auto-approve\n"
+                "  config:\n"
+                "    provider: fast-route\n"
+                "    model: small-model\n\n"
+                "- insert:\n"
+                "    - id: basics-panel\n"
+                "      name: 'dsh-basics-panel'\n"
+                "    - id: custom-extra\n"
+                "      name: 'my-extra-plugin'\n",
+                encoding="utf-8",
+            )
+            std_text = (REPO_ROOT / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8")
+            out_dir = root / "staged"
+            apply_overlay(REPO_ROOT, overlay_dir, out_dir, standard_cordis_text=std_text)
+            merged = (out_dir / "cordis.merged.yml").read_text(encoding="utf-8")
+
+            # Standard insert of auto-approve must appear BEFORE overlay mutation `- id: auto-approve`
+            pos_insert = merged.index("    - id: auto-approve")
+            pos_override = merged.index("\n- id: auto-approve\n")
+            self.assertLess(pos_insert, pos_override)
+            # Duplicate insert of basics-panel must appear only once
+            self.assertEqual(merged.count("    - id: basics-panel"), 1)
+            # Non-duplicate extra insert must be kept
+            self.assertIn("    - id: custom-extra", merged)
+            # Standard permission preset row must be present
+            self.assertIn("sandboxed-auto:", merged)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mygo/dsh-brand",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-telemetry customizable brand artwork, sidebar/hero mark, favicon, and bilingual About settings page for DSH MyGo.",
   "license": "MIT",
   "type": "module",

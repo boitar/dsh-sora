@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, FAVICON_ROUTE_PATH, apply as applyHost } from '../src/index.ts'
+import { BRAND_RELEASE_VERSION, DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, FAVICON_ROUTE_PATH, apply as applyHost } from '../src/index.ts'
 import {
   ABOUT_SECTION_ID,
   BRAND_ABOUT_MESSAGES,
@@ -39,6 +39,8 @@ describe('@dsh-mygo/dsh-brand', () => {
     const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_MYGO_BRAND__')
     assert.ok(globalRow)
     assert.equal(globalRow.value.name, 'Custom Brand')
+    assert.equal(globalRow.value.version, 'v0.2.0')
+    assert.equal(BRAND_RELEASE_VERSION, 'v0.2.0')
     assert.equal(globalRow.value.defaultLocale, 'zh')
     assert.ok(globalRow.value.svgDataUri.startsWith('data:image/svg+xml'))
     assert.ok(table.some((r) => r.kind === 'html' && String(r.html).includes('rel="icon"')))
@@ -81,8 +83,15 @@ describe('@dsh-mygo/dsh-brand', () => {
   it('client plugin registers sidebar/hero brand slots and bilingual About settings section', () => {
     assert.deepEqual(inject, ['slots', 'locale'])
     assert.deepEqual(Object.keys(BRAND_ABOUT_MESSAGES.zh).sort(), Object.keys(BRAND_ABOUT_MESSAGES.en).sort())
-    assert.equal(t('zh', 'about.versionValue'), 'v0.1.0')
+    assert.equal(t('zh', 'about.versionValue'), 'v0.2.0')
+    assert.equal(t('en', 'about.versionValue'), 'v0.2.0')
     assert.equal(t('zh', 'about.authorValue'), 'Gemini 4 Neon')
+    assert.match(t('zh', 'about.highlight.1'), /OKLab/)
+    assert.match(t('zh', 'about.highlight.2'), /T3/)
+    assert.match(t('zh', 'about.highlight.3'), /OMP/)
+    assert.match(t('zh', 'about.highlight.4'), /Artifact.*Sandboxed Auto/)
+    assert.match(t('zh', 'about.highlight.5'), /Tab/)
+    assert.match(t('zh', 'about.highlight.6'), /10 款离线 Skill|10 款.*Skill/)
 
     const registered = []
     const dicts = []

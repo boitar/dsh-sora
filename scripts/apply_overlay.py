@@ -89,7 +89,77 @@ def _merge_plugins(lock_data: dict[str, Any], overlay_plugins: dict[str, Any]) -
     }
 
 
-def apply_overlay(repo_dir: Path, overlay_dir: Path, out_dir: Path) -> dict[str, Any]:
+def _collect_inserted_ids(yaml_text: str) -> set[str]:
+    """Collect row IDs declared inside top-level `- insert:` blocks."""
+    inserted: set[str] = set()
+    in_insert = False
+    for raw in yaml_text.splitlines():
+        if re.match(r"^-\s+insert:\s*$", raw):
+            in_insert = True
+            continue
+        if re.match(r"^-\s+\S", raw):
+            in_insert = False
+            continue
+        if in_insert:
+            m = re.match(r"^    -\s+id:\s+([A-Za-z0-9_.-]+)\s*$", raw)
+            if m:
+                inserted.add(m.group(1))
+    return inserted
+
+
+def _deduplicate_insert_blocks(extra_yaml: str, already_inserted_ids: set[str]) -> str:
+    """
+    Remove duplicate `    - id: <id>` rows inside `- insert:` blocks of `extra_yaml`
+    when `<id>` was already inserted by an earlier layer (e.g. `cordis.standard.yml`),
+    while preserving all top-level `- id:` mutation blocks intact.
+    """
+    if not already_inserted_ids:
+        return extra_yaml
+    lines = extra_yaml.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if re.match(r"^-\s+insert:\s*$", line):
+            insert_header = line
+            i += 1
+            kept_rows: list[list[str]] = []
+            cur_row: list[str] = []
+            cur_id: str | None = None
+            while i < len(lines) and not re.match(r"^-\s+\S", lines[i]):
+                cur_line = lines[i]
+                m_row = re.match(r"^    -\s+id:\s+([A-Za-z0-9_.-]+)\s*$", cur_line)
+                if m_row:
+                    if cur_row and (cur_id not in already_inserted_ids):
+                        kept_rows.append(cur_row)
+                    cur_id = m_row.group(1)
+                    cur_row = [cur_line]
+                elif cur_row:
+                    cur_row.append(cur_line)
+                else:
+                    # Comment or blank line before first row in - insert:
+                    if cur_line.strip().startswith("#"):
+                        out.append(cur_line)
+                i += 1
+            if cur_row and (cur_id not in already_inserted_ids):
+                kept_rows.append(cur_row)
+            if kept_rows:
+                out.append(insert_header)
+                for row_lines in kept_rows:
+                    out.extend(row_lines)
+        else:
+            out.append(line)
+            i += 1
+    return "\n".join(out)
+
+
+def apply_overlay(
+    repo_dir: Path,
+    overlay_dir: Path,
+    out_dir: Path,
+    *,
+    standard_cordis_text: str | None = None,
+) -> dict[str, Any]:
     repo_dir = repo_dir.resolve()
     overlay_dir = overlay_dir.resolve()
     out_dir = out_dir.resolve()
@@ -149,8 +219,12 @@ def apply_overlay(repo_dir: Path, overlay_dir: Path, out_dir: Path) -> dict[str,
     # Merge plugin manifest
     plugins_cfg = _merge_plugins(lock_data, overlay.get("plugins", {}))
 
-    # Build merged cordis YAML
+    # Build merged cordis YAML (Layer 1: base-clean -> Layer 2: standard -> Layer 3: overlay)
     cordis_parts = [base_cordis.rstrip()]
+    inserted_ids = _collect_inserted_ids(base_cordis)
+    if standard_cordis_text and standard_cordis_text.strip():
+        cordis_parts.append(standard_cordis_text.strip())
+        inserted_ids |= _collect_inserted_ids(standard_cordis_text)
 
     # Apply brand overrides (appName and optional brand.brandLogoPath / icon.svg) to @dsh-mygo/dsh-brand
     overlay_icon_svg: Path | None = None
@@ -197,8 +271,10 @@ def apply_overlay(repo_dir: Path, overlay_dir: Path, out_dir: Path) -> dict[str,
         extra_text = extra_cordis_path.read_text(encoding="utf-8")
         if SECRET_RE.search(extra_text):
             raise ValueError("Refusing extra.cordis.yml containing real API key pattern")
-        cordis_parts.append("\n# ── Overlay extra.cordis.yml ─────────────────────────────────────────────────")
-        cordis_parts.append(extra_text.rstrip())
+        deduped_extra = _deduplicate_insert_blocks(extra_text, inserted_ids).rstrip()
+        if deduped_extra:
+            cordis_parts.append("\n# ── Overlay extra.cordis.yml ─────────────────────────────────────────────────")
+            cordis_parts.append(deduped_extra)
 
     merged_cordis = "\n\n".join(cordis_parts) + "\n"
 

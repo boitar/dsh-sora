@@ -598,6 +598,180 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 patch_remove_preview_badge(pkg)
 
+    def test_patch_dsh_annotation_fail_closed_and_runtime_behavior(self) -> None:
+        import subprocess
+        from build_common import find_host_node24, patch_dsh_annotation_fail_closed
+
+        upstream_sample = (
+            "function deniedByConnection(ctx, req, res) {\n"
+            "  let rejection;\n"
+            "  try {\n"
+            "    const connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection;\n"
+            "    rejection = connection && typeof connection.requestRejection === 'function'\n"
+            "      ? connection.requestRejection(req)\n"
+            "      : undefined;\n"
+            "  } catch {\n"
+            "    rejection = undefined;\n"
+            "  }\n"
+            "  if (!rejection) return false;\n"
+            "  res.statusCode = rejection;\n"
+            "  res.setHeader('content-type', 'application/json');\n"
+            "  res.end(JSON.stringify({ ok: false, error: rejection === 401 ? 'unauthorized' : 'forbidden' }));\n"
+            "  return true;\n"
+            "}\n"
+            "export { deniedByConnection };\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-annotation"
+            # Missing lib/index.js must raise FileNotFoundError
+            with self.assertRaises(FileNotFoundError):
+                patch_dsh_annotation_fail_closed(pkg)
+
+            (pkg / "lib").mkdir(parents=True)
+            lib_js = pkg / "lib" / "index.js"
+            lib_js.write_text(upstream_sample, encoding="utf-8")
+
+            # 1. Patch applies cleanly
+            res1 = patch_dsh_annotation_fail_closed(pkg)
+            self.assertEqual(res1, {"libJsPatched": True})
+            patched_text = lib_js.read_text(encoding="utf-8")
+            self.assertIn("/* dsh-mygo-annotation-fail-closed */", patched_text)
+            self.assertIn("auth_service_unavailable", patched_text)
+
+            # 2. Idempotent second call
+            res2 = patch_dsh_annotation_fail_closed(pkg)
+            self.assertEqual(res2, {"libJsPatched": False})
+
+            # 3. Live Node 24 runtime verification of all fail-closed & allow/reject branches
+            host_node = find_host_node24()
+            if host_node is not None:
+                verify_js = (
+                    f"import {{ deniedByConnection }} from {json.dumps(lib_js.as_uri())};"
+                    "function run(ctx) {"
+                    "  let status = 200; const headers = {}; let body = '';"
+                    "  const res = { set statusCode(v) { status = v; }, get statusCode() { return status; },"
+                    "    setHeader(k, v) { headers[k.toLowerCase()] = v; }, end(b) { body = b ?? ''; } };"
+                    "  const denied = deniedByConnection(ctx, { headers: {} }, res);"
+                    "  return { denied, status, headers, body: body ? JSON.parse(body) : null };"
+                    "}"
+                    # Missing connection service -> 503 fail-closed
+                    "const r1 = run({ get: () => undefined });"
+                    "if (!r1.denied || r1.status !== 503 || r1.body?.ok !== false || r1.body?.error !== 'auth_service_unavailable') process.exit(21);"
+                    # connection without requestRejection -> 503 fail-closed
+                    "const r2 = run({ get: () => ({}) });"
+                    "if (!r2.denied || r2.status !== 503 || r2.body?.error !== 'auth_service_unavailable') process.exit(22);"
+                    # requestRejection throws -> 503 fail-closed
+                    "const r3 = run({ get: () => ({ requestRejection() { throw new Error('auth down'); } }) });"
+                    "if (!r3.denied || r3.status !== 503 || r3.body?.error !== 'auth_service_unavailable') process.exit(23);"
+                    # ctx.get throws -> 503 fail-closed
+                    "const r4 = run({ get() { throw new Error('proxy err'); } });"
+                    "if (!r4.denied || r4.status !== 503 || r4.body?.error !== 'auth_service_unavailable') process.exit(24);"
+                    # 401 unauthorized
+                    "const r5 = run({ reflect: { get: () => ({ requestRejection: () => 401 }) } });"
+                    "if (!r5.denied || r5.status !== 401 || r5.body?.error !== 'unauthorized') process.exit(25);"
+                    # 403 forbidden
+                    "const r6 = run({ reflect: { get: () => ({ requestRejection: () => 403 }) } });"
+                    "if (!r6.denied || r6.status !== 403 || r6.body?.error !== 'forbidden') process.exit(26);"
+                    # Allowed (undefined rejection)
+                    "const r7 = run({ reflect: { get: () => ({ requestRejection: () => undefined }) } });"
+                    "if (r7.denied !== false || r7.status !== 200) process.exit(27);"
+                )
+                subprocess.run([str(host_node), "--input-type=module", "-e", verify_js], check=True)
+
+            # 4. Missing anchor MUST hard-abort with RuntimeError
+            lib_js.write_text("export function deniedByConnection() { return false; }\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "anchor not found"):
+                patch_dsh_annotation_fail_closed(pkg)
+
+    def test_bundle_skills_and_ui_ux_pro_max_rewrite(self) -> None:
+        import hashlib
+        import io
+        import tarfile
+        from build_runtime import bundle_skills, rewrite_ui_ux_pro_max_skill_md
+
+        rewritten = rewrite_ui_ux_pro_max_skill_md(
+            "Run:\npython scripts/search.py \"q\" --domain ux\n"
+            "python3 ~/.agents/skills/ui-ux-pro-max/scripts/search.py \"q\"\n"
+            "If `python` is not found, try `python3`, then `py -3`. Requires Python 3.x, no external dependencies (see README for install instructions if Python is missing).\n"
+        )
+        self.assertIn("node scripts/search.mjs", rewritten)
+        self.assertNotIn("~/.agents/", rewritten)
+        self.assertNotIn("python scripts/search.py", rewritten)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_repo = t / "repo"
+            cache_dir = t / "cache"
+            out_dir = t / "out"
+            (fake_repo / "runtime" / "skills" / "local-sec").mkdir(parents=True)
+            (fake_repo / "runtime" / "skills" / "local-sec" / "SKILL.md").write_text(
+                "---\nname: local-sec\ndescription: Local test skill\n---\n# Body\n",
+                encoding="utf-8",
+            )
+            (fake_repo / "runtime" / "skills" / "node-ov").mkdir(parents=True)
+            (fake_repo / "runtime" / "skills" / "node-ov" / "search.mjs").write_text(
+                "export const ok = true;\n",
+                encoding="utf-8",
+            )
+
+            # Build synthetic GitHub skill tarball
+            tgz_path = cache_dir / "skills" / "demo-skill-1234567890ab.tar.gz"
+            tgz_path.parent.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(tgz_path, "w:gz") as tf:
+                files = {
+                    "demo-123/LICENSE": b"MIT\n",
+                    "demo-123/sub/SKILL.md": b"---\nname: demo-skill\ndescription: Demo\n---\npython scripts/search.py \"x\"\n",
+                    "demo-123/sub/scripts/bin/evil.bin": make_macho64_bytes(),
+                    "demo-123/sub/scripts/tests/test_a.py": b"assert True\n",
+                    "demo-123/sub/data/a.csv": b"k,v\n1,2\n",
+                }
+                for name, data in files.items():
+                    info = tarfile.TarInfo(name=name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            tgz_sha = hashlib.sha256(tgz_path.read_bytes()).hexdigest()
+
+            lock = {
+                "schemaVersion": 1,
+                "skills": [
+                    {
+                        "name": "demo-skill",
+                        "source": "github",
+                        "repo": "org/demo-skill",
+                        "commit": "1234567890abcdef",
+                        "tarballSha256": tgz_sha,
+                        "subpath": "sub",
+                        "copyRootFiles": ["LICENSE"],
+                        "exclude": ["scripts/bin", "scripts/tests"],
+                        "overlayFiles": [
+                            {"from": "runtime/skills/node-ov/search.mjs", "to": "scripts/search.mjs"}
+                        ],
+                        "rewriteSkillMd": "ui-ux-pro-max-node",
+                    },
+                    {
+                        "name": "local-sec",
+                        "source": "local",
+                        "path": "runtime/skills/local-sec",
+                    },
+                ],
+            }
+            (fake_repo / "runtime" / "skills.lock.json").write_text(json.dumps(lock), encoding="utf-8")
+
+            info = bundle_skills(repo_dir=fake_repo, out_dir=out_dir, cache_dir=cache_dir)
+            self.assertEqual(info["count"], 2)
+            self.assertEqual(set(info["skills"]), {"demo-skill", "local-sec"})
+            self.assertFalse((out_dir / "skills" / "demo-skill" / "scripts" / "bin").exists())
+            self.assertFalse((out_dir / "skills" / "demo-skill" / "scripts" / "tests").exists())
+            self.assertTrue((out_dir / "skills" / "demo-skill" / "scripts" / "search.mjs").is_file())
+            self.assertTrue((out_dir / "skills" / "demo-skill" / "LICENSE").is_file())
+            self.assertIn("node scripts/search.mjs", (out_dir / "skills" / "demo-skill" / "SKILL.md").read_text(encoding="utf-8"))
+
+            # Verify native binary inside local skill is rejected
+            (fake_repo / "runtime" / "skills" / "local-sec" / "badbin").write_bytes(make_pe_bytes())
+            with self.assertRaisesRegex(RuntimeError, "Forbidden platform binary"):
+                bundle_skills(repo_dir=fake_repo, out_dir=out_dir, cache_dir=cache_dir)
+
 
 if __name__ == "__main__":
     unittest.main()
