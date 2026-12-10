@@ -65,14 +65,39 @@ export interface ScanLocalJsonThemesOptions {
   readonly maxBytes?: number
 }
 
+export interface BoundedHandleStat {
+  isFile(): boolean
+  readonly size: number | bigint
+}
+
 export interface BoundedReadableHandle {
-  stat(): Promise<{ isFile(): boolean; size: number }>
+  stat(options?: { bigint?: boolean }): Promise<BoundedHandleStat>
   read(
     buffer: Buffer,
     offset: number,
     length: number,
     position: number | null,
   ): Promise<{ bytesRead: number }>
+}
+
+export interface SkinFileBigIntStat {
+  isFile(): boolean
+  isSymbolicLink(): boolean
+  readonly size: bigint
+  readonly dev: bigint
+  readonly ino: bigint
+}
+
+export interface SkinFileHandleLike extends BoundedReadableHandle {
+  stat(options: { bigint: true }): Promise<Pick<SkinFileBigIntStat, 'isFile' | 'size' | 'dev' | 'ino'>>
+  close(): Promise<void>
+}
+
+export interface ReadBoundedSkinFileDeps {
+  readonly open?: (path: string, flags: number) => Promise<SkinFileHandleLike>
+  readonly lstat?: (path: string, options: { bigint: true }) => Promise<SkinFileBigIntStat>
+  readonly realpath?: (path: string) => Promise<string>
+  readonly noFollowFlag?: number
 }
 
 function sanitizeIdFromFileName(fileName: string): string {
@@ -96,12 +121,18 @@ function isWithinRealRoot(realRoot: string, realTarget: string): boolean {
 export async function readBoundedHandle(
   handle: BoundedReadableHandle,
   maxBytes: number,
+  preValidatedStat?: BoundedHandleStat,
 ): Promise<Buffer> {
-  const st = await handle.stat()
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new Error(`Invalid maxBytes limit: ${String(maxBytes)}`)
+  }
+  const st = preValidatedStat ?? (await handle.stat())
   if (!st.isFile()) {
     throw new Error('Not a regular file')
   }
-  if (st.size > maxBytes) {
+  const exceedsLimit =
+    typeof st.size === 'bigint' ? st.size > BigInt(maxBytes) : st.size > maxBytes
+  if (exceedsLimit) {
     throw new Error(`File exceeds ${maxBytes} bytes limit`)
   }
 
@@ -126,38 +157,51 @@ export async function readBoundedHandle(
  * Safely open and read a local JSON skin file within `realSkinsDir`:
  * - Uses `O_RDONLY | (O_NOFOLLOW ?? 0)` to atomically reject leaf symlinks on POSIX.
  * - Falls back to `lstat` + `realpath` containment validation when `O_NOFOLLOW` is absent.
- * - Verifies `realpath(dirname(filePath))` remains inside `realSkinsDir`.
- * - Rejects oversized / sparse files via `handle.stat()` before any content allocation,
- *   and aborts chunked reads immediately if the file grows beyond `maxBytes`.
+ * - After opening `fh`, verifies `realpath(dirname(filePath))` (and `realpath(filePath)`
+ *   when `O_NOFOLLOW` is absent) remain within `realSkinsDir`, and cross-checks
+ *   `fh.stat({ bigint: true })` against `lstat(filePath, { bigint: true })` (`isFile()`,
+ *   non-symlink, matching `dev` & `ino`) to defeat TOCTOU symlink replacement.
+ * - Rejects oversized / sparse files via `fhStat.size <= BigInt(maxBytes)` before any
+ *   content allocation, and aborts chunked reads immediately if the file grows beyond `maxBytes`.
  */
 export async function readBoundedSkinFile(
   filePath: string,
   maxBytes: number,
   realSkinsDir: string,
+  deps?: ReadBoundedSkinFileDeps,
 ): Promise<string> {
-  const parentReal = await realpath(dirname(filePath))
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new Error(`Invalid maxBytes limit: ${String(maxBytes)}`)
+  }
+
+  const openFn = deps?.open ?? ((p: string, flags: number) => open(p, flags))
+  const lstatFn = deps?.lstat ?? ((p: string, opts: { bigint: true }) => lstat(p, opts))
+  const realpathFn = deps?.realpath ?? realpath
+  const defaultNoFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  const noFollowFlag = deps?.noFollowFlag ?? defaultNoFollow
+
+  const parentReal = await realpathFn(dirname(filePath))
   if (!isWithinRealRoot(realSkinsDir, parentReal)) {
     throw new Error('Path escapes skins directory')
   }
 
-  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
   if (noFollowFlag === 0) {
-    const preLst = await lstat(filePath)
+    const preLst = await lstatFn(filePath, { bigint: true })
     if (preLst.isSymbolicLink()) {
       throw new Error('Symbolic links are not permitted')
     }
     if (!preLst.isFile()) {
       throw new Error('Not a regular file')
     }
-    const realFile = await realpath(filePath)
+    const realFile = await realpathFn(filePath)
     if (!isWithinRealRoot(realSkinsDir, realFile)) {
       throw new Error('Path escapes skins directory')
     }
   }
 
-  let handle: Awaited<ReturnType<typeof open>>
+  let fh: SkinFileHandleLike
   try {
-    handle = await open(filePath, fsConstants.O_RDONLY | noFollowFlag)
+    fh = await openFn(filePath, fsConstants.O_RDONLY | noFollowFlag)
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code
     if (code === 'ELOOP') {
@@ -167,14 +211,39 @@ export async function readBoundedSkinFile(
   }
 
   try {
-    const postParentReal = await realpath(dirname(filePath))
+    const postParentReal = await realpathFn(dirname(filePath))
     if (!isWithinRealRoot(realSkinsDir, postParentReal)) {
       throw new Error('Path escapes skins directory')
     }
-    const buf = await readBoundedHandle(handle, maxBytes)
+
+    const fhStat = await fh.stat({ bigint: true })
+    const postLst = await lstatFn(filePath, { bigint: true })
+    if (!fhStat.isFile()) {
+      throw new Error('Not a regular file')
+    }
+    if (postLst.isSymbolicLink()) {
+      throw new Error('Symbolic links are not permitted')
+    }
+    if (!postLst.isFile()) {
+      throw new Error('Not a regular file')
+    }
+    if (fhStat.dev !== postLst.dev || fhStat.ino !== postLst.ino) {
+      throw new Error('File identity changed during open')
+    }
+    if (noFollowFlag === 0) {
+      const postRealFile = await realpathFn(filePath)
+      if (!isWithinRealRoot(realSkinsDir, postRealFile)) {
+        throw new Error('Path escapes skins directory')
+      }
+    }
+    if (fhStat.size > BigInt(maxBytes)) {
+      throw new Error(`File exceeds ${maxBytes} bytes limit`)
+    }
+
+    const buf = await readBoundedHandle(fh, maxBytes, fhStat)
     return buf.toString('utf8')
   } finally {
-    await handle.close()
+    await fh.close()
   }
 }
 

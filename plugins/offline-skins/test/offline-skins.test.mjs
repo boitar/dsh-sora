@@ -350,6 +350,154 @@ describe('local JSON-only $DSH_HOME/skins/ scanner', () => {
       await rm(parent, { recursive: true, force: true })
     }
   })
+
+  it('rejects handle/path identity mismatch and post-open symlink swap on platforms without O_NOFOLLOW with 0 reads and handle closed', async () => {
+    const fakeRoot = '/virtual/dsh/skins'
+    const fakeFile = `${fakeRoot}/theme.json`
+    const makeBigIntStat = ({ isFile = true, isSymlink = false, size = 32n, dev = 7n, ino = 1001n } = {}) => ({
+      isFile: () => isFile,
+      isSymbolicLink: () => isSymlink,
+      size,
+      dev,
+      ino,
+    })
+
+    // Case 1: ino mismatch between opened handle and postLst (TOCTOU file replacement)
+    {
+      let lstatCount = 0
+      let readCalls = 0
+      let closed = false
+      let sawBigIntFhStat = false
+      let sawBigIntLstat = false
+
+      await assert.rejects(
+        () =>
+          readBoundedSkinFile(fakeFile, MAX_LOCAL_JSON_SKIN_BYTES, fakeRoot, {
+            noFollowFlag: 0,
+            realpath: async (p) => p,
+            lstat: async (_p, opts) => {
+              lstatCount += 1
+              if (opts?.bigint === true) sawBigIntLstat = true
+              return makeBigIntStat({ dev: 7n, ino: lstatCount === 1 ? 1001n : 2002n })
+            },
+            open: async () => ({
+              async stat(opts) {
+                if (opts?.bigint === true) sawBigIntFhStat = true
+                return makeBigIntStat({ dev: 7n, ino: 1001n })
+              },
+              async read() {
+                readCalls += 1
+                return { bytesRead: 0 }
+              },
+              async close() {
+                closed = true
+              },
+            }),
+          }),
+        /File identity changed during open/,
+      )
+      assert.equal(sawBigIntFhStat, true, 'fh.stat must request bigint stats')
+      assert.equal(sawBigIntLstat, true, 'lstat must request bigint stats')
+      assert.equal(readCalls, 0, 'must perform 0 reads when handle/path ino differs')
+      assert.equal(closed, true, 'must close handle in finally on ino mismatch')
+    }
+
+    // Case 2: dev mismatch between opened handle and postLst
+    {
+      let readCalls = 0
+      let closed = false
+
+      await assert.rejects(
+        () =>
+          readBoundedSkinFile(fakeFile, MAX_LOCAL_JSON_SKIN_BYTES, fakeRoot, {
+            noFollowFlag: 0,
+            realpath: async (p) => p,
+            lstat: async () => makeBigIntStat({ dev: 9n, ino: 1001n }),
+            open: async () => ({
+              async stat() {
+                return makeBigIntStat({ dev: 7n, ino: 1001n })
+              },
+              async read() {
+                readCalls += 1
+                return { bytesRead: 0 }
+              },
+              async close() {
+                closed = true
+              },
+            }),
+          }),
+        /File identity changed during open/,
+      )
+      assert.equal(readCalls, 0, 'must perform 0 reads when handle/path dev differs')
+      assert.equal(closed, true, 'must close handle in finally on dev mismatch')
+    }
+
+    // Case 3: postLst becomes a symlink between pre-check and post-open verification
+    {
+      let lstatCount = 0
+      let readCalls = 0
+      let closed = false
+
+      await assert.rejects(
+        () =>
+          readBoundedSkinFile(fakeFile, MAX_LOCAL_JSON_SKIN_BYTES, fakeRoot, {
+            noFollowFlag: 0,
+            realpath: async (p) => p,
+            lstat: async () => {
+              lstatCount += 1
+              return lstatCount === 1
+                ? makeBigIntStat({ isFile: true, isSymlink: false, dev: 7n, ino: 1001n })
+                : makeBigIntStat({ isFile: false, isSymlink: true, dev: 7n, ino: 1001n })
+            },
+            open: async () => ({
+              async stat() {
+                return makeBigIntStat({ isFile: true, dev: 7n, ino: 1001n })
+              },
+              async read() {
+                readCalls += 1
+                return { bytesRead: 0 }
+              },
+              async close() {
+                closed = true
+              },
+            }),
+          }),
+        /Symbolic links are not permitted/,
+      )
+      assert.equal(readCalls, 0, 'must perform 0 reads when postLst is a symlink')
+      assert.equal(closed, true, 'must close handle in finally when postLst is a symlink')
+    }
+
+    // Case 4: oversized fhStat.size on no-O_NOFOLLOW path rejects pre-read with 0 reads & handle closed
+    {
+      let readCalls = 0
+      let closed = false
+
+      await assert.rejects(
+        () =>
+          readBoundedSkinFile(fakeFile, 64, fakeRoot, {
+            noFollowFlag: 0,
+            realpath: async (p) => p,
+            lstat: async () => makeBigIntStat({ size: 65n, dev: 7n, ino: 1001n }),
+            open: async () => ({
+              async stat() {
+                return makeBigIntStat({ size: 65n, dev: 7n, ino: 1001n })
+              },
+              async read() {
+                readCalls += 1
+                return { bytesRead: 0 }
+              },
+              async close() {
+                closed = true
+              },
+            }),
+          }),
+        /File exceeds 64 bytes limit/,
+      )
+      assert.equal(readCalls, 0, 'must perform 0 reads when fhStat.size exceeds maxBytes')
+      assert.equal(closed, true, 'must close handle in finally when fhStat.size exceeds maxBytes')
+    }
+  })
 })
 
 describe('Host routes single-arg Node HTTP contract, fail-closed owner admission & atomic state persistence', () => {
