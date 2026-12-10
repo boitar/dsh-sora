@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
   BUILTIN_THEMES,
+  BoundedAssetReadError,
+  MAX_SKIN_ASSET_BYTES,
   apply as applyHost,
   isBlockedMarketUrl,
   loadOfflineSkin,
   pickSkinThemeColor,
+  readBoundedAssetFile,
   renderAllBuiltinThemesCss,
   rewriteSkinCssAssetUrls,
   sanitizeOfflineCss,
@@ -385,15 +389,201 @@ describe('@dsh-mygo/dsh-offline-skins', () => {
       assert.ok(maid.cssText.includes('/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/frame.webp'))
       assert.equal(maid.backgroundMedia.dark.url, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/bg.webp')
 
-      // 4. Owner asset fetch returns 200 image/webp with exact bytes
+      // 4. Owner asset fetch returns 200 image/webp with exact bytes and security headers
       const asset = await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/frame.webp')
       assert.equal(asset.status, 200)
       assert.equal(asset.headers['content-type'], 'image/webp')
+      assert.equal(asset.headers['x-content-type-options'], 'nosniff')
       assert.deepEqual(asset.bodyBuf, webpBytes)
+
+      // 4b. SVG asset returns 200 image/svg+xml with strict sandbox CSP + nosniff
+      const svgBytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"></svg>', 'utf8')
+      await writeFile(join(skinDir, 'assets', 'badge.svg'), svgBytes)
+      const svgAsset = await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/badge.svg')
+      assert.equal(svgAsset.status, 200)
+      assert.equal(svgAsset.headers['content-type'], 'image/svg+xml')
+      assert.equal(svgAsset.headers['x-content-type-options'], 'nosniff')
+      assert.equal(svgAsset.headers['content-security-policy'], "default-src 'none'; sandbox")
+      assert.deepEqual(svgAsset.bodyBuf, svgBytes)
 
       // 5. Traversal & symlink escape blocked (403)
       assert.equal((await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/..%2Fsecret.webp')).status, 403)
       assert.equal((await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/escaped.webp')).status, 403)
+
+      // 6. Oversized sparse file (16 MiB + 1 byte) rejected before reading with 413
+      const oversizedPath = join(skinDir, 'assets', 'oversized.webp')
+      await writeFile(oversizedPath, Buffer.alloc(0))
+      await truncate(oversizedPath, MAX_SKIN_ASSET_BYTES + 1)
+      const oversizedRes = await invoke(ownerConn, '/api/dsh-mygo/offline-skins/assets/maid-atelier/assets/oversized.webp')
+      assert.equal(oversizedRes.status, 413)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('aborts bounded asset reads immediately on pre-read overflow, mid-read growth, and maps to HTTP 413', async () => {
+    // 1. Pre-read stat overflow aborts before any read() call and closes handle
+    let preReadCalls = 0
+    let preReadClosed = false
+    let capturedFlags = 0
+    await assert.rejects(
+      () =>
+        readBoundedAssetFile('/virtual/huge.webp', 1024, {
+          openHandle: async (_path, flags) => {
+            capturedFlags = flags
+            return {
+              async stat() {
+                return { size: 1025, isFile: () => true }
+              },
+              async read() {
+                preReadCalls += 1
+                return { bytesRead: 0 }
+              },
+              async close() {
+                preReadClosed = true
+              },
+            }
+          },
+        }),
+      (err) => err instanceof BoundedAssetReadError && err.code === 'TOO_LARGE',
+    )
+    assert.equal(preReadCalls, 0, 'must not read any bytes when stat().size exceeds maxBytes')
+    assert.equal(preReadClosed, true, 'file handle must always be closed')
+    if (typeof fsConstants.O_NOFOLLOW === 'number') {
+      assert.notEqual(capturedFlags & fsConstants.O_NOFOLLOW, 0, 'Unix open flags must include O_NOFOLLOW')
+    }
+
+    // 2. Non-regular file rejected with NOT_FILE and handle closed
+    let nonFileClosed = false
+    await assert.rejects(
+      () =>
+        readBoundedAssetFile('/virtual/fifo.webp', 1024, {
+          openHandle: async () => ({
+            async stat() {
+              return { size: 0, isFile: () => false }
+            },
+            async read() {
+              return { bytesRead: 0 }
+            },
+            async close() {
+              nonFileClosed = true
+            },
+          }),
+        }),
+      (err) => err instanceof BoundedAssetReadError && err.code === 'NOT_FILE',
+    )
+    assert.equal(nonFileClosed, true)
+
+    // 3. File growing during read (stat.size <= maxBytes, read stream exceeds maxBytes)
+    const createGrowingOpener = () => {
+      const state = { readCalls: 0, totalReturned: 0, closed: false }
+      const chunkPlan = [400, 400, 400, 400, 400]
+      const openHandle = async () => ({
+        async stat() {
+          return { size: 512, isFile: () => true }
+        },
+        async read(buf, offset, length) {
+          state.readCalls += 1
+          const planned = chunkPlan[state.readCalls - 1] ?? 0
+          const n = Math.min(planned, length)
+          buf.fill(0x41, offset, offset + n)
+          state.totalReturned += n
+          return { bytesRead: n }
+        },
+        async close() {
+          state.closed = true
+        },
+      })
+      return { openHandle, state }
+    }
+
+    const directGrowing = createGrowingOpener()
+    await assert.rejects(
+      () => readBoundedAssetFile('/virtual/growing.webp', 1024, { chunkSize: 512, openHandle: directGrowing.openHandle }),
+      (err) => err instanceof BoundedAssetReadError && err.code === 'TOO_LARGE',
+    )
+    assert.equal(directGrowing.state.closed, true, 'growing file handle must be closed on abort')
+    assert.equal(directGrowing.state.readCalls, 3, 'must stop immediately on the chunk that crosses maxBytes')
+    assert.equal(directGrowing.state.totalReturned, 1025, 'must never read more than maxBytes + 1 bytes')
+
+    // 4. Exact-limit read succeeds without error
+    let exactClosed = false
+    let exactOffset = 0
+    const exactPayload = Buffer.alloc(1024, 0x5a)
+    const exactBuf = await readBoundedAssetFile('/virtual/exact.webp', 1024, {
+      chunkSize: 300,
+      openHandle: async () => ({
+        async stat() {
+          return { size: 1024, isFile: () => true }
+        },
+        async read(buf, offset, length) {
+          const remaining = exactPayload.length - exactOffset
+          if (remaining <= 0) return { bytesRead: 0 }
+          const n = Math.min(remaining, length)
+          exactPayload.copy(buf, offset, exactOffset, exactOffset + n)
+          exactOffset += n
+          return { bytesRead: n }
+        },
+        async close() {
+          exactClosed = true
+        },
+      }),
+    })
+    assert.equal(exactClosed, true)
+    assert.deepEqual(exactBuf, exactPayload)
+
+    // 5. HTTP static asset route maps mid-read growth overflow to 413 Payload Too Large
+    const tmp = await mkdtemp(join(tmpdir(), 'dsh-mygo-skins-grow-'))
+    try {
+      const skinsRoot = join(tmp, 'skins')
+      const skinDir = join(skinsRoot, 'grow-skin')
+      await mkdir(join(skinDir, 'assets'), { recursive: true })
+      await writeFile(
+        join(skinDir, 'skin.json'),
+        JSON.stringify({ id: 'grow-skin', name: 'Grow Skin', contributes: { stylesheet: 'skin.css' } }),
+        'utf8',
+      )
+      await writeFile(join(skinDir, 'skin.css'), ':root {}', 'utf8')
+      await writeFile(join(skinDir, 'assets', 'growing.webp'), Buffer.from('small-placeholder'))
+
+      const routeGrowing = createGrowingOpener()
+      const routes = []
+      const dispose = applyHost(
+        {
+          webServer: {
+            register(r) {
+              routes.push(r)
+              return () => {}
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        {
+          dshHome: tmp,
+          bundledSkinsDir: skinsRoot,
+          maxAssetBytes: 1024,
+          assetReadOptions: { chunkSize: 512, openHandle: routeGrowing.openHandle },
+        },
+      )
+      try {
+        const assetRoute = routes.find((r) => r.kind === 'prefix')
+        assert.ok(assetRoute)
+        let status = 0
+        let body = ''
+        await assetRoute.handler(
+          { method: 'GET', url: '/api/dsh-mygo/offline-skins/assets/grow-skin/assets/growing.webp', headers: { host: '127.0.0.1:3080' } },
+          {
+            writeHead(code) { status = code },
+            end(chunk) { if (chunk) body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk) },
+          },
+        )
+        assert.equal(status, 413)
+        assert.equal(JSON.parse(body).ok, false)
+        assert.equal(routeGrowing.state.closed, true)
+        assert.equal(routeGrowing.state.totalReturned, 1025)
+      } finally {
+        dispose()
+      }
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }

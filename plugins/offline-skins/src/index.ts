@@ -8,8 +8,8 @@
  * @module @dsh-mygo/dsh-offline-skins
  */
 
-import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { constants as fsConstants, existsSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, extname, join, resolve } from 'node:path'
@@ -33,7 +33,107 @@ export const API_CATALOG_PATH = '/api/dsh-mygo/offline-skins/catalog'
 export { API_ASSETS_PREFIX }
 
 const SKIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
-const MAX_SKIN_ASSET_BYTES = 16 * 1024 * 1024 // 16 MiB cap per local asset
+export const MAX_SKIN_ASSET_BYTES = 16 * 1024 * 1024 // 16 MiB cap per local asset
+export const SKIN_ASSET_READ_CHUNK_BYTES = 64 * 1024 // 64 KiB fixed chunk size
+
+export type BoundedAssetErrorCode = 'TOO_LARGE' | 'NOT_FILE'
+
+export class BoundedAssetReadError extends Error {
+  readonly code: BoundedAssetErrorCode
+  readonly maxBytes: number | undefined
+  readonly actualBytes: number | undefined
+
+  constructor(
+    code: BoundedAssetErrorCode,
+    message: string,
+    details?: { readonly maxBytes?: number; readonly actualBytes?: number },
+  ) {
+    super(message)
+    this.name = 'BoundedAssetReadError'
+    this.code = code
+    this.maxBytes = details?.maxBytes
+    this.actualBytes = details?.actualBytes
+  }
+}
+
+export interface BoundedAssetFileHandle {
+  stat(): Promise<{ readonly size: number; isFile(): boolean }>
+  read(
+    buffer: Buffer,
+    offset: number,
+    length: number,
+    position: number | null,
+  ): Promise<{ readonly bytesRead: number }>
+  close(): Promise<void>
+}
+
+export interface ReadBoundedAssetOptions {
+  readonly chunkSize?: number
+  readonly openHandle?: (filePath: string, flags: number) => Promise<BoundedAssetFileHandle>
+}
+
+/**
+ * Open and read a regular asset file with a strict byte bound to prevent
+ * unbounded memory allocation from oversized or concurrently growing files.
+ * Uses `O_RDONLY | O_NOFOLLOW` on Unix to guard against symlink swaps after `realpath`.
+ */
+export async function readBoundedAssetFile(
+  filePath: string,
+  maxBytes: number = MAX_SKIN_ASSET_BYTES,
+  options: ReadBoundedAssetOptions = {},
+): Promise<Buffer> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new RangeError(`Invalid maxBytes limit: ${maxBytes}`)
+  }
+  const chunkSize = options.chunkSize ?? SKIN_ASSET_READ_CHUNK_BYTES
+  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
+    throw new RangeError(`Invalid chunkSize: ${chunkSize}`)
+  }
+
+  const openFlags = fsConstants.O_RDONLY
+    | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+  const openFn = options.openHandle ?? ((targetPath: string, flags: number) => open(targetPath, flags))
+  const handle = await openFn(filePath, openFlags)
+
+  try {
+    const st = await handle.stat()
+    if (!st.isFile()) {
+      throw new BoundedAssetReadError('NOT_FILE', 'Skin asset is not a regular file')
+    }
+    if (st.size > maxBytes) {
+      throw new BoundedAssetReadError('TOO_LARGE', 'Skin asset exceeds maximum size limit', {
+        maxBytes,
+        actualBytes: st.size,
+      })
+    }
+
+    const readLimit = maxBytes + 1
+    const scratch = Buffer.allocUnsafe(Math.min(chunkSize, readLimit))
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+
+    while (true) {
+      const remaining = readLimit - totalBytes
+      const toRead = Math.min(scratch.length, remaining)
+      const { bytesRead } = await handle.read(scratch, 0, toRead, null)
+      if (bytesRead <= 0) break
+      totalBytes += bytesRead
+      if (totalBytes > maxBytes) {
+        throw new BoundedAssetReadError('TOO_LARGE', 'Skin asset exceeds maximum size limit', {
+          maxBytes,
+          actualBytes: totalBytes,
+        })
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)))
+    }
+
+    if (chunks.length === 0) return Buffer.alloc(0)
+    if (chunks.length === 1) return chunks[0]!
+    return Buffer.concat(chunks, totalBytes)
+  } finally {
+    await handle.close()
+  }
+}
 
 const ALLOWED_ASSET_MIME: Readonly<Record<string, string>> = {
   '.webp': 'image/webp',
@@ -53,6 +153,8 @@ export interface OfflineSkinsPluginConfig {
   readonly dshHome?: string
   readonly bundledSkinsDir?: string
   readonly blockedMarketHosts?: readonly string[]
+  readonly maxAssetBytes?: number
+  readonly assetReadOptions?: ReadBoundedAssetOptions
 }
 
 interface HostWebServer {
@@ -191,6 +293,14 @@ export function apply(ctx: OfflineSkinsHostContext, config: OfflineSkinsPluginCo
     }
   }
 
+  const maxAssetBytes = (
+    typeof config.maxAssetBytes === 'number'
+    && Number.isSafeInteger(config.maxAssetBytes)
+    && config.maxAssetBytes >= 0
+  )
+    ? Math.min(config.maxAssetBytes, MAX_SKIN_ASSET_BYTES)
+    : MAX_SKIN_ASSET_BYTES
+
   const serveSkinAsset = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
@@ -256,10 +366,28 @@ export function apply(ctx: OfflineSkinsHostContext, config: OfflineSkinsPluginCo
       return
     }
 
-    const data = await readFile(safeFilePath)
-    if (data.length > MAX_SKIN_ASSET_BYTES) {
-      sendJson(res, 413, { ok: false, error: 'Skin asset exceeds maximum size limit' })
-      return
+    let data: Buffer
+    try {
+      data = await readBoundedAssetFile(safeFilePath, maxAssetBytes, config.assetReadOptions)
+    } catch (err) {
+      if (err instanceof BoundedAssetReadError) {
+        if (err.code === 'TOO_LARGE') {
+          sendJson(res, 413, { ok: false, error: 'Skin asset exceeds maximum size limit' })
+          return
+        }
+        sendJson(res, 404, { ok: false, error: 'Asset not found' })
+        return
+      }
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        sendJson(res, 404, { ok: false, error: 'Asset not found' })
+        return
+      }
+      if (code === 'ELOOP' || code === 'EMLINK') {
+        sendJson(res, 403, { ok: false, error: 'Refused symlink skin asset' })
+        return
+      }
+      throw err
     }
 
     const headers: Record<string, string> = {
