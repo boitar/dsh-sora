@@ -60,7 +60,7 @@ interface LocaleServiceLike {
   registerNamespace?(ns: string, messages: Record<string, Record<string, string>>): (() => void) | void
   current?: (() => string) | string
   locale?: string
-  getSnapshot?: () => { readonly locale?: string } | string
+  getSnapshot?: () => { readonly active?: string; readonly locale?: string } | string
 }
 
 interface SlotRegistryLike {
@@ -132,14 +132,15 @@ export function resetOfflineAppearance(doc: MinimalDocumentLike): void {
 
 function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   try {
-    if (typeof localeSvc?.current === 'function') return resolveLocale(localeSvc.current())
-    if (typeof localeSvc?.current === 'string') return resolveLocale(localeSvc.current)
-    if (typeof localeSvc?.locale === 'string') return resolveLocale(localeSvc.locale)
     if (typeof localeSvc?.getSnapshot === 'function') {
       const snap = localeSvc.getSnapshot()
       if (typeof snap === 'string') return resolveLocale(snap)
+      if (snap && typeof snap.active === 'string') return resolveLocale(snap.active)
       if (snap && typeof snap.locale === 'string') return resolveLocale(snap.locale)
     }
+    if (typeof localeSvc?.current === 'function') return resolveLocale(localeSvc.current())
+    if (typeof localeSvc?.current === 'string') return resolveLocale(localeSvc.current)
+    if (typeof localeSvc?.locale === 'string') return resolveLocale(localeSvc.locale)
   } catch {
     // Fallback
   }

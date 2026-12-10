@@ -29,7 +29,7 @@ describe('@dsh-mygo/dsh-brand', () => {
       },
     }
 
-    const dispose = applyHost(ctx, { brandName: 'Custom Brand' })
+    const dispose = applyHost(ctx, { brandName: 'Custom Brand', defaultLocale: 'zh' })
     assert.ok(routes.has(FAVICON_ROUTE_PATH))
     assert.ok(listeners.has('webserver/index-inject'))
 
@@ -38,8 +38,22 @@ describe('@dsh-mygo/dsh-brand', () => {
     const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_MYGO_BRAND__')
     assert.ok(globalRow)
     assert.equal(globalRow.value.name, 'Custom Brand')
+    assert.equal(globalRow.value.defaultLocale, 'zh')
     assert.ok(globalRow.value.svgDataUri.startsWith('data:image/svg+xml'))
     assert.ok(table.some((r) => r.kind === 'html' && String(r.html).includes('rel="icon"')))
+
+    const scriptRow = table.find((r) => r.kind === 'script' && String(r.text).includes('__DSH_LOCALE__'))
+    assert.ok(scriptRow)
+    // Execute injected bootstrap script in an isolated globalThis stub
+    const prevBridge = globalThis.__DSH_LOCALE__
+    delete globalThis.__DSH_LOCALE__
+    try {
+      new Function(String(scriptRow.text))()
+      assert.ok(globalThis.__DSH_LOCALE__ && typeof globalThis.__DSH_LOCALE__.read === 'function')
+    } finally {
+      if (prevBridge === undefined) delete globalThis.__DSH_LOCALE__
+      else globalThis.__DSH_LOCALE__ = prevBridge
+    }
 
     let status = 0
     let headers = {}
@@ -77,7 +91,7 @@ describe('@dsh-mygo/dsh-brand', () => {
           dicts.push({ ns, lang, keys: Object.keys(map).length })
           return () => {}
         },
-        current: () => 'zh',
+        getSnapshot: () => ({ active: 'zh', revision: 1 }),
       },
       slots: {
         inject(_slot, fn) {

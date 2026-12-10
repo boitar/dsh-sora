@@ -17,6 +17,8 @@ export const FAVICON_ROUTE_PATH = '/api/dsh-mygo/brand/favicon.svg'
 export interface BrandPluginConfig {
   readonly brandName?: string
   readonly svgIcon?: string
+  /** Optional preferred initial locale (e.g. "zh"); omitted follows browser language. Never overrides user-saved preference. */
+  readonly defaultLocale?: string
 }
 
 interface IndexInjection {
@@ -63,12 +65,43 @@ function escapeHtmlAttr(value: string): string {
     .replaceAll('>', '&gt;')
 }
 
+function resolveDefaultLocale(raw?: string): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/.test(trimmed)) {
+    return trimmed
+  }
+  return undefined
+}
+
+function buildLocaleBootstrapScript(defaultLocale?: string): string {
+  const preferredJson = defaultLocale ? JSON.stringify(defaultLocale) : 'null'
+  return (
+    '(function(){'
+    + 'if(globalThis.__DSH_LOCALE__!==undefined)return;'
+    + `var pref=${preferredJson};`
+    + 'globalThis.__DSH_LOCALE__={'
+    + 'read:async function(){'
+    + 'var langs=[];'
+    + 'if(pref)langs.push(pref);'
+    + 'var nav=typeof navigator!=="undefined"?navigator:null;'
+    + 'if(nav&&Array.isArray(nav.languages)){for(var i=0;i<nav.languages.length;i++){if(typeof nav.languages[i]==="string"&&nav.languages[i])langs.push(nav.languages[i]);}}'
+    + 'if(nav&&typeof nav.language==="string"&&nav.language)langs.push(nav.language);'
+    + 'return{languages:langs,preference:null};'
+    + '},'
+    + 'onChange:function(){}'
+    + '};'
+    + '})();'
+  )
+}
+
 export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): () => void {
   const brandName = (typeof config.brandName === 'string' && config.brandName.trim())
     ? config.brandName.trim()
     : DEFAULT_BRAND_NAME
   const svgMarkup = resolveSvg(config.svgIcon)
   const svgDataUri = svgToDataUri(svgMarkup)
+  const defaultLocale = resolveDefaultLocale(config.defaultLocale)
 
   const disposers: Array<() => void> = []
 
@@ -83,7 +116,13 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
             name: brandName,
             svgDataUri,
             faviconPath: FAVICON_ROUTE_PATH,
+            ...(defaultLocale ? { defaultLocale } : {}),
           },
+        })
+        table.push({
+          kind: 'script',
+          placement: 'head',
+          text: buildLocaleBootstrapScript(defaultLocale),
         })
         table.push({
           kind: 'html',

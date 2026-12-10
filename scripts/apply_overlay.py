@@ -165,6 +165,12 @@ def apply_overlay(repo_dir: Path, overlay_dir: Path, out_dir: Path) -> dict[str,
     brand_override_lines: list[str] = []
     if isinstance(brand.get("appName"), str) and brand["appName"].strip():
         brand_override_lines.append(f"    brandName: {json.dumps(brand['appName'].strip(), ensure_ascii=False)}")
+    default_locale = defaults.get("defaultLocale") or brand.get("defaultLocale")
+    if isinstance(default_locale, str) and default_locale.strip():
+        loc = default_locale.strip()
+        if not re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", loc):
+            raise ValueError(f"Invalid BCP-47 defaultLocale in overlay: {loc!r}")
+        brand_override_lines.append(f"    defaultLocale: {json.dumps(loc, ensure_ascii=False)}")
     if overlay_icon_svg is not None and overlay_icon_svg.is_file():
         svg_text = overlay_icon_svg.read_text(encoding="utf-8").strip()
         if svg_text.startswith("<svg"):
