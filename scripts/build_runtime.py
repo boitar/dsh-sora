@@ -1113,6 +1113,10 @@ def build_runtime(
                 "@deepseek-ai/dsh-typert-protocol": dsh_version,
                 "@deepseek-ai/dsh-client-ui-primitives": dsh_version,
             },
+            "dsh-annotation": {
+                "@deepseek-ai/dsh-session": dsh_version,
+                "@deepseek-ai/dsh-system-prompt": dsh_version,
+            },
         },
     }
     (dsh_dir / "package.json").write_text(
