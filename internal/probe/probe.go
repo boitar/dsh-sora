@@ -87,21 +87,20 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
-	// Always clone/construct a client that strictly refuses HTTP redirects so
+	// Always copy the caller's client (preserving Transport, Jar, etc. without
+	// mutating the caller's instance) and strictly disable HTTP redirects so
 	// Authorization headers can never be forwarded to a different port or host.
-	probeClient := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	var probeClient http.Client
 	if client != nil {
-		probeClient.Transport = client.Transport
-		if client.Timeout > 0 {
-			probeClient.Timeout = client.Timeout
-		}
+		probeClient = *client
 	}
-	client = probeClient
+	if probeClient.Timeout == 0 {
+		probeClient.Timeout = timeout
+	}
+	probeClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	client = &probeClient
 
 	report := Report{
 		Endpoint:        endpoint,

@@ -184,3 +184,74 @@ func TestSetRefConcurrentNoLostUpdates(t *testing.T) {
 		t.Fatalf("homeB has %d refs, want %d (lost update detected)", len(docB.Refs), workers)
 	}
 }
+
+func TestSetRefConcurrentAcrossSymlinkAliasNoLostUpdates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatalf("mkdir realHome: %v", err)
+	}
+	aliasHome := filepath.Join(root, "alias-home")
+	if err := os.Symlink(realHome, aliasHome); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	// Target file does not exist initially; verify lock keys still match.
+	if gotReal, gotAlias := canonicalLockKey(Path(realHome)), canonicalLockKey(Path(aliasHome)); gotReal != gotAlias {
+		t.Fatalf("canonicalLockKey mismatch: real=%q alias=%q", gotReal, gotAlias)
+	}
+
+	const perPath = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, perPath*2)
+	start := make(chan struct{})
+
+	for i := 0; i < perPath; i++ {
+		i := i
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			ref := fmt.Sprintf("REAL_KEY_%02d", i)
+			if _, err := SetRef(realHome, ref, fmt.Sprintf("r-%02d", i)); err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			ref := fmt.Sprintf("ALIAS_KEY_%02d", i)
+			if _, err := SetRef(aliasHome, ref, fmt.Sprintf("a-%02d", i)); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent symlink SetRef failed: %v", err)
+	}
+
+	doc, err := Load(realHome)
+	if err != nil {
+		t.Fatalf("Load(realHome) error = %v", err)
+	}
+	if len(doc.Refs) != perPath*2 {
+		t.Fatalf("expected %d refs across symlink aliases, got %d (lost update detected)", perPath*2, len(doc.Refs))
+	}
+	for i := 0; i < perPath; i++ {
+		if doc.Refs[fmt.Sprintf("REAL_KEY_%02d", i)] != fmt.Sprintf("r-%02d", i) {
+			t.Errorf("missing REAL_KEY_%02d", i)
+		}
+		if doc.Refs[fmt.Sprintf("ALIAS_KEY_%02d", i)] != fmt.Sprintf("a-%02d", i) {
+			t.Errorf("missing ALIAS_KEY_%02d", i)
+		}
+	}
+}

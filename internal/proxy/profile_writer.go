@@ -18,14 +18,7 @@ var (
 )
 
 func lockForPatchPath(patchPath string) *sync.Mutex {
-	key := patchPath
-	if abs, err := filepath.Abs(key); err == nil {
-		key = abs
-	}
-	key = filepath.Clean(key)
-	if runtime.GOOS == "windows" {
-		key = strings.ToLower(key)
-	}
+	key := canonicalPatchLockKey(patchPath)
 
 	patchLocksMu.Lock()
 	defer patchLocksMu.Unlock()
@@ -35,6 +28,41 @@ func lockForPatchPath(patchPath string) *sync.Mutex {
 		patchLocks[key] = mu
 	}
 	return mu
+}
+
+// canonicalPatchLockKey resolves symlinks on the nearest existing ancestor and
+// re-attaches non-existent trailing path components so symlink aliases share a lock.
+func canonicalPatchLockKey(path string) string {
+	abs := path
+	if resolvedAbs, err := filepath.Abs(path); err == nil {
+		abs = resolvedAbs
+	}
+	abs = filepath.Clean(abs)
+
+	var tail []string
+	cur := abs
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			abs = filepath.Clean(filepath.Join(parts...))
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	return abs
 }
 
 // ProviderSetupInput captures user-confirmed gateway settings from the setup page.

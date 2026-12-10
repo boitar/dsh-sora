@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -161,5 +163,89 @@ func TestProbeDoesNotFollowRedirectOrLeakAuthorization(t *testing.T) {
 				t.Errorf("expected redirect diagnostic, got %v", report.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestProbePreservesCustomClientJarAndDoesNotMutateCallerClient(t *testing.T) {
+	var seenCookie atomic.Value
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if c, err := r.Cookie("gateway_session"); err == nil {
+			seenCookie.Store(c.Value)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}))
+	defer okSrv.Close()
+
+	var redirectTargetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/v1/chat/completions", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New() error = %v", err)
+	}
+	okURL, _ := url.Parse(okSrv.URL)
+	jar.SetCookies(okURL, []*http.Cookie{{Name: "gateway_session", Value: "jar-cookie-ok"}})
+
+	var origCheckCalled atomic.Bool
+	origCheckRedirect := func(*http.Request, []*http.Request) error {
+		origCheckCalled.Store(true)
+		return nil
+	}
+	callerClient := &http.Client{
+		Jar:           jar,
+		CheckRedirect: origCheckRedirect,
+	}
+
+	// 1. Jar cookie must be forwarded on probe requests.
+	report, err := Run(context.Background(), Request{
+		BaseURL: okSrv.URL + "/v1",
+		Model:   "gpt-4.1",
+		APIKey:  "test-key",
+	}, callerClient)
+	if err != nil {
+		t.Fatalf("Run(okSrv) error = %v", err)
+	}
+	if !report.AuthOK {
+		t.Fatalf("expected AuthOK=true, got %+v", report)
+	}
+	if got, _ := seenCookie.Load().(string); got != "jar-cookie-ok" {
+		t.Fatalf("probe request cookie = %q, want jar-cookie-ok", got)
+	}
+
+	// 2. Redirects must still be refused even when callerClient allows them.
+	redReport, err := Run(context.Background(), Request{
+		BaseURL: redirectSrv.URL + "/v1",
+		Model:   "gpt-4.1",
+		APIKey:  "secret-token",
+	}, callerClient)
+	if err != nil {
+		t.Fatalf("Run(redirectSrv) error = %v", err)
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Fatalf("redirect target was hit %d time(s)", redirectTargetHits.Load())
+	}
+	if redReport.Connectivity.StatusCode != http.StatusFound {
+		t.Errorf("redirect status = %d, want 302", redReport.Connectivity.StatusCode)
+	}
+
+	// 3. Caller's original http.Client must remain unmodified.
+	if callerClient.Timeout != 0 {
+		t.Errorf("callerClient.Timeout was mutated to %v", callerClient.Timeout)
+	}
+	if callerClient.Jar != jar {
+		t.Errorf("callerClient.Jar was mutated")
+	}
+	if err := callerClient.CheckRedirect(nil, nil); err != nil || !origCheckCalled.Load() {
+		t.Errorf("callerClient.CheckRedirect was mutated (err=%v, called=%v)", err, origCheckCalled.Load())
 	}
 }

@@ -19,16 +19,10 @@ var (
 	pathLocks   = map[string]*sync.Mutex{}
 )
 
-// lockForPath returns a process-wide mutex keyed by the canonicalized target file path.
+// lockForPath returns a process-wide mutex keyed by the symlink-resolved,
+// canonicalized target file path so aliases to the same directory serialize.
 func lockForPath(dshHome string) *sync.Mutex {
-	target := Path(dshHome)
-	if abs, err := filepath.Abs(target); err == nil {
-		target = abs
-	}
-	target = filepath.Clean(target)
-	if runtime.GOOS == "windows" {
-		target = strings.ToLower(target)
-	}
+	target := canonicalLockKey(Path(dshHome))
 
 	pathLocksMu.Lock()
 	defer pathLocksMu.Unlock()
@@ -38,6 +32,41 @@ func lockForPath(dshHome string) *sync.Mutex {
 		pathLocks[target] = mu
 	}
 	return mu
+}
+
+// canonicalLockKey resolves symlinks on the nearest existing ancestor and
+// re-attaches any non-existent trailing path components.
+func canonicalLockKey(path string) string {
+	abs := path
+	if resolvedAbs, err := filepath.Abs(path); err == nil {
+		abs = resolvedAbs
+	}
+	abs = filepath.Clean(abs)
+
+	var tail []string
+	cur := abs
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			abs = filepath.Clean(filepath.Join(parts...))
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+
+	if runtime.GOOS == "windows" {
+		abs = strings.ToLower(abs)
+	}
+	return abs
 }
 
 const (

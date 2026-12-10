@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -345,6 +346,107 @@ func TestWriteUserProviderPatchConcurrentNoLostUpdates(t *testing.T) {
 		pid := fmt.Sprintf("provider-%02d", i)
 		if _, exists := providers[pid]; !exists {
 			t.Errorf("provider %q missing after concurrent writes", pid)
+		}
+	}
+}
+
+func TestWriteUserProviderPatchConcurrentAcrossSymlinkAliasNoLostUpdates(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+
+	root := t.TempDir()
+	realHome := filepath.Join(root, "real-home")
+	if err := os.MkdirAll(realHome, 0o700); err != nil {
+		t.Fatalf("mkdir realHome: %v", err)
+	}
+	aliasHome := filepath.Join(root, "alias-home")
+	if err := os.Symlink(realHome, aliasHome); err != nil {
+		t.Fatalf("create symlink: %v", err)
+	}
+
+	// Neither profiles/web nor cordis.patch.yml exists yet; lock keys must still match.
+	realPatch := UserProfilePatchPath(realHome)
+	aliasPatch := UserProfilePatchPath(aliasHome)
+	if gotReal, gotAlias := canonicalPatchLockKey(realPatch), canonicalPatchLockKey(aliasPatch); gotReal != gotAlias {
+		t.Fatalf("canonicalPatchLockKey mismatch: real=%q alias=%q", gotReal, gotAlias)
+	}
+
+	preset, ok, err := presets.Find("vllm-qwen4")
+	if err != nil || !ok {
+		t.Fatalf("presets.Find(vllm-qwen4) = %v, %v", ok, err)
+	}
+
+	const perPath = 6
+	var wg sync.WaitGroup
+	errCh := make(chan error, perPath*2)
+	start := make(chan struct{})
+
+	for i := 0; i < perPath; i++ {
+		i := i
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := WriteUserProviderPatch(realHome, preset, ProviderSetupInput{
+				PresetID:   preset.ID,
+				ProviderID: fmt.Sprintf("real-provider-%02d", i),
+				BaseURL:    fmt.Sprintf("http://127.0.0.1:%d/v1", 8100+i),
+				Model:      fmt.Sprintf("real-model-%02d", i),
+				ApiKeyEnv:  fmt.Sprintf("REAL_KEY_%02d", i),
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := WriteUserProviderPatch(aliasHome, preset, ProviderSetupInput{
+				PresetID:   preset.ID,
+				ProviderID: fmt.Sprintf("alias-provider-%02d", i),
+				BaseURL:    fmt.Sprintf("http://127.0.0.1:%d/v1", 8200+i),
+				Model:      fmt.Sprintf("alias-model-%02d", i),
+				ApiKeyEnv:  fmt.Sprintf("ALIAS_KEY_%02d", i),
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent symlink WriteUserProviderPatch failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(realPatch)
+	if err != nil {
+		t.Fatalf("read final cordis.patch.yml: %v", err)
+	}
+	var rows []map[string]any
+	if err := yaml.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("unmarshal final cordis.patch.yml: %v", err)
+	}
+	var providers map[string]any
+	for _, row := range rows {
+		if row["id"] == "llm-pi-ai" {
+			cfg, _ := row["config"].(map[string]any)
+			providers, _ = cfg["providers"].(map[string]any)
+		}
+	}
+	if len(providers) != perPath*2 {
+		t.Fatalf("expected %d providers across symlink aliases, got %d (lost update detected)", perPath*2, len(providers))
+	}
+	for i := 0; i < perPath; i++ {
+		if _, ok := providers[fmt.Sprintf("real-provider-%02d", i)]; !ok {
+			t.Errorf("missing real-provider-%02d", i)
+		}
+		if _, ok := providers[fmt.Sprintf("alias-provider-%02d", i)]; !ok {
+			t.Errorf("missing alias-provider-%02d", i)
 		}
 	}
 }
