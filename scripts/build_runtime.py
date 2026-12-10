@@ -236,11 +236,17 @@ def _should_remove_package_dir(pkg_rel: str) -> bool:
 
 
 def _is_package_root(path: Path) -> bool:
-    """Return True when `path` is a top-level package directory under any `node_modules`."""
+    """Return True when `path` is a package root directory under any `node_modules`."""
     parent = path.parent
     if parent.name == "node_modules":
-        return True
-    return parent.name.startswith("@") and parent.parent.name == "node_modules"
+        return bool(path.name) and not path.name.startswith(("@", "."))
+    return (
+        parent.name.startswith("@")
+        and len(parent.name) > 1
+        and parent.parent.name == "node_modules"
+        and bool(path.name)
+        and not path.name.startswith(".")
+    )
 
 
 def prune_runtime_tree(runtime_dir: Path, platform: str) -> dict[str, int]:

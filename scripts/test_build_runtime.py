@@ -26,6 +26,7 @@ from build_common import (
     patch_llm_pi_ai_package,
 )
 from build_runtime import (
+    _is_package_root,
     build_runtime,
     compile_and_install_builtin_plugin,
     generate_size_report,
@@ -161,6 +162,21 @@ class BuildRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Cyclic directory symlink"):
                 dereference_symlinks(root)
 
+    def test_is_package_root_distinguishes_scopes_dotdirs_and_nested_packages(self) -> None:
+        nm = Path("/tmp/runtime/dsh/node_modules")
+        self.assertFalse(_is_package_root(nm))
+        self.assertFalse(_is_package_root(nm / "@scope"))
+        self.assertFalse(_is_package_root(nm / ".bin"))
+        self.assertFalse(_is_package_root(nm / ".pnpm"))
+        self.assertTrue(_is_package_root(nm / "pkg"))
+        self.assertTrue(_is_package_root(nm / "@scope" / "doc"))
+        self.assertFalse(_is_package_root(nm / "@scope" / "doc" / "doc"))
+        self.assertFalse(_is_package_root(nm / "yaml" / "dist"))
+        self.assertFalse(_is_package_root(nm / "yaml" / "dist" / "doc"))
+        self.assertFalse(_is_package_root(nm / "pkg-a" / "node_modules" / "@scope"))
+        self.assertTrue(_is_package_root(nm / "pkg-a" / "node_modules" / "@scope" / "tests"))
+        self.assertFalse(_is_package_root(nm / "pkg-a" / "node_modules" / "@scope" / "tests" / "tests"))
+
     def test_prune_runtime_tree_and_verify_native_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rt = Path(tmp) / "runtime"
@@ -188,6 +204,17 @@ class BuildRuntimeTests(unittest.TestCase):
             (nm / "pkg" / "doc" / "guide.txt").write_text("docs", encoding="utf-8")
             (nm / "yaml" / "dist" / "doc").mkdir(parents=True)
             (nm / "yaml" / "dist" / "doc" / "directives.js").write_text("export const ok = 1;", encoding="utf-8")
+            (nm / "@scope" / "doc" / "doc").mkdir(parents=True)
+            (nm / "@scope" / "doc" / "index.js").write_text("export const doc = 1;", encoding="utf-8")
+            (nm / "@scope" / "doc" / "doc" / "readme.md").write_text("# doc", encoding="utf-8")
+            (nm / "@scope" / "tests").mkdir(parents=True)
+            (nm / "@scope" / "tests" / "index.js").write_text("export const tests = 1;", encoding="utf-8")
+            (nm / "@scope" / "example").mkdir(parents=True)
+            (nm / "@scope" / "example" / "index.js").write_text("export const example = 1;", encoding="utf-8")
+            nested_scoped = nm / "pkg-a" / "node_modules" / "@scope" / "tests"
+            (nested_scoped / "tests").mkdir(parents=True)
+            (nested_scoped / "index.js").write_text("export const nested = 1;", encoding="utf-8")
+            (nested_scoped / "tests" / "spec.js").write_text("test('spec', () => {});", encoding="utf-8")
             (nm / "pkg" / "index.js").write_text("export default 1;", encoding="utf-8")
             (nm / "pkg" / "index.js.map").write_text("{}", encoding="utf-8")
             (nm / "pkg" / "index.d.ts").write_text("export {};", encoding="utf-8")
@@ -204,6 +231,30 @@ class BuildRuntimeTests(unittest.TestCase):
             self.assertTrue(
                 (nm / "yaml" / "dist" / "doc" / "directives.js").is_file(),
                 "nested runtime code directories like yaml/dist/doc must never be pruned",
+            )
+            self.assertTrue(
+                (nm / "@scope" / "doc" / "index.js").is_file(),
+                "scoped package @scope/doc must never be pruned",
+            )
+            self.assertTrue(
+                (nm / "@scope" / "tests" / "index.js").is_file(),
+                "scoped package @scope/tests must never be pruned",
+            )
+            self.assertTrue(
+                (nm / "@scope" / "example" / "index.js").is_file(),
+                "scoped package @scope/example must never be pruned",
+            )
+            self.assertFalse(
+                (nm / "@scope" / "doc" / "doc").exists(),
+                "top-level doc subdir inside scoped package @scope/doc should be pruned",
+            )
+            self.assertTrue(
+                (nested_scoped / "index.js").is_file(),
+                "nested scoped package @scope/tests must never be pruned",
+            )
+            self.assertFalse(
+                (nested_scoped / "tests").exists(),
+                "top-level tests subdir inside nested scoped package @scope/tests should be pruned",
             )
             self.assertFalse((nm / "pkg" / "index.js.map").exists())
             self.assertFalse((nm / "pkg" / "index.d.ts").exists())
