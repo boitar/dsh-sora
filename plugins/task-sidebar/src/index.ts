@@ -26,10 +26,12 @@ export * from './state-store.ts'
 
 export const name = 'dsh-mygo-task-sidebar'
 export const API_STATE_PATH = '/api/dsh-mygo/task-sidebar/state'
+export const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
 
 export interface TaskSidebarPluginConfig {
   readonly dshHome?: string
   readonly defaultViewMode?: ViewMode
+  readonly bodyReadTimeoutMs?: number
 }
 
 export type HostHttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
@@ -81,6 +83,39 @@ function sendJson(
     ...(extraHeaders ?? {}),
   })
   res.end(JSON.stringify(body))
+}
+
+function sendJsonAndClose(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+): void {
+  const terminate = (): void => {
+    try {
+      req.destroy()
+    } catch {
+      // ignore
+    }
+    try {
+      req.socket?.destroy()
+    } catch {
+      // ignore
+    }
+  }
+  if (res.writableEnded) {
+    terminate()
+    return
+  }
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    connection: 'close',
+  })
+  res.end(JSON.stringify(body), () => {
+    terminate()
+  })
 }
 
 function sendHeadOk(res: ServerResponse): void {
@@ -161,56 +196,78 @@ export function enforceTaskSidebarOwnerAdmission(
   return null
 }
 
-async function readBoundedJsonBody(
+type ReadBoundedJsonBodyResult =
+  | { readonly ok: true; readonly value: unknown }
+  | {
+      readonly ok: false
+      readonly status: 400 | 408 | 413
+      readonly error: string
+      readonly closeConnection?: boolean
+    }
+
+export async function readBoundedJsonBody(
   req: IncomingMessage,
   maxBytes: number,
-): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
+  timeoutMs: number = DEFAULT_BODY_READ_TIMEOUT_MS,
+): Promise<ReadBoundedJsonBodyResult> {
   const declaredLen = req.headers['content-length']
   if (declaredLen !== undefined) {
     const rawLen = Array.isArray(declaredLen) ? declaredLen[0] : declaredLen
     const parsed = Number(rawLen)
     if (Number.isFinite(parsed) && parsed > maxBytes) {
-      req.resume()
-      return { ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` }
+      req.pause()
+      return {
+        ok: false,
+        status: 413,
+        error: `Payload exceeds maximum of ${maxBytes} bytes`,
+        closeConnection: true,
+      }
     }
   }
 
   return new Promise((resolvePromise) => {
     const chunks: Buffer[] = []
     let total = 0
-    let exceeded = false
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
 
-    const finish = (
-      result: { ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string },
-    ): void => {
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onError)
+      req.off('aborted', onAborted)
+    }
+
+    const finish = (result: ReadBoundedJsonBodyResult): void => {
       if (settled) return
       settled = true
+      cleanup()
       resolvePromise(result)
     }
 
-    req.on('data', (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string): void => {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       total += buf.length
       if (total > maxBytes) {
-        exceeded = true
         chunks.length = 0
-        if (total > maxBytes * 2) {
-          finish({ ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` })
-        }
+        req.pause()
+        finish({
+          ok: false,
+          status: 413,
+          error: `Payload exceeds maximum of ${maxBytes} bytes`,
+          closeConnection: true,
+        })
         return
       }
-      if (!exceeded) {
-        chunks.push(buf)
-      }
-    })
+      chunks.push(buf)
+    }
 
-    req.on('end', () => {
-      if (exceeded) {
-        finish({ ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` })
-        return
-      }
-      const text = Buffer.concat(chunks).toString('utf8')
+    const onEnd = (): void => {
+      const text = Buffer.concat(chunks, total).toString('utf8')
       if (!text.trim()) {
         finish({ ok: false, status: 400, error: 'Empty JSON body' })
         return
@@ -220,18 +277,49 @@ async function readBoundedJsonBody(
       } catch {
         finish({ ok: false, status: 400, error: 'Invalid JSON body' })
       }
-    })
+    }
 
-    req.on('error', () => {
-      finish({ ok: false, status: 400, error: 'Failed to read request body' })
-    })
+    const onError = (): void => {
+      finish({ ok: false, status: 400, error: 'Failed to read request body', closeConnection: true })
+    }
+
+    const onAborted = (): void => {
+      finish({ ok: false, status: 400, error: 'Request aborted', closeConnection: true })
+    }
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        chunks.length = 0
+        req.pause()
+        finish({
+          ok: false,
+          status: 408,
+          error: `Request body timed out after ${timeoutMs}ms`,
+          closeConnection: true,
+        })
+      }, timeoutMs)
+      timer.unref?.()
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
   })
+}
+
+export interface TaskSidebarHandlerOptions {
+  readonly maxBodyBytes?: number
+  readonly bodyReadTimeoutMs?: number
 }
 
 export function createTaskSidebarStateHandler(
   store: TaskSidebarStateStore,
   getConnection: () => ConnectionServiceLike | undefined,
+  options: TaskSidebarHandlerOptions = {},
 ): HostHttpHandler {
+  const maxBodyBytes = options.maxBodyBytes ?? MAX_STATE_BODY_BYTES
+  const bodyReadTimeoutMs = options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const denied = enforceTaskSidebarOwnerAdmission(getConnection(), req)
@@ -252,9 +340,13 @@ export function createTaskSidebarStateHandler(
       }
 
       if (method === 'PATCH') {
-        const parsedBody = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
+        const parsedBody = await readBoundedJsonBody(req, maxBodyBytes, bodyReadTimeoutMs)
         if (!parsedBody.ok) {
-          sendJson(res, parsedBody.status, { error: parsedBody.error })
+          if (parsedBody.closeConnection) {
+            sendJsonAndClose(req, res, parsedBody.status, { error: parsedBody.error })
+          } else {
+            sendJson(res, parsedBody.status, { error: parsedBody.error })
+          }
           return
         }
         const validated = validateStatePatch(parsedBody.value)
@@ -298,7 +390,11 @@ export function apply(
         : undefined) ?? wsCtx.webServer
     if (!webServer || typeof webServer.register !== 'function') return
 
-    const handler = createTaskSidebarStateHandler(store, () => resolveConnection(wsCtx, ctx))
+    const handler = createTaskSidebarStateHandler(
+      store,
+      () => resolveConnection(wsCtx, ctx),
+      { bodyReadTimeoutMs: config.bodyReadTimeoutMs },
+    )
     const registerRoute = () =>
       webServer.register({
         kind: 'exact',

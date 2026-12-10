@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -20,6 +20,7 @@ import {
   isCrossPlatformAbsolutePath,
   loadDedupIndex,
   persistNewV4Session,
+  readFileBounded,
   readV4SessionFile,
   reconstructHyphenEncodedPath,
   resolveGitWorktreeMainRepo,
@@ -1151,6 +1152,56 @@ describe('@dsh-mygo/dsh-session-import', () => {
         return new Response(JSON.stringify({ version: 1, revision: 3 }), { status: 200 })
       })
       assert.equal(settled, 2)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('readFileBounded rejects outside/leaf symlinks without TOCTOU and enforces strict size bounds', async () => {
+    const { root, homeDir } = await makeTempSandbox()
+    try {
+      const outsideSecret = join(root, 'outside-secret.txt')
+      await writeFile(outsideSecret, 'TOP-SECRET-CONTENT', 'utf8')
+
+      const normalFile = join(homeDir, 'ok.jsonl')
+      await writeFile(normalFile, '0123456789abcdef', 'utf8') // 16 bytes
+
+      // 1. Symlink pointing outside allowedRoot -> SYMLINK_ESCAPE
+      const escapeLink = join(homeDir, 'escape.jsonl')
+      await symlink(outsideSecret, escapeLink)
+      await assert.rejects(
+        () => readFileBounded(escapeLink, 1024, homeDir),
+        { code: 'SYMLINK_ESCAPE' },
+      )
+
+      // 2. Direct leaf symlink even without allowedRoot -> rejected atomically by O_NOFOLLOW
+      await assert.rejects(
+        () => readFileBounded(escapeLink, 1024),
+        { code: 'SYMLINK_ESCAPE' },
+      )
+
+      // 3. Normal bounded read succeeds at exact maxBytes boundary
+      const okBuf = await readFileBounded(normalFile, 16, homeDir)
+      assert.equal(okBuf.toString('utf8'), '0123456789abcdef')
+
+      // 4. Exceeding maxBytes by 1 byte -> FILE_TOO_LARGE
+      await assert.rejects(
+        () => readFileBounded(normalFile, 15, homeDir),
+        { code: 'FILE_TOO_LARGE' },
+      )
+
+      // 5. Oversized sparse file rejected immediately via handle.stat() before allocation
+      const sparseFile = join(homeDir, 'sparse.jsonl')
+      const fh = await open(sparseFile, 'w')
+      try {
+        await fh.truncate(4 * 1024 * 1024)
+      } finally {
+        await fh.close()
+      }
+      await assert.rejects(
+        () => readFileBounded(sparseFile, 64 * 1024, homeDir),
+        { code: 'FILE_TOO_LARGE' },
+      )
     } finally {
       await rm(root, { recursive: true, force: true })
     }

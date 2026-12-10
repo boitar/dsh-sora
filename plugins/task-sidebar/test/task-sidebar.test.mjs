@@ -3,30 +3,39 @@ import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import test from 'node:test'
 
 import {
   API_STATE_PATH,
+  MAX_STATE_BODY_BYTES,
   STATE_FILENAME,
   apply as applyHost,
   applyStatePatch,
   buildPinClearPatch,
   canSnoozeOrSettle,
   computeSnoozePreset,
+  createDefaultState,
+  createTaskSidebarStateHandler,
   hasPersistentContinuationError,
   mergePendingPatches,
   normalizeTaskState,
   pickAutoNextSessionId,
+  readBoundedJsonBody,
   sectionOf,
   shouldMarkReadOnTransition,
   sortActiveSessions,
   sortSettledSessions,
   sortSnoozedSessions,
+  TaskSidebarStateStore,
   validateStatePatch,
 } from '../src/index.ts'
 import {
+  BACKOFF_DELAYS_MS,
+  IMMEDIATE_CONFLICT_RETRIES,
   SIDEBAR_SLOT_PRIORITY,
   TASK_SIDEBAR_MESSAGES,
+  TaskSidebarSyncController,
   apply as applyClient,
   resolveExternalEntryProps,
 } from '../src/client/index.ts'
@@ -462,14 +471,48 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
       assert.equal(resp.status, 400, `expected 400 for ${JSON.stringify(badBody)}`)
     }
 
-    // Oversized body (> 1 MiB) -> 413
-    const huge = JSON.stringify({ baseRevision: 1, padding: 'x'.repeat(1024 * 1024 + 32) })
-    resp = await fetch(baseUrl, {
-      method: 'PATCH',
-      headers: { 'content-type': 'application/json' },
-      body: huge,
+    // Oversized Content-Length (> 1 MiB) -> immediate 413 + Connection: close + socket disconnect without draining
+    const oversizedRes = await new Promise((resolveReq, rejectReq) => {
+      let socketClosed = false
+      const r = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: API_STATE_PATH,
+          method: 'PATCH',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': String(MAX_STATE_BODY_BYTES + 4096),
+          },
+        },
+        (res) => {
+          res.socket?.once('close', () => {
+            socketClosed = true
+          })
+          let raw = ''
+          res.on('data', (c) => {
+            raw += c
+          })
+          res.on('end', () => {
+            setTimeout(() => {
+              resolveReq({
+                status: res.statusCode,
+                connection: res.headers.connection,
+                body: raw,
+                socketClosed,
+              })
+            }, 20)
+          })
+        },
+      )
+      r.on('error', (err) => {
+        if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') rejectReq(err)
+      })
+      r.flushHeaders()
     })
-    assert.equal(resp.status, 413)
+    assert.equal(oversizedRes.status, 413)
+    assert.equal(oversizedRes.connection, 'close')
+    assert.equal(oversizedRes.socketClosed, true)
 
     // Unsupported method -> 405
     resp = await fetch(baseUrl, { method: 'DELETE' })
@@ -592,4 +635,321 @@ test('resolveExternalEntryProps binds top-level entry.inject hooks/keyedHooks to
   assert.deepEqual(props.useForgeFact('s1'), { key: 's1', ok: true })
   assert.equal(typeof props.t, 'function')
   assert.equal(props.t('badge'), 'forge:badge')
+})
+
+test('Host PATCH hard-stops streaming oversized body (413+close) and enforces read timeout (408+close)', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-task-sidebar-limits-'))
+  let server = null
+  try {
+    const store = new TaskSidebarStateStore(dir)
+    const handler = createTaskSidebarStateHandler(
+      store,
+      () => ({ admit: () => ({ peer: { principal: { kind: 'owner' } } }) }),
+      { maxBodyBytes: 8 * 1024, bodyReadTimeoutMs: 70 },
+    )
+    server = http.createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address()
+
+    // 1. Streaming chunked overflow (no Content-Length) -> immediate 413 + Connection: close
+    const streamRes = await new Promise((resolveReq, rejectReq) => {
+      let chunksSent = 0
+      let settled = false
+      let interval = null
+      const r = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: API_STATE_PATH,
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+        },
+        (resp) => {
+          if (interval) clearInterval(interval)
+          let raw = ''
+          resp.on('data', (c) => {
+            raw += c
+          })
+          resp.on('end', () => {
+            if (!settled) {
+              settled = true
+              resolveReq({ status: resp.statusCode, connection: resp.headers.connection, chunksSent })
+            }
+          })
+        },
+      )
+      r.on('error', (err) => {
+        if (interval) clearInterval(interval)
+        if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET' && !settled) {
+          settled = true
+          rejectReq(err)
+        }
+      })
+      const chunk = Buffer.alloc(4 * 1024, 0x7a)
+      interval = setInterval(() => {
+        if (r.destroyed || settled) {
+          clearInterval(interval)
+          return
+        }
+        chunksSent += 1
+        r.write(chunk)
+        if (chunksSent >= 20) clearInterval(interval)
+      }, 5)
+    })
+    assert.equal(streamRes.status, 413)
+    assert.equal(streamRes.connection, 'close')
+    assert.ok(streamRes.chunksSent < 10, `expected early abort, sent ${streamRes.chunksSent} chunks`)
+
+    // Verify readBoundedJsonBody detaches data/end listeners immediately on overflow
+    const fakeReq = new Readable({ read() {} })
+    fakeReq.headers = {}
+    const readP = readBoundedJsonBody(fakeReq, 32, 500)
+    fakeReq.push(Buffer.alloc(24, 0x61))
+    fakeReq.push(Buffer.alloc(24, 0x62))
+    const readRes = await readP
+    assert.equal(readRes.ok, false)
+    assert.equal(readRes.status, 413)
+    assert.equal(fakeReq.listenerCount('data'), 0)
+    assert.equal(fakeReq.listenerCount('end'), 0)
+
+    // 2. Slow/stalled request body -> 408 Request Timeout + Connection: close + socket closed
+    const timeoutRes = await new Promise((resolveReq, rejectReq) => {
+      let socketClosed = false
+      const r = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          path: API_STATE_PATH,
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json', 'content-length': '64' },
+        },
+        (resp) => {
+          resp.socket?.once('close', () => {
+            socketClosed = true
+          })
+          let raw = ''
+          resp.on('data', (c) => {
+            raw += c
+          })
+          resp.on('end', () => {
+            setTimeout(() => {
+              resolveReq({
+                status: resp.statusCode,
+                connection: resp.headers.connection,
+                body: raw,
+                socketClosed,
+              })
+            }, 20)
+          })
+        },
+      )
+      r.on('error', (err) => {
+        if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') rejectReq(err)
+      })
+      r.write('{"baseRevision":0,')
+      // Intentionally stall
+    })
+    assert.equal(timeoutRes.status, 408)
+    assert.equal(timeoutRes.connection, 'close')
+    assert.equal(timeoutRes.socketClosed, true)
+  } finally {
+    if (server) {
+      await new Promise((r) => server.close(r))
+    }
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('TaskSidebarSyncController recovers via exponential backoff after 4 consecutive 409 conflicts', async () => {
+  const scheduled = []
+  let clearedCount = 0
+  let calls = 0
+  const base = createDefaultState('status')
+  const statuses = []
+
+  const ctrl = new TaskSidebarSyncController({
+    initialState: base,
+    apiUrl: API_STATE_PATH,
+    immediateAttempts: IMMEDIATE_CONFLICT_RETRIES,
+    backoffDelaysMs: BACKOFF_DELAYS_MS,
+    scheduleTimer(fn, ms) {
+      const token = { fn, ms, cleared: false }
+      scheduled.push(token)
+      return token
+    },
+    clearTimer(token) {
+      if (token && !token.cleared) {
+        token.cleared = true
+        clearedCount += 1
+      }
+    },
+    onSyncStatusChange(st) {
+      statuses.push(st)
+    },
+    async fetchImpl(_url, init) {
+      calls += 1
+      const body = JSON.parse(init.body)
+      if (calls <= 4) {
+        assert.equal(body.baseRevision, calls - 1)
+        return {
+          status: 409,
+          async json() {
+            return {
+              error: 'Revision conflict',
+              current: { ...base, revision: calls, prefs: { ...base.prefs, showWorking: false } },
+            }
+          },
+        }
+      }
+      // 5th attempt (backoff #1) succeeds
+      assert.equal(body.baseRevision, 4)
+      assert.equal(body.prefs.autoNext, false)
+      return {
+        status: 200,
+        async json() {
+          return {
+            ...base,
+            revision: 5,
+            prefs: { ...base.prefs, showWorking: false, autoNext: false },
+          }
+        },
+      }
+    },
+  })
+
+  await ctrl.commitPatch({ prefs: { autoNext: false } })
+  // First 4 attempts returned 409 immediately; now waiting on 1st backoff timer (1000ms)
+  assert.equal(calls, 4)
+  assert.equal(scheduled.length, 1)
+  assert.equal(scheduled[0].ms, 1000)
+  assert.deepEqual(ctrl.getSyncStatus(), { phase: 'retrying', attempt: 1, maxAttempts: 3 })
+  assert.ok(ctrl.getPendingPatch(), 'pending patch retained during scheduled backoff')
+
+  // Trigger backoff #1 -> 5th attempt succeeds
+  scheduled[0].fn()
+  // Allow async flush microtasks to settle
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+
+  assert.equal(calls, 5)
+  assert.equal(ctrl.getState().revision, 5)
+  assert.equal(ctrl.getState().prefs.autoNext, false)
+  assert.equal(ctrl.getState().prefs.showWorking, false)
+  assert.equal(ctrl.getPendingPatch(), null)
+  assert.deepEqual(ctrl.getSyncStatus(), { phase: 'idle' })
+  assert.ok(statuses.some((s) => s.phase === 'retrying'))
+  assert.equal(clearedCount, 0)
+  ctrl.dispose()
+})
+
+test('TaskSidebarSyncController rolls back cleanly to latest server snapshot and exposes error after all retries exhaust', async () => {
+  const scheduled = []
+  let clearedCount = 0
+  let calls = 0
+  let shouldSucceedNow = false
+  const base = createDefaultState('status')
+
+  const ctrl = new TaskSidebarSyncController({
+    initialState: base,
+    apiUrl: API_STATE_PATH,
+    immediateAttempts: IMMEDIATE_CONFLICT_RETRIES,
+    backoffDelaysMs: BACKOFF_DELAYS_MS,
+    scheduleTimer(fn, ms) {
+      const token = { fn, ms, cleared: false }
+      scheduled.push(token)
+      return token
+    },
+    clearTimer(token) {
+      if (token && !token.cleared) {
+        token.cleared = true
+        clearedCount += 1
+      }
+    },
+    async fetchImpl(_url, init) {
+      calls += 1
+      const body = JSON.parse(init.body)
+      if (!shouldSucceedNow) {
+        return {
+          status: 409,
+          async json() {
+            return {
+              error: 'Revision conflict',
+              current: {
+                ...base,
+                revision: calls,
+                prefs: { ...base.prefs, viewMode: 'workspace', autoNext: true },
+              },
+            }
+          },
+        }
+      }
+      return {
+        status: 200,
+        async json() {
+          return {
+            ...base,
+            revision: body.baseRevision + 1,
+            prefs: { ...base.prefs, viewMode: 'workspace', autoNext: body.prefs.autoNext },
+          }
+        },
+      }
+    },
+  })
+
+  await ctrl.commitPatch({ prefs: { autoNext: false } })
+  // 4 immediate 409s -> backoff #1 scheduled at 1000ms
+  assert.equal(calls, 4)
+  assert.equal(scheduled.length, 1)
+  assert.equal(scheduled[0].ms, 1000)
+
+  // Fire backoff #1 (attempt 5 -> 409) -> backoff #2 scheduled at 2000ms
+  scheduled[0].fn()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(calls, 5)
+  assert.equal(scheduled.length, 2)
+  assert.equal(scheduled[1].ms, 2000)
+  assert.deepEqual(ctrl.getSyncStatus(), { phase: 'retrying', attempt: 2, maxAttempts: 3 })
+
+  // Fire backoff #2 (attempt 6 -> 409) -> backoff #3 scheduled at 4000ms
+  scheduled[1].fn()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(calls, 6)
+  assert.equal(scheduled.length, 3)
+  assert.equal(scheduled[2].ms, 4000)
+  assert.deepEqual(ctrl.getSyncStatus(), { phase: 'retrying', attempt: 3, maxAttempts: 3 })
+
+  // Fire backoff #3 (attempt 7 -> 409) -> EXHAUSTED! Must clear pendingPatch, rollback to rev 7, expose error
+  scheduled[2].fn()
+  await new Promise((r) => setImmediate(r))
+  await new Promise((r) => setImmediate(r))
+  assert.equal(calls, 7)
+  assert.equal(ctrl.getPendingPatch(), null, 'dangling pendingPatch must be cleared on exhaustion')
+  assert.equal(ctrl.getState().revision, 7, 'state must roll back to latest server current snapshot')
+  assert.equal(ctrl.getState().prefs.autoNext, true, 'unpersisted optimistic autoNext=false must be rolled back')
+  assert.equal(ctrl.getState().prefs.viewMode, 'workspace')
+  const errStatus = ctrl.getSyncStatus()
+  assert.equal(errStatus.phase, 'error')
+  assert.equal(errStatus.reason, 'conflict-exhausted')
+  assert.deepEqual(errStatus.lastFailedPatch, { prefs: { autoNext: false } })
+
+  // User clicks manual retry -> recovers cleanly!
+  shouldSucceedNow = true
+  await ctrl.retryLastFailed()
+  assert.equal(calls, 8)
+  assert.equal(ctrl.getState().revision, 8)
+  assert.equal(ctrl.getState().prefs.autoNext, false)
+  assert.equal(ctrl.getPendingPatch(), null)
+  assert.deepEqual(ctrl.getSyncStatus(), { phase: 'idle' })
+
+  // Verify dispose() cancels an active backoff timer
+  shouldSucceedNow = false
+  await ctrl.commitPatch({ prefs: { showWorking: false } })
+  assert.equal(ctrl.hasPendingTimer(), true)
+  ctrl.dispose()
+  assert.equal(ctrl.hasPendingTimer(), false)
+  assert.ok(clearedCount >= 1)
 })

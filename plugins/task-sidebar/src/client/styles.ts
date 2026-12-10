@@ -222,6 +222,49 @@ export const TASK_SIDEBAR_CSS = `
   border: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary, #18181b) 8%, transparent);
 }
 
+.dsh-ts-sync-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 0 10px 6px 10px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #52525b);
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #18181b) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary, #18181b) 10%, transparent);
+}
+
+.dsh-ts-sync-banner[data-sync-phase="error"] {
+  color: #b91c1c;
+  background: color-mix(in srgb, #dc2626 9%, transparent);
+  border-color: color-mix(in srgb, #dc2626 24%, transparent);
+}
+
+.dsh-ts-sync-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dsh-ts-sync-action {
+  appearance: none;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.dsh-ts-sync-action:hover {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+
 .dsh-ts-list {
   flex: 1 1 auto;
   min-height: 0;

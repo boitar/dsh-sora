@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import test, { describe, it } from 'node:test'
 
 import {
@@ -10,6 +11,10 @@ import {
   API_STATE_PATH,
   BUILTIN_THEMES,
   CUSTOM_THEME_ID,
+  MAX_LOCAL_JSON_SKIN_BYTES,
+  MAX_LOCAL_SKIN_CANDIDATES,
+  MAX_SKIPPED_FILES,
+  MAX_STATE_BODY_BYTES,
   MINIMAL_SHELL_CSS,
   REMOVED_LEGACY_IMAGE_SKINS,
   STATE_FILENAME,
@@ -17,6 +22,9 @@ import {
   contrastRatio,
   derivePaletteTokens,
   mixOklab,
+  readBoundedHandle,
+  readBoundedJsonBody,
+  readBoundedSkinFile,
   relativeLuminance,
   renderAllBuiltinThemesCss,
   resolveMigratedThemeId,
@@ -245,8 +253,101 @@ describe('local JSON-only $DSH_HOME/skins/ scanner', () => {
 
       const skippedNames = result.skippedFiles.map((f) => f.fileName).sort()
       assert.deepEqual(skippedNames, ['bad-hex.json', 'link.json', 'syntax-err.json'])
+      assert.equal(result.truncated, false)
     } finally {
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('caps candidate JSON scanning and skippedFiles with truncated=true when directory exceeds limits', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-skins-cap-'))
+    try {
+      const totalInvalid = MAX_LOCAL_SKIN_CANDIDATES + 12
+      for (let i = 0; i < totalInvalid; i += 1) {
+        const idx = String(i).padStart(3, '0')
+        await writeFile(join(dir, `invalid-${idx}.json`), '{broken-json', 'utf8')
+      }
+
+      const result = await scanLocalJsonThemes(dir)
+      assert.equal(result.themes.length, 0)
+      assert.equal(result.scannedCandidates, MAX_LOCAL_SKIN_CANDIDATES)
+      assert.ok(result.skippedFiles.length <= MAX_SKIPPED_FILES)
+      assert.equal(result.skippedFiles.length, MAX_SKIPPED_FILES)
+      assert.equal(result.truncated, true)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('blocks outside symlinks via O_NOFOLLOW, rejects oversized sparse files pre-read, and aborts read-phase growth', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-offline-skins-sec-'))
+    const skinsDir = join(parent, 'skins')
+    const outsideFile = join(parent, 'outside.json')
+    try {
+      const { mkdir, realpath } = await import('node:fs/promises')
+      await mkdir(skinsDir, { recursive: true })
+      await writeFile(
+        outsideFile,
+        JSON.stringify({
+          name: 'Outside Theme',
+          appearance: 'dark',
+          bg: '#101010',
+          bgElevated: '#1a1a1a',
+          fg: '#f0f0f0',
+          accent: '#60a5fa',
+        }),
+        'utf8',
+      )
+
+      // 1. Symlink pointing outside skinsDir -> rejected atomically
+      const escapeLink = join(skinsDir, 'escape.json')
+      await symlink(outsideFile, escapeLink)
+      const realSkins = await realpath(skinsDir)
+      await assert.rejects(
+        () => readBoundedSkinFile(escapeLink, MAX_LOCAL_JSON_SKIN_BYTES, realSkins),
+        /Symbolic links are not permitted|escapes skins directory/,
+      )
+
+      // 2. Oversized sparse file -> rejected at handle.stat() pre-read check with zero content read
+      const sparsePath = join(skinsDir, 'sparse-huge.json')
+      const fh = await open(sparsePath, 'w')
+      try {
+        await fh.truncate(MAX_LOCAL_JSON_SKIN_BYTES + 1024 * 1024)
+      } finally {
+        await fh.close()
+      }
+      await assert.rejects(
+        () => readBoundedSkinFile(sparsePath, MAX_LOCAL_JSON_SKIN_BYTES, realSkins),
+        /exceeds .* bytes limit/,
+      )
+
+      const scanned = await scanLocalJsonThemes(skinsDir)
+      assert.equal(scanned.themes.length, 0)
+      assert.deepEqual(
+        scanned.skippedFiles.map((f) => f.fileName).sort(),
+        ['escape.json', 'sparse-huge.json'],
+      )
+
+      // 3. Read-phase growth beyond maxBytes -> aborts immediately without further reads
+      let readCalls = 0
+      const growingHandle = {
+        async stat() {
+          return { isFile: () => true, size: 32 }
+        },
+        async read(buffer, offset, length) {
+          readCalls += 1
+          const chunkLen = Math.min(40, length)
+          buffer.fill(0x61, offset, offset + chunkLen)
+          return { bytesRead: chunkLen }
+        },
+      }
+      await assert.rejects(
+        () => readBoundedHandle(growingHandle, 64),
+        /File exceeds 64 bytes limit/,
+      )
+      assert.equal(readCalls, 2, 'read loop must abort immediately once cumulative bytes exceed maxBytes')
+    } finally {
+      await rm(parent, { recursive: true, force: true })
     }
   })
 })
@@ -388,9 +489,49 @@ describe('Host routes single-arg Node HTTP contract, fail-closed owner admission
       assert.equal((await invoke(API_STATE_PATH, 'PUT', { activeThemeId: 'custom' })).status, 400)
       assert.equal((await invoke(API_STATE_PATH, 'PUT', { activeThemeId: 'maid-atelier' })).status, 400)
 
-      // Oversized body (> 64 KiB) -> 413
-      const huge = JSON.stringify({ activeThemeId: 'oled', pad: 'x'.repeat(65 * 1024) })
-      assert.equal((await invoke(API_STATE_PATH, 'PUT', undefined, huge)).status, 413)
+      // Oversized body (> 64 KiB) -> 413 + Connection: close
+      const hugeLen = MAX_STATE_BODY_BYTES + 1024
+      const oversizedRes = await new Promise((resolveReq, rejectReq) => {
+        let socketClosed = false
+        const r = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: API_STATE_PATH,
+            method: 'PUT',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': String(hugeLen),
+            },
+          },
+          (resp) => {
+            resp.socket?.once('close', () => {
+              socketClosed = true
+            })
+            let raw = ''
+            resp.on('data', (c) => {
+              raw += c
+            })
+            resp.on('end', () => {
+              setTimeout(() => {
+                resolveReq({
+                  status: resp.statusCode,
+                  connection: resp.headers.connection,
+                  body: raw,
+                  socketClosed,
+                })
+              }, 20)
+            })
+          },
+        )
+        r.on('error', (err) => {
+          if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') rejectReq(err)
+        })
+        r.flushHeaders()
+      })
+      assert.equal(oversizedRes.status, 413)
+      assert.equal(oversizedRes.connection, 'close')
+      assert.equal(oversizedRes.socketClosed, true)
 
       // Unsupported method -> 405
       assert.equal((await invoke(API_CATALOG_PATH, 'POST')).status, 405)
@@ -402,6 +543,149 @@ describe('Host routes single-arg Node HTTP contract, fail-closed owner admission
       const saved = await getRes.json()
       assert.equal(saved.activeThemeId, CUSTOM_THEME_ID)
       assert.deepEqual(saved.customPalette, customPalette)
+    } finally {
+      if (server) {
+        await new Promise((r) => server.close(r))
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('hard-stops streaming oversized PUT body with 413+close and enforces 408 timeout on stalled bodies', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-skins-http-limits-'))
+    let server = null
+    try {
+      const routes = new Map()
+      const mockCtx = {
+        webServer: {
+          register(route) {
+            routes.set(route.path, route.handler)
+            return () => {}
+          },
+        },
+        connection: {
+          admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+        },
+      }
+      applyHost(mockCtx, { dshHome: dir, bodyReadTimeoutMs: 70 })
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end('not found')
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const { port } = server.address()
+
+      // 1. Streaming overflow (chunked, no Content-Length) -> 413 + Connection: close, stops reading immediately
+      const streamRes = await new Promise((resolveReq, rejectReq) => {
+        let chunksSent = 0
+        let settled = false
+        let interval = null
+        const r = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: API_STATE_PATH,
+            method: 'PUT',
+            headers: { 'content-type': 'application/json', 'transfer-encoding': 'chunked' },
+          },
+          (resp) => {
+            if (interval) clearInterval(interval)
+            let raw = ''
+            resp.on('data', (c) => {
+              raw += c
+            })
+            resp.on('end', () => {
+              if (!settled) {
+                settled = true
+                resolveReq({ status: resp.statusCode, connection: resp.headers.connection, body: raw, chunksSent })
+              }
+            })
+          },
+        )
+        r.on('error', (err) => {
+          if (interval) clearInterval(interval)
+          if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET' && !settled) {
+            settled = true
+            rejectReq(err)
+          }
+        })
+        const chunk = Buffer.alloc(16 * 1024, 0x78)
+        interval = setInterval(() => {
+          if (r.destroyed || settled) {
+            clearInterval(interval)
+            return
+          }
+          chunksSent += 1
+          r.write(chunk)
+          if (chunksSent >= 20) clearInterval(interval)
+        }, 5)
+      })
+      assert.equal(streamRes.status, 413)
+      assert.equal(streamRes.connection, 'close')
+      assert.ok(streamRes.chunksSent < 10, `expected early abort, sent ${streamRes.chunksSent} chunks`)
+
+      // Verify readBoundedJsonBody detaches listeners immediately on overflow
+      const fakeReq = new Readable({ read() {} })
+      fakeReq.headers = {}
+      const bodyPromise = readBoundedJsonBody(fakeReq, 32, 500)
+      fakeReq.push(Buffer.alloc(20, 0x61))
+      fakeReq.push(Buffer.alloc(20, 0x62))
+      const boundedRes = await bodyPromise
+      assert.equal(boundedRes.ok, false)
+      assert.equal(boundedRes.status, 413)
+      assert.equal(fakeReq.listenerCount('data'), 0)
+      assert.equal(fakeReq.listenerCount('end'), 0)
+
+      // 2. Slow/stalled request body -> 408 Request Timeout + Connection: close
+      const timeoutRes = await new Promise((resolveReq, rejectReq) => {
+        let socketClosed = false
+        const r = http.request(
+          {
+            host: '127.0.0.1',
+            port,
+            path: API_STATE_PATH,
+            method: 'PUT',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': '64',
+            },
+          },
+          (resp) => {
+            resp.socket?.once('close', () => {
+              socketClosed = true
+            })
+            let raw = ''
+            resp.on('data', (c) => {
+              raw += c
+            })
+            resp.on('end', () => {
+              setTimeout(() => {
+                resolveReq({
+                  status: resp.statusCode,
+                  connection: resp.headers.connection,
+                  body: raw,
+                  socketClosed,
+                })
+              }, 20)
+            })
+          },
+        )
+        r.on('error', (err) => {
+          if (err.code !== 'EPIPE' && err.code !== 'ECONNRESET') rejectReq(err)
+        })
+        r.write('{"activeThemeId":')
+        // Intentionally stall and never send remaining bytes
+      })
+      assert.equal(timeoutRes.status, 408)
+      assert.equal(timeoutRes.connection, 'close')
+      assert.equal(timeoutRes.socketClosed, true)
     } finally {
       if (server) {
         await new Promise((r) => server.close(r))

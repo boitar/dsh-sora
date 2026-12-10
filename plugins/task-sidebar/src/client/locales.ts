@@ -18,6 +18,11 @@ export const TASK_SIDEBAR_MESSAGES = {
     'header.options': '视图选项',
     'header.newSession': '新建会话',
     'header.readonlyHint': '状态存储不可用，当前仅只读展示',
+    'sync.retrying': '同步冲突，正在重试 ({attempt}/{max})，更改尚未保存…',
+    'sync.conflictExhausted': '同步冲突重试已耗尽，已回滚至服务端最新状态',
+    'sync.failed': '保存失败，已回滚至服务端状态',
+    'sync.retry': '手动重试',
+    'sync.dismiss': '关闭',
 
     'section.pinned': '置顶',
     'section.active': '活跃',
@@ -103,6 +108,11 @@ export const TASK_SIDEBAR_MESSAGES = {
     'header.options': 'View options',
     'header.newSession': 'New session',
     'header.readonlyHint': 'State storage unavailable; running in read-only mode',
+    'sync.retrying': 'Sync conflict, retrying ({attempt}/{max}) — changes unsaved…',
+    'sync.conflictExhausted': 'Sync retries exhausted; reverted to latest server state',
+    'sync.failed': 'Failed to save; reverted to server state',
+    'sync.retry': 'Retry',
+    'sync.dismiss': 'Dismiss',
 
     'section.pinned': 'Pinned',
     'section.active': 'Active',

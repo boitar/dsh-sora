@@ -10,6 +10,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { constants as fsConstants } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
@@ -17,6 +18,7 @@ import { zstdDecompressSync } from 'node:zlib'
 export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024 // 64 MiB
 export const DEFAULT_MAX_JSONL_RECORDS = 200_000
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
+const BOUNDED_READ_CHUNK_BYTES = 64 * 1024
 
 const activePathLocks = new Map<string, Promise<unknown>>()
 const heldPathLocks = new AsyncLocalStorage<ReadonlySet<string>>()
@@ -249,34 +251,99 @@ export function sanitizeSessionDirName(sessionId: string): string {
   return cleaned.slice(0, 128)
 }
 
-/** Read a file in strict read-only mode while enforcing a hard byte limit. */
+/**
+ * Read a file in strict read-only mode while eliminating symlink TOCTOU and
+ * enforcing a hard byte limit on the already-opened file handle.
+ */
 export async function readFileBounded(
   filePath: string,
   maxBytes: number = DEFAULT_MAX_FILE_BYTES,
   allowedRoot?: string,
 ): Promise<Buffer> {
-  const safePath = allowedRoot ? await assertSafeSubpath(allowedRoot, filePath) : resolve(filePath)
-  const st = await stat(safePath)
-  if (!st.isFile()) {
-    throw new SecurityError('NOT_A_FILE', `Expected regular file: ${safePath}`)
+  if (!Number.isFinite(maxBytes) || maxBytes < 0) {
+    throw new SecurityError('INVALID_LIMIT', `Invalid maxBytes limit: ${String(maxBytes)}`)
   }
-  if (st.size > maxBytes) {
-    throw new SecurityError(
-      'FILE_TOO_LARGE',
-      `File exceeds safety size limit (${st.size} > ${maxBytes} bytes): ${safePath}`,
-    )
+  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\0')) {
+    throw new SecurityError('INVALID_PATH', 'Path must be a non-empty string without NUL bytes')
   }
 
-  const fh = await open(safePath, 'r')
-  try {
-    const buf = Buffer.allocUnsafe(st.size)
-    let offset = 0
-    while (offset < st.size) {
-      const { bytesRead } = await fh.read(buf, offset, st.size - offset, offset)
-      if (bytesRead === 0) break
-      offset += bytesRead
+  let safePath: string
+  let realRoot: string | null = null
+  if (allowedRoot) {
+    safePath = await assertSafeSubpath(allowedRoot, filePath)
+    realRoot = await realpath(resolve(allowedRoot))
+  } else {
+    safePath = resolve(filePath)
+  }
+
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  if (noFollowFlag === 0) {
+    const preLst = await lstat(safePath)
+    if (preLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
     }
-    return offset === st.size ? buf : buf.subarray(0, offset)
+    if (!preLst.isFile()) {
+      throw new SecurityError('NOT_A_FILE', `Expected regular file: ${safePath}`)
+    }
+  }
+
+  let fh: Awaited<ReturnType<typeof open>>
+  try {
+    fh = await open(safePath, fsConstants.O_RDONLY | noFollowFlag)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ELOOP') {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
+    }
+    throw err
+  }
+
+  try {
+    const st = await fh.stat()
+    if (!st.isFile()) {
+      throw new SecurityError('NOT_A_FILE', `Expected regular file: ${safePath}`)
+    }
+
+    if (realRoot !== null) {
+      const realParent = await realpath(dirname(safePath))
+      const parentRel = relative(realRoot, realParent)
+      if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
+        throw new SecurityError('SYMLINK_ESCAPE', `File parent directory escaped allowed root: ${safePath}`)
+      }
+    }
+
+    const postLst = await lstat(safePath)
+    if (postLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
+    }
+    if (postLst.dev !== st.dev || postLst.ino !== st.ino) {
+      throw new SecurityError('SYMLINK_ESCAPE', `File identity changed during open: ${safePath}`)
+    }
+
+    if (st.size > maxBytes) {
+      throw new SecurityError(
+        'FILE_TOO_LARGE',
+        `File exceeds safety size limit (${st.size} > ${maxBytes} bytes): ${safePath}`,
+      )
+    }
+
+    const chunks: Buffer[] = []
+    let totalRead = 0
+    while (totalRead <= maxBytes) {
+      const toRead = Math.min(BOUNDED_READ_CHUNK_BYTES, maxBytes + 1 - totalRead)
+      const chunk = Buffer.allocUnsafe(toRead)
+      const { bytesRead } = await fh.read(chunk, 0, toRead, null)
+      if (bytesRead === 0) break
+      totalRead += bytesRead
+      if (totalRead > maxBytes) {
+        throw new SecurityError(
+          'FILE_TOO_LARGE',
+          `File exceeds safety size limit (>${maxBytes} bytes): ${safePath}`,
+        )
+      }
+      chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead))
+    }
+    return Buffer.concat(chunks, totalRead)
   } finally {
     await fh.close()
   }
@@ -290,12 +357,17 @@ export async function isValidSqliteFile(
 ): Promise<boolean> {
   try {
     const safePath = allowedRoot ? await assertSafeSubpath(allowedRoot, filePath) : resolve(filePath)
-    const st = await stat(safePath)
-    if (!st.isFile() || st.size < SQLITE_MAGIC.length || st.size > maxBytes) {
-      return false
+    const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+    if (noFollowFlag === 0) {
+      const preLst = await lstat(safePath)
+      if (preLst.isSymbolicLink() || !preLst.isFile()) return false
     }
-    const fh = await open(safePath, 'r')
+    const fh = await open(safePath, fsConstants.O_RDONLY | noFollowFlag)
     try {
+      const st = await fh.stat()
+      if (!st.isFile() || st.size < SQLITE_MAGIC.length || st.size > maxBytes) {
+        return false
+      }
       const header = Buffer.alloc(SQLITE_MAGIC.length)
       const { bytesRead } = await fh.read(header, 0, SQLITE_MAGIC.length, 0)
       return bytesRead === SQLITE_MAGIC.length && header.equals(SQLITE_MAGIC)

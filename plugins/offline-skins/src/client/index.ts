@@ -667,6 +667,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const [savedFlash, setSavedFlash] = React.useState(false)
     const [localThemes, setLocalThemes] = React.useState<readonly LocalJsonThemeView[]>([])
     const [skippedFiles, setSkippedFiles] = React.useState<readonly SkippedSkinFileView[]>([])
+    const [localTruncated, setLocalTruncated] = React.useState(false)
 
     const dirtyRef = React.useRef(dirty)
     dirtyRef.current = dirty
@@ -695,11 +696,13 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             const cat = (await catRes.json()) as {
               localThemes?: LocalJsonThemeView[]
               skippedFiles?: SkippedSkinFileView[]
+              truncated?: boolean
             }
             loadedLocals = Array.isArray(cat.localThemes) ? cat.localThemes : []
             if (!cancelled) {
               setLocalThemes(loadedLocals)
               setSkippedFiles(Array.isArray(cat.skippedFiles) ? cat.skippedFiles : [])
+              setLocalTruncated(Boolean(cat.truncated))
             }
           }
           if (stateRes.ok && !cancelled) {
@@ -1339,8 +1342,20 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           `${t(locale, 'local.summary')} · ${t(locale, 'local.loadedCount', { count: localThemes.length })}` +
             (skippedFiles.length > 0
               ? ` · ${t(locale, 'local.skippedCount', { count: skippedFiles.length })}`
-              : ''),
+              : '') +
+            (localTruncated ? ` · ${t(locale, 'local.truncatedBadge')}` : ''),
         ),
+        localTruncated
+          ? React.createElement(
+              'p',
+              {
+                role: 'status',
+                'data-local-skins-truncated': 'true',
+                style: { margin: '8px 0 0 0', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary)' },
+              },
+              t(locale, 'local.truncatedNotice', { maxCandidates: 64, maxSkipped: 32 }),
+            )
+          : null,
         localThemes.length === 0 && skippedFiles.length === 0
           ? React.createElement(
               'p',

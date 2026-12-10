@@ -45,8 +45,24 @@ import {
   type TaskSidebarLocaleKey,
 } from './locales.ts'
 import { TASK_SIDEBAR_CSS, TASK_SIDEBAR_STYLE_ID } from './styles.ts'
+import {
+  BACKOFF_DELAYS_MS,
+  IMMEDIATE_CONFLICT_RETRIES,
+  TaskSidebarSyncController,
+  type TaskSidebarSyncStatus,
+} from './sync-controller.ts'
 
 export { TASK_SIDEBAR_MESSAGES, resolveLocale, t } from './locales.ts'
+export {
+  BACKOFF_DELAYS_MS,
+  IMMEDIATE_CONFLICT_RETRIES,
+  TaskSidebarSyncController,
+  type PendingSidebarPatch,
+  type SyncFetchLike,
+  type SyncFetchResponseLike,
+  type TaskSidebarSyncControllerOptions,
+  type TaskSidebarSyncStatus,
+} from './sync-controller.ts'
 export * from '../core/rules.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
@@ -627,18 +643,41 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     const scroller =
       typeof slotProps.useSectionScroller === 'function' ? slotProps.useSectionScroller() : null
 
-    // Persistent task-sidebar state (Host-backed with optimistic replay & read-only fallback)
+    // Persistent task-sidebar state (Host-backed with optimistic replay, backoff & rollback)
     const [taskState, setTaskState] = React.useState<TaskSidebarState>(() =>
       createDefaultState('status'),
     )
     const [readOnly, setReadOnly] = React.useState(false)
+    const [syncStatus, setSyncStatus] = React.useState<TaskSidebarSyncStatus>({ phase: 'idle' })
     const stateRef = React.useRef(taskState)
     stateRef.current = taskState
 
-    const pendingPatchRef = React.useRef<Omit<TaskSidebarPatchPayload, 'baseRevision'> | null>(null)
-    const flushingRef = React.useRef(false)
-    const readOnlyRef = React.useRef(false)
-    readOnlyRef.current = readOnly
+    const syncControllerRef = React.useRef<TaskSidebarSyncController | null>(null)
+    if (!syncControllerRef.current) {
+      syncControllerRef.current = new TaskSidebarSyncController({
+        initialState: taskState,
+        apiUrl: API_STATE_URL,
+        immediateAttempts: IMMEDIATE_CONFLICT_RETRIES,
+        backoffDelaysMs: BACKOFF_DELAYS_MS,
+        onStateChange: (next) => {
+          stateRef.current = next
+          setTaskState(next)
+        },
+        onSyncStatusChange: (nextStatus) => {
+          setSyncStatus(nextStatus)
+        },
+        onReadOnlyChange: (nextReadOnly) => {
+          setReadOnly(nextReadOnly)
+        },
+      })
+    }
+
+    React.useEffect(() => {
+      const controller = syncControllerRef.current
+      return () => {
+        controller?.dispose()
+      }
+    }, [])
 
     // Real-time error map from `api-session/error`
     const [realtimeErrors, setRealtimeErrors] = React.useState<Record<string, number>>({})
@@ -690,16 +729,15 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
             headers: { accept: 'application/json' },
           })
           if (!resp.ok) {
-            if (!cancelled) setReadOnly(true)
+            if (!cancelled) syncControllerRef.current?.setReadOnly(true)
             return
           }
           const data = (await resp.json()) as TaskSidebarState
           if (!cancelled && data && typeof data === 'object' && data.version === 1) {
-            setTaskState(data)
-            setReadOnly(false)
+            syncControllerRef.current?.hydrateFromServer(data)
           }
         } catch {
-          if (!cancelled) setReadOnly(true)
+          if (!cancelled) syncControllerRef.current?.setReadOnly(true)
         }
       })()
       return () => {
@@ -707,75 +745,11 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       }
     }, [])
 
-    // Flush queued optimistic PATCHes to Host with 409 conflict replay
-    const flushPatches = React.useCallback(async () => {
-      if (flushingRef.current || readOnlyRef.current || typeof fetch !== 'function') return
-      flushingRef.current = true
-      try {
-        let retries = 0
-        while (pendingPatchRef.current && retries < 4) {
-          const batch = pendingPatchRef.current
-          pendingPatchRef.current = null
-          const baseRevision = stateRef.current.revision
-          const resp = await fetch(API_STATE_URL, {
-            method: 'PATCH',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json', accept: 'application/json' },
-            body: JSON.stringify({ baseRevision, ...batch }),
-          })
-          if (resp.status === 200) {
-            const serverState = (await resp.json()) as TaskSidebarState
-            // Re-apply any new edits accumulated while request was in flight
-            const inFlight = pendingPatchRef.current
-            if (inFlight) {
-              const replayed = applyStatePatch(serverState, inFlight, false)
-              setTaskState(replayed.ok ? replayed.state : serverState)
-            } else {
-              setTaskState(serverState)
-            }
-            retries = 0
-            continue
-          }
-          if (resp.status === 409) {
-            const conflict = (await resp.json()) as { current?: TaskSidebarState }
-            if (conflict?.current && conflict.current.version === 1) {
-              // Merge our failed batch with any newly queued edits and replay on top of server current
-              const combined = mergePendingPatches(batch, pendingPatchRef.current ?? {})
-              pendingPatchRef.current = combined
-              const replayed = applyStatePatch(conflict.current, combined, false)
-              const nextBase = replayed.ok
-                ? { ...replayed.state, revision: conflict.current.revision }
-                : conflict.current
-              stateRef.current = nextBase
-              setTaskState(nextBase)
-              retries += 1
-              continue
-            }
-          }
-          if (resp.status === 404 || resp.status === 503 || resp.status === 401 || resp.status === 403) {
-            setReadOnly(true)
-            break
-          }
-          break
-        }
-      } catch {
-        setReadOnly(true)
-      } finally {
-        flushingRef.current = false
-      }
-    }, [])
-
     const commitPatch = React.useCallback(
       (delta: Omit<TaskSidebarPatchPayload, 'baseRevision'>) => {
-        if (readOnlyRef.current) return
-        const applied = applyStatePatch(stateRef.current, delta, false)
-        if (!applied.ok) return
-        stateRef.current = applied.state
-        setTaskState(applied.state)
-        pendingPatchRef.current = mergePendingPatches(pendingPatchRef.current, delta)
-        void flushPatches()
+        void syncControllerRef.current?.commitPatch(delta)
       },
-      [flushPatches],
+      [],
     )
 
     // Subscribe to realtime `api-session/error` & `api-session/status`
@@ -2112,6 +2086,72 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       // Read-only fallback notice
       readOnly
         ? React.createElement('div', { className: 'dsh-ts-readonly-banner' }, t(locale, 'header.readonlyHint'))
+        : null,
+
+      // Sync retry / rollback error banner
+      !readOnly && syncStatus.phase === 'retrying'
+        ? React.createElement(
+            'div',
+            {
+              className: 'dsh-ts-sync-banner',
+              'data-sync-phase': 'retrying',
+              role: 'status',
+              'aria-live': 'polite',
+            },
+            React.createElement(
+              'span',
+              null,
+              t(locale, 'sync.retrying', {
+                attempt: syncStatus.attempt,
+                max: syncStatus.maxAttempts,
+              }),
+            ),
+          )
+        : null,
+
+      !readOnly && syncStatus.phase === 'error'
+        ? React.createElement(
+            'div',
+            {
+              className: 'dsh-ts-sync-banner',
+              'data-sync-phase': 'error',
+              role: 'alert',
+            },
+            React.createElement(
+              'span',
+              { style: { flex: '1 1 auto' } },
+              t(
+                locale,
+                syncStatus.reason === 'conflict-exhausted'
+                  ? 'sync.conflictExhausted'
+                  : 'sync.failed',
+              ),
+            ),
+            React.createElement(
+              'span',
+              { className: 'dsh-ts-sync-actions' },
+              syncStatus.lastFailedPatch
+                ? React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ts-sync-action',
+                      onClick: () => void syncControllerRef.current?.retryLastFailed(),
+                    },
+                    t(locale, 'sync.retry'),
+                  )
+                : null,
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ts-sync-action',
+                  onClick: () => syncControllerRef.current?.dismissError(),
+                },
+                t(locale, 'sync.dismiss'),
+              ),
+            ),
+          )
         : null,
 
       // Scrollable list area bound to DSH section scroller

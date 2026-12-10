@@ -49,6 +49,7 @@ export const API_CATALOG_PATH = '/api/dsh-mygo/offline-skins/catalog'
 export const API_STATE_PATH = '/api/dsh-mygo/offline-skins/state'
 export const STATE_FILENAME = 'offline-skins-state.json'
 export const MAX_STATE_BODY_BYTES = 64 * 1024 // 64 KiB
+export const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
 
 export interface PersistedAppearanceState {
   readonly version: 2
@@ -61,6 +62,7 @@ export interface OfflineSkinsPluginConfig {
   readonly dshHome?: string
   readonly offlineOnly?: boolean
   readonly defaultTheme?: string
+  readonly bodyReadTimeoutMs?: number
 }
 
 export type HostHttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
@@ -102,6 +104,8 @@ export interface OfflineSkinsCatalogPayload {
   readonly themes: readonly BuiltinThemeDefinition[]
   readonly localThemes: readonly LocalJsonTheme[]
   readonly skippedFiles: readonly SkippedSkinFile[]
+  readonly truncated: boolean
+  readonly truncatedCount?: number
   readonly minimalShellCss: string
   readonly themesCss: string
 }
@@ -120,6 +124,39 @@ function sendJson(
     ...(extraHeaders ?? {}),
   })
   res.end(JSON.stringify(body))
+}
+
+function sendJsonAndClose(
+  req: IncomingMessage,
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+): void {
+  const terminate = (): void => {
+    try {
+      req.destroy()
+    } catch {
+      // ignore
+    }
+    try {
+      req.socket?.destroy()
+    } catch {
+      // ignore
+    }
+  }
+  if (res.writableEnded) {
+    terminate()
+    return
+  }
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    connection: 'close',
+  })
+  res.end(JSON.stringify(body), () => {
+    terminate()
+  })
 }
 
 function sendHeadOk(res: ServerResponse): void {
@@ -231,56 +268,78 @@ async function atomicWriteJsonFile(targetPath: string, payload: unknown): Promis
   }
 }
 
-async function readBoundedJsonBody(
+type ReadBoundedJsonBodyResult =
+  | { readonly ok: true; readonly value: unknown }
+  | {
+      readonly ok: false
+      readonly status: 400 | 408 | 413
+      readonly error: string
+      readonly closeConnection?: boolean
+    }
+
+export async function readBoundedJsonBody(
   req: IncomingMessage,
   maxBytes: number,
-): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
+  timeoutMs: number = DEFAULT_BODY_READ_TIMEOUT_MS,
+): Promise<ReadBoundedJsonBodyResult> {
   const contentLen = req.headers['content-length']
   if (contentLen !== undefined) {
     const rawLen = Array.isArray(contentLen) ? contentLen[0] : contentLen
     const n = Number(rawLen)
     if (Number.isFinite(n) && n > maxBytes) {
-      req.resume()
-      return { ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` }
+      req.pause()
+      return {
+        ok: false,
+        status: 413,
+        error: `Payload exceeds ${maxBytes} bytes`,
+        closeConnection: true,
+      }
     }
   }
 
   return new Promise((resolvePromise) => {
     const chunks: Buffer[] = []
     let total = 0
-    let exceeded = false
     let settled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
 
-    const finish = (
-      result: { ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string },
-    ): void => {
+    const cleanup = (): void => {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onError)
+      req.off('aborted', onAborted)
+    }
+
+    const finish = (result: ReadBoundedJsonBodyResult): void => {
       if (settled) return
       settled = true
+      cleanup()
       resolvePromise(result)
     }
 
-    req.on('data', (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string): void => {
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       total += buf.length
       if (total > maxBytes) {
-        exceeded = true
         chunks.length = 0
-        if (total > maxBytes * 2) {
-          finish({ ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` })
-        }
+        req.pause()
+        finish({
+          ok: false,
+          status: 413,
+          error: `Payload exceeds ${maxBytes} bytes`,
+          closeConnection: true,
+        })
         return
       }
-      if (!exceeded) {
-        chunks.push(buf)
-      }
-    })
+      chunks.push(buf)
+    }
 
-    req.on('end', () => {
-      if (exceeded) {
-        finish({ ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` })
-        return
-      }
-      const text = Buffer.concat(chunks).toString('utf8')
+    const onEnd = (): void => {
+      const text = Buffer.concat(chunks, total).toString('utf8')
       if (!text.trim()) {
         finish({ ok: false, status: 400, error: 'Empty body' })
         return
@@ -290,11 +349,34 @@ async function readBoundedJsonBody(
       } catch {
         finish({ ok: false, status: 400, error: 'Invalid JSON body' })
       }
-    })
+    }
 
-    req.on('error', () => {
-      finish({ ok: false, status: 400, error: 'Failed to read request body' })
-    })
+    const onError = (): void => {
+      finish({ ok: false, status: 400, error: 'Failed to read request body', closeConnection: true })
+    }
+
+    const onAborted = (): void => {
+      finish({ ok: false, status: 400, error: 'Request aborted', closeConnection: true })
+    }
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        chunks.length = 0
+        req.pause()
+        finish({
+          ok: false,
+          status: 408,
+          error: `Request body timed out after ${timeoutMs}ms`,
+          closeConnection: true,
+        })
+      }, timeoutMs)
+      timer.unref?.()
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
+    req.on('aborted', onAborted)
   })
 }
 
@@ -392,6 +474,7 @@ export function apply(
   const dshHome = resolveDshHome(config)
   const skinsDir = join(dshHome, 'skins')
   const defaultTheme = resolveMigratedThemeId(config.defaultTheme ?? DEFAULT_DARK_THEME_ID).themeId
+  const bodyReadTimeoutMs = config.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
   const store = new OfflineSkinsStateStore(dshHome, defaultTheme)
 
   const mountWebServer = (wsCtx: OfflineSkinsHostContext): void => {
@@ -426,6 +509,8 @@ export function apply(
           themes: BUILTIN_THEMES,
           localThemes: scanned.themes,
           skippedFiles: scanned.skippedFiles,
+          truncated: scanned.truncated,
+          ...(typeof scanned.truncatedCount === 'number' ? { truncatedCount: scanned.truncatedCount } : {}),
           minimalShellCss: MINIMAL_SHELL_CSS,
           themesCss: renderAllBuiltinThemesCss(),
         }
@@ -453,9 +538,13 @@ export function apply(
           return
         }
         if (method === 'PUT') {
-          const parsed = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
+          const parsed = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES, bodyReadTimeoutMs)
           if (!parsed.ok) {
-            sendJson(res, parsed.status, { error: parsed.error })
+            if (parsed.closeConnection) {
+              sendJsonAndClose(req, res, parsed.status, { error: parsed.error })
+            } else {
+              sendJson(res, parsed.status, { error: parsed.error })
+            }
             return
           }
           const validated = validateAppearanceStateUpdate(parsed.value)
