@@ -60,12 +60,22 @@ export const SEARCH_DEBOUNCE_MS = 150
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
+  Component?: new (props: Record<string, unknown>) => {
+    props: Record<string, unknown>
+    state: Record<string, unknown>
+    render(): unknown
+  }
   Fragment?: unknown
   useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
   useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]): T
   useRef<T>(init: T): { current: T }
+  useSyncExternalStore?<T>(
+    subscribe: (onStoreChange: () => void) => () => void,
+    getSnapshot: () => T,
+    getServerSnapshot?: () => T,
+  ): T
 }
 
 function getReact(): ReactLike {
@@ -151,12 +161,25 @@ interface RemoteServiceLike {
   $on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
 }
 
+interface ObservableSourceLike {
+  subscribe?(fn: () => void): (() => void) | void
+  getSnapshot?(): unknown
+}
+
+interface KeyedObservableSourceLike {
+  subscribe?(key: string, fn: () => void): (() => void) | void
+  getSnapshot?(key: string): unknown
+}
+
 interface StoredSlotEntryLike {
   readonly component?: unknown
+  readonly inject?: (() => Record<string, unknown>) | Record<string, unknown>
+  readonly locale?: string
   readonly options?: {
     readonly id?: string
     readonly order?: number
     readonly inject?: (() => Record<string, unknown>) | Record<string, unknown>
+    readonly locale?: string
   }
 }
 
@@ -170,6 +193,7 @@ interface SlotRegistryLike {
 
 interface LocaleServiceLike {
   register?(ns: string, lang: string, dict: Record<string, string>): (() => void) | void
+  bind?(ns: string): (key: string, ...args: unknown[]) => string
   current?: (() => string) | string
   locale?: string
   getSnapshot?: () => { readonly active?: string; readonly locale?: string } | string
@@ -345,6 +369,121 @@ function renderHighlightedText(React: ReactLike, text: string, query: string): u
   return parts
 }
 
+function standardHookPropName(name: string): string {
+  if (!name) return 'use'
+  return `use${name[0]!.toUpperCase()}${name.slice(1)}`
+}
+
+function createObservableHook(React: ReactLike, source: ObservableSourceLike) {
+  return function useObservable(selector?: (snap: unknown) => unknown): unknown {
+    const subscribe = (fn: () => void): (() => void) => {
+      if (typeof source?.subscribe !== 'function') return () => {}
+      const off = source.subscribe(fn)
+      return typeof off === 'function' ? off : () => {}
+    }
+    const getSnap = (): unknown => (typeof source?.getSnapshot === 'function' ? source.getSnapshot() : undefined)
+    const raw =
+      typeof React.useSyncExternalStore === 'function'
+        ? React.useSyncExternalStore(subscribe, getSnap, getSnap)
+        : getSnap()
+    return typeof selector === 'function' ? selector(raw) : raw
+  }
+}
+
+function createKeyedObservableHook(React: ReactLike, source: KeyedObservableSourceLike) {
+  return function useKeyedObservable(key: string, selector?: (snap: unknown) => unknown): unknown {
+    const subscribe = (fn: () => void): (() => void) => {
+      if (typeof source?.subscribe !== 'function') return () => {}
+      const off = source.subscribe(key, fn)
+      return typeof off === 'function' ? off : () => {}
+    }
+    const getSnap = (): unknown => (typeof source?.getSnapshot === 'function' ? source.getSnapshot(key) : undefined)
+    const raw =
+      typeof React.useSyncExternalStore === 'function'
+        ? React.useSyncExternalStore(subscribe, getSnap, getSnap)
+        : getSnap()
+    return typeof selector === 'function' ? selector(raw) : raw
+  }
+}
+
+/**
+ * Resolve injected props & `hooks` / `keyedHooks` -> `use<Name>` bindings for a
+ * third-party DSH child slot entry (matching `dsh-client-ui-renderer` contract).
+ */
+export function resolveExternalEntryProps(
+  React: ReactLike,
+  entry: StoredSlotEntryLike,
+  localeSvc?: LocaleServiceLike,
+): Record<string, unknown> {
+  const rawInject = entry.inject ?? entry.options?.inject
+  const face =
+    typeof rawInject === 'function'
+      ? rawInject()
+      : rawInject && typeof rawInject === 'object'
+        ? rawInject
+        : {}
+
+  const bound: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(face)) {
+    if (k === 'hooks' || k === 'keyedHooks') continue
+    bound[k] = v
+  }
+  const hooksMap = face.hooks as Record<string, ObservableSourceLike> | undefined
+  if (hooksMap && typeof hooksMap === 'object') {
+    for (const [hookKey, source] of Object.entries(hooksMap)) {
+      if (source && typeof source === 'object') {
+        bound[standardHookPropName(hookKey)] = createObservableHook(React, source)
+      }
+    }
+  }
+  const keyedHooksMap = face.keyedHooks as Record<string, KeyedObservableSourceLike> | undefined
+  if (keyedHooksMap && typeof keyedHooksMap === 'object') {
+    for (const [hookKey, source] of Object.entries(keyedHooksMap)) {
+      if (source && typeof source === 'object') {
+        bound[standardHookPropName(hookKey)] = createKeyedObservableHook(React, source)
+      }
+    }
+  }
+
+  const localeNs = entry.locale ?? entry.options?.locale
+  if (typeof localeNs === 'string' && localeNs && typeof localeSvc?.bind === 'function') {
+    bound.t = localeSvc.bind(localeNs)
+  }
+  return bound
+}
+
+const boundaryClassCache = new WeakMap<object, unknown>()
+
+function getExternalSlotBoundary(React: ReactLike): unknown {
+  const cached = boundaryClassCache.get(React as unknown as object)
+  if (cached) return cached
+  const BaseComponent = React.Component
+  if (typeof BaseComponent !== 'function') {
+    const Passthrough = (props: { readonly children?: unknown }) => props.children ?? null
+    boundaryClassCache.set(React as unknown as object, Passthrough)
+    return Passthrough
+  }
+  class ExternalSlotBoundary extends BaseComponent {
+    static getDerivedStateFromError(): Record<string, unknown> {
+      return { hasError: true }
+    }
+    constructor(props: Record<string, unknown>) {
+      super(props)
+      this.state = { hasError: false }
+    }
+    componentDidCatch(): void {
+      // Strictly isolate third-party row decoration render errors so they never
+      // crash or abdicate `sidebar.workspaces`.
+    }
+    render(): unknown {
+      if (this.state?.hasError) return null
+      return this.props.children ?? null
+    }
+  }
+  boundaryClassCache.set(React as unknown as object, ExternalSlotBoundary)
+  return ExternalSlotBoundary
+}
+
 /**
  * Safely render third-party entries registered on already-declared DSH child slots
  * (e.g. `sidebar.session.row.leading` / `.trailing` / `.hover` for Worktree / Forge badges)
@@ -353,10 +492,11 @@ function renderHighlightedText(React: ReactLike, text: string, query: string): u
 function ExternalRowSlot(props: {
   readonly React: ReactLike
   readonly slots: SlotRegistryLike
+  readonly localeSvc?: LocaleServiceLike
   readonly slotName: string
   readonly sessionId: string
 }): unknown {
-  const { React, slots, slotName, sessionId } = props
+  const { React, slots, localeSvc, slotName, sessionId } = props
   const [, setTick] = React.useState(0)
 
   React.useEffect(() => {
@@ -379,25 +519,21 @@ function ExternalRowSlot(props: {
     (a, b) => (a.options?.order ?? 0) - (b.options?.order ?? 0),
   )
 
+  const Boundary = getExternalSlotBoundary(React)
   const rendered: unknown[] = []
   for (let i = 0; i < sorted.length; i++) {
     const entry = sorted[i]
     const Comp = entry?.component
     if (typeof Comp !== 'function') continue
     try {
-      const injected =
-        typeof entry.options?.inject === 'function'
-          ? entry.options.inject()
-          : entry.options?.inject && typeof entry.options.inject === 'object'
-            ? entry.options.inject
-            : {}
-      const node = React.createElement(Comp, {
-        key: entry.options?.id ?? `${slotName}-${i}`,
+      const injected = resolveExternalEntryProps(React, entry, localeSvc)
+      const entryKey = entry.options?.id ?? `${slotName}-${i}`
+      const child = React.createElement(Comp, {
         sessionId,
         ...injected,
       })
-      if (node !== null && node !== undefined) {
-        rendered.push(node)
+      if (child !== null && child !== undefined) {
+        rendered.push(React.createElement(Boundary, { key: entryKey }, child))
       }
     } catch {
       // Isolate third-party row decoration failures
@@ -1222,6 +1358,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                 React.createElement(ExternalRowSlot, {
                   React,
                   slots: ctx.slots,
+                  localeSvc: ctx.locale,
                   slotName: 'sidebar.session.row.leading',
                   sessionId: s.id,
                 }),
@@ -1269,6 +1406,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           React.createElement(ExternalRowSlot, {
             React,
             slots: ctx.slots,
+            localeSvc: ctx.locale,
             slotName: 'sidebar.session.row.trailing',
             sessionId: s.id,
           }),

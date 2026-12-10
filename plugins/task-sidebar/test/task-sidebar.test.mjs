@@ -28,6 +28,7 @@ import {
   SIDEBAR_SLOT_PRIORITY,
   TASK_SIDEBAR_MESSAGES,
   apply as applyClient,
+  resolveExternalEntryProps,
 } from '../src/client/index.ts'
 
 function makeSession(overrides = {}) {
@@ -550,4 +551,45 @@ test('client plugin registers sidebar.workspaces at priority -10 without re-decl
     assert.ok(TASK_SIDEBAR_MESSAGES.en[k].length > 0, `empty en value for ${k}`)
   }
   assert.equal(localeRegs.length, 2)
+})
+
+test('resolveExternalEntryProps binds top-level entry.inject hooks/keyedHooks to use<Name> and locale.bind', () => {
+  const fakeReact = {
+    createElement: () => null,
+    useState: (v) => [v, () => {}],
+    useEffect: () => {},
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (v) => ({ current: v }),
+    useSyncExternalStore: (_sub, getSnap) => getSnap(),
+  }
+  const entry = {
+    component: () => null,
+    locale: 'forge',
+    inject: () => ({
+      flag: true,
+      hooks: {
+        sessions: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ byId: { s1: { id: 's1' } } }),
+        },
+      },
+      keyedHooks: {
+        forgeFact: {
+          subscribe: () => () => {},
+          getSnapshot: (k) => ({ key: k, ok: true }),
+        },
+      },
+    }),
+  }
+  const props = resolveExternalEntryProps(fakeReact, entry, {
+    bind: (ns) => (k) => `${ns}:${k}`,
+  })
+  assert.equal(props.flag, true)
+  assert.equal(typeof props.useSessions, 'function')
+  assert.deepEqual(props.useSessions((s) => s.byId.s1), { id: 's1' })
+  assert.equal(typeof props.useForgeFact, 'function')
+  assert.deepEqual(props.useForgeFact('s1'), { key: 's1', ok: true })
+  assert.equal(typeof props.t, 'function')
+  assert.equal(props.t('badge'), 'forge:badge')
 })
