@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""
+Windows x64 green portable (& optional non-UAC NSIS installer) packager for DSH MyGo.
+
+Builds:
+  - Pure-Go (`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 -ldflags="-H=windowsgui -s -w"`)
+    executable without UPX packing and without any `.bat` launcher scripts.
+  - Portable folder `<AppSlug>-win32-x64-<preset>/` containing `<AppSlug>.exe`,
+    `runtime/`, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+  - UTF-8 Bit 11 (0x800) `.zip` archive and `7zz -mx=9` `.7z` archive.
+  - Optional non-UAC `%LOCALAPPDATA%` NSIS installer when `--installer` is passed
+    and `makensis` is available (gracefully skipped otherwise).
+  - Automatically runs `audit_package.py` as a hard release gate.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from apply_overlay import apply_overlay
+from audit_package import audit_target
+from build_common import (
+    DEFAULT_CACHE_DIR,
+    build_go_binary,
+    create_7z_archive,
+    create_utf8_zip,
+)
+from build_runtime import build_runtime
+
+
+def slugify_app_name(app_name: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", app_name.strip()).strip("-")
+    return slug or "DSH-MyGo"
+
+
+def render_nsis_script(app_name: str, exe_name: str, source_dir: Path, out_installer: Path) -> str:
+    """Render a non-UAC (`RequestExecutionLevel user`, `$LOCALAPPDATA`) NSIS installer script."""
+    return f"""Unicode True
+Name "{app_name}"
+OutFile "{out_installer.resolve()}"
+InstallDir "$LOCALAPPDATA\\{app_name}"
+RequestExecutionLevel user
+
+Page directory
+Page instfiles
+
+Section "Install"
+  SetOutPath "$INSTDIR"
+  File /r "{source_dir.resolve()}\\*.*"
+  CreateShortCut "$SMPROGRAMS\\{app_name}.lnk" "$INSTDIR\\{exe_name}"
+  WriteUninstaller "$INSTDIR\\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+  Delete "$SMPROGRAMS\\{app_name}.lnk"
+  RMDir /r "$INSTDIR"
+SectionEnd
+"""
+
+
+def build_windows_package(
+    *,
+    repo_dir: Path,
+    preset: str,
+    out_dir: Path,
+    overlay_dir: Path | None = None,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    installer: bool = False,
+    skip_skins_download: bool = False,
+    runtime_dir: Path | None = None,
+) -> dict[str, Any]:
+    repo_dir = repo_dir.resolve()
+    out_dir = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Load brand config (merging --overlay into an isolated staging dir if provided).
+    app_cfg = json.loads((repo_dir / "internal" / "config" / "defaults" / "app.json").read_text(encoding="utf-8"))
+    overlay_app_json: Path | None = None
+    overlay_stage: Path | None = None
+
+    try:
+        if overlay_dir is not None:
+            overlay_stage = out_dir / ".win-overlay-stage"
+            apply_overlay(repo_dir, overlay_dir, overlay_stage)
+            overlay_app_json = overlay_stage / "app.json"
+            app_cfg = json.loads(overlay_app_json.read_text(encoding="utf-8"))
+
+        app_name = app_cfg.get("appName", "DSH MyGo")
+        slug = slugify_app_name(app_name)
+        bundle_name = f"{slug}-win32-x64-{preset}"
+        bundle_dir = out_dir / bundle_name
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir)
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+
+        # 2. Build Go Windows GUI binary (CGO_ENABLED=0, NO UPX!).
+        exe_name = f"{slug}.exe"
+        exe_path = bundle_dir / exe_name
+        build_go_binary(
+            repo_dir,
+            goos="windows",
+            goarch="amd64",
+            output_bin=exe_path,
+            ldflags="-H=windowsgui -s -w",
+            overlay_app_json=overlay_app_json,
+            staging_dir=out_dir,
+        )
+
+        # 3. Assemble or copy lean runtime.
+        dst_runtime = bundle_dir / "runtime"
+        if runtime_dir is not None:
+            shutil.copytree(runtime_dir.resolve(), dst_runtime, symlinks=False)
+        else:
+            build_runtime(
+                repo_dir=repo_dir,
+                platform="win32-x64",
+                preset=preset,
+                out_dir=dst_runtime,
+                cache_dir=cache_dir,
+                overlay_dir=overlay_dir,
+                skip_skins_download=skip_skins_download,
+            )
+
+        # 4. Copy compliance notices (zero .bat launchers!).
+        shutil.copy2(repo_dir / "LICENSE", bundle_dir / "LICENSE")
+        shutil.copy2(repo_dir / "THIRD_PARTY_NOTICES.md", bundle_dir / "THIRD_PARTY_NOTICES.md")
+
+        # 5. Audit staged portable directory before archiving.
+        dir_audit = audit_target(bundle_dir, "win32-x64")
+        if not dir_audit["ok"]:
+            raise RuntimeError("Windows directory audit failed:\n  - " + "\n  - ".join(dir_audit["errors"]))
+
+        # 6. Create UTF-8 Bit 11 .zip & 7zz -mx=9 .7z archives and audit them.
+        zip_path = create_utf8_zip(bundle_dir, out_dir / f"{bundle_name}.zip", root_prefix=bundle_name)
+        zip_audit = audit_target(zip_path, "win32-x64")
+        if not zip_audit["ok"]:
+            raise RuntimeError("Windows ZIP audit failed:\n  - " + "\n  - ".join(zip_audit["errors"]))
+
+        seven_z_path = create_7z_archive(bundle_dir, out_dir / f"{bundle_name}.7z")
+        seven_z_audit = None
+        if seven_z_path is not None:
+            seven_z_audit = audit_target(seven_z_path, "win32-x64")
+            if not seven_z_audit["ok"]:
+                raise RuntimeError("Windows 7z audit failed:\n  - " + "\n  - ".join(seven_z_audit["errors"]))
+
+        # 7. Optional non-UAC NSIS installer.
+        installer_path: Path | None = None
+        installer_status = "not-requested"
+        if installer:
+            makensis = shutil.which("makensis")
+            if not makensis:
+                installer_status = "skipped-makensis-not-found"
+                print("NOTE: --installer requested, but makensis was not found on PATH; skipping NSIS installer.")
+            else:
+                nsi_path = out_dir / f"{bundle_name}.nsi"
+                installer_path = out_dir / f"{bundle_name}-Setup.exe"
+                nsi_path.write_text(
+                    render_nsis_script(app_name, exe_name, bundle_dir, installer_path),
+                    encoding="utf-8",
+                )
+                subprocess.run([makensis, str(nsi_path)], check=True)
+                installer_status = "built"
+
+        return {
+            "platform": "win32-x64",
+            "preset": preset,
+            "bundleDir": str(bundle_dir),
+            "exePath": str(exe_path),
+            "zipPath": str(zip_path),
+            "zipBytes": zip_path.stat().st_size,
+            "sevenZPath": str(seven_z_path) if seven_z_path else None,
+            "sevenZBytes": seven_z_path.stat().st_size if seven_z_path else None,
+            "uncompressedBytes": dir_audit["uncompressedBytes"],
+            "installerStatus": installer_status,
+            "installerPath": str(installer_path) if installer_path else None,
+            "audit": {
+                "dir": dir_audit,
+                "zip": zip_audit,
+                "sevenZ": seven_z_audit,
+            },
+        }
+    finally:
+        if overlay_stage is not None and overlay_stage.exists():
+            shutil.rmtree(overlay_stage, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build Windows x64 portable package for DSH MyGo.")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
+    parser.add_argument("--preset", choices=("minimal", "standard"), default="minimal")
+    parser.add_argument("--overlay", type=Path, default=None)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+    parser.add_argument("--runtime-dir", type=Path, default=None, help="Reuse a prebuilt win32-x64 runtime directory")
+    parser.add_argument("--installer", action="store_true", help="Also build non-UAC NSIS installer when makensis exists")
+    parser.add_argument("--skip-skins-download", action="store_true")
+    args = parser.parse_args(argv)
+
+    res = build_windows_package(
+        repo_dir=args.repo,
+        preset=args.preset,
+        out_dir=args.out_dir,
+        overlay_dir=args.overlay,
+        cache_dir=args.cache_dir,
+        installer=args.installer,
+        skip_skins_download=args.skip_skins_download,
+        runtime_dir=args.runtime_dir,
+    )
+    print(json.dumps({k: v for k, v in res.items() if k != "audit"}, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

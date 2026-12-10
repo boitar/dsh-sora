@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""
+Shared build, verification, and cross-platform packaging helpers for DSH MyGo.
+
+Provides:
+  - Automatic host Node >= 24.9.0 detection (nvm / fnm / homebrew / cache / PATH)
+  - Target Node 24.24.0 download + official SHASUMS256.txt verification & caching
+  - Native binary architecture magic inspection (PE32+ x86_64, Mach-O arm64 / Universal)
+  - Recursive symlink dereferencing & 0-symlink assertion
+  - UTF-8 Bit 11 (0x800) deterministic ZIP creation
+  - Clean temporary Go build workspace with optional overlay app.json embedding
+  - Surgical runtime patching of @deepseek-ai/dsh-llm-pi-ai (lib/index.js + src/)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import tarfile
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any
+
+NPM_REGISTRY = "https://registry.npmjs.org/"
+MIN_NODE_VERSION = (24, 9, 0)
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "dsh-mygo"
+
+# Mach-O & PE constants
+PE_MACHINE_AMD64 = 0x8664
+MACHO_CPU_TYPE_ARM64 = 0x0100000C
+MACHO_MAGIC_64_LE = 0xCFFAEDFE
+MACHO_MAGIC_64_BE = 0xFEEDFACF
+MACHO_FAT_MAGIC_BE = 0xCAFEBABE
+MACHO_FAT_CIGAM_LE = 0xBEBAFECA
+MACHO_FAT64_MAGIC_BE = 0xCAFEBABF
+MACHO_FAT64_CIGAM_LE = 0xBFBAFECA
+
+PLATFORM_MAP = {
+    "win32-x64": {
+        "lock_key": "windows-amd64",
+        "npm_os": "win32",
+        "npm_cpu": "x64",
+        "goos": "windows",
+        "goarch": "amd64",
+        "node_rel": Path("node") / "node.exe",
+        "archive_node_rel": "node.exe",
+    },
+    "darwin-arm64": {
+        "lock_key": "darwin-arm64",
+        "npm_os": "darwin",
+        "npm_cpu": "arm64",
+        "goos": "darwin",
+        "goarch": "arm64",
+        "node_rel": Path("node") / "node",
+        "archive_node_rel": "bin/node",
+    },
+}
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_semver(raw: str) -> tuple[int, int, int] | None:
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw.strip())
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+
+
+def _probe_node_version(node_bin: Path) -> tuple[int, int, int] | None:
+    if not node_bin.is_file() or not os.access(node_bin, os.X_OK):
+        return None
+    try:
+        res = subprocess.run(
+            [str(node_bin), "-v"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return parse_semver(res.stdout)
+    except Exception:
+        return None
+
+
+def find_host_node24(cache_dir: Path | None = None) -> Path | None:
+    """Locate an executable host Node >= 24.9.0 across env, cache, nvm, fnm, homebrew, and PATH."""
+    candidates: list[Path] = []
+    if env_node := os.environ.get("DSH_MYGO_NODE24", "").strip():
+        candidates.append(Path(env_node))
+
+    search_caches = [DEFAULT_CACHE_DIR]
+    if cache_dir is not None:
+        search_caches.insert(0, cache_dir)
+
+    for cdir in search_caches:
+        node_root = cdir / "node"
+        if node_root.is_dir():
+            for child in sorted(node_root.iterdir(), reverse=True):
+                if child.is_dir() and child.name.startswith("node-v24"):
+                    candidates.append(child / "bin" / "node")
+                    candidates.append(child / "node.exe")
+
+    home = Path.home()
+    for nvm_root in (home / ".nvm" / "versions" / "node", home / ".fnm" / "node-versions"):
+        if nvm_root.is_dir():
+            for child in sorted(nvm_root.iterdir(), reverse=True):
+                if child.name.startswith("v24"):
+                    candidates.append(child / "bin" / "node")
+                    candidates.append(child / "installation" / "bin" / "node")
+
+    for brew_path in (
+        Path("/opt/homebrew/opt/node@24/bin/node"),
+        Path("/usr/local/opt/node@24/bin/node"),
+        Path("/opt/homebrew/bin/node"),
+    ):
+        candidates.append(brew_path)
+
+    if which_node := shutil.which("node"):
+        candidates.append(Path(which_node))
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        ver = _probe_node_version(resolved)
+        if ver is not None and ver >= MIN_NODE_VERSION:
+            return resolved
+    return None
+
+
+def _download_file(url: str, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + f".tmp-{os.getpid()}")
+    req = urllib.request.Request(url, headers={"User-Agent": "dsh-mygo-builder/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
+            shutil.copyfileobj(resp, out, length=1024 * 1024)
+        tmp.replace(dest)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _parse_shasums(text: str) -> dict[str, str]:
+    table: dict[str, str] = {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            table[parts[1].lstrip("*")] = parts[0].lower()
+    return table
+
+
+def ensure_target_node_binary(
+    platform: str,
+    lock_data: dict[str, Any],
+    cache_dir: Path,
+) -> Path:
+    """
+    Download (if not cached), SHA-256 verify against official SHASUMS256.txt,
+    and extract the single Node binary for `platform` (`win32-x64` or `darwin-arm64`).
+    """
+    if platform not in PLATFORM_MAP:
+        raise ValueError(f"Unsupported platform {platform!r}; expected one of {sorted(PLATFORM_MAP)}")
+
+    pinfo = PLATFORM_MAP[platform]
+    node_lock = lock_data["upstream"]["node"]
+    version = node_lock["version"]
+    target_meta = node_lock["targets"][pinfo["lock_key"]]
+    archive_name = target_meta["archive"]
+    archive_url = target_meta["url"]
+
+    node_cache = cache_dir / "node"
+    node_cache.mkdir(parents=True, exist_ok=True)
+
+    extracted_dir = node_cache / archive_name.replace(".tar.gz", "").replace(".zip", "")
+    binary_path = extracted_dir / pinfo["archive_node_rel"]
+    if binary_path.is_file():
+        return binary_path
+
+    shasums_path = node_cache / f"SHASUMS256-v{version}.txt"
+    if not shasums_path.is_file():
+        _download_file(f"https://nodejs.org/dist/v{version}/SHASUMS256.txt", shasums_path)
+    shasums = _parse_shasums(shasums_path.read_text(encoding="utf-8"))
+    expected_sha = shasums.get(archive_name)
+    if not expected_sha:
+        raise RuntimeError(f"Official SHASUMS256.txt for v{version} does not list {archive_name}")
+
+    archive_path = node_cache / archive_name
+    if not archive_path.is_file() or sha256_file(archive_path) != expected_sha:
+        _download_file(archive_url, archive_path)
+        actual_sha = sha256_file(archive_path)
+        if actual_sha != expected_sha:
+            archive_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {archive_name}: expected {expected_sha}, got {actual_sha}"
+            )
+
+    if extracted_dir.exists():
+        shutil.rmtree(extracted_dir)
+
+    if archive_name.endswith(".tar.gz"):
+        with tarfile.open(archive_path, "r:gz") as tf:
+            tf.extractall(node_cache, filter="data")
+    elif archive_name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zf.extractall(node_cache)
+    else:
+        raise ValueError(f"Unsupported Node archive format: {archive_name}")
+
+    if not binary_path.is_file():
+        raise FileNotFoundError(f"Expected Node binary not found after extraction: {binary_path}")
+    return binary_path
+
+
+def inspect_binary_arch(path: Path) -> str:
+    """
+    Inspect native executable/shared-library magic bytes and return one of:
+      - 'win32-x64'
+      - 'win32-other'
+      - 'darwin-arm64'
+      - 'darwin-other'
+      - 'linux-elf'
+      - 'unknown'
+    """
+    try:
+        with path.open("rb") as f:
+            header = f.read(4096)
+    except OSError:
+        return "unknown"
+
+    if len(header) < 4:
+        return "unknown"
+
+    # 1. Windows PE (MZ ... PE\0\0 + Machine)
+    if header[:2] == b"MZ" and len(header) >= 64:
+        pe_offset = struct.unpack_from("<I", header, 0x3C)[0]
+        if pe_offset + 6 <= len(header):
+            sig = header[pe_offset : pe_offset + 4]
+            if sig == b"PE\x00\x00":
+                machine = struct.unpack_from("<H", header, pe_offset + 4)[0]
+                return "win32-x64" if machine == PE_MACHINE_AMD64 else "win32-other"
+        else:
+            # Handle rare PE headers past 4 KiB
+            try:
+                with path.open("rb") as f:
+                    f.seek(pe_offset)
+                    pe_hdr = f.read(6)
+                if len(pe_hdr) == 6 and pe_hdr[:4] == b"PE\x00\x00":
+                    machine = struct.unpack_from("<H", pe_hdr, 4)[0]
+                    return "win32-x64" if machine == PE_MACHINE_AMD64 else "win32-other"
+            except OSError:
+                return "unknown"
+
+    # 2. ELF
+    if header[:4] == b"\x7fELF":
+        return "linux-elf"
+
+    # 3. Mach-O 64-bit thin or Universal/Fat
+    magic_be = struct.unpack_from(">I", header, 0)[0]
+    if magic_be == MACHO_MAGIC_64_LE and len(header) >= 8:
+        cputype = struct.unpack_from("<I", header, 4)[0]
+        return "darwin-arm64" if cputype == MACHO_CPU_TYPE_ARM64 else "darwin-other"
+    if magic_be == MACHO_MAGIC_64_BE and len(header) >= 8:
+        cputype = struct.unpack_from(">I", header, 4)[0]
+        return "darwin-arm64" if cputype == MACHO_CPU_TYPE_ARM64 else "darwin-other"
+
+    if magic_be in (MACHO_FAT_MAGIC_BE, MACHO_FAT64_MAGIC_BE) and len(header) >= 8:
+        nfat = struct.unpack_from(">I", header, 4)[0]
+        stride = 20 if magic_be == MACHO_FAT_MAGIC_BE else 32
+        for i in range(min(nfat, 16)):
+            off = 8 + i * stride
+            if off + 4 > len(header):
+                break
+            cputype = struct.unpack_from(">I", header, off)[0]
+            if cputype == MACHO_CPU_TYPE_ARM64:
+                return "darwin-arm64"
+        return "darwin-other"
+
+    if magic_be in (MACHO_FAT_CIGAM_LE, MACHO_FAT64_CIGAM_LE) and len(header) >= 8:
+        nfat = struct.unpack_from("<I", header, 4)[0]
+        stride = 20 if magic_be == MACHO_FAT_CIGAM_LE else 32
+        for i in range(min(nfat, 16)):
+            off = 8 + i * stride
+            if off + 4 > len(header):
+                break
+            cputype = struct.unpack_from("<I", header, off)[0]
+            if cputype == MACHO_CPU_TYPE_ARM64:
+                return "darwin-arm64"
+        return "darwin-other"
+
+    return "unknown"
+
+
+def find_symlinks(root_dir: Path) -> list[Path]:
+    found: list[Path] = []
+    for current, dirs, files in os.walk(root_dir, followlinks=False):
+        cur = Path(current)
+        for d in dirs:
+            p = cur / d
+            if p.is_symlink():
+                found.append(p)
+        for f in files:
+            p = cur / f
+            if p.is_symlink():
+                found.append(p)
+    return sorted(found)
+
+
+def dereference_symlinks(root_dir: Path, max_passes: int = 8) -> int:
+    """
+    Materialize all symlinks under `root_dir` into regular files/directories,
+    removing broken or cyclic symlinks cleanly, and assert that 0 symlinks remain.
+    """
+    replaced = 0
+    for _ in range(max_passes):
+        symlinks = find_symlinks(root_dir)
+        if not symlinks:
+            return replaced
+        # Process deepest symlinks first so nested cycles are eliminated before copying parent dirs.
+        symlinks.sort(key=lambda p: (-len(p.parts), str(p)))
+        for link in symlinks:
+            if not link.is_symlink():
+                continue
+            try:
+                target = link.resolve(strict=True)
+            except OSError:
+                # Broken symlink -> remove so packaged tree has zero dangling links.
+                link.unlink(missing_ok=True)
+                replaced += 1
+                continue
+
+            # Guard against directory cycle (symlink pointing to itself or an ancestor).
+            if target.is_dir():
+                try:
+                    link.parent.resolve().relative_to(target)
+                    link.unlink(missing_ok=True)
+                    replaced += 1
+                    continue
+                except ValueError:
+                    pass
+                link.unlink()
+                # Preserve inner symlinks on copy so they are also vetted by the cycle guard on next pass.
+                shutil.copytree(target, link, symlinks=True)
+                replaced += 1
+            else:
+                tmp = link.with_name(f".mat-{os.getpid()}-{link.name}")
+                shutil.copy2(target, tmp)
+                link.unlink()
+                tmp.replace(link)
+                replaced += 1
+
+    remaining = find_symlinks(root_dir)
+    if remaining:
+        raise RuntimeError(f"Failed to materialize {len(remaining)} symlink(s): {remaining[:5]}")
+    return replaced
+
+
+class _UTF8ZipInfo(zipfile.ZipInfo):
+    """ZipInfo subclass that unconditionally sets UTF-8 General Purpose Bit 11 (0x800)."""
+
+    def _encodeFilenameFlags(self) -> tuple[bytes, int]:
+        return self.filename.encode("utf-8"), self.flag_bits | 0x800
+
+
+def create_utf8_zip(source_dir: Path, zip_path: Path, root_prefix: str | None = None) -> Path:
+    """
+    Pack `source_dir` into a ZIP archive with UTF-8 Bit 11 (0x800) set on every
+    entry and zero symlinks allowed.
+    """
+    symlinks = find_symlinks(source_dir)
+    if symlinks:
+        raise RuntimeError(f"Refusing to zip directory containing symlinks: {symlinks[:3]}")
+
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    if zip_path.exists():
+        zip_path.unlink()
+
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for current, dirs, files in os.walk(source_dir, followlinks=False):
+            dirs.sort()
+            files.sort()
+            cur = Path(current)
+            for fname in files:
+                fpath = cur / fname
+                rel = fpath.relative_to(source_dir).as_posix()
+                arcname = f"{root_prefix}/{rel}" if root_prefix else rel
+                st = fpath.stat()
+                zi = _UTF8ZipInfo(arcname)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.flag_bits |= 0x800
+                zi.external_attr = (stat.S_IFREG | (st.st_mode & 0o777)) << 16
+                with fpath.open("rb") as src:
+                    zf.writestr(zi, src.read(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+    return zip_path
+
+
+def create_7z_archive(source_dir: Path, out_7z: Path) -> Path | None:
+    """Pack `source_dir` using `7zz a -t7z -mx=9` (returns None if 7zz/7z is unavailable)."""
+    seven_zip = shutil.which("7zz") or shutil.which("7z")
+    if not seven_zip:
+        return None
+    out_7z.parent.mkdir(parents=True, exist_ok=True)
+    if out_7z.exists():
+        out_7z.unlink()
+    subprocess.run(
+        [seven_zip, "a", "-t7z", "-mx=9", "-m0=lzma2", str(out_7z.resolve()), source_dir.name],
+        cwd=str(source_dir.parent.resolve()),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return out_7z
+
+
+def build_go_binary(
+    repo_dir: Path,
+    *,
+    goos: str,
+    goarch: str,
+    output_bin: Path,
+    ldflags: str,
+    overlay_app_json: Path | None = None,
+    staging_dir: Path | None = None,
+) -> Path:
+    """
+    Build `cmd/dsh-mygo` with CGO_ENABLED=0. When `overlay_app_json` is provided,
+    stages an isolated temporary Go source copy so tracked repository files are
+    NEVER mutated.
+    """
+    output_bin.parent.mkdir(parents=True, exist_ok=True)
+    build_cwd = repo_dir.resolve()
+    temp_src: Path | None = None
+
+    try:
+        if overlay_app_json is not None:
+            base_stage = staging_dir or output_bin.parent
+            temp_src = base_stage / f".go-build-src-{os.getpid()}"
+            if temp_src.exists():
+                shutil.rmtree(temp_src)
+            temp_src.mkdir(parents=True, exist_ok=True)
+            for item in ("go.mod", "go.sum", "cmd", "internal", "runtime"):
+                src_item = repo_dir / item
+                dst_item = temp_src / item
+                if src_item.is_dir():
+                    shutil.copytree(src_item, dst_item)
+                elif src_item.is_file():
+                    shutil.copy2(src_item, dst_item)
+            shutil.copy2(overlay_app_json, temp_src / "internal" / "config" / "defaults" / "app.json")
+            build_cwd = temp_src
+
+        env = os.environ.copy()
+        env["CGO_ENABLED"] = "0"
+        env["GOOS"] = goos
+        env["GOARCH"] = goarch
+
+        subprocess.run(
+            [
+                "go",
+                "build",
+                "-trimpath",
+                f"-ldflags={ldflags}",
+                "-o",
+                str(output_bin.resolve()),
+                "./cmd/dsh-mygo",
+            ],
+            cwd=str(build_cwd),
+            env=env,
+            check=True,
+        )
+        return output_bin
+    finally:
+        if temp_src is not None and temp_src.exists():
+            shutil.rmtree(temp_src, ignore_errors=True)
+
+
+# ── Runtime patching for @deepseek-ai/dsh-llm-pi-ai (lib/index.js + src/) ────
+
+_LLM_PI_AI_HELPERS_JS = r"""
+const REQUEST_BODY_PATCH_WHEN_THINKING = ["always", "on", "off"];
+const FORBIDDEN_PATCH_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
+function parseRequestBodyPatchPath(path) {
+	if (typeof path !== "string" || path.length === 0) throw new Error("requestBodyPatch path must be a non-empty string");
+	const segments = path.split(".");
+	for (const segment of segments) {
+		if (segment.length === 0) throw new Error(`requestBodyPatch path "${path}" contains an empty segment`);
+		if (FORBIDDEN_PATCH_PATH_SEGMENTS.has(segment)) throw new Error(`requestBodyPatch path "${path}" uses forbidden prototype segment "${segment}"`);
+	}
+	return segments;
+}
+function isPlainPatchRecord(value) {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+	const proto = Object.getPrototypeOf(value);
+	return proto === Object.prototype || proto === null;
+}
+function resolveRequestBodyPatchValue(value, state) {
+	if (typeof value === "object" && value !== null && "$var" in value) {
+		if (value.omitWhenOff === true && !state.enabled) return { apply: false };
+		switch (value.$var) {
+			case "thinking.enabled": return { apply: true, resolved: state.enabled };
+			case "thinking.effort": return state.effort === void 0 ? { apply: false } : { apply: true, resolved: state.effort };
+			case "thinking.budget": return state.budget === void 0 ? { apply: false } : { apply: true, resolved: state.budget };
+		}
+	}
+	return { apply: true, resolved: value };
+}
+function setSafeRequestBodyPatchPath(root, path, value) {
+	const segments = parseRequestBodyPatchPath(path);
+	let current = root;
+	for (let i = 0; i < segments.length - 1; i += 1) {
+		const seg = segments[i];
+		const existing = Object.prototype.hasOwnProperty.call(current, seg) ? current[seg] : void 0;
+		if (isPlainPatchRecord(existing)) {
+			current = existing;
+		} else {
+			const next = {};
+			Object.defineProperty(current, seg, { value: next, writable: true, enumerable: true, configurable: true });
+			current = next;
+		}
+	}
+	Object.defineProperty(current, segments[segments.length - 1], { value, writable: true, enumerable: true, configurable: true });
+}
+function deleteSafeRequestBodyPatchPath(root, path) {
+	const segments = parseRequestBodyPatchPath(path);
+	let current = root;
+	for (let i = 0; i < segments.length - 1; i += 1) {
+		const seg = segments[i];
+		if (!Object.prototype.hasOwnProperty.call(current, seg)) return;
+		const next = current[seg];
+		if (!isPlainPatchRecord(next)) return;
+		current = next;
+	}
+	const leaf = segments[segments.length - 1];
+	if (Object.prototype.hasOwnProperty.call(current, leaf)) delete current[leaf];
+}
+function applyRequestBodyPatch(payload, rules, state) {
+	if (!Array.isArray(rules) || rules.length === 0 || !isPlainPatchRecord(payload)) return void 0;
+	const cloned = structuredClone(payload);
+	for (const rule of rules) {
+		const condition = rule.whenThinking ?? "always";
+		if (condition === "on" && !state.enabled) continue;
+		if (condition === "off" && state.enabled) continue;
+		if (rule.set !== void 0) {
+			for (const [path, rawValue] of Object.entries(rule.set)) {
+				const { apply, resolved } = resolveRequestBodyPatchValue(rawValue, state);
+				if (apply) setSafeRequestBodyPatchPath(cloned, path, resolved);
+				else parseRequestBodyPatchPath(path);
+			}
+		}
+		if (rule.delete !== void 0) {
+			for (const path of rule.delete) deleteSafeRequestBodyPatchPath(cloned, path);
+		}
+	}
+	return cloned;
+}
+function configuredRequestBodyPatch(compat) {
+	const rules = compat?.requestBodyPatch;
+	return rules === void 0 || rules.length === 0 ? void 0 : rules;
+}
+function validateRequestBodyPatchRules(provider, site, rules) {
+	if (!Array.isArray(rules)) invalid(provider, `${site} sets compat "requestBodyPatch", which must be an array of patch rules`);
+	for (let i = 0; i < rules.length; i += 1) {
+		const rule = rules[i];
+		if (!isPlainPatchRecord(rule)) invalid(provider, `${site} compat.requestBodyPatch[${i}] must be an object`);
+		if (rule.whenThinking !== void 0 && !REQUEST_BODY_PATCH_WHEN_THINKING.includes(rule.whenThinking)) {
+			invalid(provider, `${site} compat.requestBodyPatch[${i}].whenThinking must be one of ${REQUEST_BODY_PATCH_WHEN_THINKING.join(", ")}`);
+		}
+		if (rule.set !== void 0) {
+			if (!isPlainPatchRecord(rule.set)) invalid(provider, `${site} compat.requestBodyPatch[${i}].set must be an object`);
+			for (const path of Object.keys(rule.set)) {
+				try { parseRequestBodyPatchPath(path); } catch (err) { invalid(provider, `${site} compat.requestBodyPatch[${i}].set: ${err.message}`); }
+			}
+		}
+		if (rule.delete !== void 0) {
+			if (!Array.isArray(rule.delete)) invalid(provider, `${site} compat.requestBodyPatch[${i}].delete must be an array of strings`);
+			for (const path of rule.delete) {
+				try { parseRequestBodyPatchPath(path); } catch (err) { invalid(provider, `${site} compat.requestBodyPatch[${i}].delete: ${err.message}`); }
+			}
+		}
+	}
+}
+"""
+
+
+def patch_llm_pi_ai_js(js_path: Path) -> bool:
+    """
+    Patch `@deepseek-ai/dsh-llm-pi-ai/lib/index.js` in-place so the actual
+    executed JS runtime supports `compat.requestBodyPatch` via pi-ai's `onPayload`
+    hook. Idempotent: returns False if already patched, True when newly patched.
+    """
+    text = js_path.read_text(encoding="utf-8")
+    if "applyRequestBodyPatch" in text and "requestBodyPatches" in text and "onPayload:" in text:
+        return False
+
+    replacements: list[tuple[str, str]] = [
+        (
+            "function configuredCompatEntries(compat) {\n\treturn Object.entries(compat ?? {}).flatMap(([field, value]) => {",
+            _LLM_PI_AI_HELPERS_JS.strip()
+            + "\nfunction configuredCompatEntries(compat) {\n\treturn Object.entries(compat ?? {}).flatMap(([field, value]) => {\n\t\tif (field === \"requestBodyPatch\") return [];",
+        ),
+        (
+            "function assertOfferedCompatFields(provider, site, compat) {\n\tfor (const [field, value] of Object.entries(compat ?? {})) {",
+            "function assertOfferedCompatFields(provider, site, compat) {\n\tfor (const [field, value] of Object.entries(compat ?? {})) {\n\t\tif (field === \"requestBodyPatch\") {\n\t\t\tif (value == null) invalid(provider, `${site} sets compat \"requestBodyPatch\" with no value; give it an array of patch rules or remove the key`);\n\t\t\tvalidateRequestBodyPatchRules(provider, site, value);\n\t\t\tcontinue;\n\t\t}",
+        ),
+        (
+            "\tconst configuredMaxTokens = /* @__PURE__ */ new Map();",
+            "\tconst configuredMaxTokens = /* @__PURE__ */ new Map();\n\tconst requestBodyPatches = /* @__PURE__ */ new Map();\n\tconst routeRequestBodyPatch = configuredRequestBodyPatch(request.compat);",
+        ),
+        (
+            "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);",
+            "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);\n\t\tconst effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch;\n\t\tif (effectiveBodyPatch !== void 0) requestBodyPatches.set(entry.id, effectiveBodyPatch);",
+        ),
+        (
+            "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\tmodelErrors\n\t};",
+            "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\trequestBodyPatches,\n\t\tmodelErrors\n\t};",
+        ),
+        (
+            "\tsupportsStrictTools: z.boolean()\n});",
+            "\tsupportsStrictTools: z.boolean(),\n\trequestBodyPatch: z.array(z.object({\n\t\twhenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING),\n\t\tset: z.dict(chatTemplateKwarg),\n\t\tdelete: z.array(z.string())\n\t}))\n});",
+        ),
+        (
+            "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),",
+            "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),\n\t\t\trequestBodyPatches: catalog?.requestBodyPatches ?? /* @__PURE__ */ new Map(),",
+        ),
+        (
+            "\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {\n"
+            "\t\t\t\t\t...profileOptions(profile, reasoning, apiKey),\n"
+            "\t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },\n"
+            "\t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },\n"
+            "\t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },\n"
+            "\t\t\t\t\tsignal: watchdog.signal,",
+            "\t\t\t\tconst bodyPatchRules = profile.requestBodyPatches?.get(model.id);\n"
+            "\t\t\t\tconst thinkingEnabled = reasoning !== void 0 && reasoning !== \"off\";\n"
+            "\t\t\t\tconst mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : void 0;\n"
+            "\t\t\t\tconst thinkingEffort = thinkingEnabled ? (typeof mappedEffort === \"string\" && mappedEffort.length > 0 ? mappedEffort : reasoning) : void 0;\n"
+            "\t\t\t\tconst thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== void 0 && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning) ? profile.thinkingBudgets[reasoning] : void 0;\n"
+            "\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {\n"
+            "\t\t\t\t\t...profileOptions(profile, reasoning, apiKey),\n"
+            "\t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },\n"
+            "\t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },\n"
+            "\t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },\n"
+            "\t\t\t\t\t...bodyPatchRules === void 0 || bodyPatchRules.length === 0 ? {} : {\n"
+            "\t\t\t\t\t\tonPayload: (payload) => applyRequestBodyPatch(payload, bodyPatchRules, {\n"
+            "\t\t\t\t\t\t\tenabled: thinkingEnabled,\n"
+            "\t\t\t\t\t\t\t...thinkingEffort === void 0 ? {} : { effort: thinkingEffort },\n"
+            "\t\t\t\t\t\t\t...thinkingBudget === void 0 ? {} : { budget: thinkingBudget }\n"
+            "\t\t\t\t\t\t})\n"
+            "\t\t\t\t\t},\n"
+            "\t\t\t\t\tsignal: watchdog.signal,",
+        ),
+    ]
+
+    for idx, (old, new) in enumerate(replacements, 1):
+        if old not in text:
+            raise RuntimeError(
+                f"Failed to apply llm-pi-ai runtime JS patch hunk #{idx} to {js_path}: anchor not found"
+            )
+        text = text.replace(old, new, 1)
+
+    # Also export applyRequestBodyPatch & parseRequestBodyPatchPath for runtime verification.
+    if "export { applyRequestBodyPatch, parseRequestBodyPatchPath };" not in text:
+        text = text.rstrip() + "\nexport { applyRequestBodyPatch, parseRequestBodyPatchPath };\n"
+
+    js_path.write_text(text, encoding="utf-8")
+    return True
+
+
+def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
+    """
+    Apply `0001-llm-pi-ai-request-body-patch.patch` to `src/` (when present) AND
+    patch the executed runtime bundle `lib/index.js`.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected compiled llm-pi-ai bundle missing: {lib_js}")
+
+    js_patched = patch_llm_pi_ai_js(lib_js)
+    src_patched = False
+
+    src_dir = pkg_dir / "src"
+    if src_dir.is_dir() and patch_file.is_file():
+        catalog_ts = src_dir / "catalog.ts"
+        if catalog_ts.is_file() and "applyRequestBodyPatch" not in catalog_ts.read_text(encoding="utf-8"):
+            # `git apply` works cleanly even outside a git repo using --unsafe-paths or strip=4.
+            res = subprocess.run(
+                ["patch", "-p4", "--batch", "--forward", "-d", str(pkg_dir), "-i", str(patch_file.resolve())],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                src_patched = True
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}

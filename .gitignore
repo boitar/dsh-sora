@@ -7,6 +7,8 @@ out/
 *.app/
 *.dmg
 *.zip
+*.7z
+*.nsi
 
 # Local private overlays & secrets (never track)
 overlay.local/

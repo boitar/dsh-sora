@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""
+Ultra-lean cross-platform runtime builder for DSH MyGo.
+
+Builds a self-contained, zero-symlink, zero-telemetry runtime directory for
+`win32-x64` or `darwin-arm64` (`minimal` or `standard` preset):
+  1. Verifies/caches official Node 24.24.0 single binary via SHASUMS256.txt.
+  2. Installs pinned `dsh-v0.2.2-rc.5` closure from https://registry.npmjs.org/
+     targeting the exact target OS/CPU, plus preset community plugins (standard)
+     and local built-in plugins (`@dsh-mygo/dsh-session-import`,
+     `@dsh-mygo/dsh-offline-skins`) compiled with Node 24's built-in TS stripper.
+  3. Patches `@deepseek-ai/dsh-llm-pi-ai` (`lib/index.js` + `src/`) with
+     `0001-llm-pi-ai-request-body-patch.patch` so `onPayload` runs at runtime.
+  4. Merges `runtime/cordis.base-clean.yml` + optional `--overlay` and fetches
+     SHA-256 verified curated skins from `plugins/offline-skins/skins.lock.json`.
+  5. Prunes bloat (`libreoffice-kit-*`, `sherpa-onnx-*`, `@img/sharp-wasm32`,
+     `.map`, `.d.ts`, `*.tsbuildinfo`, tests/docs, foreign-platform binaries).
+  6. Dereferences all symlinks (hard 0-symlink assertion) and validates native
+     binary magic headers (PE32+ 0x8664 for Windows, Mach-O arm64/Universal for macOS).
+  7. Writes `size-report.json` with category totals and Top 20 largest items.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+from apply_overlay import apply_overlay
+from build_common import (
+    DEFAULT_CACHE_DIR,
+    NPM_REGISTRY,
+    PLATFORM_MAP,
+    dereference_symlinks,
+    ensure_target_node_binary,
+    find_host_node24,
+    find_symlinks,
+    inspect_binary_arch,
+    patch_llm_pi_ai_package,
+    sha256_file,
+)
+
+# Heavy optional/unused packages removed from the lean main runtime.
+BLOAT_PACKAGE_PREFIXES = (
+    "libreoffice-kit",
+    "@deepseek-ai/libreoffice-kit",
+    "sherpa-onnx",
+    "@deepseek-ai/sherpa-onnx",
+    "@deepseek-ai/dsh-cua-macos",
+    "@deepseek-ai/dsh-experimental-cua-macos",
+    "@deepseek-ai/dsh-cua-bundle",
+    "@deepseek-ai/dsh-skill-office",
+    "@deepseek-ai/dsh-experimental-voice-input",
+    "@deepseek-ai/dsh-experimental-inspector",
+    "@deepseek-ai/dsh-experimental-liveshare",
+)
+
+PRUNE_DIR_NAMES = {
+    "test",
+    "tests",
+    "__tests__",
+    "__mocks__",
+    "docs",
+    "doc",
+    "example",
+    "examples",
+    ".github",
+    ".vscode",
+    "coverage",
+}
+
+PRUNE_FILE_SUFFIXES = (
+    ".map",
+    ".d.ts",
+    ".d.mts",
+    ".d.cts",
+    ".tsbuildinfo",
+)
+
+NODE_STRIP_SCRIPT = r"""
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
+
+const [srcDir, outDir] = process.argv.slice(2);
+function walk(dir) {
+  for (const name of readdirSync(dir)) {
+    const full = join(dir, name);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      walk(full);
+    } else if (name.endsWith('.ts') && !name.endsWith('.d.ts')) {
+      const rel = relative(srcDir, full).replace(/\.ts$/, '.js');
+      const target = join(outDir, rel);
+      mkdirSync(dirname(target), { recursive: true });
+      const raw = readFileSync(full, 'utf8');
+      const stripped = stripTypeScriptTypes(raw)
+        .replace(/((?:from|import)\s+['"][^'"]+)\.ts(['"])/g, '$1.js$2');
+      writeFileSync(target, stripped, 'utf8');
+    }
+  }
+}
+walk(srcDir);
+"""
+
+
+def _load_lock(repo_dir: Path) -> dict[str, Any]:
+    lock_path = repo_dir / "runtime" / "upstream.lock.json"
+    return json.loads(lock_path.read_text(encoding="utf-8"))
+
+
+def _resolve_npm_bin(host_node: Path) -> tuple[str, dict[str, str]]:
+    env = os.environ.copy()
+    node_bin_dir = str(host_node.parent)
+    env["PATH"] = f"{node_bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    npm_beside = host_node.parent / ("npm.cmd" if os.name == "nt" else "npm")
+    if npm_beside.is_file():
+        return str(npm_beside), env
+    npm_path = shutil.which("npm", path=env["PATH"])
+    if not npm_path:
+        raise RuntimeError("Could not locate npm executable alongside Node 24 or on PATH")
+    return npm_path, env
+
+
+def compile_and_install_builtin_plugin(
+    plugin_src_dir: Path,
+    dest_node_modules: Path,
+    host_node: Path,
+) -> Path:
+    """Copy a local `@dsh-mygo/*` plugin and emit Node-24-runnable `lib/*.js` from `src/*.ts`."""
+    pkg = json.loads((plugin_src_dir / "package.json").read_text(encoding="utf-8"))
+    pkg_name: str = pkg["name"]
+    dest_dir = dest_node_modules / Path(*pkg_name.split("/"))
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    for rel in ("package.json", "cordis.patch.yml", "skins.lock.json"):
+        src_file = plugin_src_dir / rel
+        if src_file.is_file():
+            shutil.copy2(src_file, dest_dir / rel)
+
+    src_root = plugin_src_dir / "src"
+    lib_root = dest_dir / "lib"
+    lib_root.mkdir(parents=True, exist_ok=True)
+
+    subprocess.run(
+        [str(host_node), "--input-type=module", "-e", NODE_STRIP_SCRIPT, str(src_root), str(lib_root)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return dest_dir
+
+
+def fetch_locked_skins(
+    skins_lock_path: Path,
+    dest_skins_dir: Path,
+    cache_dir: Path,
+) -> dict[str, Any]:
+    """Download (with local cache) and SHA-256 verify all skins in `skins.lock.json`."""
+    lock = json.loads(skins_lock_path.read_text(encoding="utf-8"))
+    raw_base: str = lock["upstream"]["rawBaseUrl"].rstrip("/")
+    commit: str = lock["upstream"]["commit"]
+    skin_cache_root = cache_dir / "skins" / commit[:12]
+    skin_cache_root.mkdir(parents=True, exist_ok=True)
+    dest_skins_dir.mkdir(parents=True, exist_ok=True)
+
+    tasks: list[tuple[str, str, str, int]] = []
+    for skin in lock["skins"]:
+        sid = skin["id"]
+        for fmeta in skin["files"]:
+            tasks.append((sid, fmeta["path"], fmeta["sha256"].lower(), int(fmeta["size"])))
+
+    def _fetch_one(task: tuple[str, str, str, int]) -> int:
+        sid, rel_path, expected_sha, _expected_size = task
+        cache_file = skin_cache_root / sid / rel_path
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+
+        if not cache_file.is_file() or sha256_file(cache_file) != expected_sha:
+            url = f"{raw_base}/{sid}/{rel_path}"
+            req = urllib.request.Request(url, headers={"User-Agent": "dsh-mygo-builder/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read()
+            tmp = cache_file.with_suffix(cache_file.suffix + f".tmp-{os.getpid()}")
+            tmp.write_bytes(data)
+            actual_sha = sha256_file(tmp)
+            if actual_sha != expected_sha:
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"SHA-256 mismatch for skin {sid}/{rel_path}: expected {expected_sha}, got {actual_sha}"
+                )
+            tmp.replace(cache_file)
+
+        target = dest_skins_dir / sid / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cache_file, target)
+        return target.stat().st_size
+
+    total_bytes = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for sz in ex.map(_fetch_one, tasks):
+            total_bytes += sz
+
+    return {
+        "skinCount": len(lock["skins"]),
+        "fileCount": len(tasks),
+        "totalBytes": total_bytes,
+        "commit": commit,
+    }
+
+
+def _should_remove_package_dir(pkg_rel: str) -> bool:
+    for prefix in BLOAT_PACKAGE_PREFIXES:
+        if pkg_rel == prefix or pkg_rel.startswith(prefix + "-") or pkg_rel.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def prune_runtime_tree(runtime_dir: Path, platform: str) -> dict[str, int]:
+    """
+    Aggressively strip bloat packages, source maps, type declarations, tests,
+    docs, and non-target platform native libraries from `runtime_dir`.
+    """
+    removed_files = 0
+    removed_dirs = 0
+    reclaimed_bytes = 0
+
+    def _rm_dir(path: Path) -> None:
+        nonlocal removed_dirs, reclaimed_bytes
+        if not path.exists() and not path.is_symlink():
+            return
+        if path.is_symlink():
+            path.unlink(missing_ok=True)
+            removed_dirs += 1
+            return
+        for root, _ds, fs in os.walk(path, followlinks=False):
+            for fn in fs:
+                p = Path(root) / fn
+                try:
+                    if not p.is_symlink():
+                        reclaimed_bytes += p.stat().st_size
+                except OSError:
+                    pass
+        shutil.rmtree(path, ignore_errors=True)
+        removed_dirs += 1
+
+    def _rm_file(path: Path) -> None:
+        nonlocal removed_files, reclaimed_bytes
+        try:
+            if not path.is_symlink():
+                reclaimed_bytes += path.stat().st_size
+            path.unlink(missing_ok=True)
+            removed_files += 1
+        except OSError:
+            pass
+
+    dsh_nm = runtime_dir / "dsh" / "node_modules"
+    if not dsh_nm.is_dir():
+        return {"removedFiles": 0, "removedDirs": 0, "reclaimedBytes": 0}
+
+    # 1. Remove heavy bloat packages & @img/sharp-wasm32 (when native sharp exists).
+    has_native_sharp = any(
+        (dsh_nm / "@img" / name).is_dir()
+        for name in (f"sharp-{platform}", f"sharp-libvips-{platform}")
+    )
+
+    for nm_root in [dsh_nm, *[p for p in dsh_nm.rglob("node_modules") if p.is_dir()]]:
+        if not nm_root.is_dir():
+            continue
+        for entry in list(nm_root.iterdir()):
+            if entry.name == ".bin":
+                _rm_dir(entry)
+                continue
+            if entry.name.startswith("@") and entry.is_dir():
+                for scoped in list(entry.iterdir()):
+                    pkg_rel = f"{entry.name}/{scoped.name}"
+                    if _should_remove_package_dir(pkg_rel):
+                        _rm_dir(scoped)
+                    elif pkg_rel == "@img/sharp-wasm32" and has_native_sharp:
+                        _rm_dir(scoped)
+                    elif entry.name == "@img" and scoped.name.startswith("sharp-"):
+                        # Keep only target platform sharp/libvips packages
+                        if platform not in scoped.name and scoped.name != "sharp-wasm32":
+                            _rm_dir(scoped)
+                    elif entry.name == "@esbuild" and platform not in scoped.name:
+                        _rm_dir(scoped)
+            else:
+                if _should_remove_package_dir(entry.name):
+                    _rm_dir(entry)
+
+    # 2. Prune koffi multi-platform prebuilds except target (win32_x64 or darwin_arm64).
+    koffi_keep = "win32_x64" if platform == "win32-x64" else "darwin_arm64"
+    for koffi_build in dsh_nm.rglob("koffi/build/koffi"):
+        if koffi_build.is_dir():
+            for sub in list(koffi_build.iterdir()):
+                if sub.name != koffi_keep:
+                    _rm_dir(sub)
+
+    # 2b. Prune foreign-arch Windows conpty binaries (e.g. node-pty win10-arm64 on win32-x64, or all conpty on macOS).
+    for conpty_dir in dsh_nm.rglob("node-pty/third_party/conpty"):
+        if not conpty_dir.is_dir():
+            continue
+        if platform == "darwin-arm64":
+            _rm_dir(conpty_dir)
+            continue
+        for ver_dir in list(conpty_dir.iterdir()):
+            if ver_dir.is_dir():
+                for arch_dir in list(ver_dir.iterdir()):
+                    if arch_dir.is_dir() and "x64" not in arch_dir.name.lower():
+                        _rm_dir(arch_dir)
+
+    # 3. Walk remaining node_modules to prune test/doc dirs, maps, d.ts, and foreign native binaries.
+    for current, dirs, files in os.walk(dsh_nm, topdown=True, followlinks=False):
+        cur = Path(current)
+        kept: list[str] = []
+        for d in dirs:
+            dpath = cur / d
+            if d.lower() in PRUNE_DIR_NAMES:
+                _rm_dir(dpath)
+                continue
+            # Prune non-target prebuilds/<os>-<arch>
+            if cur.name == "prebuilds":
+                dlow = d.lower()
+                if platform == "win32-x64" and not ("win32" in dlow and "x64" in dlow):
+                    _rm_dir(dpath)
+                    continue
+                if platform == "darwin-arm64" and not ("darwin" in dlow and ("arm64" in dlow or "universal" in dlow)):
+                    _rm_dir(dpath)
+                    continue
+            kept.append(d)
+        dirs[:] = kept
+
+        for fname in files:
+            fpath = cur / fname
+            low = fname.lower()
+            if any(low.endswith(suf) for suf in PRUNE_FILE_SUFFIXES):
+                _rm_file(fpath)
+                continue
+            if low.endswith(".md") and not (low.startswith("license") or low.startswith("notice")):
+                _rm_file(fpath)
+                continue
+            # Foreign OS shared libraries / executables
+            if platform == "win32-x64" and (low.endswith(".dylib") or low.endswith(".so") or ".so." in low):
+                _rm_file(fpath)
+                continue
+            if platform == "darwin-arm64" and (
+                low.endswith(".dll") or low.endswith(".exe") or low.endswith(".so") or ".so." in low
+            ):
+                _rm_file(fpath)
+                continue
+            # Any remaining native addon/binary that does not match target arch
+            if low.endswith((".node", ".dll", ".exe", ".dylib")):
+                arch = inspect_binary_arch(fpath)
+                if arch != platform:
+                    _rm_file(fpath)
+                    continue
+
+    return {
+        "removedFiles": removed_files,
+        "removedDirs": removed_dirs,
+        "reclaimedBytes": reclaimed_bytes,
+    }
+
+
+def verify_native_binaries(runtime_dir: Path, platform: str) -> list[dict[str, str]]:
+    """Assert every native binary in `runtime_dir` matches target `platform` magic bytes."""
+    checked: list[dict[str, str]] = []
+    errors: list[str] = []
+
+    for current, _dirs, files in os.walk(runtime_dir, followlinks=False):
+        cur = Path(current)
+        for fname in files:
+            fpath = cur / fname
+            rel = fpath.relative_to(runtime_dir).as_posix()
+            low = fname.lower()
+            is_node_bin = (rel == "node/node" or rel == "node/node.exe")
+            is_native = (
+                is_node_bin
+                or low.endswith((".node", ".exe", ".dll", ".dylib", ".so"))
+                or ".so." in low
+            )
+            if not is_native:
+                continue
+
+            if platform == "win32-x64" and (low.endswith((".dylib", ".so")) or ".so." in low):
+                errors.append(f"Foreign non-Windows binary remains: {rel}")
+                continue
+            if platform == "darwin-arm64" and (low.endswith((".dll", ".exe", ".so")) or ".so." in low):
+                errors.append(f"Foreign non-macOS binary remains: {rel}")
+                continue
+
+            arch = inspect_binary_arch(fpath)
+            checked.append({"path": rel, "arch": arch})
+            if arch != platform:
+                errors.append(f"Binary arch mismatch for {rel}: got {arch!r}, expected {platform!r}")
+
+    if errors:
+        raise RuntimeError("Native binary verification failed:\n  - " + "\n  - ".join(errors))
+    return checked
+
+
+def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[str, Any]:
+    """Compute category totals and Top 20 largest files/packages in `runtime_dir`."""
+    categories: dict[str, int] = {
+        "node": 0,
+        "dsh_core": 0,
+        "builtin_plugins": 0,
+        "community_plugins": 0,
+        "offline_skins": 0,
+        "other": 0,
+    }
+    package_sizes: dict[str, int] = {}
+    file_sizes: list[tuple[int, str]] = []
+    total_bytes = 0
+    file_count = 0
+
+    community_names = {
+        "dsh-basics-panel",
+        "dsh-context",
+        "@changfenhuang/dsh-genui",
+        "dsh-better-sidebar",
+    }
+
+    for current, _dirs, files in os.walk(runtime_dir, followlinks=False):
+        cur = Path(current)
+        for fname in files:
+            fpath = cur / fname
+            if fpath.is_symlink():
+                continue
+            sz = fpath.stat().st_size
+            rel = fpath.relative_to(runtime_dir).as_posix()
+            total_bytes += sz
+            file_count += 1
+            file_sizes.append((sz, rel))
+
+            parts = Path(rel).parts
+            if parts and parts[0] == "node":
+                categories["node"] += sz
+            elif parts and parts[0] == "skins":
+                categories["offline_skins"] += sz
+            elif len(parts) >= 3 and parts[0] == "dsh" and parts[1] == "node_modules":
+                if parts[2].startswith("@") and len(parts) >= 4:
+                    pkg_id = f"{parts[2]}/{parts[3]}"
+                else:
+                    pkg_id = parts[2]
+                package_sizes[pkg_id] = package_sizes.get(pkg_id, 0) + sz
+                if pkg_id.startswith("@dsh-mygo/"):
+                    categories["builtin_plugins"] += sz
+                elif pkg_id in community_names:
+                    categories["community_plugins"] += sz
+                else:
+                    categories["dsh_core"] += sz
+            else:
+                categories["other"] += sz
+
+    top20_files = [
+        {"path": rel, "bytes": sz, "mb": round(sz / (1024 * 1024), 3)}
+        for sz, rel in sorted(file_sizes, reverse=True)[:20]
+    ]
+    top20_packages = [
+        {"package": pkg, "bytes": sz, "mb": round(sz / (1024 * 1024), 3)}
+        for pkg, sz in sorted(package_sizes.items(), key=lambda kv: kv[1], reverse=True)[:20]
+    ]
+
+    report = {
+        "schemaVersion": 1,
+        "platform": platform,
+        "preset": preset,
+        "totalBytes": total_bytes,
+        "totalMB": round(total_bytes / (1024 * 1024), 2),
+        "fileCount": file_count,
+        "symlinkCount": len(find_symlinks(runtime_dir)),
+        "categoriesBytes": categories,
+        "categoriesMB": {k: round(v / (1024 * 1024), 2) for k, v in categories.items()},
+        "top20Packages": top20_packages,
+        "top20Files": top20_files,
+    }
+    (runtime_dir / "size-report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return report
+
+
+def build_runtime(
+    *,
+    repo_dir: Path,
+    platform: str,
+    preset: str,
+    out_dir: Path,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    overlay_dir: Path | None = None,
+    skip_skins_download: bool = False,
+) -> dict[str, Any]:
+    if platform not in PLATFORM_MAP:
+        raise ValueError(f"Unsupported platform: {platform}")
+    if preset not in ("minimal", "standard"):
+        raise ValueError(f"Unsupported preset: {preset}")
+
+    repo_dir = repo_dir.resolve()
+    out_dir = out_dir.resolve()
+    cache_dir = cache_dir.resolve()
+
+    lock_data = _load_lock(repo_dir)
+    dsh_version = lock_data["upstream"]["deepseekHarness"]["tag"].removeprefix("dsh-v")
+
+    # 1. Ensure host Node >= 24.9.0 is available for plugin TS stripping & runtime verification.
+    host_node = find_host_node24(cache_dir)
+    if host_node is None:
+        host_platform = "darwin-arm64" if sys.platform == "darwin" else "win32-x64"
+        host_node = ensure_target_node_binary(host_platform, lock_data, cache_dir)
+
+    # 2. Ensure target Node 24.24.0 single binary is cached and SHA-256 verified.
+    target_node_src = ensure_target_node_binary(platform, lock_data, cache_dir)
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Copy target single Node binary into `<out>/node/node(.exe)`
+    pinfo = PLATFORM_MAP[platform]
+    target_node_dst = out_dir / pinfo["node_rel"]
+    target_node_dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(target_node_src, target_node_dst)
+    if platform == "darwin-arm64":
+        target_node_dst.chmod(0o755)
+
+    # 3. Resolve plugins & merged cordis baseline (supporting optional --overlay).
+    community_plugins: list[dict[str, Any]] = list(
+        lock_data["profiles"][preset].get("communityPlugins", [])
+    )
+    cordis_text = (repo_dir / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+    overlay_stage: Path | None = None
+    if overlay_dir is not None:
+        overlay_stage = out_dir / ".overlay-stage"
+        apply_overlay(repo_dir, overlay_dir, overlay_stage)
+        overlay_plugins = json.loads((overlay_stage / "plugins.lock.json").read_text(encoding="utf-8"))
+        # Merge overlay community plugins while honoring explicit --preset
+        merged_comm = {p["name"]: p for p in community_plugins}
+        for p in overlay_plugins.get("communityPlugins", []):
+            if preset == "standard" or p["name"] not in merged_comm:
+                merged_comm[p["name"]] = p
+        if preset == "standard":
+            community_plugins = list(merged_comm.values())
+        cordis_text = (overlay_stage / "cordis.merged.yml").read_text(encoding="utf-8")
+        shutil.rmtree(overlay_stage, ignore_errors=True)
+
+    # 4. Install locked DSH web-app runtime closure via npmjs.org for exact target OS/CPU.
+    dsh_dir = out_dir / "dsh"
+    dsh_dir.mkdir(parents=True, exist_ok=True)
+
+    deps: dict[str, str] = {
+        "@deepseek-ai/dsh": dsh_version,
+        "@deepseek-ai/dsh-web-app": dsh_version,
+        "@deepseek-ai/dsh-llm-pi-ai": dsh_version,
+    }
+    for plug in community_plugins:
+        deps[plug["name"]] = plug["version"]
+
+    runtime_pkg = {
+        "name": "dsh-mygo-runtime",
+        "private": True,
+        "version": dsh_version,
+        "type": "module",
+        "dependencies": deps,
+        # Deduplicate pinned zod across all @deepseek-ai/dsh-* packages (~270 MB saved).
+        "overrides": {
+            "zod": "4.6.6",
+        },
+    }
+    (dsh_dir / "package.json").write_text(
+        json.dumps(runtime_pkg, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    npm_bin, npm_env = _resolve_npm_bin(host_node)
+    npm_cache_dir = cache_dir / "npm"
+    npm_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    npm_cmd = [
+        npm_bin,
+        "install",
+        f"--registry={NPM_REGISTRY}",
+        f"--cache={npm_cache_dir}",
+        "--omit=dev",
+        "--no-audit",
+        "--no-fund",
+        "--ignore-scripts",
+        f"--os={pinfo['npm_os']}",
+        f"--cpu={pinfo['npm_cpu']}",
+    ]
+    subprocess.run(npm_cmd, cwd=str(dsh_dir), env=npm_env, check=True)
+
+    # 5. Assemble built-in local plugins (@dsh-mygo/dsh-session-import, @dsh-mygo/dsh-offline-skins).
+    dsh_nm = dsh_dir / "node_modules"
+    for builtin in lock_data["profiles"][preset].get("builtinPlugins", []):
+        compile_and_install_builtin_plugin(repo_dir / builtin["path"], dsh_nm, host_node)
+
+    # 6. Apply 0001-llm-pi-ai-request-body-patch to BOTH lib/index.js and src/!
+    patch_file = repo_dir / "runtime" / "patches" / "0001-llm-pi-ai-request-body-patch.patch"
+    llm_pi_ai_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-llm-pi-ai") if (p / "lib" / "index.js").is_file()
+    ]
+    if not llm_pi_ai_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-llm-pi-ai/lib/index.js")
+    patch_results = [patch_llm_pi_ai_package(p, patch_file) for p in llm_pi_ai_dirs]
+
+    # Verify patched lib/index.js executes cleanly on host Node 24 and exports applyRequestBodyPatch!
+    primary_llm_js = llm_pi_ai_dirs[0] / "lib" / "index.js"
+    subprocess.run(
+        [
+            str(host_node),
+            "--input-type=module",
+            "-e",
+            (
+                f"import * as mod from {json.dumps(primary_llm_js.as_uri())};"
+                "const out = mod.applyRequestBodyPatch({ model: 'q', reasoning_effort: 'low' },"
+                " [{ whenThinking: 'off', set: { think: false }, delete: ['reasoning_effort'] }],"
+                " { enabled: false });"
+                "if (!out || out.think !== false || 'reasoning_effort' in out) process.exit(2);"
+            ),
+        ],
+        check=True,
+    )
+
+    # 7. Write merged cordis.base-clean.yml and fetch SHA-256 locked skins.
+    (out_dir / "cordis.base-clean.yml").write_text(cordis_text, encoding="utf-8")
+
+    skins_info: dict[str, Any] = {"skipped": True}
+    if not skip_skins_download:
+        skins_lock = repo_dir / "plugins" / "offline-skins" / "skins.lock.json"
+        skins_info = fetch_locked_skins(skins_lock, out_dir / "skins", cache_dir)
+
+    # 8. Aggressive ultra-lean pruning.
+    prune_stats = prune_runtime_tree(out_dir, platform)
+
+    # Remove package-lock.json inside runtime/dsh to save extra MBs.
+    lock_json = dsh_dir / "package-lock.json"
+    if lock_json.is_file():
+        lock_json.unlink()
+
+    # 9. Zero-symlink materialization + native binary architecture magic check.
+    symlinks_materialized = dereference_symlinks(out_dir)
+    remaining_symlinks = find_symlinks(out_dir)
+    if remaining_symlinks:
+        raise RuntimeError(f"Zero-symlink assertion failed: {len(remaining_symlinks)} symlink(s) remain")
+    binaries_checked = verify_native_binaries(out_dir, platform)
+
+    # 10. Generate size-report.json.
+    size_report = generate_size_report(out_dir, platform, preset)
+    size_report["patchResults"] = patch_results
+    size_report["skins"] = skins_info
+    size_report["pruneStats"] = prune_stats
+    size_report["symlinksMaterialized"] = symlinks_materialized
+    size_report["nativeBinariesChecked"] = len(binaries_checked)
+    (out_dir / "size-report.json").write_text(
+        json.dumps(size_report, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return size_report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build ultra-lean DSH MyGo runtime directory.")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root")
+    parser.add_argument("--platform", choices=("win32-x64", "darwin-arm64"), required=True)
+    parser.add_argument("--preset", choices=("minimal", "standard"), default="minimal")
+    parser.add_argument("--overlay", type=Path, default=None, help="Optional out-of-repo overlay directory")
+    parser.add_argument("--out", type=Path, required=True, help="Output runtime directory")
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR, help="Download/npm cache directory")
+    parser.add_argument("--skip-skins-download", action="store_true", help="Skip fetching curated skins (for offline unit tests)")
+    args = parser.parse_args(argv)
+
+    report = build_runtime(
+        repo_dir=args.repo,
+        platform=args.platform,
+        preset=args.preset,
+        out_dir=args.out,
+        cache_dir=args.cache_dir,
+        overlay_dir=args.overlay,
+        skip_skins_download=args.skip_skins_download,
+    )
+    print(
+        f"RUNTIME BUILT [{args.platform}/{args.preset}]: "
+        f"{report['totalMB']:.2f} MB across {report['fileCount']} files "
+        f"(symlinks={report['symlinkCount']}, native={report['nativeBinariesChecked']})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
