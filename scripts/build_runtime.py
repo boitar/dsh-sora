@@ -1106,6 +1106,13 @@ def build_runtime(
                 "@deepseek-ai/dsh-tools": dsh_version,
                 "@deepseek-ai/dsh-system-prompt": dsh_version,
             },
+            "dsh-artifact": {
+                "@deepseek-ai/dsh-api-remotes": dsh_version,
+                "@deepseek-ai/dsh-tools": dsh_version,
+                "@deepseek-ai/dsh-home-paths": dsh_version,
+                "@deepseek-ai/dsh-typert-protocol": dsh_version,
+                "@deepseek-ai/dsh-client-ui-primitives": dsh_version,
+            },
         },
     }
     (dsh_dir / "package.json").write_text(
