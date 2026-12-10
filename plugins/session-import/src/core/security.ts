@@ -25,14 +25,15 @@ const heldPathLocks = new AsyncLocalStorage<ReadonlySet<string>>()
  * Serialize async critical sections keyed by canonical resource path so
  * concurrent read-modify-write operations never lose messages or index entries.
  *
- * Re-entrant within the same async execution chain via `AsyncLocalStorage`:
- * nested calls for a key already held by the current chain execute immediately
- * without deadlocking and leave lock release to the outermost owner.
+ * Strictly non-reentrant: if the current async execution chain already holds
+ * `lockKey` (detected via `AsyncLocalStorage`), fails fast with an Error rather
+ * than deadlocking or allowing `Promise.all` forks inside a held lock to breach
+ * mutual exclusion.
  */
 export async function withPathLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
   const held = heldPathLocks.getStore()
   if (held?.has(lockKey)) {
-    return await fn()
+    throw new Error(`Reentrant withPathLock is not allowed for ${lockKey}`)
   }
 
   const prev = activePathLocks.get(lockKey) ?? Promise.resolve()

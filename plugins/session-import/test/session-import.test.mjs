@@ -546,47 +546,83 @@ describe('@dsh-mygo/dsh-session-import', () => {
     }
   })
 
-  it('withPathLock allows same-chain re-entrancy without deadlock while serializing concurrent callers', async () => {
-    const key = 'test-reentrant-lock-key'
+  it('withPathLock fails fast on re-entrancy or in-lock Promise.all forks while serializing external callers', async () => {
+    const key = 'test-non-reentrant-lock-key'
     const events = []
+    let activeCritical = 0
+    let maxCritical = 0
 
     const outer = withPathLock(key, async () => {
+      activeCritical += 1
+      maxCritical = Math.max(maxCritical, activeCritical)
       events.push('outer-start')
       await new Promise((r) => setTimeout(r, 10))
-      const innerVal = await withPathLock(key, async () => {
-        events.push('inner-start')
-        await new Promise((r) => setTimeout(r, 10))
-        events.push('inner-end')
-        return 42
-      })
-      assert.equal(innerVal, 42)
-      // Still holding outer lock; concurrent waiter must not have entered yet
+
+      // (a) Direct nested re-entrancy must fail fast (no deadlock)
+      await assert.rejects(
+        () => withPathLock(key, async () => {
+          events.push('should-never-run-direct')
+        }),
+        /Reentrant withPathLock is not allowed/,
+      )
+
+      // (b) Parallel Promise.all forks inside held lock must both fail fast (max concurrency === 1)
+      const forkOutcomes = await Promise.allSettled([
+        withPathLock(key, async () => {
+          activeCritical += 1
+          maxCritical = Math.max(maxCritical, activeCritical)
+          events.push('should-never-run-fork-1')
+        }),
+        withPathLock(key, async () => {
+          activeCritical += 1
+          maxCritical = Math.max(maxCritical, activeCritical)
+          events.push('should-never-run-fork-2')
+        }),
+      ])
+      assert.equal(forkOutcomes[0].status, 'rejected')
+      assert.equal(forkOutcomes[1].status, 'rejected')
+      assert.match(forkOutcomes[0].reason.message, /Reentrant withPathLock is not allowed/)
+      assert.match(forkOutcomes[1].reason.message, /Reentrant withPathLock is not allowed/)
+
       await new Promise((r) => setTimeout(r, 10))
       events.push('outer-end')
+      activeCritical -= 1
       return 'outer-done'
     })
 
-    // Start an independent concurrent caller competing for the same key
+    // External queued waiter must wait until outer completes cleanly
     const waiter = withPathLock(key, async () => {
+      activeCritical += 1
+      maxCritical = Math.max(maxCritical, activeCritical)
       events.push('waiter-start')
       await new Promise((r) => setTimeout(r, 5))
       events.push('waiter-end')
+      activeCritical -= 1
       return 'waiter-done'
     })
 
     const [r1, r2] = await Promise.all([outer, waiter])
     assert.equal(r1, 'outer-done')
     assert.equal(r2, 'waiter-done')
+    assert.equal(maxCritical, 1, 'critical section concurrency must never exceed 1')
     assert.deepEqual(events, [
       'outer-start',
-      'inner-start',
-      'inner-end',
       'outer-end',
       'waiter-start',
       'waiter-end',
     ])
 
-    // Verify strict mutual exclusion across 6 concurrent independent tasks
+    // Verify outer lock releases cleanly even when throwing, unblocking queued waiter
+    const errKey = 'test-release-on-throw-key'
+    const failing = withPathLock(errKey, async () => {
+      await new Promise((r) => setTimeout(r, 5))
+      throw new Error('boom')
+    })
+    const afterFail = withPathLock(errKey, async () => 'recovered')
+    await assert.rejects(() => failing, /boom/)
+    assert.equal(await afterFail, 'recovered')
+
+    // (c) Verify strict mutual exclusion across 6 concurrent independent tasks
     let inFlight = 0
     let maxInFlight = 0
     await Promise.all(

@@ -317,10 +317,27 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 patch_llm_pi_ai_package(pkg_dir, patch_file)
 
-            # When src/ directory exists but src/catalog.ts is missing -> must also raise RuntimeError!
-            (pkg_dir / "src" / "catalog.ts").unlink()
-            with self.assertRaisesRegex(RuntimeError, "missing"):
-                patch_llm_pi_ai_package(pkg_dir, patch_file)
+            # When src/ directory exists, missing ANY of catalog.ts / config.ts / adapter.ts -> RuntimeError!
+            for missing_name in ("catalog.ts", "config.ts", "adapter.ts"):
+                for fname in ("catalog.ts", "config.ts", "adapter.ts"):
+                    (pkg_dir / "src" / fname).write_text("export const x = true;\n", encoding="utf-8")
+                (pkg_dir / "src" / missing_name).unlink()
+                with self.assertRaisesRegex(RuntimeError, missing_name):
+                    patch_llm_pi_ai_package(pkg_dir, patch_file)
+
+            # When src/ exists but patch file is missing -> FileNotFoundError!
+            for fname in ("catalog.ts", "config.ts", "adapter.ts"):
+                (pkg_dir / "src" / fname).write_text("export const x = true;\n", encoding="utf-8")
+            missing_patch = Path(tmp) / "does-not-exist.patch"
+            with self.assertRaises(FileNotFoundError):
+                patch_llm_pi_ai_package(pkg_dir, missing_patch)
+
+            # When src/ does NOT exist, patch file is not required and lib/index.js patching succeeds cleanly!
+            import shutil
+            shutil.rmtree(pkg_dir / "src")
+            (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
+            res = patch_llm_pi_ai_package(pkg_dir, missing_patch)
+            self.assertEqual(res, {"libJsPatched": True, "srcTsPatched": False})
 
 
 if __name__ == "__main__":
