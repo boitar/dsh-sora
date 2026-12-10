@@ -147,6 +147,10 @@
       name: '@dsh-mygo/dsh-brand'
       config:
         brandName: DSH MyGo
+    - id: dsh-mygo-task-sidebar
+      name: '@dsh-mygo/dsh-task-sidebar'
+      config:
+        defaultViewMode: status
     - id: dsh-mygo-session-import
       name: '@dsh-mygo/dsh-session-import'
       config:

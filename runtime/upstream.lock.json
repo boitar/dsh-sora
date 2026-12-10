@@ -54,6 +54,11 @@
           "license": "MIT"
         },
         {
+          "name": "@dsh-mygo/dsh-task-sidebar",
+          "path": "plugins/task-sidebar",
+          "license": "MIT"
+        },
+        {
           "name": "@dsh-mygo/dsh-session-import",
           "path": "plugins/session-import",
           "license": "MIT"
@@ -75,6 +80,11 @@
         {
           "name": "@dsh-mygo/dsh-brand",
           "path": "plugins/brand",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-mygo/dsh-task-sidebar",
+          "path": "plugins/task-sidebar",
           "license": "MIT"
         },
         {

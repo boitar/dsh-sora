@@ -411,7 +411,7 @@ async function run() {
         with tempfile.TemporaryDirectory() as tmp:
             dest_nm = Path(tmp) / "node_modules"
             dest_nm.mkdir()
-            for rel in ("plugins/brand", "plugins/session-import", "plugins/offline-skins"):
+            for rel in ("plugins/brand", "plugins/task-sidebar", "plugins/session-import", "plugins/offline-skins"):
                 out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
                 pkg = json.loads((out / "package.json").read_text(encoding="utf-8"))
                 self.assertTrue((out / "lib" / "index.js").is_file(), f"missing lib/index.js in {out}")
