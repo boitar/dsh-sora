@@ -46,6 +46,10 @@ class BuildOfficeAddonTests(unittest.TestCase):
 
                 zip_path = Path(res["zipPath"])
                 self.assertTrue(zip_path.is_file())
+                self.assertTrue(res["audit"]["dir"]["ok"], res["audit"]["dir"]["errors"])
+                self.assertTrue(res["audit"]["zip"]["ok"], res["audit"]["zip"]["errors"])
+                if res["audit"]["sevenZ"] is not None:
+                    self.assertTrue(res["audit"]["sevenZ"]["ok"], res["audit"]["sevenZ"]["errors"])
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     names = zf.namelist()
                     self.assertTrue(any(n.endswith(expected_script) for n in names))

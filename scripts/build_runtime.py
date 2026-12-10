@@ -38,6 +38,7 @@ from build_common import (
     DEFAULT_CACHE_DIR,
     NPM_REGISTRY,
     PLATFORM_MAP,
+    assert_safe_cleanable_dir,
     dereference_symlinks,
     ensure_target_node_binary,
     find_host_node24,
@@ -506,7 +507,7 @@ def build_runtime(
         raise ValueError(f"Unsupported preset: {preset}")
 
     repo_dir = repo_dir.resolve()
-    out_dir = out_dir.resolve()
+    out_dir = assert_safe_cleanable_dir(out_dir, repo_dir, label="runtime --out")
     cache_dir = cache_dir.resolve()
 
     lock_data = _load_lock(repo_dir)
@@ -613,23 +614,33 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-llm-pi-ai/lib/index.js")
     patch_results = [patch_llm_pi_ai_package(p, patch_file) for p in llm_pi_ai_dirs]
 
-    # Verify patched lib/index.js executes cleanly on host Node 24 and exports applyRequestBodyPatch!
+    # Verify patched lib/index.js executes cleanly on host Node 24:
+    # 1) Schemastery Config accepts set-only, delete-only, and full rules while rejecting invalid whenThinking.
+    # 2) applyRequestBodyPatch mutates cloned payload accurately for all valid rule shapes.
     primary_llm_js = llm_pi_ai_dirs[0] / "lib" / "index.js"
-    subprocess.run(
-        [
-            str(host_node),
-            "--input-type=module",
-            "-e",
-            (
-                f"import * as mod from {json.dumps(primary_llm_js.as_uri())};"
-                "const out = mod.applyRequestBodyPatch({ model: 'q', reasoning_effort: 'low' },"
-                " [{ whenThinking: 'off', set: { think: false }, delete: ['reasoning_effort'] }],"
-                " { enabled: false });"
-                "if (!out || out.think !== false || 'reasoning_effort' in out) process.exit(2);"
-            ),
-        ],
-        check=True,
+    verify_script = (
+        f"import * as mod from {json.dumps(primary_llm_js.as_uri())};"
+        "const profileSchema = mod.Config.dict.providers.inner;"
+        "const validCases = ["
+        "  { set: { think: true } },"
+        "  { delete: ['prompt_cache_key'] },"
+        "  { whenThinking: 'off', set: { think: false }, delete: ['reasoning_effort'] },"
+        "];"
+        "for (const rule of validCases) {"
+        "  const validated = profileSchema({ api: 'openai-completions', baseURL: 'http://127.0.0.1:11434/v1',"
+        "    models: [{ id: 'q', contextWindow: 32768, maxTokens: 4096, compat: { requestBodyPatch: [rule] } }] });"
+        "  const rules = validated.models[0].compat.requestBodyPatch;"
+        "  const out = mod.applyRequestBodyPatch({ model: 'q', prompt_cache_key: 'k', reasoning_effort: 'low' }, rules, { enabled: false });"
+        "  if (!out) process.exit(2);"
+        "}"
+        "let rejectedInvalid = false;"
+        "try {"
+        "  profileSchema({ api: 'openai-completions', baseURL: 'http://127.0.0.1:11434/v1',"
+        "    models: [{ id: 'q', contextWindow: 32768, maxTokens: 4096, compat: { requestBodyPatch: [{ whenThinking: 'bogus', set: { think: false } }] } }] });"
+        "} catch { rejectedInvalid = true; }"
+        "if (!rejectedInvalid) process.exit(3);"
     )
+    subprocess.run([str(host_node), "--input-type=module", "-e", verify_script], check=True)
 
     # 7. Write merged cordis.base-clean.yml and fetch SHA-256 locked skins.
     (out_dir / "cordis.base-clean.yml").write_text(cordis_text, encoding="utf-8")

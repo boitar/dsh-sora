@@ -113,6 +113,35 @@ class AuditPackageTests(unittest.TestCase):
             self.assertFalse(rep["ok"])
             self.assertTrue(any("[OUTBOUND_PLUGINS]" in e and "otel" in e for e in rep["errors"]))
 
+    def test_addon_package_type_validates_manifest_and_mount_without_cordis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            addon = Path(tmp) / "dsh-mygo-office-addon-darwin-arm64"
+            addon.mkdir()
+            (addon / "LICENSE").write_text((REPO_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
+            (addon / "THIRD_PARTY_NOTICES.md").write_text(
+                (REPO_ROOT / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (addon / "addon-manifest.json").write_text(
+                '{"schemaVersion":1,"platform":"darwin-arm64","primaryRuntimeEnv":"DSH_PRIMARY_RUNTIME"}\n',
+                encoding="utf-8",
+            )
+            (addon / "mount-addon.sh").write_text("#!/usr/bin/env bash\nexport DSH_PRIMARY_RUNTIME=1\n", encoding="utf-8")
+
+            # Main mode must fail (missing cordis.base-clean.yml), addon mode must pass!
+            main_rep = audit_target(addon, "darwin-arm64", package_type="main")
+            self.assertFalse(main_rep["ok"])
+            self.assertTrue(any("[BASELINE]" in e for e in main_rep["errors"]))
+
+            addon_rep = audit_target(addon, "darwin-arm64", package_type="addon")
+            self.assertTrue(addon_rep["ok"], addon_rep["errors"])
+
+            # Missing mount script must fail in addon mode
+            (addon / "mount-addon.sh").unlink()
+            bad_addon = audit_target(addon, "darwin-arm64", package_type="addon")
+            self.assertFalse(bad_addon["ok"])
+            self.assertTrue(any("[ADDON_MOUNT]" in e for e in bad_addon["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

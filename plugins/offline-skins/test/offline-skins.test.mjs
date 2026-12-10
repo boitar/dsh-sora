@@ -15,6 +15,8 @@ import {
 } from '../src/index.ts'
 import {
   OFFLINE_SKINS_MESSAGES,
+  SKIN_STYLE_ELEMENT_ID,
+  THEME_STYLE_ELEMENT_ID,
   applyBuiltinTheme,
   applyOfflineSkin,
   createOfflineSafeFetch,
@@ -199,5 +201,57 @@ describe('@dsh-mygo/dsh-offline-skins', () => {
       .map((m) => m[1].trim())
       .filter((s) => s.length > 0)
     assert.deepEqual(betweenTags, [], `Found bare JSX text literals: ${JSON.stringify(betweenTags)}`)
+  })
+
+  it('blocks protocol-relative //host, @import, CSS escape bypasses, and SVG data URIs while preserving safe local assets', () => {
+    const hostileCss = [
+      '@import "//evil.com/x.css";',
+      '@import url(//evil.com/y.css);',
+      '@\\69mport "https://evil.com/z.css";',
+      '.a { background: url(//evil.com/a.png); }',
+      '.b { background: url("\\68 ttp://evil.com/escaped.png"); }',
+      '.c { background: url("\\2f\\2f evil.com/proto-rel.png"); }',
+      '.d { background: \\75rl("https://evil.com/escaped-fn.png"); }',
+      '.e { background: url("javascript:alert(1)"); }',
+      '.f { background: url("data:image/svg+xml;base64,PHN2Zy8+"); }',
+      '.g { background: url("../../etc/passwd"); }',
+      '.safe-local { background: url("assets/whale-art.webp"); }',
+      '.safe-data { background: url("data:image/png;base64,iVBORw0KGgo="); }',
+    ].join('\n')
+
+    const clean = sanitizeOfflineCss(hostileCss)
+    assert.equal(clean.includes('evil.com'), false, `evil.com leaked in sanitized CSS:\n${clean}`)
+    assert.equal(clean.includes('javascript:'), false, `javascript: leaked:\n${clean}`)
+    assert.equal(clean.includes('svg+xml'), false, `svg+xml leaked:\n${clean}`)
+    assert.equal(clean.includes('../../etc/passwd'), false, `path traversal leaked:\n${clean}`)
+    assert.equal(clean.includes('assets/whale-art.webp'), true, 'safe local asset must be preserved')
+    assert.equal(clean.includes('data:image/png;base64,iVBORw0KGgo='), true, 'safe raster data URI must be preserved')
+  })
+
+  it('clears previous built-in theme attribute and stylesheet when switching to an offline skin', () => {
+    const doc = createMockDocument()
+    applyBuiltinTheme(doc, 'catppuccin-mocha')
+    assert.equal(doc.documentElement.getAttribute('data-dsh-theme'), 'catppuccin-mocha')
+    assert.ok(doc.head.querySelector(`style#${THEME_STYLE_ELEMENT_ID}`).textContent.includes('--dsh-bg: #1e1e2e'))
+
+    applyOfflineSkin(
+      doc,
+      {
+        id: 'whale-song',
+        name: '鲸吟',
+        nameEn: 'Whale Song',
+        accent: '#4d8fd4',
+        themeColorLight: '#eaf3fb',
+        themeColorDark: '#0b162c',
+        cssText: ':root[data-dsh-skin="whale-song"] { --dsh-bg: #0b162c; }',
+      },
+      'dark',
+    )
+
+    assert.equal(doc.documentElement.getAttribute('data-dsh-theme'), null, 'data-dsh-theme must be cleared')
+    assert.equal(doc.documentElement.getAttribute('data-dsh-skin'), 'whale-song')
+    assert.equal(doc.head.querySelector(`style#${THEME_STYLE_ELEMENT_ID}`).textContent, '', 'built-in theme style must be cleared')
+    assert.ok(doc.head.querySelector(`style#${SKIN_STYLE_ELEMENT_ID}`).textContent.includes('whale-song'))
+    assert.equal(doc.head.querySelector('meta[name="theme-color"]').content, '#0b162c')
   })
 })

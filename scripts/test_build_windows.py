@@ -11,7 +11,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from build_windows import build_windows_package, render_nsis_script, slugify_app_name
+from build_windows import (
+    build_windows_package,
+    render_nsis_script,
+    slugify_app_name,
+    validate_nsis_brand_string,
+)
 from test_build_runtime import make_pe_bytes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -23,6 +28,21 @@ class BuildWindowsTests(unittest.TestCase):
         self.assertIn("RequestExecutionLevel user", script)
         self.assertIn("$LOCALAPPDATA\\DSH MyGo", script)
         self.assertIn("Unicode True", script)
+
+    def test_nsis_brand_validation_blocks_directive_injection(self) -> None:
+        for evil in (
+            'Evil"\nExecWait "calc.exe"\n"',
+            "Evil\r\nSection",
+            'Bad"Quote',
+            "Bad$INSTDIR",
+            "Bad\\Slash",
+            "Bad\x00Null",
+            "   ",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {evil!r}"):
+                validate_nsis_brand_string(evil, "appName")
+            with self.assertRaises(ValueError, msg=f"render_nsis_script must reject {evil!r}"):
+                render_nsis_script(evil, "DSH-MyGo.exe", Path("/tmp/src"), Path("/tmp/out.exe"))
 
     def test_slugify_app_name(self) -> None:
         self.assertEqual(slugify_app_name("DSH MyGo"), "DSH-MyGo")

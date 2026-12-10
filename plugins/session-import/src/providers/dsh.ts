@@ -8,8 +8,7 @@
  */
 
 import { basename, dirname, join } from 'node:path'
-import { zstdDecompressSync } from 'node:zlib'
-import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import { decompressZstdBounded, readFileBounded, walkFilesSafely } from '../core/security.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -156,7 +155,7 @@ export const dshProvider: SessionProvider = {
       try {
         const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
         const plain = (filePath.endsWith('.zstd') || isZstdBuffer(raw))
-          ? Buffer.from(zstdDecompressSync(raw))
+          ? decompressZstdBounded(raw, ctx.maxFileBytes)
           : raw
         const { records, badLines } = parseJsonlRecords(plain.toString('utf8'))
         if (badLines > 0) {

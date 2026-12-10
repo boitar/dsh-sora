@@ -8,10 +8,19 @@
  * @module @dsh-mygo/dsh-session-import/core/v4-writer
  */
 
-import { mkdir, readdir, rename, stat, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { readFileBounded, sanitizeSessionDirName } from './security.ts'
+import { readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import {
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_JSONL_RECORDS,
+  SecurityError,
+  decompressZstdBounded,
+  ensureSafeWriteTarget,
+  readFileBounded,
+  sanitizeSessionDirName,
+  withPathLock,
+} from './security.ts'
 import type {
   DiscoveredSession,
   HostSessionPersistence,
@@ -272,16 +281,31 @@ export function encodeV4Log(
   return compression === 'zstd' ? Buffer.from(zstdCompressSync(ndjson)) : ndjson
 }
 
-/** Decode and verify a v4 `.jsonl` or `.jsonl.zstd` payload. */
+/** Decode and verify a v4 `.jsonl` or `.jsonl.zstd` payload with bounded output & record caps. */
 export function decodeV4Log(
   rawBytes: Buffer,
   isZstd: boolean,
+  options: { readonly maxOutputBytes?: number; readonly maxRecords?: number } = {},
 ): { readonly header: SessionFormatHeaderV4; readonly events: SessionFormatEventV4[] } {
-  const plain = isZstd ? Buffer.from(zstdDecompressSync(rawBytes)) : rawBytes
+  const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_FILE_BYTES
+  const maxRecords = options.maxRecords ?? DEFAULT_MAX_JSONL_RECORDS
+  const plain = isZstd ? decompressZstdBounded(rawBytes, maxOutputBytes) : rawBytes
+  if (plain.length > maxOutputBytes) {
+    throw new SecurityError(
+      'FILE_TOO_LARGE',
+      `Session payload exceeds safety size limit (${plain.length} > ${maxOutputBytes} bytes)`,
+    )
+  }
   const text = plain.toString('utf8')
   const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.length > 0)
   if (lines.length === 0) {
     throw new Error('Empty v4 session artifact')
+  }
+  if (lines.length > maxRecords) {
+    throw new SecurityError(
+      'TOO_MANY_RECORDS',
+      `Session artifact exceeds record limit (${lines.length} > ${maxRecords})`,
+    )
   }
   const header = JSON.parse(lines[0]!) as SessionFormatHeaderV4
   if (header.type !== 'session' || header.version !== SESSION_FORMAT_VERSION_V4 || typeof header.id !== 'string') {
@@ -302,23 +326,29 @@ export function decodeV4Log(
 
 export async function readV4SessionFile(
   filePath: string,
+  maxBytes: number = DEFAULT_MAX_FILE_BYTES,
 ): Promise<{ readonly header: SessionFormatHeaderV4; readonly events: SessionFormatEventV4[] }> {
-  const raw = await readFileBounded(filePath)
+  const raw = await readFileBounded(filePath, maxBytes)
   const isZstd = filePath.endsWith('.zstd') || (raw.length >= 4 && raw[0] === 0x28 && raw[1] === 0xb5 && raw[2] === 0x2f && raw[3] === 0xfd)
-  return decodeV4Log(raw, isZstd)
+  return decodeV4Log(raw, isZstd, { maxOutputBytes: maxBytes })
 }
 
-async function writeAtomic(filePath: string, bytes: Buffer): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+async function writeAtomicInRoot(rootDir: string, filePath: string, bytes: Buffer): Promise<string> {
+  const safePath = await ensureSafeWriteTarget(rootDir, filePath)
+  const tmpPath = `${safePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   await writeFile(tmpPath, bytes, { mode: 0o600 })
-  await rename(tmpPath, filePath)
+  await rename(tmpPath, safePath)
+  return safePath
+}
+
+function sessionLockKey(dshHome: string, sessionId: string): string {
+  return `v4-session:${resolve(sessionsRootDir(dshHome))}:${sanitizeSessionDirName(sessionId)}`
 }
 
 /**
  * Persist a brand-new v4 session either through DSH's live host persistence
  * (`ctx.sessionPersistence` / `attachSession`) or directly to `$DSH_HOME/sessions/<id>/session.v4.jsonl.zstd`,
- * followed by a read-back integrity check.
+ * serialized per target session with symlink-safe directory validation and read-back verification.
  */
 export async function persistNewV4Session(params: {
   readonly dshHome: string
@@ -327,50 +357,54 @@ export async function persistNewV4Session(params: {
   readonly compression: 'zstd' | 'none'
   readonly hostPersistence?: HostSessionPersistence
 }): Promise<{ readonly artifactPath?: string; readonly lastSeq: number }> {
-  const header = buildV4Header(params.targetSessionId, params.session)
-  const { events, nextSeq } = buildV4Events(params.session.messages, {
-    title: params.session.title,
-    includeTitle: true,
-    startSeq: 0,
-    startTurn: 0,
-  })
+  return await withPathLock(sessionLockKey(params.dshHome, params.targetSessionId), async () => {
+    const header = buildV4Header(params.targetSessionId, params.session)
+    const { events, nextSeq } = buildV4Events(params.session.messages, {
+      title: params.session.title,
+      includeTitle: true,
+      startSeq: 0,
+      startTurn: 0,
+    })
 
-  if (params.hostPersistence?.createSession) {
-    await params.hostPersistence.createSession(header, events)
-    if (params.hostPersistence.attachSession) {
+    if (params.hostPersistence?.createSession) {
+      await params.hostPersistence.createSession(header, events)
+      if (params.hostPersistence.attachSession) {
+        await params.hostPersistence.attachSession(params.targetSessionId, {
+          source: params.session.source,
+          sourceSessionId: params.session.sourceSessionId,
+          title: params.session.title,
+        })
+      }
+      return { lastSeq: nextSeq - 1 }
+    }
+
+    const root = sessionsRootDir(params.dshHome)
+    const outPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression)
+    const payload = encodeV4Log(header, events, params.compression)
+    const safeOutPath = await writeAtomicInRoot(root, outPath, payload)
+
+    // Read-back verification to guarantee valid Zstd/JSONL roundtrip.
+    const verified = await readV4SessionFile(safeOutPath)
+    if (verified.header.id !== params.targetSessionId || verified.events.length !== events.length) {
+      throw new Error(`Read-back verification failed for ${safeOutPath}`)
+    }
+
+    if (params.hostPersistence?.attachSession) {
       await params.hostPersistence.attachSession(params.targetSessionId, {
         source: params.session.source,
         sourceSessionId: params.session.sourceSessionId,
         title: params.session.title,
+        artifactPath: safeOutPath,
       })
     }
-    return { lastSeq: nextSeq - 1 }
-  }
 
-  const outPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression)
-  const payload = encodeV4Log(header, events, params.compression)
-  await writeAtomic(outPath, payload)
-
-  // Read-back verification to guarantee valid Zstd/JSONL roundtrip.
-  const verified = await readV4SessionFile(outPath)
-  if (verified.header.id !== params.targetSessionId || verified.events.length !== events.length) {
-    throw new Error(`Read-back verification failed for ${outPath}`)
-  }
-
-  if (params.hostPersistence?.attachSession) {
-    await params.hostPersistence.attachSession(params.targetSessionId, {
-      source: params.session.source,
-      sourceSessionId: params.session.sourceSessionId,
-      title: params.session.title,
-      artifactPath: outPath,
-    })
-  }
-
-  return { artifactPath: outPath, lastSeq: nextSeq - 1 }
+    return { artifactPath: safeOutPath, lastSeq: nextSeq - 1 }
+  })
 }
 
 /**
- * Incrementally append newly arrived messages to an already-imported v4 session.
+ * Incrementally append newly arrived messages to an already-imported v4 session
+ * inside a per-session async mutex to prevent concurrent read-modify-write lost updates.
  */
 export async function appendV4SessionMessages(params: {
   readonly dshHome: string
@@ -380,56 +414,61 @@ export async function appendV4SessionMessages(params: {
   readonly compression: 'zstd' | 'none'
   readonly hostPersistence?: HostSessionPersistence
 }): Promise<{ readonly artifactPath?: string; readonly lastSeq: number }> {
-  if (params.hostPersistence?.appendEvents) {
-    const { events, nextSeq } = buildV4Events(params.newMessages, {
-      startSeq: params.startSeq,
-      startTurn: Math.max(1, Math.floor(params.startSeq / 4) + 1),
+  return await withPathLock(sessionLockKey(params.dshHome, params.targetSessionId), async () => {
+    if (params.hostPersistence?.appendEvents) {
+      const { events, nextSeq } = buildV4Events(params.newMessages, {
+        startSeq: params.startSeq,
+        startTurn: Math.max(1, Math.floor(params.startSeq / 4) + 1),
+        includeTitle: false,
+      })
+      await params.hostPersistence.appendEvents(params.targetSessionId, events)
+      return { lastSeq: nextSeq - 1 }
+    }
+
+    // Locate existing v4 file (preferring requested compression, falling back to the other).
+    const root = sessionsRootDir(params.dshHome)
+    const preferredPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression)
+    const altPath = sessionArtifactPath(
+      params.dshHome,
+      params.targetSessionId,
+      params.compression === 'zstd' ? 'none' : 'zstd',
+    )
+
+    let existingPath = preferredPath
+    let compressionToWrite: 'zstd' | 'none' = params.compression
+    try {
+      await stat(preferredPath)
+    } catch {
+      await stat(altPath)
+      existingPath = altPath
+      compressionToWrite = existingPath.endsWith('.zstd') ? 'zstd' : 'none'
+    }
+
+    // Ensure target path has no symlink redirection before reading & replacing.
+    const safeExistingPath = await ensureSafeWriteTarget(root, existingPath)
+    const existing = await readV4SessionFile(safeExistingPath)
+    const baseSeq = existing.events.length > 0 ? existing.events[existing.events.length - 1]!.seq + 1 : 0
+    const maxTurn = existing.events.reduce((acc, ev) => {
+      const t = typeof (ev.data as { turn?: unknown })?.turn === 'number'
+        ? (ev.data as { turn: number }).turn
+        : 0
+      return Math.max(acc, t)
+    }, 0)
+
+    const { events: appended, nextSeq } = buildV4Events(params.newMessages, {
+      startSeq: baseSeq,
+      startTurn: maxTurn,
       includeTitle: false,
     })
-    await params.hostPersistence.appendEvents(params.targetSessionId, events)
-    return { lastSeq: nextSeq - 1 }
-  }
+    const combined = [...existing.events, ...appended]
+    const payload = encodeV4Log(existing.header, combined, compressionToWrite)
+    const writtenPath = await writeAtomicInRoot(root, existingPath, payload)
 
-  // Locate existing v4 file (preferring requested compression, falling back to the other).
-  const preferredPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression)
-  const altPath = sessionArtifactPath(
-    params.dshHome,
-    params.targetSessionId,
-    params.compression === 'zstd' ? 'none' : 'zstd',
-  )
+    const verified = await readV4SessionFile(writtenPath)
+    if (verified.events.length !== combined.length) {
+      throw new Error(`Append read-back verification failed for ${writtenPath}`)
+    }
 
-  let existingPath = preferredPath
-  let compressionToWrite: 'zstd' | 'none' = params.compression
-  try {
-    await stat(preferredPath)
-  } catch {
-    await stat(altPath)
-    existingPath = altPath
-    compressionToWrite = existingPath.endsWith('.zstd') ? 'zstd' : 'none'
-  }
-
-  const existing = await readV4SessionFile(existingPath)
-  const baseSeq = existing.events.length > 0 ? existing.events[existing.events.length - 1]!.seq + 1 : 0
-  const maxTurn = existing.events.reduce((acc, ev) => {
-    const t = typeof (ev.data as { turn?: unknown })?.turn === 'number'
-      ? (ev.data as { turn: number }).turn
-      : 0
-    return Math.max(acc, t)
-  }, 0)
-
-  const { events: appended, nextSeq } = buildV4Events(params.newMessages, {
-    startSeq: baseSeq,
-    startTurn: maxTurn,
-    includeTitle: false,
+    return { artifactPath: writtenPath, lastSeq: nextSeq - 1 }
   })
-  const combined = [...existing.events, ...appended]
-  const payload = encodeV4Log(existing.header, combined, compressionToWrite)
-  await writeAtomic(existingPath, payload)
-
-  const verified = await readV4SessionFile(existingPath)
-  if (verified.events.length !== combined.length) {
-    throw new Error(`Append read-back verification failed for ${existingPath}`)
-  }
-
-  return { artifactPath: existingPath, lastSeq: nextSeq - 1 }
 }

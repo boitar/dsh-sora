@@ -28,6 +28,7 @@ from apply_overlay import apply_overlay
 from audit_package import audit_target
 from build_common import (
     DEFAULT_CACHE_DIR,
+    assert_safe_cleanable_dir,
     build_go_binary,
     create_7z_archive,
     create_utf8_zip,
@@ -40,12 +41,45 @@ def slugify_app_name(app_name: str) -> str:
     return slug or "DSH-MyGo"
 
 
+_NSIS_SAFE_BRAND_RE = re.compile(r"^[\w .()\-]+$", re.UNICODE)
+_NSIS_FORBIDDEN_CHARS = set('"$%<>|*?/\\`\x00\r\n\t')
+
+
+def validate_nsis_brand_string(value: str, field_name: str) -> str:
+    """Validate overlay brand fields to block NSIS directive / quote / control-char injection."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"NSIS {field_name} must be a non-empty string")
+    cleaned = value.strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _NSIS_FORBIDDEN_CHARS for ch in cleaned):
+        raise ValueError(f"Unsafe character in NSIS {field_name}: {value!r}")
+    if not _NSIS_SAFE_BRAND_RE.fullmatch(cleaned):
+        raise ValueError(f"NSIS {field_name} contains disallowed characters: {value!r}")
+    return cleaned
+
+
+def escape_nsis_string(value: str) -> str:
+    """Escape NSIS double-quoted string metacharacters as defense-in-depth."""
+    return (
+        value.replace("$", "$$")
+        .replace('"', '$\\"')
+        .replace("\r", "$\\r")
+        .replace("\n", "$\\n")
+        .replace("\t", "$\\t")
+    )
+
+
 def render_nsis_script(app_name: str, exe_name: str, source_dir: Path, out_installer: Path) -> str:
     """Render a non-UAC (`RequestExecutionLevel user`, `$LOCALAPPDATA`) NSIS installer script."""
+    safe_app_name = escape_nsis_string(validate_nsis_brand_string(app_name, "appName"))
+    safe_exe_name = escape_nsis_string(validate_nsis_brand_string(exe_name, "exeName"))
+    safe_source = escape_nsis_string(str(source_dir.resolve()))
+    safe_out = escape_nsis_string(str(out_installer.resolve()))
+    if any(ch in safe_source or ch in safe_out for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Unsafe newline or NUL in NSIS path")
     return f"""Unicode True
-Name "{app_name}"
-OutFile "{out_installer.resolve()}"
-InstallDir "$LOCALAPPDATA\\{app_name}"
+Name "{safe_app_name}"
+OutFile "{safe_out}"
+InstallDir "$LOCALAPPDATA\\{safe_app_name}"
 RequestExecutionLevel user
 
 Page directory
@@ -53,13 +87,13 @@ Page instfiles
 
 Section "Install"
   SetOutPath "$INSTDIR"
-  File /r "{source_dir.resolve()}\\*.*"
-  CreateShortCut "$SMPROGRAMS\\{app_name}.lnk" "$INSTDIR\\{exe_name}"
+  File /r "{safe_source}\\*.*"
+  CreateShortCut "$SMPROGRAMS\\{safe_app_name}.lnk" "$INSTDIR\\{safe_exe_name}"
   WriteUninstaller "$INSTDIR\\Uninstall.exe"
 SectionEnd
 
 Section "Uninstall"
-  Delete "$SMPROGRAMS\\{app_name}.lnk"
+  Delete "$SMPROGRAMS\\{safe_app_name}.lnk"
   RMDir /r "$INSTDIR"
 SectionEnd
 """
@@ -77,7 +111,7 @@ def build_windows_package(
     runtime_dir: Path | None = None,
 ) -> dict[str, Any]:
     repo_dir = repo_dir.resolve()
-    out_dir = out_dir.resolve()
+    out_dir = assert_safe_cleanable_dir(out_dir, repo_dir, label="windows --out-dir")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Load brand config (merging --overlay into an isolated staging dir if provided).
@@ -92,10 +126,10 @@ def build_windows_package(
             overlay_app_json = overlay_stage / "app.json"
             app_cfg = json.loads(overlay_app_json.read_text(encoding="utf-8"))
 
-        app_name = app_cfg.get("appName", "DSH MyGo")
+        app_name = validate_nsis_brand_string(app_cfg.get("appName", "DSH MyGo"), "appName")
         slug = slugify_app_name(app_name)
         bundle_name = f"{slug}-win32-x64-{preset}"
-        bundle_dir = out_dir / bundle_name
+        bundle_dir = assert_safe_cleanable_dir(out_dir / bundle_name, repo_dir, label="windows bundleDir")
         if bundle_dir.exists():
             shutil.rmtree(bundle_dir)
         bundle_dir.mkdir(parents=True, exist_ok=True)

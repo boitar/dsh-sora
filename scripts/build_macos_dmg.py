@@ -28,7 +28,7 @@ from typing import Any
 
 from apply_overlay import apply_overlay
 from audit_package import audit_target
-from build_common import DEFAULT_CACHE_DIR, build_go_binary
+from build_common import DEFAULT_CACHE_DIR, assert_safe_cleanable_dir, build_go_binary
 from build_runtime import build_runtime
 
 
@@ -113,7 +113,7 @@ def build_macos_dmg(
     runtime_dir: Path | None = None,
 ) -> dict[str, Any]:
     repo_dir = repo_dir.resolve()
-    out_dir = out_dir.resolve()
+    out_dir = assert_safe_cleanable_dir(out_dir, repo_dir, label="macos --out-dir")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     app_cfg = json.loads((repo_dir / "internal" / "config" / "defaults" / "app.json").read_text(encoding="utf-8"))
@@ -131,7 +131,7 @@ def build_macos_dmg(
         app_id = app_cfg.get("appId", "io.github.dsh-mygo.app")
         slug = slugify_app_name(app_name)
 
-        app_bundle = out_dir / f"{app_name}.app"
+        app_bundle = assert_safe_cleanable_dir(out_dir / f"{app_name}.app", repo_dir, label="macos appBundle")
         if app_bundle.exists():
             shutil.rmtree(app_bundle)
 

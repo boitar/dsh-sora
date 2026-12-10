@@ -3,6 +3,7 @@
  * @module @dsh-mygo/dsh-session-import/providers/helpers
  */
 
+import { DEFAULT_MAX_JSONL_RECORDS, SecurityError } from '../core/security.ts'
 import type { NormalizedMessage } from '../core/types.ts'
 
 /** Normalize epoch seconds, epoch milliseconds, or ISO string into epoch ms. */
@@ -85,16 +86,27 @@ export function deriveTitle(explicit: unknown, messages: readonly NormalizedMess
   return fallback
 }
 
-/** Parse UTF-8 JSONL safely, skipping empty lines and recording malformed line count. */
-export function parseJsonlRecords(text: string): {
+/** Parse UTF-8 JSONL safely, skipping empty lines, capping total records, and recording malformed lines. */
+export function parseJsonlRecords(
+  text: string,
+  maxRecords: number = DEFAULT_MAX_JSONL_RECORDS,
+): {
   readonly records: Record<string, unknown>[]
   readonly badLines: number
 } {
   const records: Record<string, unknown>[] = []
   let badLines = 0
+  let totalNonEmpty = 0
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim()
     if (line.length === 0) continue
+    totalNonEmpty += 1
+    if (totalNonEmpty > maxRecords) {
+      throw new SecurityError(
+        'TOO_MANY_RECORDS',
+        `JSONL file exceeds record limit (${totalNonEmpty} > ${maxRecords})`,
+      )
+    }
     try {
       const parsed = JSON.parse(line)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {

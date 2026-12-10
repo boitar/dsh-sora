@@ -102,16 +102,18 @@ export function applyBuiltinTheme(
   return { theme, themeColor: synced }
 }
 
-/** Apply an offline local skin and compute/sync `<meta name="theme-color">` for light or dark mode. */
+/** Apply an offline local skin, clearing any active built-in theme state, and sync `<meta name="theme-color">`. */
 export function applyOfflineSkin(
   doc: MinimalDocumentLike,
   skin: ClientSkinDescriptor,
   appearance: ThemeAppearance = 'dark',
 ): { readonly skinId: string; readonly appearance: ThemeAppearance; readonly themeColor: string } {
+  doc.documentElement.removeAttribute('data-dsh-theme')
   doc.documentElement.setAttribute('data-dsh-skin', skin.id)
   doc.documentElement.setAttribute('data-dsh-appearance', appearance)
   doc.documentElement.style.colorScheme = appearance
 
+  upsertStyleTag(doc, THEME_STYLE_ELEMENT_ID, '')
   const combinedCss = [skin.cssText, skin.patchesCssText ?? ''].filter(Boolean).join('\n\n')
   upsertStyleTag(doc, SKIN_STYLE_ELEMENT_ID, combinedCss)
 

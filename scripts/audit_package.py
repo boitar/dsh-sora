@@ -153,7 +153,11 @@ def audit_directory(
     platform: str,
     *,
     allow_dmg_applications_link: bool = False,
+    package_type: str = "main",
 ) -> dict[str, Any]:
+    if package_type not in ("main", "addon"):
+        raise ValueError(f"Unsupported package_type {package_type!r}; expected 'main' or 'addon'")
+
     root_dir = root_dir.resolve()
     errors: list[str] = []
     total_bytes = 0
@@ -162,6 +166,9 @@ def audit_directory(
     found_license = False
     found_notices = False
     found_cordis = False
+    found_addon_manifest = False
+    found_addon_mount = False
+    expected_mount_script = "mount-addon.ps1" if platform == "win32-x64" else "mount-addon.sh"
 
     for current, dirs, files in os.walk(root_dir, followlinks=False):
         cur = Path(current)
@@ -214,10 +221,29 @@ def audit_directory(
             if fname == "THIRD_PARTY_NOTICES.md" and "node_modules" not in Path(rel).parts:
                 found_notices = True
 
-            # Cordis baseline verification
+            # Cordis baseline verification (main package)
             if fname == "cordis.base-clean.yml":
                 found_cordis = True
                 _audit_cordis_file(fpath, errors)
+
+            # Add-on manifest & mount script verification (addon package)
+            if fname == "addon-manifest.json" and "node_modules" not in Path(rel).parts:
+                found_addon_manifest = True
+                try:
+                    manifest = json.loads(fpath.read_text(encoding="utf-8"))
+                    if manifest.get("platform") != platform:
+                        errors.append(
+                            f"[ADDON_MANIFEST] addon-manifest.json platform={manifest.get('platform')!r}, expected {platform!r}"
+                        )
+                    if manifest.get("primaryRuntimeEnv") != "DSH_PRIMARY_RUNTIME":
+                        errors.append(
+                            "[ADDON_MANIFEST] addon-manifest.json missing primaryRuntimeEnv='DSH_PRIMARY_RUNTIME'"
+                        )
+                except Exception as exc:
+                    errors.append(f"[ADDON_MANIFEST] Invalid addon-manifest.json: {exc}")
+
+            if fname == expected_mount_script and "node_modules" not in Path(rel).parts:
+                found_addon_mount = True
 
             # Native binary magic & foreign-platform checks
             ext = fpath.suffix.lower()
@@ -251,12 +277,19 @@ def audit_directory(
         errors.append("[COMPLIANCE] Missing LICENSE file in packaged artifact")
     if not found_notices:
         errors.append("[COMPLIANCE] Missing THIRD_PARTY_NOTICES.md file in packaged artifact")
-    if not found_cordis:
-        errors.append("[BASELINE] Missing runtime/cordis.base-clean.yml in packaged artifact")
+    if package_type == "main":
+        if not found_cordis:
+            errors.append("[BASELINE] Missing runtime/cordis.base-clean.yml in packaged artifact")
+    else:
+        if not found_addon_manifest:
+            errors.append("[ADDON_MANIFEST] Missing addon-manifest.json in office add-on package")
+        if not found_addon_mount:
+            errors.append(f"[ADDON_MOUNT] Missing {expected_mount_script} in office add-on package")
 
     return {
         "target": str(root_dir),
         "platform": platform,
+        "packageType": package_type,
         "ok": len(errors) == 0,
         "errors": errors,
         "fileCount": file_count,
@@ -266,7 +299,7 @@ def audit_directory(
     }
 
 
-def audit_zip_archive(zip_path: Path, platform: str) -> dict[str, Any]:
+def audit_zip_archive(zip_path: Path, platform: str, *, package_type: str = "main") -> dict[str, Any]:
     zip_path = zip_path.resolve()
     errors: list[str] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -279,7 +312,7 @@ def audit_zip_archive(zip_path: Path, platform: str) -> dict[str, Any]:
         tmp_path = Path(tmp)
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(tmp_path)
-        res = audit_directory(tmp_path, platform)
+        res = audit_directory(tmp_path, platform, package_type=package_type)
         res["errors"] = errors + res["errors"]
         res["ok"] = len(res["errors"]) == 0
         res["target"] = str(zip_path)
@@ -287,7 +320,7 @@ def audit_zip_archive(zip_path: Path, platform: str) -> dict[str, Any]:
         return res
 
 
-def audit_7z_archive(archive_path: Path, platform: str) -> dict[str, Any]:
+def audit_7z_archive(archive_path: Path, platform: str, *, package_type: str = "main") -> dict[str, Any]:
     archive_path = archive_path.resolve()
     seven_zip = shutil.which("7zz") or shutil.which("7z")
     if not seven_zip:
@@ -301,13 +334,13 @@ def audit_7z_archive(archive_path: Path, platform: str) -> dict[str, Any]:
             capture_output=True,
             text=True,
         )
-        res = audit_directory(tmp_path, platform)
+        res = audit_directory(tmp_path, platform, package_type=package_type)
         res["target"] = str(archive_path)
         res["compressedBytes"] = archive_path.stat().st_size
         return res
 
 
-def audit_dmg_archive(dmg_path: Path, platform: str) -> dict[str, Any]:
+def audit_dmg_archive(dmg_path: Path, platform: str, *, package_type: str = "main") -> dict[str, Any]:
     dmg_path = dmg_path.resolve()
     with tempfile.TemporaryDirectory(prefix="dsh-mygo-audit-dmg-") as mount_point:
         subprocess.run(
@@ -325,7 +358,12 @@ def audit_dmg_archive(dmg_path: Path, platform: str) -> dict[str, Any]:
             text=True,
         )
         try:
-            res = audit_directory(Path(mount_point), platform, allow_dmg_applications_link=True)
+            res = audit_directory(
+                Path(mount_point),
+                platform,
+                allow_dmg_applications_link=True,
+                package_type=package_type,
+            )
             res["target"] = str(dmg_path)
             res["compressedBytes"] = dmg_path.stat().st_size
             return res
@@ -337,16 +375,16 @@ def audit_dmg_archive(dmg_path: Path, platform: str) -> dict[str, Any]:
             )
 
 
-def audit_target(target: Path, platform: str) -> dict[str, Any]:
+def audit_target(target: Path, platform: str, *, package_type: str = "main") -> dict[str, Any]:
     if target.is_dir():
-        return audit_directory(target, platform)
+        return audit_directory(target, platform, package_type=package_type)
     suffix = target.suffix.lower()
     if suffix == ".zip":
-        return audit_zip_archive(target, platform)
+        return audit_zip_archive(target, platform, package_type=package_type)
     if suffix == ".7z":
-        return audit_7z_archive(target, platform)
+        return audit_7z_archive(target, platform, package_type=package_type)
     if suffix == ".dmg":
-        return audit_dmg_archive(target, platform)
+        return audit_dmg_archive(target, platform, package_type=package_type)
     raise ValueError(f"Unsupported audit target (expected dir/.zip/.7z/.dmg): {target}")
 
 
@@ -354,17 +392,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Release redline auditor for DSH MyGo packages.")
     parser.add_argument("--target", type=Path, required=True, help="Directory, .zip, .7z, or .dmg to audit")
     parser.add_argument("--platform", choices=("win32-x64", "darwin-arm64"), required=True, help="Target platform")
+    parser.add_argument(
+        "--package-type",
+        choices=("main", "addon"),
+        default="main",
+        help="Package kind to audit: 'main' desktop bundle or 'addon' Form-B office extension",
+    )
     parser.add_argument("--json-out", type=Path, help="Optional path to write JSON audit report")
     args = parser.parse_args(argv)
 
-    report = audit_target(args.target, args.platform)
+    report = audit_target(args.target, args.platform, package_type=args.package_type)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
     comp_str = _format_mb(report["compressedBytes"]) if report["compressedBytes"] is not None else "n/a"
     print(
-        f"PACKAGE AUDIT [{args.platform}] {args.target.name}: "
+        f"PACKAGE AUDIT [{args.platform}/{args.package_type}] {args.target.name}: "
         f"uncompressed={_format_mb(report['uncompressedBytes'])} "
         f"compressed={comp_str} "
         f"files={report['fileCount']} native={report['nativeBinariesChecked']}"

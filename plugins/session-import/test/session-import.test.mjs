@@ -8,10 +8,15 @@ import { zstdCompressSync } from 'node:zlib'
 
 import {
   SessionImportEngine,
+  appendV4SessionMessages,
   assertSafeSubpath,
   buildV4Events,
   buildV4Header,
+  decodeV4Log,
+  decompressZstdBounded,
   encodeV4Log,
+  loadDedupIndex,
+  persistNewV4Session,
   readV4SessionFile,
   sanitizeSessionDirName,
 } from '../src/index.ts'
@@ -403,5 +408,140 @@ describe('@dsh-mygo/dsh-session-import', () => {
       .map((m) => m[1].trim())
       .filter((s) => s.length > 0)
     assert.deepEqual(betweenTags, [], `Found bare JSX text literals: ${JSON.stringify(betweenTags)}`)
+  })
+
+  it('rejects symlink target directory escapes during v4 session persistence', async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const outsideDir = join(root, 'outside-target')
+      await mkdir(outsideDir, { recursive: true })
+      await mkdir(join(dshHome, 'sessions'), { recursive: true })
+      await symlink(outsideDir, join(dshHome, 'sessions', 'hijacked-session'))
+
+      const session = {
+        source: 'pi',
+        sourceSessionId: 'hijacked-session',
+        title: 'Symlink Test',
+        createdAt: 1735002000000,
+        updatedAt: 1735002000000,
+        sourcePaths: [],
+        messages: [{ role: 'user', content: 'Should never write outside', timestamp: 1735002000000 }],
+      }
+
+      await assert.rejects(
+        () => persistNewV4Session({
+          dshHome,
+          targetSessionId: 'hijacked-session',
+          session,
+          compression: 'zstd',
+        }),
+        { code: 'SYMLINK_ESCAPE' },
+      )
+      await assert.rejects(() => readFile(join(outsideDir, 'session.v4.jsonl.zstd')))
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('serializes concurrent v4 appends and concurrent dedup index writes without lost updates', async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const baseSession = {
+        source: 'pi',
+        sourceSessionId: 'concurrent-s1',
+        title: 'Concurrent Session',
+        createdAt: 1735003000000,
+        updatedAt: 1735003000000,
+        sourcePaths: [],
+        messages: [{ role: 'user', content: 'initial-0', timestamp: 1735003000000 }],
+      }
+      const created = await persistNewV4Session({
+        dshHome,
+        targetSessionId: 'concurrent-s1',
+        session: baseSession,
+        compression: 'zstd',
+      })
+
+      // Fire 8 concurrent incremental appends to the same target v4 session
+      const appendCount = 8
+      await Promise.all(
+        Array.from({ length: appendCount }, (_, i) =>
+          appendV4SessionMessages({
+            dshHome,
+            targetSessionId: 'concurrent-s1',
+            newMessages: [{ role: 'user', content: `concurrent-msg-${i}`, timestamp: 1735003001000 + i }],
+            startSeq: created.lastSeq + 1,
+            compression: 'zstd',
+          }),
+        ),
+      )
+
+      const finalLog = await readV4SessionFile(created.artifactPath)
+      const userMsgs = finalLog.events.filter((e) => e.type === 'user/message').map((e) => e.data.content)
+      assert.equal(userMsgs.length, 1 + appendCount, `expected ${1 + appendCount} user messages, got ${userMsgs.length}`)
+      for (let i = 0; i < appendCount; i += 1) {
+        assert.ok(userMsgs.includes(`concurrent-msg-${i}`), `missing concurrent-msg-${i}`)
+      }
+
+      // Fire 10 concurrent engine imports of distinct sessions into the same $DSH_HOME index
+      const distinctCount = 10
+      await Promise.all(
+        Array.from({ length: distinctCount }, (_, i) => {
+          const eng = new SessionImportEngine()
+          return eng.importSessions(
+            { dshHome, compression: 'zstd' },
+            [{
+              source: 'claude-code',
+              sourceSessionId: `par-sess-${i}`,
+              title: `Parallel ${i}`,
+              createdAt: 1735004000000 + i,
+              updatedAt: 1735004000000 + i,
+              sourcePaths: [],
+              messages: [{ role: 'user', content: `hello-${i}`, timestamp: 1735004000000 + i }],
+            }],
+          )
+        }),
+      )
+
+      const idx = await loadDedupIndex(dshHome)
+      for (let i = 0; i < distinctCount; i += 1) {
+        assert.ok(idx.entries[`claude-code:par-sess-${i}`], `lost dedup index entry par-sess-${i}`)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('blocks high-ratio zstd decompression bombs in both v4 decoder and dsh provider', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // 1 MiB highly compressible payload shrinks to ~50 bytes compressed
+      const bomb = zstdCompressSync(Buffer.alloc(1024 * 1024, 0x41))
+      assert.ok(bomb.length < 512, 'expected high compression ratio bomb fixture')
+
+      assert.throws(() => decompressZstdBounded(bomb, 4096), { code: 'ZSTD_BOMB_LIMIT' })
+      assert.throws(() => decodeV4Log(bomb, true, { maxOutputBytes: 4096 }), { code: 'ZSTD_BOMB_LIMIT' })
+
+      const bombDir = join(root, 'bomb-backup', 'bomb-s1')
+      await mkdir(bombDir, { recursive: true })
+      await writeFile(join(bombDir, 'session.v4.jsonl.zstd'), bomb)
+
+      const engine = new SessionImportEngine()
+      const scanRes = await engine.scan({
+        homeDir,
+        dshHome,
+        env: {},
+        sources: ['dsh'],
+        customDir: join(root, 'bomb-backup'),
+        maxFileBytes: 4096,
+      })
+      assert.equal(scanRes.items.length, 0, 'zstd bomb must never be accepted as a session')
+      assert.ok(
+        scanRes.warnings.some((w) => w.message.includes('decompressed size limit')),
+        `expected zstd bomb warning, got: ${JSON.stringify(scanRes.warnings)}`,
+      )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

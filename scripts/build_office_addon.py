@@ -18,10 +18,12 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from audit_package import audit_target
 from build_common import (
     DEFAULT_CACHE_DIR,
     NPM_REGISTRY,
     PLATFORM_MAP,
+    assert_safe_cleanable_dir,
     create_7z_archive,
     create_utf8_zip,
     dereference_symlinks,
@@ -152,7 +154,7 @@ def build_office_addon(
         raise ValueError(f"Unsupported platform {platform!r}; expected one of {sorted(OFFICE_ADDON_SPECS)}")
 
     repo_dir = repo_dir.resolve()
-    out_dir = out_dir.resolve()
+    out_dir = assert_safe_cleanable_dir(out_dir, repo_dir, label="office-addon --out-dir")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     lock_data = json.loads((repo_dir / "runtime" / "upstream.lock.json").read_text(encoding="utf-8"))
@@ -161,7 +163,7 @@ def build_office_addon(
     pinfo = PLATFORM_MAP[platform]
 
     bundle_name = f"dsh-mygo-office-addon-{platform}"
-    stage_dir = out_dir / bundle_name
+    stage_dir = assert_safe_cleanable_dir(out_dir / bundle_name, repo_dir, label="office-addon stageDir")
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
     stage_dir.mkdir(parents=True, exist_ok=True)
@@ -246,8 +248,21 @@ def build_office_addon(
 
     dereference_symlinks(stage_dir)
 
+    dir_audit = audit_target(stage_dir, platform, package_type="addon")
+    if not dir_audit["ok"]:
+        raise RuntimeError("Office add-on directory audit failed:\n  - " + "\n  - ".join(dir_audit["errors"]))
+
     zip_path = create_utf8_zip(stage_dir, out_dir / f"{bundle_name}.zip", root_prefix=bundle_name)
+    zip_audit = audit_target(zip_path, platform, package_type="addon")
+    if not zip_audit["ok"]:
+        raise RuntimeError("Office add-on ZIP audit failed:\n  - " + "\n  - ".join(zip_audit["errors"]))
+
     seven_z_path = create_7z_archive(stage_dir, out_dir / f"{bundle_name}.7z")
+    seven_z_audit = None
+    if seven_z_path is not None:
+        seven_z_audit = audit_target(seven_z_path, platform, package_type="addon")
+        if not seven_z_audit["ok"]:
+            raise RuntimeError("Office add-on 7z audit failed:\n  - " + "\n  - ".join(seven_z_audit["errors"]))
 
     return {
         "platform": platform,
@@ -257,6 +272,11 @@ def build_office_addon(
         "sevenZPath": str(seven_z_path) if seven_z_path else None,
         "sevenZBytes": seven_z_path.stat().st_size if seven_z_path else None,
         "officePackageBundled": installed_office_pkg,
+        "audit": {
+            "dir": dir_audit,
+            "zip": zip_audit,
+            "sevenZ": seven_z_audit,
+        },
     }
 
 
@@ -280,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         cache_dir=args.cache_dir,
         offline_manifest_only=args.offline_manifest_only,
     )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
+    print(json.dumps({k: v for k, v in res.items() if k != "audit"}, indent=2, ensure_ascii=False))
     return 0
 
 

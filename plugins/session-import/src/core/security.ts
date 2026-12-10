@@ -9,11 +9,150 @@
  * @module @dsh-mygo/dsh-session-import/core/security
  */
 
-import { lstat, open, readdir, realpath, stat } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { lstat, mkdir, open, readdir, realpath, stat } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { zstdDecompressSync } from 'node:zlib'
 
 export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024 // 64 MiB
+export const DEFAULT_MAX_JSONL_RECORDS = 200_000
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
+
+const activePathLocks = new Map<string, Promise<unknown>>()
+
+/**
+ * Serialize async critical sections keyed by canonical resource path so
+ * concurrent read-modify-write operations never lose messages or index entries.
+ */
+export async function withPathLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = activePathLocks.get(lockKey) ?? Promise.resolve()
+  let release!: () => void
+  const current = new Promise<void>((res) => {
+    release = res
+  })
+  const tail = prev.then(() => current, () => current)
+  activePathLocks.set(lockKey, tail)
+
+  try {
+    await prev.catch(() => {})
+    return await fn()
+  } finally {
+    release()
+    if (activePathLocks.get(lockKey) === tail) {
+      activePathLocks.delete(lockKey)
+    }
+  }
+}
+
+/**
+ * Decompress a Zstandard buffer with a strict output-byte cap (`maxOutputLength`)
+ * to defend against high-ratio zstd decompression bombs.
+ */
+export function decompressZstdBounded(
+  rawBytes: Buffer,
+  maxOutputBytes: number = DEFAULT_MAX_FILE_BYTES,
+): Buffer {
+  try {
+    const out = Buffer.from(zstdDecompressSync(rawBytes, { maxOutputLength: maxOutputBytes }))
+    if (out.length > maxOutputBytes) {
+      throw new SecurityError(
+        'ZSTD_BOMB_LIMIT',
+        `Decompressed zstd stream exceeds safety limit (${out.length} > ${maxOutputBytes} bytes)`,
+      )
+    }
+    return out
+  } catch (err) {
+    if (err instanceof SecurityError) throw err
+    const code = (err as { code?: string })?.code
+    if (code === 'ERR_BUFFER_TOO_LARGE' || code === 'ERR_MEMORY_ALLOCATION_FAILED') {
+      throw new SecurityError(
+        'ZSTD_BOMB_LIMIT',
+        `Zstd payload exceeded maximum decompressed size limit (${maxOutputBytes} bytes)`,
+      )
+    }
+    throw err
+  }
+}
+
+/**
+ * Ensure `rootDir` and every path component down to `targetFilePath` are real
+ * non-symlink directories/files, creating missing intermediate directories safely
+ * and verifying `realpath(dirname(targetFilePath))` stays strictly under `realpath(rootDir)`.
+ */
+export async function ensureSafeWriteTarget(rootDir: string, targetFilePath: string): Promise<string> {
+  const resolvedRoot = resolve(rootDir)
+  const resolvedTarget = resolve(targetFilePath)
+  const rel = relative(resolvedRoot, resolvedTarget)
+  if (rel.length === 0 || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new SecurityError('PATH_TRAVERSAL', `Refusing write target outside root: ${targetFilePath}`)
+  }
+
+  // Ensure rootDir itself is not a symlink; create if missing.
+  try {
+    const rootLst = await lstat(resolvedRoot)
+    if (rootLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink write root: ${resolvedRoot}`)
+    }
+    if (!rootLst.isDirectory()) {
+      throw new SecurityError('NOT_A_DIRECTORY', `Write root is not a directory: ${resolvedRoot}`)
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      await mkdir(resolvedRoot, { recursive: true })
+    } else {
+      throw err
+    }
+  }
+
+  const realRoot = await realpath(resolvedRoot)
+  const relDir = relative(resolvedRoot, dirname(resolvedTarget))
+  const parts = relDir === '' || relDir === '.' ? [] : relDir.split(sep).filter(Boolean)
+
+  let cursor = realRoot
+  for (const part of parts) {
+    if (part === '.' || part === '..') {
+      throw new SecurityError('PATH_TRAVERSAL', `Unsafe path segment in write target: ${targetFilePath}`)
+    }
+    cursor = join(cursor, part)
+    try {
+      const lst = await lstat(cursor)
+      if (lst.isSymbolicLink()) {
+        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink directory in write path: ${cursor}`)
+      }
+      if (!lst.isDirectory()) {
+        throw new SecurityError('NOT_A_DIRECTORY', `Expected directory in write path: ${cursor}`)
+      }
+    } catch (err) {
+      if (err instanceof SecurityError) throw err
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        await mkdir(cursor)
+      } else {
+        throw err
+      }
+    }
+  }
+
+  const realTargetDir = await realpath(cursor)
+  const verifiedRelDir = relative(realRoot, realTargetDir)
+  if (verifiedRelDir.startsWith('..') || isAbsolute(verifiedRelDir)) {
+    throw new SecurityError('SYMLINK_ESCAPE', `Write directory escaped root: ${realTargetDir}`)
+  }
+
+  const finalTarget = join(realTargetDir, resolvedTarget.slice(dirname(resolvedTarget).length + 1))
+  try {
+    const fileLst = await lstat(finalTarget)
+    if (fileLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink target file: ${finalTarget}`)
+    }
+  } catch (err) {
+    if (err instanceof SecurityError) throw err
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      throw err
+    }
+  }
+
+  return finalTarget
+}
 
 export class SecurityError extends Error {
   readonly code: string

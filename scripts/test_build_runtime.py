@@ -18,12 +18,15 @@ from build_common import (
     MACHO_FAT_MAGIC_BE,
     MACHO_MAGIC_64_LE,
     PE_MACHINE_AMD64,
+    assert_safe_cleanable_dir,
     dereference_symlinks,
     find_symlinks,
     inspect_binary_arch,
     patch_llm_pi_ai_js,
+    patch_llm_pi_ai_package,
 )
 from build_runtime import (
+    build_runtime,
     generate_size_report,
     prune_runtime_tree,
     verify_native_binaries,
@@ -83,26 +86,79 @@ class BuildRuntimeTests(unittest.TestCase):
             elf.write_bytes(b"\x7fELF\x02\x01\x01\x00")
             self.assertEqual(inspect_binary_arch(elf), "linux-elf")
 
-    def test_dereference_symlinks_handles_files_dirs_broken_and_cycles(self) -> None:
+    def test_assert_safe_cleanable_dir_blocks_repo_ancestors_root_home_and_git(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            parent = Path(tmp)
+            fake_repo = parent / "repo"
+            fake_repo.mkdir()
+            (fake_repo / ".git").mkdir()
+            sentinel = fake_repo / "README.md"
+            sentinel.write_text("do not delete", encoding="utf-8")
+
+            # Must refuse repo root, parent of repo, tracked subdir, filesystem root, and home dir
+            with self.assertRaises(ValueError):
+                assert_safe_cleanable_dir(fake_repo, fake_repo)
+            with self.assertRaises(ValueError):
+                assert_safe_cleanable_dir(parent, fake_repo)
+            with self.assertRaises(ValueError):
+                assert_safe_cleanable_dir(fake_repo / "scripts", fake_repo)
+            with self.assertRaises(ValueError):
+                assert_safe_cleanable_dir(Path("/"), fake_repo)
+            with self.assertRaises(ValueError):
+                assert_safe_cleanable_dir(Path.home(), fake_repo)
+
+            # build_runtime itself must refuse --out <repo> and --out <repo parent> without deleting anything!
+            with self.assertRaises(ValueError):
+                build_runtime(repo_dir=fake_repo, platform="darwin-arm64", preset="minimal", out_dir=fake_repo)
+            with self.assertRaises(ValueError):
+                build_runtime(repo_dir=fake_repo, platform="darwin-arm64", preset="minimal", out_dir=parent)
+            self.assertTrue(sentinel.is_file(), "refused --out must never delete repository files")
+
+            # Safe build subdir inside repo and clean external dir are allowed
+            self.assertEqual(
+                assert_safe_cleanable_dir(fake_repo / ".build" / "rt", fake_repo),
+                (fake_repo / ".build" / "rt").resolve(),
+            )
+            external = parent / "outside-out"
+            self.assertEqual(assert_safe_cleanable_dir(external, fake_repo), external.resolve())
+
+    def test_dereference_symlinks_materializes_in_root_and_rejects_escape_broken_and_cycles(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "stage"
+            root.mkdir()
             real_file = root / "real.txt"
             real_file.write_text("hello", encoding="utf-8")
             real_dir = root / "real_dir"
             real_dir.mkdir()
             (real_dir / "nested.txt").write_text("nested", encoding="utf-8")
 
+            # 1. Valid in-root file & directory symlinks materialize cleanly
             os.symlink(real_file, root / "link_file.txt")
             os.symlink(real_dir, root / "link_dir")
-            os.symlink(root / "nonexistent", root / "broken_link")
-            os.symlink(root, real_dir / "cycle_to_root")
-
-            self.assertGreaterEqual(len(find_symlinks(root)), 4)
             dereference_symlinks(root)
             self.assertEqual(find_symlinks(root), [])
             self.assertEqual((root / "link_file.txt").read_text(encoding="utf-8"), "hello")
             self.assertEqual((root / "link_dir" / "nested.txt").read_text(encoding="utf-8"), "nested")
-            self.assertFalse((root / "broken_link").exists())
+
+            # 2. Out-of-root symlink escape MUST fail loudly (never copy host secrets into package!)
+            host_secret = base / "host-secret.txt"
+            host_secret.write_text("TOP_SECRET", encoding="utf-8")
+            os.symlink(host_secret, root / "escape.txt")
+            with self.assertRaisesRegex(RuntimeError, "escaping staged root"):
+                dereference_symlinks(root)
+            (root / "escape.txt").unlink()
+
+            # 3. Broken symlink MUST fail loudly
+            os.symlink(root / "does-not-exist", root / "broken.txt")
+            with self.assertRaisesRegex(RuntimeError, "Broken symlink"):
+                dereference_symlinks(root)
+            (root / "broken.txt").unlink()
+
+            # 4. Cyclic directory symlink MUST fail loudly
+            os.symlink(root, real_dir / "cycle_to_root")
+            with self.assertRaisesRegex(RuntimeError, "Cyclic directory symlink"):
+                dereference_symlinks(root)
 
     def test_prune_runtime_tree_and_verify_native_binaries(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -202,6 +258,62 @@ async function run() {
             self.assertIn("requestBodyPatches", patched)
             self.assertIn("onPayload:", patched)
             self.assertFalse(patch_llm_pi_ai_js(js_file), "second call should be idempotent no-op")
+            # Ensure injected Schemastery fields do NOT carry `.required()` so set-only & delete-only rules pass
+            self.assertNotIn("whenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING).required()", patched)
+            self.assertNotIn("set: z.dict(chatTemplateKwarg).required()", patched)
+            self.assertNotIn("delete: z.array(z.string()).required()", patched)
+
+    def test_patch_llm_pi_ai_package_aborts_when_src_patch_fails(self) -> None:
+        sample_js = """function configuredCompatEntries(compat) {
+\treturn Object.entries(compat ?? {}).flatMap(([field, value]) => {
+\t\treturn [[field, value]];
+\t});
+}
+function assertOfferedCompatFields(provider, site, compat) {
+\tfor (const [field, value] of Object.entries(compat ?? {})) {
+\t\tvoid field; void value;
+\t}
+}
+function resolveRouteModels(request) {
+\tconst configuredMaxTokens = /* @__PURE__ */ new Map();
+\tconst resolveEntry = (entry) => {
+\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);
+\t\treturn entry;
+\t};
+\treturn {
+\t\tmodels: serviceableModels,
+\t\tconfiguredMaxTokens,
+\t\tmodelErrors
+\t};
+}
+const compatProfile = z.object({
+\tsupportsStrictTools: z.boolean()
+});
+function resolveProfiles() {
+\treturn {
+\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),
+\t};
+}
+async function run() {
+\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
+\t\t\t\t\t...profileOptions(profile, reasoning, apiKey),
+\t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },
+\t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
+\t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },
+\t\t\t\t\tsignal: watchdog.signal,
+\t\t\t\t}), 0)[Symbol.asyncIterator]();
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "dsh-llm-pi-ai"
+            (pkg_dir / "lib").mkdir(parents=True)
+            (pkg_dir / "src").mkdir(parents=True)
+            (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
+            # Mismatched src/catalog.ts that cannot cleanly apply the patch -> must raise RuntimeError!
+            (pkg_dir / "src" / "catalog.ts").write_text("export const mismatched = true;\n", encoding="utf-8")
+            patch_file = Path(__file__).resolve().parent.parent / "runtime" / "patches" / "0001-llm-pi-ai-request-body-patch.patch"
+            with self.assertRaises(RuntimeError):
+                patch_llm_pi_ai_package(pkg_dir, patch_file)
 
 
 if __name__ == "__main__":

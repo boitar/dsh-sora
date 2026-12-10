@@ -5,8 +5,9 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { readFile, rename, writeFile } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
+import { ensureSafeWriteTarget, withPathLock } from './security.ts'
 import type {
   DedupIndexEntry,
   DedupIndexFile,
@@ -182,11 +183,27 @@ export async function loadDedupIndex(dshHome: string): Promise<DedupIndexFile> {
 }
 
 export async function saveDedupIndex(dshHome: string, index: DedupIndexFile): Promise<void> {
-  const filePath = indexFilePath(dshHome)
-  await mkdir(dirname(filePath), { recursive: true })
-  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`
+  const safePath = await ensureSafeWriteTarget(dshHome, indexFilePath(dshHome))
+  const tmpPath = `${safePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   await writeFile(tmpPath, `${JSON.stringify(index, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
-  await rename(tmpPath, filePath)
+  await rename(tmpPath, safePath)
+}
+
+/**
+ * Run a read-modify-write update against `$DSH_HOME/session-import-index.json`
+ * inside a canonical path mutex so concurrent imports never drop each other's entries.
+ */
+export async function updateDedupIndexLocked(
+  dshHome: string,
+  mutator: (current: DedupIndexFile) => DedupIndexFile,
+): Promise<DedupIndexFile> {
+  const lockKey = `dedup-index:${resolve(indexFilePath(dshHome))}`
+  return await withPathLock(lockKey, async () => {
+    const current = await loadDedupIndex(dshHome)
+    const next = mutator(current)
+    await saveDedupIndex(dshHome, next)
+    return next
+  })
 }
 
 export function upsertDedupEntry(

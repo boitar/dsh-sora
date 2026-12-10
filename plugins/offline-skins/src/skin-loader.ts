@@ -96,11 +96,106 @@ async function resolveSafeSkinAsset(skinDir: string, relAsset: string): Promise<
   return realCand
 }
 
-/** Sanitize loaded CSS to strip any remote `url(https://...)` or `@import` external pings. */
+/** Decode CSS backslash escapes (CSS Syntax Level 3) to defeat obfuscated URL schemes. */
+export function decodeCssEscapes(input: string): string {
+  // Drop escaped line breaks first.
+  const unfolded = input.replace(/\\\r?\n/g, '')
+  return unfolded.replace(/\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\([^\r\n\f])/g, (_m, hex?: string, ch?: string) => {
+    if (hex) {
+      const codePoint = parseInt(hex, 16)
+      if (!Number.isFinite(codePoint) || codePoint === 0 || codePoint > 0x10ffff) {
+        return '\uFFFD'
+      }
+      return String.fromCodePoint(codePoint)
+    }
+    return ch ?? ''
+  })
+}
+
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,[a-z0-9+/=\s]+$/i
+const SCHEME_PREFIX_RE = /^[a-z][a-z0-9+.-]*:/i
+
+/**
+ * Strict allowlist for CSS URLs in offline mode:
+ * - Decodes CSS escapes and strips comments/control chars before inspection.
+ * - Rejects `http:`, `https:`, protocol-relative `//host`, `javascript:`, `file:`,
+ *   `ftp:`, `ws:`, `data:image/svg+xml`, path traversal `..`, and any `dsh-market.com`.
+ * - Allows only safe local relative paths, `#fragment` refs, or raster `data:image/*;base64,`.
+ */
+export function isSafeOfflineCssUrl(rawValue: string): boolean {
+  const withoutComments = rawValue.replace(/\/\*[\s\S]*?\*\//g, '').trim()
+  let unquoted = withoutComments
+  if (
+    (unquoted.startsWith('"') && unquoted.endsWith('"'))
+    || (unquoted.startsWith("'") && unquoted.endsWith("'"))
+  ) {
+    unquoted = unquoted.slice(1, -1)
+  }
+
+  const decoded = decodeCssEscapes(unquoted).replace(/[\u0000-\u001f\u007f]/g, '').trim()
+  if (decoded.length === 0) return false
+  if (decoded.toLowerCase().includes('dsh-market.com')) return false
+
+  // Fragment-only local references (e.g. clip-path: url(#mask))
+  if (decoded.startsWith('#')) return true
+
+  // Block protocol-relative URLs (`//evil.com/...` or `\\evil.com/...`) and root-absolute paths
+  if (decoded.startsWith('//') || decoded.startsWith('\\\\') || decoded.startsWith('/')) {
+    return false
+  }
+
+  // Block all schemes except strict raster base64 data URIs (no SVG scripts)
+  if (SCHEME_PREFIX_RE.test(decoded)) {
+    return SAFE_DATA_IMAGE_RE.test(decoded)
+  }
+
+  // Relative local asset path: forbid path traversal segments (`..`) and Windows drive prefixes
+  if (/^[a-z]:/i.test(decoded)) return false
+  const normalizedSegments = decoded.replace(/\\/g, '/').split(/[?#]/)[0]!.split('/')
+  if (normalizedSegments.some((seg) => seg === '..')) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Sanitize loaded CSS by stripping comment obfuscation, removing any external or
+ * unsafe `@import` rules (including `//host` and CSS-escaped schemes), and replacing
+ * any disallowed `url(...)` with `none`.
+ */
 export function sanitizeOfflineCss(css: string): string {
-  return css
-    .replace(/@import\s+(?:url\()?['"]?https?:\/\/[^;]+;?/gi, '/* blocked remote @import */')
-    .replace(/url\(\s*['"]?https?:\/\/[^)]+\)/gi, 'none')
+  // 1. Remove CSS comments so comment-split tokens (`u/*x*/rl(...)`, `ht/*x*/tp://`) cannot bypass guards.
+  let out = css.replace(/\/\*[\s\S]*?\*\//g, '')
+
+  // 2. Decode escaped `@import` / `url` keywords if obfuscated with CSS hex escapes.
+  out = out.replace(/@(?:[a-zA-Z]|\\[0-9a-fA-F]{1,6}[ \t]?|\\[^\r\n])+/g, (tok) => {
+    const decoded = decodeCssEscapes(tok)
+    return decoded.toLowerCase() === '@import' ? '@import' : tok
+  })
+  out = out.replace(/(?:[a-zA-Z]|\\[0-9a-fA-F]{1,6}[ \t]?|\\[^\r\n])+\s*\(/g, (tok) => {
+    const parenIdx = tok.lastIndexOf('(')
+    const name = decodeCssEscapes(tok.slice(0, parenIdx)).trim()
+    return name.toLowerCase() === 'url' ? 'url(' : tok
+  })
+
+  // 3. Sanitize `@import url(...)` and `@import "..."` / `@import '...'` (handling quotes with parens).
+  out = out.replace(
+    /@import\s+(?:url\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'))[^;]*;?/gi,
+    (fullMatch, urlArg?: string, strArg?: string) => {
+      const target = (urlArg ?? strArg ?? '').trim()
+      return isSafeOfflineCssUrl(target) ? fullMatch : '/* blocked remote @import */'
+    },
+  )
+
+  // 4. Sanitize every `url(...)` value against the offline allowlist (properly matching quoted strings containing `)`).
+  out = out.replace(
+    /url\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^)]*)\s*\)/gi,
+    (fullMatch, arg: string) => {
+      return isSafeOfflineCssUrl(arg) ? fullMatch : 'none'
+    },
+  )
+
+  return out
 }
 
 function normalizeHexColor(raw: string | undefined, fallback: string): string {

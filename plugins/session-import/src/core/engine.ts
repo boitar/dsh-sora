@@ -6,7 +6,7 @@
  */
 
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { ALL_PROVIDERS, ALL_SOURCES } from '../providers/index.ts'
 import {
   classifySession,
@@ -14,10 +14,10 @@ import {
   deriveTargetSessionId,
   loadDedupIndex,
   makeDedupKey,
-  saveDedupIndex,
+  updateDedupIndexLocked,
   upsertDedupEntry,
 } from './dedup.ts'
-import { assertSafeScanRoot, DEFAULT_MAX_FILE_BYTES } from './security.ts'
+import { assertSafeScanRoot, DEFAULT_MAX_FILE_BYTES, withPathLock } from './security.ts'
 import type {
   DiscoveredSession,
   ImportBatchOptions,
@@ -150,15 +150,14 @@ export class SessionImportEngine {
 
   /**
    * Import (or incrementally append) the selected keys from the most recent scan,
-   * or an explicit list of discovered sessions.
+   * or an explicit list of discovered sessions. Serializes critical sections per
+   * `(dshHome, dedupKey)` and updates the dedup index under an atomic path lock.
    */
   async importSessions(
     options: ImportBatchOptions,
     explicitSessions?: readonly DiscoveredSession[],
   ): Promise<ImportBatchResult> {
     const compression = options.compression ?? 'zstd'
-    let index = await loadDedupIndex(options.dshHome)
-    const existingTargetIds = await listExistingTargetSessionIds(options.dshHome)
 
     const targets: DiscoveredSession[] = explicitSessions
       ? [...explicitSessions]
@@ -176,121 +175,127 @@ export class SessionImportEngine {
 
     for (const session of targets) {
       const key = makeDedupKey(session.source, session.sourceSessionId)
-      const cls = classifySession(session, index, existingTargetIds)
+      const importKeyLock = `import:${resolve(options.dshHome)}:${key}`
 
-      if (cls.status === 'imported') {
-        skipped += 1
-        results.push({
-          key,
-          source: session.source,
-          sourceSessionId: session.sourceSessionId,
-          targetSessionId: cls.targetSessionId ?? session.sourceSessionId,
-          action: 'skipped',
-          addedMessages: 0,
-          totalMessages: session.messages.length,
-        })
-        continue
-      }
+      const itemResult = await withPathLock(importKeyLock, async (): Promise<ImportItemResult> => {
+        const index = await loadDedupIndex(options.dshHome)
+        const existingTargetIds = await listExistingTargetSessionIds(options.dshHome)
+        const cls = classifySession(session, index, existingTargetIds)
 
-      try {
-        if (cls.status === 'appendable' && cls.targetSessionId) {
-          const entry = index.entries[key]!
-          const delta = session.messages.slice(entry.messageCount)
-          const res = await appendV4SessionMessages({
-            dshHome: options.dshHome,
-            targetSessionId: cls.targetSessionId,
-            newMessages: delta,
-            startSeq: entry.lastSeq + 1,
-            compression,
-            hostPersistence: options.hostPersistence,
-          })
-          index = upsertDedupEntry(index, {
-            source: session.source,
-            sourceSessionId: session.sourceSessionId,
-            targetSessionId: cls.targetSessionId,
-            messageCount: session.messages.length,
-            prefixHash: computePrefixFingerprint(session.messages, session.messages.length),
-            lastSeq: res.lastSeq,
-            updatedAt: Date.now(),
-          })
-          appended += 1
-          results.push({
+        if (cls.status === 'imported') {
+          return {
             key,
             source: session.source,
             sourceSessionId: session.sourceSessionId,
-            targetSessionId: cls.targetSessionId,
-            action: 'appended',
-            addedMessages: delta.length,
+            targetSessionId: cls.targetSessionId ?? session.sourceSessionId,
+            action: 'skipped',
+            addedMessages: 0,
             totalMessages: session.messages.length,
-            ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
-          })
-          continue
+          }
         }
 
-        // Brand-new (or diverged) session.
-        const divergedSuffix = cls.diverged ? String(Date.now()) : undefined
-        let targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, divergedSuffix)
-        if (existingTargetIds.has(targetSessionId)) {
-          targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, `${Date.now()}-${Math.random()}`)
-        }
-        if (options.hostPersistence?.hasSession && await options.hostPersistence.hasSession(targetSessionId)) {
-          skipped += 1
-          results.push({
+        try {
+          if (cls.status === 'appendable' && cls.targetSessionId) {
+            const entry = index.entries[key]!
+            const delta = session.messages.slice(entry.messageCount)
+            const res = await appendV4SessionMessages({
+              dshHome: options.dshHome,
+              targetSessionId: cls.targetSessionId,
+              newMessages: delta,
+              startSeq: entry.lastSeq + 1,
+              compression,
+              hostPersistence: options.hostPersistence,
+            })
+            await updateDedupIndexLocked(options.dshHome, (cur) =>
+              upsertDedupEntry(cur, {
+                source: session.source,
+                sourceSessionId: session.sourceSessionId,
+                targetSessionId: cls.targetSessionId!,
+                messageCount: session.messages.length,
+                prefixHash: computePrefixFingerprint(session.messages, session.messages.length),
+                lastSeq: res.lastSeq,
+                updatedAt: Date.now(),
+              }),
+            )
+            return {
+              key,
+              source: session.source,
+              sourceSessionId: session.sourceSessionId,
+              targetSessionId: cls.targetSessionId,
+              action: 'appended',
+              addedMessages: delta.length,
+              totalMessages: session.messages.length,
+              ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
+            }
+          }
+
+          // Brand-new (or diverged) session.
+          const divergedSuffix = cls.diverged ? String(Date.now()) : undefined
+          let targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, divergedSuffix)
+          if (existingTargetIds.has(targetSessionId)) {
+            targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, `${Date.now()}-${Math.random()}`)
+          }
+          if (options.hostPersistence?.hasSession && await options.hostPersistence.hasSession(targetSessionId)) {
+            return {
+              key,
+              source: session.source,
+              sourceSessionId: session.sourceSessionId,
+              targetSessionId,
+              action: 'skipped',
+              addedMessages: 0,
+              totalMessages: session.messages.length,
+            }
+          }
+
+          const res = await persistNewV4Session({
+            dshHome: options.dshHome,
+            targetSessionId,
+            session,
+            compression,
+            hostPersistence: options.hostPersistence,
+          })
+          await updateDedupIndexLocked(options.dshHome, (cur) =>
+            upsertDedupEntry(cur, {
+              source: session.source,
+              sourceSessionId: session.sourceSessionId,
+              targetSessionId,
+              messageCount: session.messages.length,
+              prefixHash: computePrefixFingerprint(session.messages, session.messages.length),
+              lastSeq: res.lastSeq,
+              updatedAt: Date.now(),
+            }),
+          )
+          return {
             key,
             source: session.source,
             sourceSessionId: session.sourceSessionId,
             targetSessionId,
-            action: 'skipped',
+            action: 'imported',
+            addedMessages: session.messages.length,
+            totalMessages: session.messages.length,
+            ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
+          }
+        } catch (err) {
+          return {
+            key,
+            source: session.source,
+            sourceSessionId: session.sourceSessionId,
+            targetSessionId: cls.targetSessionId ?? '',
+            action: 'failed',
             addedMessages: 0,
             totalMessages: session.messages.length,
-          })
-          continue
+            error: err instanceof Error ? err.message : String(err),
+          }
         }
+      })
 
-        const res = await persistNewV4Session({
-          dshHome: options.dshHome,
-          targetSessionId,
-          session,
-          compression,
-          hostPersistence: options.hostPersistence,
-        })
-        existingTargetIds.add(targetSessionId)
-        index = upsertDedupEntry(index, {
-          source: session.source,
-          sourceSessionId: session.sourceSessionId,
-          targetSessionId,
-          messageCount: session.messages.length,
-          prefixHash: computePrefixFingerprint(session.messages, session.messages.length),
-          lastSeq: res.lastSeq,
-          updatedAt: Date.now(),
-        })
-        imported += 1
-        results.push({
-          key,
-          source: session.source,
-          sourceSessionId: session.sourceSessionId,
-          targetSessionId,
-          action: 'imported',
-          addedMessages: session.messages.length,
-          totalMessages: session.messages.length,
-          ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
-        })
-      } catch (err) {
-        failed += 1
-        results.push({
-          key,
-          source: session.source,
-          sourceSessionId: session.sourceSessionId,
-          targetSessionId: cls.targetSessionId ?? '',
-          action: 'failed',
-          addedMessages: 0,
-          totalMessages: session.messages.length,
-          error: err instanceof Error ? err.message : String(err),
-        })
-      }
+      results.push(itemResult)
+      if (itemResult.action === 'imported') imported += 1
+      else if (itemResult.action === 'appended') appended += 1
+      else if (itemResult.action === 'skipped') skipped += 1
+      else failed += 1
     }
 
-    await saveDedupIndex(options.dshHome, index)
     return {
       results,
       summary: { imported, appended, skipped, failed },

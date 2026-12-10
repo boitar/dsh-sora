@@ -564,4 +564,36 @@ func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
 	if pickResp.StatusCode != http.StatusOK || !pickBody.OK || pickBody.Path != "/tmp/bridged-folder" {
 		t.Fatalf("pick-directory mismatch: status=%d body=%+v", pickResp.StatusCode, pickBody)
 	}
+
+	// 7. Regression: valid loopback Host + X-DSH-MyGo-Bridge: 1 without Sec-Fetch-Site/Referer
+	//    (e.g. older WebView / non-Fetch-Metadata clients) succeeds because non-simple custom
+	//    header triggers CORS preflight which the proxy never allows cross-origin, while a
+	//    cross-origin Origin header is still strictly rejected with 403.
+	noMetaReq, _ := http.NewRequest(http.MethodGet, bridgeURL, nil)
+	noMetaReq.Header.Set(BridgeHeaderName, "1")
+	noMetaResp, err := http.DefaultClient.Do(noMetaReq)
+	if err != nil {
+		t.Fatalf("bridge-config without Sec-Fetch-Site/Referer: %v", err)
+	}
+	var noMetaBody struct {
+		OK        bool   `json:"ok"`
+		CSRFToken string `json:"csrfToken"`
+	}
+	_ = json.NewDecoder(noMetaResp.Body).Decode(&noMetaBody)
+	noMetaResp.Body.Close()
+	if noMetaResp.StatusCode != http.StatusOK || !noMetaBody.OK || noMetaBody.CSRFToken != srv.CSRFToken() {
+		t.Fatalf("expected 200 for loopback bridge request without fetch metadata, got status=%d body=%+v", noMetaResp.StatusCode, noMetaBody)
+	}
+
+	crossOriginBridgeReq, _ := http.NewRequest(http.MethodGet, bridgeURL, nil)
+	crossOriginBridgeReq.Header.Set(BridgeHeaderName, "1")
+	crossOriginBridgeReq.Header.Set("Origin", "https://attacker.example")
+	crossOriginBridgeResp, err := http.DefaultClient.Do(crossOriginBridgeReq)
+	if err != nil {
+		t.Fatalf("cross-origin bridge-config: %v", err)
+	}
+	crossOriginBridgeResp.Body.Close()
+	if crossOriginBridgeResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin Origin with bridge header status = %d, want 403", crossOriginBridgeResp.StatusCode)
+	}
 }

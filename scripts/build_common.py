@@ -325,40 +325,99 @@ def find_symlinks(root_dir: Path) -> list[Path]:
     return sorted(found)
 
 
+SAFE_IN_REPO_OUTPUT_ROOTS = {".build", "dist", "build", "out"}
+
+
+def assert_safe_cleanable_dir(
+    target_dir: Path,
+    repo_dir: Path | None = None,
+    *,
+    label: str = "output directory",
+) -> Path:
+    """
+    Validate that `target_dir` is safe to delete/recreate via `shutil.rmtree`.
+    Refuses filesystem root, user home directory, any directory containing `.git`,
+    the repository root itself, any ancestor of the repository, or any tracked
+    subdirectory inside the repository outside `.build`/`dist`/`build`/`out`.
+    """
+    resolved = target_dir.resolve()
+
+    if resolved == resolved.parent:
+        raise ValueError(f"Refusing to clean filesystem root as {label}: {resolved}")
+
+    try:
+        home = Path.home().resolve()
+        if resolved == home:
+            raise ValueError(f"Refusing to clean user home directory as {label}: {resolved}")
+    except RuntimeError:
+        pass
+
+    if (resolved / ".git").exists():
+        raise ValueError(f"Refusing to clean Git repository directory as {label}: {resolved}")
+
+    if repo_dir is not None:
+        repo_resolved = repo_dir.resolve()
+        if resolved == repo_resolved:
+            raise ValueError(f"Refusing to clean repository root as {label}: {resolved}")
+        if resolved in repo_resolved.parents:
+            raise ValueError(
+                f"Refusing to clean ancestor of repository as {label}: {resolved} (repo: {repo_resolved})"
+            )
+        try:
+            rel = resolved.relative_to(repo_resolved)
+            if not rel.parts or rel.parts[0] not in SAFE_IN_REPO_OUTPUT_ROOTS:
+                raise ValueError(
+                    f"Refusing to clean tracked path inside repository as {label}: {rel.as_posix()} "
+                    f"(must live under one of {sorted(SAFE_IN_REPO_OUTPUT_ROOTS)})"
+                )
+        except ValueError as exc:
+            # `relative_to` raises ValueError when `resolved` is outside `repo_resolved` (safe).
+            if "Refusing to clean" in str(exc):
+                raise
+
+    return resolved
+
+
 def dereference_symlinks(root_dir: Path, max_passes: int = 8) -> int:
     """
     Materialize all symlinks under `root_dir` into regular files/directories,
-    removing broken or cyclic symlinks cleanly, and assert that 0 symlinks remain.
+    asserting that every symlink target resolves strictly inside `root_dir`
+    (refusing out-of-root escapes, broken links, and directory cycles) and that
+    0 symlinks remain.
     """
+    real_root = root_dir.resolve()
     replaced = 0
     for _ in range(max_passes):
         symlinks = find_symlinks(root_dir)
         if not symlinks:
             return replaced
-        # Process deepest symlinks first so nested cycles are eliminated before copying parent dirs.
+        # Process deepest symlinks first so nested links are validated before copying parent dirs.
         symlinks.sort(key=lambda p: (-len(p.parts), str(p)))
         for link in symlinks:
             if not link.is_symlink():
                 continue
             try:
                 target = link.resolve(strict=True)
-            except OSError:
-                # Broken symlink -> remove so packaged tree has zero dangling links.
-                link.unlink(missing_ok=True)
-                replaced += 1
-                continue
+            except OSError as exc:
+                raise RuntimeError(f"Broken symlink in staged tree: {link} ({exc})") from exc
+
+            # Security guard: symlink target MUST resolve strictly inside real_root.
+            try:
+                target.relative_to(real_root)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"Refusing symlink escaping staged root: {link} -> {target} (root: {real_root})"
+                ) from exc
 
             # Guard against directory cycle (symlink pointing to itself or an ancestor).
             if target.is_dir():
                 try:
                     link.parent.resolve().relative_to(target)
-                    link.unlink(missing_ok=True)
-                    replaced += 1
-                    continue
+                    raise RuntimeError(f"Cyclic directory symlink in staged tree: {link} -> {target}")
                 except ValueError:
                     pass
                 link.unlink()
-                # Preserve inner symlinks on copy so they are also vetted by the cycle guard on next pass.
+                # Preserve inner symlinks on copy so they are also vetted on the next pass.
                 shutil.copytree(target, link, symlinks=True)
                 replaced += 1
             else:
@@ -634,6 +693,9 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
         ),
         (
             "\tsupportsStrictTools: z.boolean()\n});",
+            # Note: `z` in @deepseek-ai/dsh-llm-pi-ai is @deepseek-ai/schemastery, where
+            # object properties are optional by default unless `.required()` is called
+            # (matching runtime/patches/0001-llm-pi-ai-request-body-patch.patch).
             "\tsupportsStrictTools: z.boolean(),\n\trequestBodyPatch: z.array(z.object({\n\t\twhenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING),\n\t\tset: z.dict(chatTemplateKwarg),\n\t\tdelete: z.array(z.string())\n\t}))\n});",
         ),
         (
@@ -686,7 +748,8 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
 def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
     """
     Apply `0001-llm-pi-ai-request-body-patch.patch` to `src/` (when present) AND
-    patch the executed runtime bundle `lib/index.js`.
+    patch the executed runtime bundle `lib/index.js`. Any failure while patching
+    present `src/` files aborts the build rather than silently continuing.
     """
     lib_js = pkg_dir / "lib" / "index.js"
     if not lib_js.is_file():
@@ -696,16 +759,38 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
     src_patched = False
 
     src_dir = pkg_dir / "src"
-    if src_dir.is_dir() and patch_file.is_file():
-        catalog_ts = src_dir / "catalog.ts"
-        if catalog_ts.is_file() and "applyRequestBodyPatch" not in catalog_ts.read_text(encoding="utf-8"):
-            # `git apply` works cleanly even outside a git repo using --unsafe-paths or strip=4.
+    catalog_ts = src_dir / "catalog.ts"
+    if src_dir.is_dir() and catalog_ts.is_file():
+        if not patch_file.is_file():
+            raise FileNotFoundError(f"Required llm-pi-ai source patch missing: {patch_file}")
+        if "applyRequestBodyPatch" not in catalog_ts.read_text(encoding="utf-8"):
+            patch_bin = shutil.which("patch")
+            if not patch_bin:
+                raise RuntimeError(
+                    f"Cannot apply {patch_file} to {pkg_dir}: `patch` executable not found on PATH"
+                )
             res = subprocess.run(
-                ["patch", "-p4", "--batch", "--forward", "-d", str(pkg_dir), "-i", str(patch_file.resolve())],
+                [patch_bin, "-p4", "--batch", "--forward", "-d", str(pkg_dir), "-i", str(patch_file.resolve())],
                 capture_output=True,
                 text=True,
             )
-            if res.returncode == 0:
-                src_patched = True
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Failed to apply {patch_file.name} to {pkg_dir}/src (exit {res.returncode}):\n"
+                    f"stdout: {res.stdout.strip()}\nstderr: {res.stderr.strip()}"
+                )
+            src_patched = True
+
+        # Verify expected patched symbols exist in src/{catalog,config,adapter}.ts.
+        expected_symbols = (
+            (src_dir / "catalog.ts", "applyRequestBodyPatch"),
+            (src_dir / "config.ts", "requestBodyPatch"),
+            (src_dir / "adapter.ts", "onPayload"),
+        )
+        for src_file, symbol in expected_symbols:
+            if not src_file.is_file() or symbol not in src_file.read_text(encoding="utf-8"):
+                raise RuntimeError(
+                    f"Source patch verification failed: expected symbol {symbol!r} in {src_file}"
+                )
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
