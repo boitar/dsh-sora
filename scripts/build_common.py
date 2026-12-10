@@ -498,19 +498,20 @@ def build_go_binary(
     output_bin: Path,
     ldflags: str,
     overlay_app_json: Path | None = None,
+    windows_syso_path: Path | None = None,
     staging_dir: Path | None = None,
 ) -> Path:
     """
-    Build `cmd/dsh-mygo` with CGO_ENABLED=0. When `overlay_app_json` is provided,
-    stages an isolated temporary Go source copy so tracked repository files are
-    NEVER mutated.
+    Build `cmd/dsh-mygo` with CGO_ENABLED=0. When `overlay_app_json` or
+    `windows_syso_path` is provided, stages an isolated temporary Go source copy
+    so tracked repository files are NEVER mutated.
     """
     output_bin.parent.mkdir(parents=True, exist_ok=True)
     build_cwd = repo_dir.resolve()
     temp_src: Path | None = None
 
     try:
-        if overlay_app_json is not None:
+        if overlay_app_json is not None or windows_syso_path is not None:
             base_stage = staging_dir or output_bin.parent
             temp_src = base_stage / f".go-build-src-{os.getpid()}"
             if temp_src.exists():
@@ -523,7 +524,10 @@ def build_go_binary(
                     shutil.copytree(src_item, dst_item)
                 elif src_item.is_file():
                     shutil.copy2(src_item, dst_item)
-            shutil.copy2(overlay_app_json, temp_src / "internal" / "config" / "defaults" / "app.json")
+            if overlay_app_json is not None:
+                shutil.copy2(overlay_app_json, temp_src / "internal" / "config" / "defaults" / "app.json")
+            if windows_syso_path is not None and goos == "windows":
+                shutil.copy2(windows_syso_path, temp_src / "cmd" / "dsh-mygo" / "rsrc_windows_amd64.syso")
             build_cwd = temp_src
 
         env = os.environ.copy()
@@ -799,5 +803,156 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
                 raise RuntimeError(
                     f"Source patch verification failed: expected symbol {symbol!r} in {src_file}"
                 )
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+# ── Offline plugin-manager & RC preview notice surgical runtime patches ───────
+
+def patch_ui_plugin_manager_offline(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Keep `@deepseek-ai/dsh-client-ui-plugin-manager`'s local plugin management and
+    configuration UI intact while completely disabling public npm/npmmirror ping
+    probes (`https://registry.npmjs.org/-/ping` and `https://registry.npmmirror.com/-/ping`)
+    in BOTH `lib/index.js` and `src/index.ts`.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected compiled ui-plugin-manager bundle missing: {lib_js}")
+
+    js_text = lib_js.read_text(encoding="utf-8")
+    js_patched = False
+    if "/* dsh-mygo-offline-probe-disabled */" not in js_text:
+        replacements = [
+            (
+                "registryProbeEnabled: z.boolean().default(true),",
+                "registryProbeEnabled: z.boolean().default(false),",
+            ),
+            (
+                "async probe() {",
+                "async probe() { /* dsh-mygo-offline-probe-disabled */ return null;",
+            ),
+        ]
+        for idx, (old, new) in enumerate(replacements, 1):
+            if old not in js_text:
+                raise RuntimeError(
+                    f"Failed to patch ui-plugin-manager lib/index.js hunk #{idx}: anchor not found"
+                )
+            js_text = js_text.replace(old, new, 1)
+        lib_js.write_text(js_text, encoding="utf-8")
+        js_patched = True
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        ts_text = src_ts.read_text(encoding="utf-8")
+        if "/* dsh-mygo-offline-probe-disabled */" not in ts_text:
+            replacements = [
+                (
+                    "registryProbeEnabled: z.boolean().default(true),",
+                    "registryProbeEnabled: z.boolean().default(false),",
+                ),
+                (
+                    "private async probe(): Promise<string | null> {",
+                    "private async probe(): Promise<string | null> { /* dsh-mygo-offline-probe-disabled */ return null;",
+                ),
+            ]
+            for idx, (old, new) in enumerate(replacements, 1):
+                if old not in ts_text:
+                    raise RuntimeError(
+                        f"Failed to patch ui-plugin-manager src/index.ts hunk #{idx}: anchor not found"
+                    )
+                ts_text = ts_text.replace(old, new, 1)
+            src_ts.write_text(ts_text, encoding="utf-8")
+            src_patched = True
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_remove_welcome_notice(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Remove the DSH 0.2 RC 'Preview Notice / 预览版说明' startup modal from
+    `@deepseek-ai/dsh-client-ui-settings-models` (BOTH `lib/client.js` and `src/client/index.ts`).
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected compiled ui-settings-models client bundle missing: {client_js}")
+
+    js_text = client_js.read_text(encoding="utf-8")
+    js_patched = False
+    js_target = (
+        "if(!(`dshDesktop`in globalThis))ctx.slots.inject(`settings.onboarding`,"
+        "()=>ctx.slots.register({name:`settings.onboarding`,id:`welcome-notice`,"
+        "order:-100,inject:welcomeInjected},WelcomeNotice));"
+    )
+    js_marker = "/* dsh-mygo-welcome-notice-removed */"
+    if js_marker not in js_text:
+        if js_target not in js_text:
+            raise RuntimeError(
+                f"Failed to patch ui-settings-models lib/client.js: welcome-notice anchor not found"
+            )
+        js_text = js_text.replace(js_target, f"{js_marker} void welcomeInjected;", 1)
+        client_js.write_text(js_text, encoding="utf-8")
+        js_patched = True
+
+    src_ts = pkg_dir / "src" / "client" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        ts_text = src_ts.read_text(encoding="utf-8")
+        ts_target = (
+            "  if (!('dshDesktop' in globalThis)) ctx.slots.inject('settings.onboarding', () => ctx.slots.register({\n"
+            "    name: 'settings.onboarding',\n"
+            "    id: 'welcome-notice',\n"
+            "    order: -100,\n"
+            "    inject: welcomeInjected,\n"
+            "  }, WelcomeNotice))"
+        )
+        if js_marker not in ts_text:
+            if ts_target not in ts_text:
+                raise RuntimeError(
+                    f"Failed to patch ui-settings-models src/client/index.ts: welcome-notice anchor not found"
+                )
+            ts_text = ts_text.replace(ts_target, f"  {js_marker}\n  void welcomeInjected", 1)
+            src_ts.write_text(ts_text, encoding="utf-8")
+            src_patched = True
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_remove_preview_badge(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Remove the 'Preview / 预览版' badge next to the empty-conversation hero headline in
+    `@deepseek-ai/dsh-client-ui-conversation` (BOTH `lib/client.js` and `src/client/skeleton/EmptyHero.tsx`).
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected compiled ui-conversation client bundle missing: {client_js}")
+
+    js_text = client_js.read_text(encoding="utf-8")
+    js_patched = False
+    js_target = ",(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})"
+    js_marker = "/* dsh-mygo-preview-badge-removed */"
+    if js_marker not in js_text:
+        if js_target not in js_text:
+            raise RuntimeError(
+                f"Failed to patch ui-conversation lib/client.js: previewBadge anchor not found"
+            )
+        js_text = js_text.replace(js_target, f" {js_marker}", 1)
+        client_js.write_text(js_text, encoding="utf-8")
+        js_patched = True
+
+    src_tsx = pkg_dir / "src" / "client" / "skeleton" / "EmptyHero.tsx"
+    src_patched = False
+    if src_tsx.is_file():
+        tsx_text = src_tsx.read_text(encoding="utf-8")
+        tsx_target = "            <span className={css.previewBadge}>{t('hero.preview')}</span>"
+        if js_marker not in tsx_text:
+            if tsx_target not in tsx_text:
+                raise RuntimeError(
+                    f"Failed to patch ui-conversation EmptyHero.tsx: previewBadge anchor not found"
+                )
+            tsx_text = tsx_text.replace(tsx_target, f"            {{{js_marker} null}}", 1)
+            src_tsx.write_text(tsx_text, encoding="utf-8")
+            src_patched = True
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}

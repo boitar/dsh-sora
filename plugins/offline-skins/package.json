@@ -9,7 +9,7 @@
     ".": "./lib/index.js",
     "./src": "./src/index.ts",
     "./themes": "./lib/themes.js",
-    "./client": "./lib/client/index.js",
+    "./client": "./lib/client.js",
     "./skins.lock.json": "./skins.lock.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
@@ -22,7 +22,12 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "entry": "./lib/client/index.js",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
       "platform": "web"
     }
   },

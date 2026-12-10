@@ -1,7 +1,6 @@
 /**
  * Bilingual (zh / en) UI copy for `@dsh-mygo/dsh-session-import`.
- * All TSX labels, headings, buttons, placeholders, and status messages MUST be
- * resolved through this module to satisfy `verify-client-ui-i18n` (zero bare JSX text).
+ * All visible UI strings MUST be resolved through this module (zero bare text).
  * @module @dsh-mygo/dsh-session-import/client/locales
  */
 
@@ -11,6 +10,9 @@ export const SESSION_IMPORT_MESSAGES = {
   zh: {
     'panel.title': '会话导入',
     'panel.subtitle': '只读扫描本地 AI 编程工具历史会话，去重并转换为 DSH v4 归档。',
+    'sidebar.button': '导入会话',
+    'sidebar.tooltip': '从 Pi / OpenCode / Claude Code / Codex / DSH 备份导入历史会话',
+    'modal.close': '关闭',
     'actions.scanAll': '一键扫描 6 源',
     'actions.scanning': '正在扫描…',
     'actions.selectActionable': '勾选新增与增量',
@@ -35,6 +37,7 @@ export const SESSION_IMPORT_MESSAGES = {
     'status.imported': '已导入（跳过）',
     'stats.summary': '共发现 {total} 条：新增 {newCount} · 可追加 {appendableCount} · 已导入 {importedCount}',
     'result.summary': '本次导入完成：新增 {imported} · 追加 {appended} · 跳过 {skipped} · 失败 {failed}',
+    'result.refreshHint': '如左侧会话列表尚未刷新，请刷新页面或重新打开工作区即可看到新导入会话。',
     'table.select': '选择',
     'table.source': '来源',
     'table.title': '会话标题',
@@ -49,6 +52,9 @@ export const SESSION_IMPORT_MESSAGES = {
   en: {
     'panel.title': 'Session Import',
     'panel.subtitle': 'Read-only scan of local coding agent histories with SHA-256 deduplication and DSH v4 persistence.',
+    'sidebar.button': 'Import Sessions',
+    'sidebar.tooltip': 'Import local histories from Pi, OpenCode, Claude Code, Codex CLI, or DSH backups',
+    'modal.close': 'Close',
     'actions.scanAll': 'Scan All 6 Sources',
     'actions.scanning': 'Scanning...',
     'actions.selectActionable': 'Select New & Appendable',
@@ -73,6 +79,7 @@ export const SESSION_IMPORT_MESSAGES = {
     'status.imported': 'Imported (Skip)',
     'stats.summary': 'Found {total}: {newCount} new · {appendableCount} appendable · {importedCount} imported',
     'result.summary': 'Import finished: {imported} new · {appended} appended · {skipped} skipped · {failed} failed',
+    'result.refreshHint': 'Reload the page if newly imported sessions do not appear in the sidebar immediately.',
     'table.select': 'Select',
     'table.source': 'Source',
     'table.title': 'Session Title',

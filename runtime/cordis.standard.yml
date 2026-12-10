@@ -1,0 +1,42 @@
+# DSH MyGo `standard` preset community plugins layer.
+# Merged after `runtime/cordis.base-clean.yml` when building `--preset standard`.
+#
+# Offline safety guarantees:
+#   - `@modusensus/dsh-mneme` runs in pure local SQLite + FTS5 + Markdown mirror
+#     mode (`embedProvider: openai` without remote credentials, `rerankEnabled: false`,
+#     `rerankProvider: none`, `autoReindexOnBoot: false`, `resilientModelDownload: false`,
+#     `embedModelMirror: ""`) so air-gapped startups never attempt HuggingFace or
+#     ONNX model downloads and emit zero network errors.
+#   - `@weibaohui/dsh-continue` runs purely locally on the host session event stream.
+
+- insert:
+    - id: basics-panel
+      name: 'dsh-basics-panel'
+    - id: dsh-context
+      name: 'dsh-context'
+    - id: genui
+      name: '@changfenhuang/dsh-genui'
+    - id: better-sidebar
+      name: 'dsh-better-sidebar'
+    - id: dsh-mneme
+      name: '@modusensus/dsh-mneme'
+      config:
+        memoryDir: ~/.dsh/memory
+        autoInject: true
+        autoSummarize: true
+        maxInjectedItems: 5
+        importanceThreshold: 3
+        autoDream: true
+        dreamThresholdCount: 10
+        dreamThresholdChars: 5000
+        dreamDelayMs: 2000
+        dreamReasoningEffort: low
+        entityExtractionEnabled: true
+        embedProvider: openai
+        rerankEnabled: false
+        rerankProvider: none
+        autoReindexOnBoot: false
+        resilientModelDownload: false
+        embedModelMirror: ''
+    - id: dsh-continue
+      name: '@weibaohui/dsh-continue'

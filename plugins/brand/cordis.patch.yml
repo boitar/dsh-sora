@@ -1,0 +1,9 @@
+# Built-in Cordis patch for @dsh-mygo/dsh-brand
+- id: ui-brand-official
+  disabled: true
+
+- insert:
+    - id: dsh-mygo-brand
+      name: '@dsh-mygo/dsh-brand'
+      config:
+        brandName: DSH MyGo

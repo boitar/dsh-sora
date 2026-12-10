@@ -38,15 +38,21 @@
   },
   "profiles": {
     "minimal": {
-      "description": "Lean zero-telemetry core with built-in multi-source session import and curated offline themes/skins.",
+      "description": "Lean zero-telemetry core with built-in brand artwork, multi-source session import, and curated offline themes/skins.",
       "basePatch": "runtime/cordis.base-clean.yml",
       "features": [
         "zero-telemetry",
         "loopback-only",
         "offline-themes",
-        "session-import-ready"
+        "session-import-ready",
+        "custom-brand"
       ],
       "builtinPlugins": [
+        {
+          "name": "@dsh-mygo/dsh-brand",
+          "path": "plugins/brand",
+          "license": "MIT"
+        },
         {
           "name": "@dsh-mygo/dsh-session-import",
           "path": "plugins/session-import",
@@ -61,10 +67,16 @@
       "communityPlugins": []
     },
     "standard": {
-      "description": "Minimal core plus pinned, compatibility-verified community productivity plugins.",
+      "description": "Minimal core plus pinned, offline-verified community productivity plugins (memory, auto-continue, context, genui, sidebar, basics-panel).",
       "extends": "minimal",
       "basePatch": "runtime/cordis.base-clean.yml",
+      "standardPatch": "runtime/cordis.standard.yml",
       "builtinPlugins": [
+        {
+          "name": "@dsh-mygo/dsh-brand",
+          "path": "plugins/brand",
+          "license": "MIT"
+        },
         {
           "name": "@dsh-mygo/dsh-session-import",
           "path": "plugins/session-import",
@@ -93,6 +105,18 @@
           "name": "dsh-better-sidebar",
           "version": "0.33.0",
           "notes": "Pinned strictly to 0.33.0; do not upgrade to incompatible 0.34.0-alpha."
+        },
+        {
+          "name": "@modusensus/dsh-mneme",
+          "version": "0.18.1",
+          "license": "MIT",
+          "notes": "Configured in strict offline SQLite + FTS5 + Markdown mirror mode (zero HuggingFace / remote embedding downloads)."
+        },
+        {
+          "name": "@weibaohui/dsh-continue",
+          "version": "0.3.13",
+          "license": "MIT",
+          "notes": "Zero-dependency local auto-resume rule engine."
         }
       ]
     }

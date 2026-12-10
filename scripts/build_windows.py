@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ from typing import Any
 
 from apply_overlay import apply_overlay
 from audit_package import audit_target
+from brand_icons import build_windows_syso_from_svg, resolve_brand_svg
 from build_common import (
     DEFAULT_CACHE_DIR,
     assert_safe_cleanable_dir,
@@ -118,6 +120,7 @@ def build_windows_package(
     app_cfg = json.loads((repo_dir / "internal" / "config" / "defaults" / "app.json").read_text(encoding="utf-8"))
     overlay_app_json: Path | None = None
     overlay_stage: Path | None = None
+    win_syso_path: Path | None = None
 
     try:
         if overlay_dir is not None:
@@ -134,7 +137,11 @@ def build_windows_package(
             shutil.rmtree(bundle_dir)
         bundle_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Build Go Windows GUI binary (CGO_ENABLED=0, NO UPX!).
+        # 2. Generate pure-Python Windows amd64 COFF .syso icon resource & build GUI exe (CGO_ENABLED=0, NO UPX!).
+        brand_svg = resolve_brand_svg(repo_dir, overlay_dir)
+        win_syso_path = out_dir / f".win-rsrc-{os.getpid()}.syso"
+        build_windows_syso_from_svg(brand_svg, win_syso_path, cache_dir=cache_dir)
+
         exe_name = f"{slug}.exe"
         exe_path = bundle_dir / exe_name
         build_go_binary(
@@ -144,6 +151,7 @@ def build_windows_package(
             output_bin=exe_path,
             ldflags="-H=windowsgui -s -w",
             overlay_app_json=overlay_app_json,
+            windows_syso_path=win_syso_path,
             staging_dir=out_dir,
         )
 
@@ -223,6 +231,8 @@ def build_windows_package(
     finally:
         if overlay_stage is not None and overlay_stage.exists():
             shutil.rmtree(overlay_stage, ignore_errors=True)
+        if win_syso_path is not None and win_syso_path.exists():
+            win_syso_path.unlink(missing_ok=True)
 
 
 def main(argv: list[str] | None = None) -> int:

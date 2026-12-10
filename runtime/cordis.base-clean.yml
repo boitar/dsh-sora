@@ -63,12 +63,16 @@
 - id: plugin-package-inventory-deepseek
   disabled: true
 
-# Disabled by default so offline/self-hosted deployments never ping external
-# plugin registries at startup. Users on open internet who want the online
-# plugin marketplace can re-enable this row by setting `disabled: false` (or
-# overriding it in `$DSH_HOME/profiles/web/cordis.patch.yml`).
+# Keep local plugin management & configuration UI enabled while strictly
+# disabling outbound public registry ping probes (also enforced via runtime patch).
 - id: ui-plugin-manager
-  disabled: true
+  config:
+    registryProbeEnabled: false
+
+# Disable official cloud credential onboarding dialog & preview notice.
+- id: ui-settings-models
+  config:
+    credentialOnboarding: false
 
 # ── 5. Cloud feedback commands & UI ──────────────────────────────────────────
 - id: command-feedback
@@ -128,15 +132,28 @@
     maxOverflowRetries: 1
     auto: true
 
-# ── 8. Built-in DSH MyGo core plugins (minimal & standard baseline) ──────────
-- id: dsh-mygo-session-import
-  name: '@dsh-mygo/dsh-session-import'
-  config:
-    compression: zstd
-    maxFileBytes: 67108864
+# ── 8. Replace official brand plugin with customizable DSH MyGo brand ────────
+- id: ui-brand-official
+  disabled: true
 
-- id: dsh-mygo-offline-skins
-  name: '@dsh-mygo/dsh-offline-skins'
-  config:
-    offlineOnly: true
-    defaultTheme: catppuccin-mocha
+# Pruned from lean main runtime (available in optional office-addon package)
+- id: skill-office
+  disabled: true
+
+# ── 9. Built-in DSH MyGo core plugins (minimal & standard baseline) ──────────
+# Cordis patches MUST use `- insert:` to add new host/client plugin rows.
+- insert:
+    - id: dsh-mygo-brand
+      name: '@dsh-mygo/dsh-brand'
+      config:
+        brandName: DSH MyGo
+    - id: dsh-mygo-session-import
+      name: '@dsh-mygo/dsh-session-import'
+      config:
+        compression: zstd
+        maxFileBytes: 67108864
+    - id: dsh-mygo-offline-skins
+      name: '@dsh-mygo/dsh-offline-skins'
+      config:
+        offlineOnly: true
+        defaultTheme: catppuccin-mocha

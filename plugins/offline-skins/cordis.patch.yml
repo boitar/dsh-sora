@@ -1,8 +1,7 @@
-# Built-in zero-outbound offline themes & skin adapter for DSH MyGo.
-- id: dsh-mygo-offline-skins
-  name: '@dsh-mygo/dsh-offline-skins'
-  config:
-    offlineOnly: true
-    defaultTheme: catppuccin-mocha
-    blockedMarketHosts:
-      - dsh-market.com
+# Built-in Cordis patch for @dsh-mygo/dsh-offline-skins
+- insert:
+    - id: dsh-mygo-offline-skins
+      name: '@dsh-mygo/dsh-offline-skins'
+      config:
+        offlineOnly: true
+        defaultTheme: catppuccin-mocha

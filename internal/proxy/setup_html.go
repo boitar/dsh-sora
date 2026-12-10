@@ -3,13 +3,17 @@ package proxy
 import (
 	"fmt"
 	"html"
+	"net/url"
 )
+
+const brandLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0B0D11"/><stop offset="100%" stop-color="#181B22"/></linearGradient><linearGradient id="rim" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.24"/><stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06"/></linearGradient><linearGradient id="fish" x1="15%" y1="12%" x2="90%" y2="88%"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="70%" stop-color="#ECEFF4"/><stop offset="100%" stop-color="#CFD5DF"/></linearGradient></defs><rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/><rect x="5" y="5" width="118" height="118" rx="27" fill="none" stroke="url(#rim)" stroke-width="1.5"/><path d="M22 57 C24 40, 44 29, 66 33 C76 35, 83 43, 89 51 C95 43, 102 37, 109 35 C106 45, 102 51, 97 56 C102 61, 106 67, 109 77 C101 75, 95 69, 89 61 C82 73, 67 81, 49 80 C33 79, 22 70, 22 57 Z" fill="url(#fish)"/><path d="M50 57 C56 65, 68 68, 77 63" fill="none" stroke="#0F1116" stroke-width="4.5" stroke-linecap="round"/><circle cx="38" cy="52" r="3.8" fill="#0E1015"/><circle cx="36.8" cy="50.8" r="1.1" fill="#FFFFFF"/><g transform="skewX(-9)"><rect x="53.2" y="91" width="4.6" height="8" rx="2.3" fill="#77B3D4"/><circle cx="55.5" cy="103.5" r="2.2" fill="#77B3D4"/><rect x="65.2" y="89" width="4.6" height="10" rx="2.3" fill="#EC7D95"/><circle cx="67.5" cy="103.5" r="2.2" fill="#EC7D95"/><rect x="77.2" y="87" width="4.6" height="12" rx="2.3" fill="#63C77C"/><circle cx="79.5" cy="103.5" r="2.2" fill="#63C77C"/><rect x="89.2" y="89" width="4.6" height="10" rx="2.3" fill="#EBC668"/><circle cx="91.5" cy="103.5" r="2.2" fill="#EBC668"/><rect x="101.2" y="91" width="4.6" height="8" rx="2.3" fill="#7E78B8"/><circle cx="103.5" cy="103.5" r="2.2" fill="#7E78B8"/></g></svg>`
 
 // renderSetupHTML produces a completely self-contained, zero-external-resource
 // HTML/CSS/JS onboarding page with adaptive light/dark theme and CSRF token.
 func renderSetupHTML(appName, csrfToken string) string {
 	escapedName := html.EscapeString(appName)
 	escapedCSRF := html.EscapeString(csrfToken)
+	faviconURI := "data:image/svg+xml;charset=utf-8," + url.PathEscape(brandLogoSVG)
 	return fmt.Sprintf(`<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -18,6 +22,7 @@ func renderSetupHTML(appName, csrfToken string) string {
   <meta name="dsh-mygo-csrf" content="%s" />
   <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
+  <link rel="icon" type="image/svg+xml" href="%s" />
   <title>%s — 首次网关配置</title>
   <style>
     :root {
@@ -75,10 +80,22 @@ func renderSetupHTML(appName, csrfToken string) string {
     }
     header {
       display: flex;
-      align-items: baseline;
+      align-items: center;
       justify-content: space-between;
       gap: 12px;
       margin-bottom: 18px;
+    }
+    .brand-title {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 8px;
+      display: block;
+      flex-shrink: 0;
     }
     h1 {
       margin: 0;
@@ -211,7 +228,10 @@ func renderSetupHTML(appName, csrfToken string) string {
 <body>
   <main class="shell">
     <header>
-      <h1>%s</h1>
+      <div class="brand-title">
+        <img class="brand-icon" src="%s" alt="%s" width="34" height="34" />
+        <h1>%s</h1>
+      </div>
       <span class="badge">本地环回安全引导</span>
     </header>
     <p class="subtitle">选择开源网关兼容预设并填写模型接口，密钥将以 0600 权限原子写入本地 <code>.credentials.yaml</code>（<code>version: 1</code>）。</p>
@@ -471,5 +491,5 @@ func renderSetupHTML(appName, csrfToken string) string {
     })();
   </script>
 </body>
-</html>`, escapedCSRF, escapedName, escapedName)
+</html>`, escapedCSRF, faviconURI, escapedName, faviconURI, escapedName, escapedName)
 }

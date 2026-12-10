@@ -63,7 +63,6 @@ REQUIRED_DISABLED_IDS = (
     "ui-settings-account",
     "ui-account-notifications",
     "plugin-package-inventory-deepseek",
-    "ui-plugin-manager",
     "command-feedback",
     "message-feedback",
     "ui-message-feedback",
@@ -90,8 +89,9 @@ def _audit_cordis_file(cordis_path: Path, errors: list[str]) -> None:
     if "host: '127.0.0.1'" not in text and 'host: "127.0.0.1"' not in text:
         errors.append(f"[OUTBOUND_HOST] {cordis_path.name} does not lock host to '127.0.0.1'")
 
-    # Parse simple row blocks `- id: <name>` -> `disabled: true`
+    # Parse simple row blocks `- id: <name>` -> `disabled: true` / `registryProbeEnabled: false`
     disabled_map: dict[str, bool] = {}
+    pm_probe_disabled = False
     current_id: str | None = None
     for raw in text.splitlines():
         stripped = raw.strip()
@@ -106,12 +106,18 @@ def _audit_cordis_file(cordis_path: Path, errors: list[str]) -> None:
                 disabled_map[current_id] = True
             elif re.match(r"^  disabled:\s*false\s*$", raw):
                 disabled_map[current_id] = False
+            elif current_id == "ui-plugin-manager" and re.match(r"^\s+registryProbeEnabled:\s*false\s*$", raw):
+                pm_probe_disabled = True
 
     missing_disabled = [pid for pid in REQUIRED_DISABLED_IDS if disabled_map.get(pid) is not True]
     if missing_disabled:
         errors.append(
             f"[OUTBOUND_PLUGINS] Missing disabled: true for {len(missing_disabled)} cloud/telemetry plugin(s): "
             + ", ".join(missing_disabled)
+        )
+    if disabled_map.get("ui-plugin-manager") is not True and not pm_probe_disabled:
+        errors.append(
+            "[OUTBOUND_PLUGINS] ui-plugin-manager must either set `registryProbeEnabled: false` or `disabled: true`"
         )
 
 

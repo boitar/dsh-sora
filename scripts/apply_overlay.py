@@ -149,6 +149,34 @@ def apply_overlay(repo_dir: Path, overlay_dir: Path, out_dir: Path) -> dict[str,
 
     # Build merged cordis YAML
     cordis_parts = [base_cordis.rstrip()]
+
+    # Apply brand overrides (appName and optional brand.brandLogoPath / icon.svg) to @dsh-mygo/dsh-brand
+    overlay_icon_svg: Path | None = None
+    logo_raw = brand.get("brandLogoPath")
+    if isinstance(logo_raw, str) and logo_raw.strip():
+        cand = Path(logo_raw.strip())
+        cand = (overlay_dir / cand).resolve() if not cand.is_absolute() else cand.resolve()
+        if not cand.is_file():
+            raise FileNotFoundError(f"Overlay brand.brandLogoPath not found: {cand}")
+        overlay_icon_svg = cand
+    elif (overlay_dir / "icon.svg").is_file():
+        overlay_icon_svg = overlay_dir / "icon.svg"
+
+    brand_override_lines: list[str] = []
+    if isinstance(brand.get("appName"), str) and brand["appName"].strip():
+        brand_override_lines.append(f"    brandName: {json.dumps(brand['appName'].strip(), ensure_ascii=False)}")
+    if overlay_icon_svg is not None and overlay_icon_svg.is_file():
+        svg_text = overlay_icon_svg.read_text(encoding="utf-8").strip()
+        if svg_text.startswith("<svg"):
+            brand_override_lines.append(f"    svgIcon: {json.dumps(svg_text, ensure_ascii=False)}")
+    if brand_override_lines:
+        cordis_parts.append(
+            "# ── Overlay brand override (@dsh-mygo/dsh-brand) ─────────────────────────────\n"
+            "- id: dsh-mygo-brand\n"
+            "  config:\n"
+            + "\n".join(brand_override_lines)
+        )
+
     disabled_ids = plugins_cfg.get("disabledIds", [])
     if disabled_ids:
         existing_ids = set(re.findall(r"^\s*-\s+id:\s+([A-Za-z0-9_.-]+)\s*$", base_cordis, re.MULTILINE))

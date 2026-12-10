@@ -10,7 +10,7 @@
     "./src": "./src/index.ts",
     "./core": "./lib/core/engine.js",
     "./providers": "./lib/providers/index.js",
-    "./client": "./lib/client/index.js",
+    "./client": "./lib/client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -22,7 +22,12 @@
       "patch": "./cordis.patch.yml"
     },
     "client": {
-      "entry": "./lib/client/index.js",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ],
       "platform": "web"
     }
   },

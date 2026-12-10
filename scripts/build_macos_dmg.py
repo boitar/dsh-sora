@@ -28,6 +28,7 @@ from typing import Any
 
 from apply_overlay import apply_overlay
 from audit_package import audit_target
+from brand_icons import build_macos_icns, resolve_brand_svg
 from build_common import DEFAULT_CACHE_DIR, assert_safe_cleanable_dir, build_go_binary
 from build_runtime import build_runtime
 
@@ -48,6 +49,7 @@ def render_info_plist(
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": app_name,
         "CFBundleExecutable": executable_name,
+        "CFBundleIconFile": "AppIcon",
         "CFBundleIdentifier": app_id,
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": app_name,
@@ -141,10 +143,13 @@ def build_macos_dmg(
         macos_dir.mkdir(parents=True, exist_ok=True)
         resources_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Write Info.plist
+        # 1. Write Info.plist & native AppIcon.icns
         (contents_dir / "Info.plist").write_bytes(
             render_info_plist(app_name=app_name, app_id=app_id, executable_name=slug)
         )
+        if sys.platform == "darwin":
+            brand_svg = resolve_brand_svg(repo_dir, overlay_dir)
+            build_macos_icns(brand_svg, resources_dir / "AppIcon.icns", cache_dir=cache_dir)
 
         # 2. Build Go arm64 binary (CGO_ENABLED=0)
         main_bin = macos_dir / slug

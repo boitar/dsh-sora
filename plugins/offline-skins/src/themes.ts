@@ -219,7 +219,11 @@ export function findBuiltinTheme(id: string): BuiltinThemeDefinition | undefined
 export function renderBuiltinThemeCss(theme: BuiltinThemeDefinition): string {
   const { tokens } = theme
   return [
-    `:root[data-dsh-theme="${theme.id}"] {`,
+    `:root[data-dsh-theme="${theme.id}"],`,
+    `html[data-dsh-theme="${theme.id}"],`,
+    `html[data-dsh-theme="${theme.id}"] body,`,
+    `html[data-dsh-theme="${theme.id}"] body.light,`,
+    `html[data-dsh-theme="${theme.id}"] body.dark {`,
     `  color-scheme: ${theme.appearance};`,
     `  --dsh-bg: ${tokens.bg};`,
     `  --dsh-bg-elevated: ${tokens.bgElevated};`,
@@ -230,6 +234,20 @@ export function renderBuiltinThemeCss(theme: BuiltinThemeDefinition): string {
     `  --dsh-accent-fg: ${tokens.accentFg};`,
     `  --dsh-border: ${tokens.border};`,
     `  --dsh-code-bg: ${tokens.codeBg};`,
+    `  --dsw-alias-bg-base: ${tokens.bg};`,
+    `  --dsw-alias-bg-layer-1: ${tokens.bgElevated};`,
+    `  --dsw-alias-bg-layer-2: ${tokens.surface};`,
+    `  --dsw-alias-bg-layer-3: ${tokens.codeBg};`,
+    `  --dsw-alias-label-primary: ${tokens.fg};`,
+    `  --dsw-alias-label-secondary: ${tokens.fgMuted};`,
+    `  --dsw-alias-border-l1: ${tokens.border};`,
+    `  --dsw-alias-border-l2: ${tokens.border};`,
+    `  --dsw-alias-brand-primary: ${tokens.accent};`,
+    `  --dsw-alias-interactive-bg-hover: color-mix(in srgb, ${tokens.fg} 10%, transparent);`,
+    `}`,
+    `html[data-dsh-theme="${theme.id}"] body {`,
+    `  background-color: ${tokens.bg};`,
+    `  color: ${tokens.fg};`,
     `}`,
   ].join('\n')
 }

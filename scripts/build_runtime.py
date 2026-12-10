@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from apply_overlay import apply_overlay
+from brand_icons import resolve_brand_svg
 from build_common import (
     DEFAULT_CACHE_DIR,
     NPM_REGISTRY,
@@ -45,6 +46,9 @@ from build_common import (
     find_symlinks,
     inspect_binary_arch,
     patch_llm_pi_ai_package,
+    patch_remove_preview_badge,
+    patch_remove_welcome_notice,
+    patch_ui_plugin_manager_offline,
     sha256_file,
 )
 
@@ -119,6 +123,173 @@ if (emitted === 0) {
 }
 """
 
+NODE_CLIENT_BUNDLE_SCRIPT = r"""
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, posix, relative, resolve } from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
+
+const [pkgName, srcRootArg, entryRelArg, outFileArg] = process.argv.slice(1);
+if (!pkgName || !srcRootArg || !entryRelArg || !outFileArg) {
+  throw new Error('Usage: <pkgName> <srcRoot> <entryRel> <outFile>');
+}
+const srcRoot = resolve(srcRootArg);
+const entryPath = resolve(srcRoot, entryRelArg);
+const outFile = resolve(outFileArg);
+
+function toModId(absPath) {
+  return relative(srcRoot, absPath).split('\\').join('/');
+}
+
+function parseSpecifiers(rawList) {
+  return rawList
+    .split(',')
+    .map((part) => part.replace(/\/\*[\s\S]*?\*\//g, '').trim())
+    .filter(Boolean)
+    .map((part) => {
+      const m = /^(\S+)\s+as\s+(\S+)$/.exec(part);
+      return m ? { imported: m[1], local: m[2] } : { imported: part, local: part };
+    });
+}
+
+const visited = new Map();
+
+function compileModule(absPath) {
+  const modId = toModId(absPath);
+  if (visited.has(modId)) return modId;
+  visited.set(modId, ''); // placeholder for cycle safety
+
+  const raw = readFileSync(absPath, 'utf8');
+  let js = stripTypeScriptTypes(raw);
+
+  // Remove empty type-only statements left by stripTypeScriptTypes
+  js = js.replace(/^[ \t]*;[ \t]*$/gm, '');
+
+  const resolveDep = (spec) => {
+    if (spec.startsWith('./') || spec.startsWith('../')) {
+      const targetAbs = resolve(dirname(absPath), spec);
+      const depId = compileModule(targetAbs);
+      return `__localRequire(${JSON.stringify(depId)})`;
+    }
+    return `require(${JSON.stringify(spec)})`;
+  };
+
+  // 1. export * from '...'
+  js = js.replace(/^[ \t]*export\s+\*\s+from\s+['"]([^'"]+)['"][ \t]*;?/gm, (_m, spec) => {
+    return `Object.assign(exports, ${resolveDep(spec)});`;
+  });
+
+  // 2. export { a, b as c } from '...'
+  js = js.replace(/^[ \t]*export\s*\{([\s\S]*?)\}\s*from\s+['"]([^'"]+)['"][ \t]*;?/gm, (_m, list, spec) => {
+    const items = parseSpecifiers(list);
+    if (items.length === 0) return '';
+    const assigns = items.map((it) => `exports[${JSON.stringify(it.local)}] = __re[${JSON.stringify(it.imported)}];`).join(' ');
+    return `{ const __re = ${resolveDep(spec)}; ${assigns} }`;
+  });
+
+  // 3. import * as ns from '...'
+  js = js.replace(/^[ \t]*import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"][ \t]*;?/gm, (_m, ns, spec) => {
+    return `const ${ns} = ${resolveDep(spec)};`;
+  });
+
+  // 4. import { ... } from '...'
+  js = js.replace(/^[ \t]*import\s*\{([\s\S]*?)\}\s*from\s+['"]([^'"]+)['"][ \t]*;?/gm, (_m, list, spec) => {
+    const items = parseSpecifiers(list);
+    if (items.length === 0) return '';
+    const bindings = items.map((it) => (it.imported === it.local ? it.local : `${it.imported}: ${it.local}`)).join(', ');
+    return `const { ${bindings} } = ${resolveDep(spec)};`;
+  });
+
+  // 5. import def from '...'
+  js = js.replace(/^[ \t]*import\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"][ \t]*;?/gm, (_m, def, spec) => {
+    return `const ${def} = ((__m) => (__m && __m.default !== undefined ? __m.default : __m))(${resolveDep(spec)});`;
+  });
+
+  // 6. Track local exports: export { a, b as c }
+  const exportedPairs = [];
+  js = js.replace(/^[ \t]*export\s*\{([\s\S]*?)\}[ \t]*;?/gm, (_m, list) => {
+    for (const it of parseSpecifiers(list)) {
+      exportedPairs.push(it);
+    }
+    return '';
+  });
+
+  // 7. export const/let/var/function/async function/class NAME
+  js = js.replace(
+    /^([ \t]*)export\s+(async\s+function|function|class|const|let|var)\s+([A-Za-z_$][\w$]*)/gm,
+    (_m, indent, decl, name) => {
+      exportedPairs.push({ imported: name, local: name });
+      return `${indent}${decl} ${name}`;
+    },
+  );
+
+  const exportLines = exportedPairs.map(
+    (it) => `exports[${JSON.stringify(it.local)}] = ${it.imported};`,
+  );
+  if (exportLines.length > 0) {
+    js = `${js}\n${exportLines.join('\n')}\n`;
+  }
+
+  visited.set(modId, js);
+  return modId;
+}
+
+const entryId = compileModule(entryPath);
+
+const moduleEntries = [];
+for (const [modId, code] of visited.entries()) {
+  moduleEntries.push(
+    `${JSON.stringify(modId)}: function(require, module, exports, __localRequire) {\nconst __dshRequire = require;\n${code}\n}`,
+  );
+}
+
+const bundle = `/* Generated DSH v0.2.2-rc.5 client module bundle for ${pkgName} */
+window.__ModuleLoader__.load({
+  id: ${JSON.stringify(pkgName)},
+  factory: (require) => {
+    var __modules = {\n${moduleEntries.join(',\n')}\n    };
+    var __cache = Object.create(null);
+    function __localRequire(id) {
+      if (__cache[id]) return __cache[id].exports;
+      var fn = __modules[id];
+      if (!fn) throw new Error(${JSON.stringify(pkgName + ': missing internal module ')} + id);
+      var mod = { exports: {} };
+      Object.defineProperty(mod.exports, Symbol.toStringTag, { value: "Module" });
+      __cache[id] = mod;
+      fn(require, mod, mod.exports, __localRequire);
+      return mod.exports;
+    }
+    return __localRequire(${JSON.stringify(entryId)});
+  }
+});
+`;
+
+// Self-verify bundle syntax & DSH __ModuleLoader__ contract immediately at build time
+let captured = null;
+const mockWindow = {
+  __ModuleLoader__: {
+    load(reg) {
+      captured = reg;
+    },
+  },
+};
+new Function('window', bundle)(mockWindow);
+if (!captured || captured.id !== pkgName || typeof captured.factory !== 'function') {
+  throw new Error(`Client bundle self-check failed for ${pkgName}: invalid __ModuleLoader__.load payload`);
+}
+const exported = captured.factory((spec) => {
+  if (spec === 'react') {
+    return { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {} };
+  }
+  return {};
+});
+if (!exported || typeof exported.apply !== 'function' || !Array.isArray(exported.inject)) {
+  throw new Error(`Client bundle self-check failed for ${pkgName}: missing apply() or inject[] export`);
+}
+
+mkdirSync(dirname(outFile), { recursive: true });
+writeFileSync(outFile, bundle, 'utf8');
+"""
+
 
 def _load_lock(repo_dir: Path) -> dict[str, Any]:
     lock_path = repo_dir / "runtime" / "upstream.lock.json"
@@ -168,6 +339,31 @@ def compile_and_install_builtin_plugin(
     )
     if not (lib_root / "index.js").is_file():
         raise RuntimeError(f"Built-in plugin compilation did not produce {lib_root / 'index.js'}")
+
+    # Emit real DSH v0.2.2-rc.5 classic-script client bundle (`window.__ModuleLoader__.load`)
+    # whenever the plugin declares `exports["./client"]` and provides `src/client/index.ts`.
+    client_entry_ts = src_root / "client" / "index.ts"
+    client_export = (pkg.get("exports") or {}).get("./client")
+    if client_export and client_entry_ts.is_file():
+        client_out = dest_dir / str(client_export).lstrip("./")
+        subprocess.run(
+            [
+                str(host_node),
+                "--input-type=module",
+                "-e",
+                NODE_CLIENT_BUNDLE_SCRIPT,
+                "--",
+                pkg_name,
+                str(src_root),
+                "client/index.ts",
+                str(client_out),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        if not client_out.is_file():
+            raise RuntimeError(f"Built-in client bundle was not generated: {client_out}")
     return dest_dir
 
 
@@ -453,6 +649,8 @@ def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[
         "dsh-context",
         "@changfenhuang/dsh-genui",
         "dsh-better-sidebar",
+        "@modusensus/dsh-mneme",
+        "@weibaohui/dsh-continue",
     }
 
     for current, _dirs, files in os.walk(runtime_dir, followlinks=False):
@@ -564,6 +762,10 @@ def build_runtime(
         lock_data["profiles"][preset].get("communityPlugins", [])
     )
     cordis_text = (repo_dir / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+    standard_cordis_path = repo_dir / "runtime" / "cordis.standard.yml"
+    if preset == "standard" and standard_cordis_path.is_file():
+        cordis_text = cordis_text.rstrip() + "\n\n" + standard_cordis_path.read_text(encoding="utf-8").strip() + "\n"
+
     overlay_stage: Path | None = None
     if overlay_dir is not None:
         overlay_stage = out_dir / ".overlay-stage"
@@ -576,7 +778,47 @@ def build_runtime(
                 merged_comm[p["name"]] = p
         if preset == "standard":
             community_plugins = list(merged_comm.values())
-        cordis_text = (overlay_stage / "cordis.merged.yml").read_text(encoding="utf-8")
+        merged_overlay_cordis = (overlay_stage / "cordis.merged.yml").read_text(encoding="utf-8")
+        if preset == "standard" and standard_cordis_path.is_file():
+            # Insert standard preset plugin rows (like dsh-mneme & dsh-continue) unless already present in overlay.
+            standard_text = standard_cordis_path.read_text(encoding="utf-8").strip()
+            missing_std_ids = []
+            for std_id in ("basics-panel", "dsh-context", "genui", "better-sidebar", "dsh-mneme", "dsh-continue"):
+                if f"id: {std_id}" not in merged_overlay_cordis:
+                    missing_std_ids.append(std_id)
+            if missing_std_ids:
+                # If none of the standard ids were in overlay, append the whole standard patch;
+                # otherwise append only the missing rows cleanly.
+                if len(missing_std_ids) == 6:
+                    cordis_text = merged_overlay_cordis.rstrip() + "\n\n" + standard_text + "\n"
+                else:
+                    # Parse minimal row blocks from standard_text for only missing ids
+                    extra_blocks: list[str] = []
+                    cur_id: str | None = None
+                    cur_lines: list[str] = []
+                    for line in standard_text.splitlines():
+                        if line.startswith("    - id: "):
+                            if cur_id in missing_std_ids and cur_lines:
+                                extra_blocks.append("\n".join(cur_lines))
+                            cur_id = line.split("id:", 1)[1].strip()
+                            cur_lines = [line]
+                        elif cur_id is not None and (line.startswith("      ") or line == ""):
+                            cur_lines.append(line)
+                    if cur_id in missing_std_ids and cur_lines:
+                        extra_blocks.append("\n".join(cur_lines))
+                    if extra_blocks:
+                        cordis_text = (
+                            merged_overlay_cordis.rstrip()
+                            + "\n\n# ── Standard preset community plugins (auto-merged) ─────────────────────────\n- insert:\n"
+                            + "\n".join(extra_blocks)
+                            + "\n"
+                        )
+                    else:
+                        cordis_text = merged_overlay_cordis
+            else:
+                cordis_text = merged_overlay_cordis
+        else:
+            cordis_text = merged_overlay_cordis
         shutil.rmtree(overlay_stage, ignore_errors=True)
 
     # 4. Install locked DSH web-app runtime closure via npmjs.org for exact target OS/CPU.
@@ -597,9 +839,16 @@ def build_runtime(
         "version": dsh_version,
         "type": "module",
         "dependencies": deps,
-        # Deduplicate pinned zod across all @deepseek-ai/dsh-* packages (~270 MB saved).
+        # Deduplicate pinned zod across all @deepseek-ai/dsh-* packages (~270 MB saved)
+        # and align @modusensus/dsh-mneme's SemVer prerelease peer ranges onto the pinned DSH rc version.
         "overrides": {
             "zod": "4.6.6",
+            "@modusensus/dsh-mneme": {
+                "@deepseek-ai/dsh-host-webserver": dsh_version,
+                "@deepseek-ai/dsh-llm": dsh_version,
+                "@deepseek-ai/dsh-tools": dsh_version,
+                "@deepseek-ai/dsh-system-prompt": dsh_version,
+            },
         },
     }
     (dsh_dir / "package.json").write_text(
@@ -625,12 +874,46 @@ def build_runtime(
     ]
     subprocess.run(npm_cmd, cwd=str(dsh_dir), env=npm_env, check=True)
 
-    # 5. Assemble built-in local plugins (@dsh-mygo/dsh-session-import, @dsh-mygo/dsh-offline-skins).
+    # 5. Assemble built-in local plugins (@dsh-mygo/dsh-brand, @dsh-mygo/dsh-session-import, @dsh-mygo/dsh-offline-skins).
     dsh_nm = dsh_dir / "node_modules"
+    builtin_names: list[str] = []
     for builtin in lock_data["profiles"][preset].get("builtinPlugins", []):
         compile_and_install_builtin_plugin(repo_dir / builtin["path"], dsh_nm, host_node)
+        builtin_names.append(builtin["name"])
 
-    # 6. Apply 0001-llm-pi-ai-request-body-patch to BOTH lib/index.js and src/!
+    # 5a. Register all built-in and preinstalled community plugins in
+    # `@deepseek-ai/dsh/package.json` (`optionalDependencies`) so DSH's
+    # `collectInstallationScopePackages()` BFS router automatically exposes them
+    # to every newly created `$DSH_HOME/profiles/web/` without symlinks or copies.
+    dsh_cli_pkg_path = dsh_nm / "@deepseek-ai" / "dsh" / "package.json"
+    if dsh_cli_pkg_path.is_file():
+        dsh_cli_pkg = json.loads(dsh_cli_pkg_path.read_text(encoding="utf-8"))
+        opt_deps = dict(dsh_cli_pkg.get("optionalDependencies") or {})
+        existing_deps = set((dsh_cli_pkg.get("dependencies") or {}).keys())
+        for pkg_name in [*builtin_names, *(p["name"] for p in community_plugins)]:
+            pkg_dir = dsh_nm / Path(*pkg_name.split("/"))
+            pkg_manifest = pkg_dir / "package.json"
+            if pkg_manifest.is_file() and pkg_name not in existing_deps:
+                ver = json.loads(pkg_manifest.read_text(encoding="utf-8")).get("version", "*")
+                opt_deps[pkg_name] = ver
+        if opt_deps:
+            dsh_cli_pkg["optionalDependencies"] = opt_deps
+            dsh_cli_pkg_path.write_text(
+                json.dumps(dsh_cli_pkg, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+
+    # 5b. Replace shipped dsh-web-frontend favicon.svg & favicon-dark.svg with the brand SVG
+    # so even initial HTML fetches before client plugins execute show the new brand icon.
+    web_fe_dist = dsh_nm / "@deepseek-ai" / "dsh-web-frontend" / "dist"
+    if web_fe_dist.is_dir():
+        brand_svg_path = resolve_brand_svg(repo_dir, overlay_dir)
+        for fav_name in ("favicon.svg", "favicon-dark.svg"):
+            fav_target = web_fe_dist / fav_name
+            if fav_target.exists() or fav_name == "favicon.svg":
+                shutil.copy2(brand_svg_path, fav_target)
+
+    # 6. Apply 0001-llm-pi-ai-request-body-patch + offline plugin-manager & RC preview notice removal!
     patch_file = repo_dir / "runtime" / "patches" / "0001-llm-pi-ai-request-body-patch.patch"
     llm_pi_ai_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-llm-pi-ai") if (p / "lib" / "index.js").is_file()
@@ -638,6 +921,29 @@ def build_runtime(
     if not llm_pi_ai_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-llm-pi-ai/lib/index.js")
     patch_results = [patch_llm_pi_ai_package(p, patch_file) for p in llm_pi_ai_dirs]
+
+    # 6b. Patch ui-plugin-manager (disable public registry pings while preserving local plugin config UI),
+    # ui-settings-models (remove RC preview notice modal), and ui-conversation (remove hero preview badge).
+    ui_pm_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-plugin-manager") if (p / "lib" / "index.js").is_file()
+    ]
+    if not ui_pm_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-plugin-manager/lib/index.js")
+    ui_pm_patch_results = [patch_ui_plugin_manager_offline(p) for p in ui_pm_dirs]
+
+    ui_models_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-settings-models") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_models_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-settings-models/lib/client.js")
+    welcome_patch_results = [patch_remove_welcome_notice(p) for p in ui_models_dirs]
+
+    ui_conv_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-conversation") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_conv_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-conversation/lib/client.js")
+    preview_patch_results = [patch_remove_preview_badge(p) for p in ui_conv_dirs]
 
     # Verify patched lib/index.js executes cleanly on host Node 24:
     # 1) Schemastery Config accepts set-only, delete-only, and full rules while rejecting invalid whenThinking.
@@ -693,6 +999,11 @@ def build_runtime(
     # 10. Generate size-report.json.
     size_report = generate_size_report(out_dir, platform, preset)
     size_report["patchResults"] = patch_results
+    size_report["uiOfflinePatches"] = {
+        "uiPluginManager": ui_pm_patch_results,
+        "welcomeNoticeRemoved": welcome_patch_results,
+        "previewBadgeRemoved": preview_patch_results,
+    }
     size_report["skins"] = skins_info
     size_report["pruneStats"] = prune_stats
     size_report["symlinksMaterialized"] = symlinks_materialized
