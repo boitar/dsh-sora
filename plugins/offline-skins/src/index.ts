@@ -327,7 +327,7 @@ export function apply(ctx: OfflineSkinsHostContext, config: OfflineSkinsPluginCo
 
     const registerAssets = () => wsCtx.webServer!.register({
       kind: 'prefix',
-      path: `${API_ASSETS_PREFIX}/`,
+      path: API_ASSETS_PREFIX,
       handler: async (req, res) => {
         try {
           const authError = enforceSkinsOwnerAdmission(resolveConnection(wsCtx), req)

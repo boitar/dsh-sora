@@ -346,7 +346,9 @@ describe('@dsh-mygo/dsh-offline-skins', () => {
         )
         try {
           const matched = routes.find((r) =>
-            r.kind === 'exact' ? r.path === urlPath : urlPath.startsWith(r.path),
+            r.kind === 'exact'
+              ? r.path === urlPath
+              : (urlPath === r.path || urlPath.startsWith(`${r.path}/`)),
           )
           assert.ok(matched, `no route matched ${urlPath}`)
           let status = 0

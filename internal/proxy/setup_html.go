@@ -14,26 +14,37 @@ const defaultSetupLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 const maxRuntimeLogoBytes = 256 * 1024
 
 // loadRuntimeLogoSVG loads an optional build-time custom SVG icon bundled at
-// `<runtimeDir>/app-logo.svg` (strictly regular file inside runtimeDir).
+// `<runtimeDir>/app-logo.svg` (strictly regular file). When runtimeDir is empty,
+// probes standard bundled runtime locations relative to the executable.
 func loadRuntimeLogoSVG(runtimeDir string) string {
-	if strings.TrimSpace(runtimeDir) == "" {
-		return ""
+	candidates := []string{}
+	if trimmed := strings.TrimSpace(runtimeDir); trimmed != "" {
+		candidates = append(candidates, filepath.Join(trimmed, "app-logo.svg"))
 	}
-	p := filepath.Join(runtimeDir, "app-logo.svg")
-	info, err := os.Lstat(p)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxRuntimeLogoBytes {
-		return ""
+	if exe, err := os.Executable(); err == nil {
+		exeDir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(exeDir, "runtime", "app-logo.svg"),
+			filepath.Join(exeDir, "..", "Resources", "runtime", "app-logo.svg"),
+		)
 	}
-	raw, err := os.ReadFile(p)
-	if err != nil {
-		return ""
+	for _, p := range candidates {
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxRuntimeLogoBytes {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		text := strings.TrimSpace(string(raw))
+		lower := strings.ToLower(text)
+		if !strings.Contains(lower, "<svg") || strings.Contains(lower, "<script") {
+			continue
+		}
+		return text
 	}
-	text := strings.TrimSpace(string(raw))
-	lower := strings.ToLower(text)
-	if !strings.Contains(lower, "<svg") || strings.Contains(lower, "<script") {
-		return ""
-	}
-	return text
+	return ""
 }
 
 // renderSetupHTML produces a completely self-contained, zero-external-resource

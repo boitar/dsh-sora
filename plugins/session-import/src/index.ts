@@ -228,7 +228,8 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   const buildHostPersistence = (sourceCtx: CordisHostContext): HostSessionPersistence | undefined => {
     const sp = safeGetService<DshSessionPersistenceLike>(sourceCtx, 'sessionPersistence')
     const wsReg = safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry')
-    const projCache = safeGetService<DshProjectionCacheLike>(sourceCtx, 'projectionCache')
+    const projCache = safeGetService<DshProjectionCacheLike>(sourceCtx, 'sessionProjectionCache')
+      ?? safeGetService<DshProjectionCacheLike>(sourceCtx, 'projectionCache')
     const sessionsSvc = safeGetService<{ attachSession?: (sessionId: string, metadata?: Readonly<Record<string, unknown>>) => Promise<void> }>(sourceCtx, 'sessions')
 
     if (!sp && !wsReg && !sessionsSvc?.attachSession) return undefined
