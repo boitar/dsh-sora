@@ -90,7 +90,11 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'n
 import { dirname, join, relative } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 
-const [srcDir, outDir] = process.argv.slice(2);
+const [srcDir, outDir] = process.argv.slice(1);
+if (!srcDir || !outDir) {
+  throw new Error('Usage: node --input-type=module -e <script> -- <srcDir> <outDir>');
+}
+let emitted = 0;
 function walk(dir) {
   for (const name of readdirSync(dir)) {
     const full = join(dir, name);
@@ -105,10 +109,14 @@ function walk(dir) {
       const stripped = stripTypeScriptTypes(raw)
         .replace(/((?:from|import)\s+['"][^'"]+)\.ts(['"])/g, '$1.js$2');
       writeFileSync(target, stripped, 'utf8');
+      emitted += 1;
     }
   }
 }
 walk(srcDir);
+if (emitted === 0) {
+  throw new Error(`No .ts files emitted from ${srcDir} to ${outDir}`);
+}
 """
 
 
@@ -153,11 +161,13 @@ def compile_and_install_builtin_plugin(
     lib_root.mkdir(parents=True, exist_ok=True)
 
     subprocess.run(
-        [str(host_node), "--input-type=module", "-e", NODE_STRIP_SCRIPT, str(src_root), str(lib_root)],
+        [str(host_node), "--input-type=module", "-e", NODE_STRIP_SCRIPT, "--", str(src_root), str(lib_root)],
         check=True,
         capture_output=True,
         text=True,
     )
+    if not (lib_root / "index.js").is_file():
+        raise RuntimeError(f"Built-in plugin compilation did not produce {lib_root / 'index.js'}")
     return dest_dir
 
 
@@ -223,6 +233,14 @@ def _should_remove_package_dir(pkg_rel: str) -> bool:
         if pkg_rel == prefix or pkg_rel.startswith(prefix + "-") or pkg_rel.startswith(prefix + "/"):
             return True
     return False
+
+
+def _is_package_root(path: Path) -> bool:
+    """Return True when `path` is a top-level package directory under any `node_modules`."""
+    parent = path.parent
+    if parent.name == "node_modules":
+        return True
+    return parent.name.startswith("@") and parent.parent.name == "node_modules"
 
 
 def prune_runtime_tree(runtime_dir: Path, platform: str) -> dict[str, int]:
@@ -322,9 +340,10 @@ def prune_runtime_tree(runtime_dir: Path, platform: str) -> dict[str, int]:
     for current, dirs, files in os.walk(dsh_nm, topdown=True, followlinks=False):
         cur = Path(current)
         kept: list[str] = []
+        is_pkg_root = _is_package_root(cur)
         for d in dirs:
             dpath = cur / d
-            if d.lower() in PRUNE_DIR_NAMES:
+            if is_pkg_root and d.lower() in PRUNE_DIR_NAMES:
                 _rm_dir(dpath)
                 continue
             # Prune non-target prebuilds/<os>-<arch>

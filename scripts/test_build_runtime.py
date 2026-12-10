@@ -27,6 +27,7 @@ from build_common import (
 )
 from build_runtime import (
     build_runtime,
+    compile_and_install_builtin_plugin,
     generate_size_report,
     prune_runtime_tree,
     verify_native_binaries,
@@ -183,6 +184,10 @@ class BuildRuntimeTests(unittest.TestCase):
 
             (nm / "pkg" / "tests").mkdir(parents=True)
             (nm / "pkg" / "tests" / "a.test.js").write_text("test", encoding="utf-8")
+            (nm / "pkg" / "doc").mkdir(parents=True)
+            (nm / "pkg" / "doc" / "guide.txt").write_text("docs", encoding="utf-8")
+            (nm / "yaml" / "dist" / "doc").mkdir(parents=True)
+            (nm / "yaml" / "dist" / "doc" / "directives.js").write_text("export const ok = 1;", encoding="utf-8")
             (nm / "pkg" / "index.js").write_text("export default 1;", encoding="utf-8")
             (nm / "pkg" / "index.js.map").write_text("{}", encoding="utf-8")
             (nm / "pkg" / "index.d.ts").write_text("export {};", encoding="utf-8")
@@ -195,6 +200,11 @@ class BuildRuntimeTests(unittest.TestCase):
             self.assertFalse((nm / "@img" / "sharp-wasm32").exists())
             self.assertFalse((nm / "koffi" / "build" / "koffi" / "darwin_arm64").exists())
             self.assertFalse((nm / "pkg" / "tests").exists())
+            self.assertFalse((nm / "pkg" / "doc").exists())
+            self.assertTrue(
+                (nm / "yaml" / "dist" / "doc" / "directives.js").is_file(),
+                "nested runtime code directories like yaml/dist/doc must never be pruned",
+            )
             self.assertFalse((nm / "pkg" / "index.js.map").exists())
             self.assertFalse((nm / "pkg" / "index.d.ts").exists())
             self.assertFalse((nm / "pkg" / "foreign.dylib").exists())
@@ -338,6 +348,21 @@ async function run() {
             (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
             res = patch_llm_pi_ai_package(pkg_dir, missing_patch)
             self.assertEqual(res, {"libJsPatched": True, "srcTsPatched": False})
+
+    def test_compile_and_install_builtin_plugin_emits_js_files(self) -> None:
+        from build_common import find_host_node24
+
+        host_node = find_host_node24()
+        if host_node is None:
+            self.skipTest("Node >= 24.9.0 not available on host")
+        repo_dir = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            dest_nm = Path(tmp) / "node_modules"
+            dest_nm.mkdir()
+            for rel in ("plugins/session-import", "plugins/offline-skins"):
+                out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
+                self.assertTrue((out / "lib" / "index.js").is_file(), f"missing lib/index.js in {out}")
+                self.assertTrue((out / "lib" / "client" / "index.js").is_file(), f"missing lib/client/index.js in {out}")
 
 
 if __name__ == "__main__":
