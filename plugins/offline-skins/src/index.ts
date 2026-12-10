@@ -1,511 +1,446 @@
 /**
- * Cordis host plugin entrypoint for `@dsh-mygo/dsh-offline-skins`.
+ * `@dsh-mygo/dsh-offline-skins` — DSH v0.2.2-rc.5 Host plugin.
  *
- * Serves local skins from bundled `runtime/skins` and `$DSH_HOME/skins` plus
- * authenticated static skin assets (`/api/dsh-mygo/offline-skins/assets/<skinId>/<relPath>`)
- * over DSH's `webServer` with strict fail-closed `owner` authentication and
- * canonical realpath containment while forbidding any outbound `dsh-market.com` traffic.
+ * Exposes two strict fail-closed owner-authenticated endpoints:
+ * - `GET/HEAD /api/dsh-mygo/offline-skins/catalog`: 10 WCAG builtin themes +
+ *   validated pure-JSON `$DSH_HOME/skins/*.json` extensions + `skippedFiles`.
+ * - `GET/HEAD/PUT /api/dsh-mygo/offline-skins/state`: persisted active theme &
+ *   custom 4-color OKLab palette stored atomically (`0600`) at
+ *   `$DSH_HOME/offline-skins-state.json`.
+ *
+ * Zero outbound network requests; legacy image-asset routes have been removed.
+ *
  * @module @dsh-mygo/dsh-offline-skins
  */
 
-import { constants as fsConstants, existsSync } from 'node:fs'
-import { open } from 'node:fs/promises'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import { randomBytes } from 'node:crypto'
+import { chmod, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, extname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { dirname, join, resolve } from 'node:path'
 import {
-  API_ASSETS_PREFIX,
-  BLOCKED_MARKET_HOSTS,
-  buildSkinAssetUrl,
-  isBlockedMarketUrl,
-  resolveSafeSkinAsset,
-  rewriteSkinCssAssetUrls,
-  scanOfflineSkins,
+  validateCorePalette,
+  type CorePalette,
+} from './color-engine.ts'
+import {
+  scanLocalJsonThemes,
+  type LocalJsonTheme,
+  type SkippedSkinFile,
 } from './skin-loader.ts'
-import { BUILTIN_THEMES, renderAllBuiltinThemesCss } from './themes.ts'
+import {
+  BUILTIN_THEMES,
+  CUSTOM_THEME_ID,
+  DEFAULT_DARK_THEME_ID,
+  MINIMAL_SHELL_CSS,
+  getBuiltinThemeById,
+  renderAllBuiltinThemesCss,
+  resolveMigratedThemeId,
+  type BuiltinThemeDefinition,
+} from './themes.ts'
 
-export * from './themes.ts'
+export * from './color-engine.ts'
 export * from './skin-loader.ts'
+export * from './themes.ts'
 
 export const name = 'dsh-mygo-offline-skins'
 export const API_CATALOG_PATH = '/api/dsh-mygo/offline-skins/catalog'
-export { API_ASSETS_PREFIX }
+export const API_STATE_PATH = '/api/dsh-mygo/offline-skins/state'
+export const STATE_FILENAME = 'offline-skins-state.json'
+export const MAX_STATE_BODY_BYTES = 64 * 1024 // 64 KiB
 
-const SKIN_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
-export const MAX_SKIN_ASSET_BYTES = 16 * 1024 * 1024 // 16 MiB cap per local asset
-export const SKIN_ASSET_READ_CHUNK_BYTES = 64 * 1024 // 64 KiB fixed chunk size
-
-export type BoundedAssetErrorCode = 'TOO_LARGE' | 'NOT_FILE'
-
-export class BoundedAssetReadError extends Error {
-  readonly code: BoundedAssetErrorCode
-  readonly maxBytes: number | undefined
-  readonly actualBytes: number | undefined
-
-  constructor(
-    code: BoundedAssetErrorCode,
-    message: string,
-    details?: { readonly maxBytes?: number; readonly actualBytes?: number },
-  ) {
-    super(message)
-    this.name = 'BoundedAssetReadError'
-    this.code = code
-    this.maxBytes = details?.maxBytes
-    this.actualBytes = details?.actualBytes
-  }
-}
-
-export interface BoundedAssetFileHandle {
-  stat(): Promise<{ readonly size: number; isFile(): boolean }>
-  read(
-    buffer: Buffer,
-    offset: number,
-    length: number,
-    position: number | null,
-  ): Promise<{ readonly bytesRead: number }>
-  close(): Promise<void>
-}
-
-export interface ReadBoundedAssetOptions {
-  readonly chunkSize?: number
-  readonly openHandle?: (filePath: string, flags: number) => Promise<BoundedAssetFileHandle>
-}
-
-/**
- * Open and read a regular asset file with a strict byte bound to prevent
- * unbounded memory allocation from oversized or concurrently growing files.
- * Uses `O_RDONLY | O_NOFOLLOW` on Unix to guard against symlink swaps after `realpath`.
- */
-export async function readBoundedAssetFile(
-  filePath: string,
-  maxBytes: number = MAX_SKIN_ASSET_BYTES,
-  options: ReadBoundedAssetOptions = {},
-): Promise<Buffer> {
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
-    throw new RangeError(`Invalid maxBytes limit: ${maxBytes}`)
-  }
-  const chunkSize = options.chunkSize ?? SKIN_ASSET_READ_CHUNK_BYTES
-  if (!Number.isSafeInteger(chunkSize) || chunkSize <= 0) {
-    throw new RangeError(`Invalid chunkSize: ${chunkSize}`)
-  }
-
-  const openFlags = fsConstants.O_RDONLY
-    | (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
-  const openFn = options.openHandle ?? ((targetPath: string, flags: number) => open(targetPath, flags))
-  const handle = await openFn(filePath, openFlags)
-
-  try {
-    const st = await handle.stat()
-    if (!st.isFile()) {
-      throw new BoundedAssetReadError('NOT_FILE', 'Skin asset is not a regular file')
-    }
-    if (st.size > maxBytes) {
-      throw new BoundedAssetReadError('TOO_LARGE', 'Skin asset exceeds maximum size limit', {
-        maxBytes,
-        actualBytes: st.size,
-      })
-    }
-
-    const readLimit = maxBytes + 1
-    const scratch = Buffer.allocUnsafe(Math.min(chunkSize, readLimit))
-    const chunks: Buffer[] = []
-    let totalBytes = 0
-
-    while (true) {
-      const remaining = readLimit - totalBytes
-      const toRead = Math.min(scratch.length, remaining)
-      const { bytesRead } = await handle.read(scratch, 0, toRead, null)
-      if (bytesRead <= 0) break
-      totalBytes += bytesRead
-      if (totalBytes > maxBytes) {
-        throw new BoundedAssetReadError('TOO_LARGE', 'Skin asset exceeds maximum size limit', {
-          maxBytes,
-          actualBytes: totalBytes,
-        })
-      }
-      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)))
-    }
-
-    if (chunks.length === 0) return Buffer.alloc(0)
-    if (chunks.length === 1) return chunks[0]!
-    return Buffer.concat(chunks, totalBytes)
-  } finally {
-    await handle.close()
-  }
-}
-
-const ALLOWED_ASSET_MIME: Readonly<Record<string, string>> = {
-  '.webp': 'image/webp',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.avif': 'image/avif',
-  '.svg': 'image/svg+xml',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
+export interface PersistedAppearanceState {
+  readonly version: 2
+  readonly activeThemeId: string
+  readonly customPalette: CorePalette | null
+  readonly updatedAt: string
 }
 
 export interface OfflineSkinsPluginConfig {
+  readonly dshHome?: string
   readonly offlineOnly?: boolean
   readonly defaultTheme?: string
-  readonly dshHome?: string
-  readonly bundledSkinsDir?: string
-  readonly blockedMarketHosts?: readonly string[]
-  readonly maxAssetBytes?: number
-  readonly assetReadOptions?: ReadBoundedAssetOptions
 }
 
-interface HostWebServer {
-  register(route: {
-    kind: 'exact' | 'prefix'
-    path: string
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
-  }): () => void
+export interface HostHttpHandler {
+  (req: Request, url: URL): Response | Promise<Response>
 }
 
-interface HostConnection {
-  admit?(req: IncomingMessage):
-    | { readonly rejection: number }
-    | { readonly peer?: { readonly principal?: { readonly kind?: string } } }
+export interface ConnectionAdmissionResult {
+  readonly rejection?: Response
+  readonly peer?: {
+    readonly principal?: {
+      readonly kind?: string
+    }
+  }
+}
+
+export interface ConnectionServiceLike {
+  admit?(req: Request): ConnectionAdmissionResult | Promise<ConnectionAdmissionResult>
+}
+
+export interface WebServerLike {
+  register(spec: { kind: 'exact' | 'prefix'; path: string }, handler: HostHttpHandler): () => void
 }
 
 export interface OfflineSkinsHostContext {
-  readonly webServer?: HostWebServer
-  readonly connection?: HostConnection
-  readonly reflect?: { get?(key: string): unknown }
+  readonly webServer?: WebServerLike
+  readonly connection?: ConnectionServiceLike
+  readonly reflect?: { get?(serviceName: string): unknown }
   readonly inject?: (deps: readonly string[], callback: (child: OfflineSkinsHostContext) => void) => unknown
-  readonly effect?: (callback: () => (() => void) | void, label?: string) => unknown
-  readonly web?: {
-    registerRoute?: (
-      method: string,
-      path: string,
-      handler: () => Promise<{ status?: number; body: unknown }>,
-    ) => (() => void) | void
-  }
+  readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
 }
 
-function discoverBundledSkinsDir(explicit?: string): string | undefined {
-  if (explicit && existsSync(explicit)) return explicit
-  if (process.env.DSH_MYGO_SKINS_DIR && existsSync(process.env.DSH_MYGO_SKINS_DIR)) {
-    return process.env.DSH_MYGO_SKINS_DIR
+export interface OfflineSkinsCatalogPayload {
+  readonly offlineOnly: true
+  readonly defaultTheme: string
+  readonly themes: readonly BuiltinThemeDefinition[]
+  readonly localThemes: readonly LocalJsonTheme[]
+  readonly skippedFiles: readonly SkippedSkinFile[]
+  readonly minimalShellCss: string
+  readonly themesCss: string
+}
+
+function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      ...(extraHeaders ?? {}),
+    },
+  })
+}
+
+function resolveDshHome(config: OfflineSkinsPluginConfig): string {
+  if (typeof config.dshHome === 'string' && config.dshHome.trim()) {
+    return resolve(config.dshHome.trim())
   }
-  try {
-    // Installed layout: runtime/dsh/node_modules/@dsh-mygo/dsh-offline-skins/lib/index.js
-    const here = dirname(fileURLToPath(import.meta.url))
-    const candidate = resolve(here, '..', '..', '..', '..', '..', 'skins')
-    if (existsSync(candidate)) return candidate
-  } catch {
-    // Ignore when URL cannot be mapped to filesystem path.
+  if (typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.trim()) {
+    return resolve(process.env.DSH_HOME.trim())
+  }
+  return join(homedir(), '.dsh')
+}
+
+function resolveConnection(
+  wsCtx: OfflineSkinsHostContext,
+  rootCtx: OfflineSkinsHostContext,
+): ConnectionServiceLike | undefined {
+  const fromChild =
+    typeof wsCtx.reflect?.get === 'function'
+      ? (wsCtx.reflect.get('connection') as ConnectionServiceLike | undefined)
+      : undefined
+  if (fromChild) return fromChild
+  const fromRoot =
+    typeof rootCtx.reflect?.get === 'function'
+      ? (rootCtx.reflect.get('connection') as ConnectionServiceLike | undefined)
+      : undefined
+  if (fromRoot) return fromRoot
+  if (!wsCtx.reflect && !rootCtx.reflect) {
+    return wsCtx.connection ?? rootCtx.connection
   }
   return undefined
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'cache-control': 'no-store',
-    'x-content-type-options': 'nosniff',
-  })
-  res.end(JSON.stringify(payload))
-}
-
 /**
- * Strictly fail-closed owner authentication guard for offline-skins HTTP endpoints.
- * Rejects missing connection service (503), rejected admissions (401/403), and any
- * non-owner or undefined principal kind (403).
+ * Strict fail-closed owner admission check:
+ * - Missing `connection` or `admit` -> 503
+ * - Rejected admission -> admission.rejection (401/403)
+ * - Missing / non-'owner' principal -> 403
  */
-export function enforceSkinsOwnerAdmission(
-  conn: HostConnection | undefined,
-  req: IncomingMessage,
-): { readonly status: number; readonly error: string } | null {
+export async function enforceSkinsOwnerAdmission(
+  conn: ConnectionServiceLike | undefined,
+  req: Request,
+): Promise<Response | null> {
   if (!conn || typeof conn.admit !== 'function') {
-    return { status: 503, error: 'Authentication service unavailable' }
+    return jsonResponse({ error: 'Connection admission service unavailable' }, 503)
   }
-  const admission = conn.admit(req)
+  let admission: ConnectionAdmissionResult
+  try {
+    admission = await conn.admit(req)
+  } catch {
+    return jsonResponse({ error: 'Admission check failed' }, 403)
+  }
   if (!admission || typeof admission !== 'object') {
-    return { status: 403, error: 'Forbidden' }
+    return jsonResponse({ error: 'Access denied' }, 403)
   }
-  if ('rejection' in admission && typeof admission.rejection === 'number') {
-    return {
-      status: admission.rejection,
-      error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
-    }
+  if ('rejection' in admission && admission.rejection) {
+    if (admission.rejection instanceof Response) return admission.rejection
+    const code = typeof admission.rejection === 'number' ? admission.rejection : 403
+    return jsonResponse({ error: 'Admission rejected' }, code)
   }
   if (admission.peer?.principal?.kind !== 'owner') {
-    return { status: 403, error: 'Owner privilege required for offline skins' }
+    return jsonResponse({ error: 'Owner privilege required' }, 403)
   }
   return null
 }
 
-export function apply(ctx: OfflineSkinsHostContext, config: OfflineSkinsPluginConfig = {}): () => void {
-  const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
-  const bundledDir = discoverBundledSkinsDir(config.bundledSkinsDir)
-  const dirs = [
-    ...(bundledDir ? [bundledDir] : []),
-    join(dshHome, 'skins'),
-  ]
-
-  const buildCatalogPayload = async () => {
-    const { skins, errors } = await scanOfflineSkins(dirs)
-    return {
-      ok: true,
-      offlineOnly: config.offlineOnly !== false,
-      blockedMarketHosts: config.blockedMarketHosts ?? BLOCKED_MARKET_HOSTS,
-      defaultTheme: config.defaultTheme ?? 'catppuccin-mocha',
-      themes: BUILTIN_THEMES,
-      themesCss: renderAllBuiltinThemesCss(),
-      skins: skins.map((s) => {
-        const bgLight = s.backgroundMedia.light
-          ? {
-              url: buildSkinAssetUrl(s.id, s.backgroundMedia.light.relPath),
-              ...(s.backgroundMedia.light.scrim ? { scrim: s.backgroundMedia.light.scrim } : {}),
-            }
-          : undefined
-        const bgDark = s.backgroundMedia.dark
-          ? {
-              url: buildSkinAssetUrl(s.id, s.backgroundMedia.dark.relPath),
-              ...(s.backgroundMedia.dark.scrim ? { scrim: s.backgroundMedia.dark.scrim } : {}),
-            }
-          : undefined
-        return {
-          id: s.id,
-          name: s.name,
-          nameEn: s.nameEn,
-          version: s.version,
-          accent: s.accent,
-          themeColorLight: s.themeColorLight,
-          themeColorDark: s.themeColorDark,
-          cssText: rewriteSkinCssAssetUrls(s.cssText, s.id),
-          patchesCssText: rewriteSkinCssAssetUrls(s.patchesCssText, s.id),
-          ...((bgLight || bgDark)
-            ? {
-                backgroundMedia: {
-                  ...(bgLight ? { light: bgLight } : {}),
-                  ...(bgDark ? { dark: bgDark } : {}),
-                },
-              }
-            : {}),
-        }
-      }),
-      warnings: errors,
+async function atomicWriteJsonFile(targetPath: string, payload: unknown): Promise<void> {
+  const dir = dirname(targetPath)
+  await mkdir(dir, { recursive: true })
+  const tmpPath = join(dir, `.${STATE_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+  let fd: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fd = await open(tmpPath, 'wx', 0o600)
+    await fd.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+    await fd.sync()
+    await fd.close()
+    fd = null
+    if (process.platform !== 'win32') {
+      await chmod(tmpPath, 0o600)
     }
-  }
-
-  const maxAssetBytes = (
-    typeof config.maxAssetBytes === 'number'
-    && Number.isSafeInteger(config.maxAssetBytes)
-    && config.maxAssetBytes >= 0
-  )
-    ? Math.min(config.maxAssetBytes, MAX_SKIN_ASSET_BYTES)
-    : MAX_SKIN_ASSET_BYTES
-
-  const serveSkinAsset = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (req.method !== 'GET' && req.method !== 'HEAD') {
-      sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
-      return
-    }
-    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
-    const prefix = `${API_ASSETS_PREFIX}/`
-    if (!pathname.startsWith(prefix)) {
-      sendJson(res, 404, { ok: false, error: 'Asset not found' })
-      return
-    }
-    const rest = pathname.slice(prefix.length)
-    const slashIdx = rest.indexOf('/')
-    if (slashIdx <= 0 || slashIdx >= rest.length - 1) {
-      sendJson(res, 400, { ok: false, error: 'Invalid skin asset path' })
-      return
-    }
-
-    let skinId: string
-    let relPath: string
-    try {
-      skinId = decodeURIComponent(rest.slice(0, slashIdx))
-      const rawSegments = rest.slice(slashIdx + 1).split('/')
-      const decodedSegments = rawSegments.map((seg) => decodeURIComponent(seg))
-      if (
-        decodedSegments.length === 0
-        || decodedSegments.some((seg) => seg === '' || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0'))
-      ) {
-        sendJson(res, 403, { ok: false, error: 'Refused unsafe asset subpath' })
-        return
+    await rename(tmpPath, targetPath)
+  } catch (err) {
+    if (fd) {
+      try {
+        await fd.close()
+      } catch {
+        // ignore
       }
-      relPath = decodedSegments.join('/')
+    }
+    try {
+      await unlink(tmpPath)
     } catch {
-      sendJson(res, 400, { ok: false, error: 'Malformed URL encoding in asset path' })
-      return
+      // ignore
     }
-
-    if (!SKIN_ID_RE.test(skinId)) {
-      sendJson(res, 400, { ok: false, error: 'Invalid skin id' })
-      return
-    }
-
-    const mime = ALLOWED_ASSET_MIME[extname(relPath).toLowerCase()]
-    if (!mime) {
-      sendJson(res, 415, { ok: false, error: 'Unsupported skin asset media type' })
-      return
-    }
-
-    const { skins } = await scanOfflineSkins(dirs)
-    const skin = skins.find((s) => s.id === skinId)
-    if (!skin) {
-      sendJson(res, 404, { ok: false, error: `Unknown skin: ${skinId}` })
-      return
-    }
-
-    let safeFilePath: string
-    try {
-      safeFilePath = await resolveSafeSkinAsset(skin.rootDir, relPath)
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      const isNotFound = (err as NodeJS.ErrnoException | null)?.code === 'ENOENT'
-      sendJson(res, isNotFound ? 404 : 403, { ok: false, error: isNotFound ? 'Asset not found' : msg })
-      return
-    }
-
-    let data: Buffer
-    try {
-      data = await readBoundedAssetFile(safeFilePath, maxAssetBytes, config.assetReadOptions)
-    } catch (err) {
-      if (err instanceof BoundedAssetReadError) {
-        if (err.code === 'TOO_LARGE') {
-          sendJson(res, 413, { ok: false, error: 'Skin asset exceeds maximum size limit' })
-          return
-        }
-        sendJson(res, 404, { ok: false, error: 'Asset not found' })
-        return
-      }
-      const code = (err as NodeJS.ErrnoException | null)?.code
-      if (code === 'ENOENT' || code === 'ENOTDIR') {
-        sendJson(res, 404, { ok: false, error: 'Asset not found' })
-        return
-      }
-      if (code === 'ELOOP' || code === 'EMLINK') {
-        sendJson(res, 403, { ok: false, error: 'Refused symlink skin asset' })
-        return
-      }
-      throw err
-    }
-
-    const headers: Record<string, string> = {
-      'content-type': mime,
-      'content-length': String(data.length),
-      'cache-control': 'private, max-age=300',
-      'x-content-type-options': 'nosniff',
-    }
-    if (mime === 'image/svg+xml') {
-      headers['content-security-policy'] = "default-src 'none'; sandbox"
-    }
-    res.writeHead(200, headers)
-    res.end(req.method === 'HEAD' ? undefined : data)
-  }
-
-  const disposers: Array<() => void> = []
-  const isCordisContext = typeof ctx.inject === 'function'
-
-  const resolveConnection = (wsCtx: OfflineSkinsHostContext): HostConnection | undefined => {
-    try {
-      if (typeof wsCtx.reflect?.get === 'function') {
-        const val = wsCtx.reflect.get('connection')
-        if (val !== undefined) return val as HostConnection
-      }
-      if (typeof ctx.reflect?.get === 'function') {
-        const val = ctx.reflect.get('connection')
-        if (val !== undefined) return val as HostConnection
-      }
-      if (!isCordisContext) {
-        return wsCtx.connection ?? ctx.connection
-      }
-    } catch {
-      return undefined
-    }
-    return undefined
-  }
-
-  const mountWebServer = (wsCtx: OfflineSkinsHostContext): void => {
-    if (!wsCtx.webServer || typeof wsCtx.webServer.register !== 'function') return
-
-    const registerCatalog = () => wsCtx.webServer!.register({
-      kind: 'exact',
-      path: API_CATALOG_PATH,
-      handler: async (req, res) => {
-        try {
-          const authError = enforceSkinsOwnerAdmission(resolveConnection(wsCtx), req)
-          if (authError) {
-            sendJson(res, authError.status, { ok: false, error: authError.error })
-            return
-          }
-          if (req.method !== 'GET' && req.method !== 'HEAD') {
-            sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
-            return
-          }
-          const payload = await buildCatalogPayload()
-          sendJson(res, 200, payload)
-        } catch (err) {
-          sendJson(res, 500, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        }
-      },
-    })
-
-    const registerAssets = () => wsCtx.webServer!.register({
-      kind: 'prefix',
-      path: API_ASSETS_PREFIX,
-      handler: async (req, res) => {
-        try {
-          const authError = enforceSkinsOwnerAdmission(resolveConnection(wsCtx), req)
-          if (authError) {
-            sendJson(res, authError.status, { ok: false, error: authError.error })
-            return
-          }
-          await serveSkinAsset(req, res)
-        } catch (err) {
-          sendJson(res, 500, {
-            ok: false,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        }
-      },
-    })
-
-    if (typeof wsCtx.effect === 'function') {
-      wsCtx.effect(registerCatalog, 'dsh-mygo-offline-skins: catalog route')
-      wsCtx.effect(registerAssets, 'dsh-mygo-offline-skins: asset route')
-    } else {
-      const off1 = registerCatalog()
-      if (typeof off1 === 'function') disposers.push(off1)
-      const off2 = registerAssets()
-      if (typeof off2 === 'function') disposers.push(off2)
-    }
-  }
-
-  if (isCordisContext) {
-    ctx.inject!(['webServer', 'connection'], (child) => {
-      mountWebServer(child)
-    })
-  } else {
-    if (ctx.webServer) {
-      mountWebServer(ctx)
-    }
-    if (ctx.web?.registerRoute) {
-      const d = ctx.web.registerRoute('GET', API_CATALOG_PATH, async () => ({
-        status: 200,
-        body: await buildCatalogPayload(),
-      }))
-      if (typeof d === 'function') disposers.push(d)
-    }
-  }
-
-  return () => {
-    for (const dispose of disposers) {
-      dispose()
-    }
+    throw err
   }
 }
 
-export { isBlockedMarketUrl }
+async function readBoundedJsonBody(
+  req: Request,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
+  const contentLen = req.headers.get('content-length')
+  if (contentLen !== null) {
+    const n = Number(contentLen)
+    if (Number.isFinite(n) && n > maxBytes) {
+      return { ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` }
+    }
+  }
+  if (!req.body) return { ok: false, status: 400, error: 'Empty body' }
+  const reader = req.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          try {
+            await reader.cancel()
+          } catch {
+            // ignore
+          }
+          return { ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` }
+        }
+        chunks.push(value)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const c of chunks) {
+    merged.set(c, offset)
+    offset += c.byteLength
+  }
+  try {
+    return { ok: true, value: JSON.parse(new TextDecoder('utf-8').decode(merged)) as unknown }
+  } catch {
+    return { ok: false, status: 400, error: 'Invalid JSON body' }
+  }
+}
+
+export function validateAppearanceStateUpdate(
+  raw: unknown,
+): { ok: true; state: PersistedAppearanceState } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'State payload must be a JSON object' }
+  }
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.activeThemeId !== 'string' || !obj.activeThemeId.trim() || obj.activeThemeId.length > 80) {
+    return { ok: false, error: 'activeThemeId must be a non-empty string' }
+  }
+  const activeThemeId = obj.activeThemeId.trim()
+  let customPalette: CorePalette | null = null
+  if (obj.customPalette !== undefined && obj.customPalette !== null) {
+    const validated = validateCorePalette(obj.customPalette)
+    if (!validated.ok) return { ok: false, error: validated.error }
+    customPalette = validated.palette
+  }
+  if (activeThemeId === CUSTOM_THEME_ID && !customPalette) {
+    return { ok: false, error: 'customPalette is required when activeThemeId is "custom"' }
+  }
+  const isKnownBuiltin = Boolean(getBuiltinThemeById(activeThemeId))
+  const isLocalJson = activeThemeId.startsWith('local-') && /^local-[a-z0-9._-]{1,64}$/i.test(activeThemeId)
+  if (!isKnownBuiltin && activeThemeId !== CUSTOM_THEME_ID && !isLocalJson) {
+    return { ok: false, error: `Unsupported activeThemeId: ${activeThemeId}` }
+  }
+
+  return {
+    ok: true,
+    state: {
+      version: 2,
+      activeThemeId,
+      customPalette,
+      updatedAt: new Date().toISOString(),
+    },
+  }
+}
+
+export class OfflineSkinsStateStore {
+  readonly filePath: string
+  readonly defaultThemeId: string
+  private writeQueue: Promise<void> = Promise.resolve()
+
+  constructor(dshHome: string, defaultThemeId = DEFAULT_DARK_THEME_ID) {
+    this.filePath = resolve(dshHome, STATE_FILENAME)
+    this.defaultThemeId = resolveMigratedThemeId(defaultThemeId).themeId
+  }
+
+  private defaultState(): PersistedAppearanceState {
+    return {
+      version: 2,
+      activeThemeId: this.defaultThemeId,
+      customPalette: null,
+      updatedAt: new Date(0).toISOString(),
+    }
+  }
+
+  async getState(): Promise<PersistedAppearanceState> {
+    try {
+      const raw = await readFile(this.filePath, 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      const checked = validateAppearanceStateUpdate(parsed)
+      if (checked.ok) {
+        const updatedAt =
+          typeof (parsed as { updatedAt?: unknown }).updatedAt === 'string'
+            ? (parsed as { updatedAt: string }).updatedAt
+            : checked.state.updatedAt
+        return { ...checked.state, updatedAt }
+      }
+    } catch {
+      // Missing or corrupted file -> default state
+    }
+    return this.defaultState()
+  }
+
+  async saveState(next: PersistedAppearanceState): Promise<PersistedAppearanceState> {
+    const task = this.writeQueue.then(async () => {
+      await atomicWriteJsonFile(this.filePath, next)
+      return next
+    })
+    this.writeQueue = task.then(
+      () => undefined,
+      () => undefined,
+    )
+    return task
+  }
+}
+
+export function apply(
+  ctx: OfflineSkinsHostContext,
+  config: OfflineSkinsPluginConfig = {},
+): { readonly store: OfflineSkinsStateStore; readonly skinsDir: string } {
+  const dshHome = resolveDshHome(config)
+  const skinsDir = join(dshHome, 'skins')
+  const defaultTheme = resolveMigratedThemeId(config.defaultTheme ?? DEFAULT_DARK_THEME_ID).themeId
+  const store = new OfflineSkinsStateStore(dshHome, defaultTheme)
+
+  const mountWebServer = (wsCtx: OfflineSkinsHostContext): void => {
+    const webServer =
+      (typeof wsCtx.reflect?.get === 'function'
+        ? (wsCtx.reflect.get('webServer') as WebServerLike | undefined)
+        : undefined) ?? wsCtx.webServer
+    if (!webServer || typeof webServer.register !== 'function') return
+
+    const getConn = () => resolveConnection(wsCtx, ctx)
+
+    const catalogHandler: HostHttpHandler = async (req) => {
+      const denied = await enforceSkinsOwnerAdmission(getConn(), req)
+      if (denied) return denied
+      const method = req.method.toUpperCase()
+      if (method !== 'GET' && method !== 'HEAD') {
+        return jsonResponse({ error: `Method ${method} not allowed` }, 405, { allow: 'GET, HEAD' })
+      }
+      const scanned = await scanLocalJsonThemes(skinsDir)
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-content-type-options': 'nosniff',
+          },
+        })
+      }
+      const payload: OfflineSkinsCatalogPayload = {
+        offlineOnly: true,
+        defaultTheme,
+        themes: BUILTIN_THEMES,
+        localThemes: scanned.themes,
+        skippedFiles: scanned.skippedFiles,
+        minimalShellCss: MINIMAL_SHELL_CSS,
+        themesCss: renderAllBuiltinThemesCss(),
+      }
+      return jsonResponse(payload, 200)
+    }
+
+    const stateHandler: HostHttpHandler = async (req) => {
+      const denied = await enforceSkinsOwnerAdmission(getConn(), req)
+      if (denied) return denied
+      const method = req.method.toUpperCase()
+      if (method === 'GET' || method === 'HEAD') {
+        const state = await store.getState()
+        if (method === 'HEAD') {
+          return new Response(null, {
+            status: 200,
+            headers: {
+              'content-type': 'application/json; charset=utf-8',
+              'cache-control': 'no-store',
+              'x-content-type-options': 'nosniff',
+            },
+          })
+        }
+        return jsonResponse(state, 200)
+      }
+      if (method === 'PUT') {
+        const parsed = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status)
+        const validated = validateAppearanceStateUpdate(parsed.value)
+        if (!validated.ok) return jsonResponse({ error: validated.error }, 400)
+        const saved = await store.saveState(validated.state)
+        return jsonResponse(saved, 200)
+      }
+      return jsonResponse({ error: `Method ${method} not allowed` }, 405, { allow: 'GET, HEAD, PUT' })
+    }
+
+    const registerRoutes = () => {
+      const u1 = webServer.register({ kind: 'exact', path: API_CATALOG_PATH }, catalogHandler)
+      const u2 = webServer.register({ kind: 'exact', path: API_STATE_PATH }, stateHandler)
+      return () => {
+        u1()
+        u2()
+      }
+    }
+
+    if (typeof wsCtx.effect === 'function') {
+      wsCtx.effect(registerRoutes, 'dsh-mygo-offline-skins:routes')
+    } else {
+      registerRoutes()
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer', 'connection'], (child) => {
+      mountWebServer(child)
+    })
+  } else {
+    mountWebServer(ctx)
+  }
+
+  return { store, skinsDir }
+}

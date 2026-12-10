@@ -160,4 +160,4 @@
       name: '@dsh-mygo/dsh-offline-skins'
       config:
         offlineOnly: true
-        defaultTheme: catppuccin-mocha
+        defaultTheme: dark-default

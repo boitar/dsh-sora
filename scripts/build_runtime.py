@@ -7,12 +7,13 @@ Builds a self-contained, zero-symlink, zero-telemetry runtime directory for
   1. Verifies/caches official Node 24.24.0 single binary via SHASUMS256.txt.
   2. Installs pinned `dsh-v0.2.2-rc.5` closure from https://registry.npmjs.org/
      targeting the exact target OS/CPU, plus preset community plugins (standard)
-     and local built-in plugins (`@dsh-mygo/dsh-session-import`,
+     and local built-in plugins (`@dsh-mygo/dsh-brand`,
+     `@dsh-mygo/dsh-task-sidebar`, `@dsh-mygo/dsh-session-import`,
      `@dsh-mygo/dsh-offline-skins`) compiled with Node 24's built-in TS stripper.
   3. Patches `@deepseek-ai/dsh-llm-pi-ai` (`lib/index.js` + `src/`) with
      `0001-llm-pi-ai-request-body-patch.patch` so `onPayload` runs at runtime.
-  4. Merges `runtime/cordis.base-clean.yml` + optional `--overlay` and fetches
-     SHA-256 verified curated skins from `plugins/offline-skins/skins.lock.json`.
+  4. Merges `runtime/cordis.base-clean.yml` + optional `--overlay` (all pure-CSS
+     themes and the OKLab editor are bundled inside `@dsh-mygo/dsh-offline-skins`).
   5. Prunes bloat (`libreoffice-kit-*`, `sherpa-onnx-*`, `@img/sharp-wasm32`,
      `.map`, `.d.ts`, `*.tsbuildinfo`, tests/docs, foreign-platform binaries).
   6. Dereferences all symlinks (hard 0-symlink assertion) and validates native
@@ -333,7 +334,7 @@ def compile_and_install_builtin_plugin(
         shutil.rmtree(dest_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    for rel in ("package.json", "cordis.patch.yml", "skins.lock.json"):
+    for rel in ("package.json", "cordis.patch.yml"):
         src_file = plugin_src_dir / rel
         if src_file.is_file():
             shutil.copy2(src_file, dest_dir / rel)
@@ -376,63 +377,6 @@ def compile_and_install_builtin_plugin(
         if not client_out.is_file():
             raise RuntimeError(f"Built-in client bundle was not generated: {client_out}")
     return dest_dir
-
-
-def fetch_locked_skins(
-    skins_lock_path: Path,
-    dest_skins_dir: Path,
-    cache_dir: Path,
-) -> dict[str, Any]:
-    """Download (with local cache) and SHA-256 verify all skins in `skins.lock.json`."""
-    lock = json.loads(skins_lock_path.read_text(encoding="utf-8"))
-    raw_base: str = lock["upstream"]["rawBaseUrl"].rstrip("/")
-    commit: str = lock["upstream"]["commit"]
-    skin_cache_root = cache_dir / "skins" / commit[:12]
-    skin_cache_root.mkdir(parents=True, exist_ok=True)
-    dest_skins_dir.mkdir(parents=True, exist_ok=True)
-
-    tasks: list[tuple[str, str, str, int]] = []
-    for skin in lock["skins"]:
-        sid = skin["id"]
-        for fmeta in skin["files"]:
-            tasks.append((sid, fmeta["path"], fmeta["sha256"].lower(), int(fmeta["size"])))
-
-    def _fetch_one(task: tuple[str, str, str, int]) -> int:
-        sid, rel_path, expected_sha, _expected_size = task
-        cache_file = skin_cache_root / sid / rel_path
-        cache_file.parent.mkdir(parents=True, exist_ok=True)
-
-        if not cache_file.is_file() or sha256_file(cache_file) != expected_sha:
-            url = f"{raw_base}/{sid}/{rel_path}"
-            req = urllib.request.Request(url, headers={"User-Agent": "dsh-mygo-builder/1.0"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = resp.read()
-            tmp = cache_file.with_suffix(cache_file.suffix + f".tmp-{os.getpid()}")
-            tmp.write_bytes(data)
-            actual_sha = sha256_file(tmp)
-            if actual_sha != expected_sha:
-                tmp.unlink(missing_ok=True)
-                raise RuntimeError(
-                    f"SHA-256 mismatch for skin {sid}/{rel_path}: expected {expected_sha}, got {actual_sha}"
-                )
-            tmp.replace(cache_file)
-
-        target = dest_skins_dir / sid / rel_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(cache_file, target)
-        return target.stat().st_size
-
-    total_bytes = 0
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-        for sz in ex.map(_fetch_one, tasks):
-            total_bytes += sz
-
-    return {
-        "skinCount": len(lock["skins"]),
-        "fileCount": len(tasks),
-        "totalBytes": total_bytes,
-        "commit": commit,
-    }
 
 
 def _should_remove_package_dir(pkg_rel: str) -> bool:
@@ -1018,13 +962,11 @@ def build_runtime(
     )
     subprocess.run([str(host_node), "--input-type=module", "-e", verify_script], check=True)
 
-    # 7. Write merged cordis.base-clean.yml and fetch SHA-256 locked skins.
+    # 7. Write merged cordis.base-clean.yml (image-heavy skin downloads removed in v0.2).
     (out_dir / "cordis.base-clean.yml").write_text(cordis_text, encoding="utf-8")
 
-    skins_info: dict[str, Any] = {"skipped": True}
-    if not skip_skins_download:
-        skins_lock = repo_dir / "plugins" / "offline-skins" / "skins.lock.json"
-        skins_info = fetch_locked_skins(skins_lock, out_dir / "skins", cache_dir)
+    _ = skip_skins_download
+    skins_info: dict[str, Any] = {"mode": "pure-css-minimal-shell", "bundledImageSkins": 0}
 
     # 8. Aggressive ultra-lean pruning.
     prune_stats = prune_runtime_tree(out_dir, platform)

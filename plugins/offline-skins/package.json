@@ -1,7 +1,7 @@
 {
   "name": "@dsh-mygo/dsh-offline-skins",
-  "version": "0.1.0",
-  "description": "Zero-outbound offline theme & skin adapter for DSH MyGo with 10 lightweight CSS token themes, skin-center v2 compatibility, and native titlebar theme-color sync.",
+  "version": "0.2.0",
+  "description": "Zero-outbound minimalist shell, 10 WCAG pure-CSS themes, OKLab 4-color live palette editor, and JSON color extension loader for DSH MyGo.",
   "license": "MIT",
   "type": "module",
   "main": "lib/index.js",
@@ -9,8 +9,8 @@
     ".": "./lib/index.js",
     "./src": "./src/index.ts",
     "./themes": "./lib/themes.js",
+    "./color-engine": "./lib/color-engine.js",
     "./client": "./lib/client.js",
-    "./skins.lock.json": "./skins.lock.json",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
@@ -25,7 +25,6 @@
       "inject": [
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-slots",
-        "@deepseek-ai/dsh-client-ui-sidebar",
         "@deepseek-ai/dsh-client-ui-settings"
       ],
       "platform": "web"

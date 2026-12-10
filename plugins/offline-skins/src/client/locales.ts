@@ -1,6 +1,7 @@
 /**
- * Bilingual (zh / en) UI copy for `@dsh-mygo/dsh-offline-skins`.
- * Zero bare UI text literals allowed.
+ * Bilingual (`zh` / `en`) dictionary for `@dsh-mygo/dsh-offline-skins`.
+ * Keys in `zh` and `en` are strictly aligned and verified by unit tests.
+ *
  * @module @dsh-mygo/dsh-offline-skins/client/locales
  */
 
@@ -8,61 +9,117 @@ export type SupportedLocale = 'zh' | 'en'
 
 export const OFFLINE_SKINS_MESSAGES = {
   zh: {
-    'panel.title': '外观与离线皮肤',
-    'panel.subtitle': '100% 本地离线运行，彻底禁用在线工坊外联，切换时自动同步原生标题栏配色。',
-    'sidebar.button': '外观与皮肤',
-    'sidebar.tooltip': '切换 10 套轻量配色与本地离线皮肤包',
-    'modal.close': '关闭',
-    'badge.offlineOnly': '已开启纯离线保护（零外联）',
-    'section.builtinThemes': '轻量 CSS 配色（10 套内置）',
-    'section.localSkins': '本地精选皮肤（内置 + $DSH_HOME/skins）',
-    'appearance.label': '皮肤亮暗模式',
-    'appearance.dark': '暗色模式',
-    'appearance.light': '亮色模式',
-    'status.active': '使用中',
-    'actions.apply': '应用',
-    'actions.resetDefault': '恢复默认外观',
-    'empty.localSkins': '当前未检测到本地扩展皮肤包，可直接使用上方 10 套轻量配色，或将皮肤目录放入 $DSH_HOME/skins/。',
-    'themeColor.label': '当前标题栏同步色：{color}',
+    'panel.title': '外观与极简壳',
+    'panel.subtitle': '10 套 WCAG 纯 CSS 主题与 OKLab 4 色实时调色板，零外链纯离线。',
+    'panel.lightGroup': '浅色主题 (4)',
+    'panel.darkGroup': '深色主题 (6)',
+    'panel.activeBadge': '当前',
+    'panel.customBadge': '自定义',
+    'panel.resetDefault': '恢复默认',
+    'panel.save': '保存配色',
+    'panel.saved': '已保存并同步',
+    'panel.peekHold': '按住查看整个界面',
+    'panel.draftRevertedToast': '未保存的调色板草稿已自动还原',
+    'panel.legacyMigratedNotice': '原带图皮肤「{id}」已在 v0.2 移除，已按原明暗平稳回落至「{target}」。',
+    'panel.dismiss': '知道了',
+
+    'editor.title': '4 色 OKLab 实时调色板',
+    'editor.basePolarity': '明暗基底',
+    'editor.light': '浅色',
+    'editor.dark': '深色',
+    'editor.importPreset': '从预设导入…',
+    'editor.colorBg': '主画布背景 (bg)',
+    'editor.colorBgElevated': '侧栏与浮层 (bgElevated)',
+    'editor.colorFg': '主文字前景 (fg)',
+    'editor.colorAccent': '主强调色 (accent)',
+    'editor.hue': '色相',
+    'editor.lightness': '明度',
+    'editor.previewTitle': '实时预览',
+    'editor.previewUserMsg': '帮我梳理下今天最重要的三个任务',
+    'editor.previewBotMsg': '已按优先级为你整理完毕，核心改动如下：',
+    'editor.previewCode': 'const status = "ready"',
+    'editor.previewAction': '发送',
+    'editor.derivedTitle': 'OKLab 衍生色 (5)',
+    'editor.contrastTitle': 'WCAG 对比度检查',
+    'editor.contrastFgBg': '正文 / 背景',
+    'editor.contrastMutedBg': '次文字 / 背景',
+    'editor.contrastAccent': '按钮字 / 主色',
+    'editor.contrastWarning': '部分配色对比度低于 WCAG AA (4.5:1)，建议拉大明度差以提升可读性。',
+    'editor.contrastOk': '所有关键文本与按钮对比度均达标。',
+
+    'local.summary': '本地 JSON 配色扩展 ($DSH_HOME/skins/)',
+    'local.loadedCount': '已加载 {count} 套',
+    'local.skippedCount': '跳过 {count} 个非法文件',
+    'local.empty': '未在 $DSH_HOME/skins/ 中发现自定义 JSON 配色文件。',
+    'local.skippedTitle': '已跳过的非法 JSON 文件',
   },
   en: {
-    'panel.title': 'Themes & Skins',
-    'panel.subtitle': '100% local offline styling with online marketplace requests disabled and automatic native titlebar theme-color sync.',
-    'sidebar.button': 'Skins',
-    'sidebar.tooltip': 'Switch between 10 lightweight themes and local offline skin bundles',
-    'modal.close': 'Close',
-    'badge.offlineOnly': 'Strict Offline Mode Active (Zero Outbound)',
-    'section.builtinThemes': 'Lightweight CSS Token Themes (10 Built-in)',
-    'section.localSkins': 'Local Curated Skins (Bundled + $DSH_HOME/skins)',
-    'appearance.label': 'Skin Appearance',
-    'appearance.dark': 'Dark',
-    'appearance.light': 'Light',
-    'status.active': 'Active',
-    'actions.apply': 'Apply',
-    'actions.resetDefault': 'Reset Default',
-    'empty.localSkins': 'No local skin bundles found in $DSH_HOME/skins/. Use the 10 built-in lightweight themes above or install offline skins locally.',
-    'themeColor.label': 'Synced Titlebar Color: {color}',
+    'panel.title': 'Appearance & Shell',
+    'panel.subtitle': '10 WCAG pure-CSS themes & OKLab 4-color live palette editor, 100% offline.',
+    'panel.lightGroup': 'Light Themes (4)',
+    'panel.darkGroup': 'Dark Themes (6)',
+    'panel.activeBadge': 'Active',
+    'panel.customBadge': 'Custom',
+    'panel.resetDefault': 'Reset Default',
+    'panel.save': 'Save Palette',
+    'panel.saved': 'Saved',
+    'panel.peekHold': 'Hold to peek entire UI',
+    'panel.draftRevertedToast': 'Unsaved palette draft automatically reverted',
+    'panel.legacyMigratedNotice': 'Legacy image skin "{id}" was removed in v0.2 and safely migrated to "{target}".',
+    'panel.dismiss': 'Dismiss',
+
+    'editor.title': '4-Color OKLab Live Palette',
+    'editor.basePolarity': 'Base Polarity',
+    'editor.light': 'Light',
+    'editor.dark': 'Dark',
+    'editor.importPreset': 'Import from preset…',
+    'editor.colorBg': 'Canvas Background (bg)',
+    'editor.colorBgElevated': 'Sidebar & Elevated (bgElevated)',
+    'editor.colorFg': 'Primary Foreground (fg)',
+    'editor.colorAccent': 'Primary Accent (accent)',
+    'editor.hue': 'Hue',
+    'editor.lightness': 'Lightness',
+    'editor.previewTitle': 'Live Preview',
+    'editor.previewUserMsg': 'Summarize my top three tasks for today',
+    'editor.previewBotMsg': 'Sorted by priority — here is the key summary:',
+    'editor.previewCode': 'const status = "ready"',
+    'editor.previewAction': 'Send',
+    'editor.derivedTitle': 'OKLab Derived Tokens (5)',
+    'editor.contrastTitle': 'WCAG Contrast Check',
+    'editor.contrastFgBg': 'Text / Canvas',
+    'editor.contrastMutedBg': 'Muted / Canvas',
+    'editor.contrastAccent': 'Button / Accent',
+    'editor.contrastWarning': 'Some pairs are below WCAG AA (4.5:1). Increase lightness separation for readability.',
+    'editor.contrastOk': 'All key text and button contrast ratios pass WCAG AA.',
+
+    'local.summary': 'Local JSON Color Extensions ($DSH_HOME/skins/)',
+    'local.loadedCount': '{count} loaded',
+    'local.skippedCount': '{count} invalid skipped',
+    'local.empty': 'No custom JSON color files found in $DSH_HOME/skins/.',
+    'local.skippedTitle': 'Skipped Invalid JSON Files',
   },
 } as const
 
-export type OfflineSkinsLocaleKey = keyof typeof OFFLINE_SKINS_MESSAGES.en
+export type OfflineSkinsLocaleKey = keyof typeof OFFLINE_SKINS_MESSAGES.zh
 
-export function resolveLocale(raw?: string): SupportedLocale {
-  if (!raw) return 'en'
-  return raw.toLowerCase().startsWith('zh') ? 'zh' : 'en'
+export function resolveLocale(raw?: string | null): SupportedLocale {
+  if (typeof raw === 'string' && raw.toLowerCase().startsWith('zh')) {
+    return 'zh'
+  }
+  return 'en'
 }
 
 export function t(
   locale: SupportedLocale,
   key: OfflineSkinsLocaleKey,
-  params?: Readonly<Record<string, string | number>>,
+  params?: Record<string, string | number>,
 ): string {
   const dict = OFFLINE_SKINS_MESSAGES[locale] ?? OFFLINE_SKINS_MESSAGES.en
-  let text: string = dict[key] ?? OFFLINE_SKINS_MESSAGES.en[key] ?? key
+  let msg: string = dict[key] ?? OFFLINE_SKINS_MESSAGES.en[key] ?? key
   if (params) {
     for (const [k, v] of Object.entries(params)) {
-      text = text.replaceAll(`{${k}}`, String(v))
+      msg = msg.replaceAll(`{${k}}`, String(v))
     }
   }
-  return text
+  return msg
 }

@@ -1,303 +1,513 @@
 /**
- * Ten decoupled, pure CSS-token lightweight color themes (<50 KB total).
+ * 10 WCAG-verified pure CSS themes + minimalist full-shell CSS (`dsh-mygo-minimal-shell.css`)
+ * + legacy removed-skin fallback migration for `@dsh-mygo/dsh-offline-skins`.
  *
- * Inspired by MIT-licensed `orxz/deepseek-harness-themes`, cleanly authored
- * with zero dependency on removed `@deepseek-ai/dsh-client-runtime`.
+ * CRITICAL INVARIANT:
+ * The minimalist shell stylesheet MUST NEVER hide, clip, transform, or obstruct
+ * native DSH Composer controls — specifically `[data-slot="conversation.input.model"]`
+ * (model & reasoning_effort selector), `[data-slot="conversation.input.permission"]`,
+ * and `[data-slot="conversation.input.plan"]`.
+ *
  * @module @dsh-mygo/dsh-offline-skins/themes
  */
 
-export type ThemeAppearance = 'dark' | 'light'
+import {
+  derivePaletteTokens,
+  mixOklab,
+  type CorePalette,
+  type DerivedPaletteTokens,
+  type ThemeAppearance,
+} from './color-engine.ts'
 
-export interface BuiltinThemeDefinition {
+export interface BuiltinThemeDefinition extends CorePalette {
   readonly id: string
+  readonly name: string
   readonly nameZh: string
-  readonly nameEn: string
-  readonly appearance: ThemeAppearance
-  /** Primary background hex color synced to `<meta name="theme-color">`. */
-  readonly themeColor: string
-  readonly tokens: Readonly<{
-    bg: string
-    bgElevated: string
-    surface: string
-    fg: string
-    fgMuted: string
-    accent: string
-    accentFg: string
-    border: string
-    codeBg: string
-  }>
+  readonly description: string
+  readonly descriptionZh: string
+  readonly tokens: DerivedPaletteTokens
 }
 
-export const BUILTIN_THEMES: readonly BuiltinThemeDefinition[] = [
+interface RawThemePreset extends CorePalette {
+  readonly id: string
+  readonly name: string
+  readonly nameZh: string
+  readonly description: string
+  readonly descriptionZh: string
+}
+
+const RAW_BUILTIN_THEMES: readonly RawThemePreset[] = [
+  // ── Light (4) ──────────────────────────────────────────────────────────────
   {
-    id: 'catppuccin-mocha',
-    nameZh: 'Catppuccin Mocha（暗色）',
-    nameEn: 'Catppuccin Mocha',
-    appearance: 'dark',
-    themeColor: '#1e1e2e',
-    tokens: {
-      bg: '#1e1e2e',
-      bgElevated: '#181825',
-      surface: '#313244',
-      fg: '#cdd6f4',
-      fgMuted: '#a6adc8',
-      accent: '#89b4fa',
-      accentFg: '#11111b',
-      border: '#45475a',
-      codeBg: '#11111b',
-    },
-  },
-  {
-    id: 'catppuccin-latte',
-    nameZh: 'Catppuccin Latte（亮色）',
-    nameEn: 'Catppuccin Latte',
+    id: 'light-default',
+    name: 'Light Default',
+    nameZh: '浅色默认',
+    description: 'Crisp macOS neutral white canvas with cobalt accent.',
+    descriptionZh: '清透中性灰白画布配克制钴蓝主色。',
     appearance: 'light',
-    themeColor: '#eff1f5',
-    tokens: {
-      bg: '#eff1f5',
-      bgElevated: '#e6e9ef',
-      surface: '#ccd0da',
-      fg: '#4c4f69',
-      fgMuted: '#6c6f85',
-      accent: '#1e66f5',
-      accentFg: '#ffffff',
-      border: '#bcc0cc',
-      codeBg: '#dce0e8',
-    },
+    bg: '#ffffff',
+    bgElevated: '#f6f6f8',
+    fg: '#18181b',
+    accent: '#2b5ce6',
   },
   {
-    id: 'dracula',
-    nameZh: 'Dracula（暗色）',
-    nameEn: 'Dracula',
-    appearance: 'dark',
-    themeColor: '#282a36',
-    tokens: {
-      bg: '#282a36',
-      bgElevated: '#21222c',
-      surface: '#343746',
-      fg: '#f8f8f2',
-      fgMuted: '#6272a4',
-      accent: '#bd93f9',
-      accentFg: '#191a21',
-      border: '#44475a',
-      codeBg: '#1e1f29',
-    },
-  },
-  {
-    id: 'tokyo-night',
-    nameZh: 'Tokyo Night（暗色）',
-    nameEn: 'Tokyo Night',
-    appearance: 'dark',
-    themeColor: '#1a1b26',
-    tokens: {
-      bg: '#1a1b26',
-      bgElevated: '#16161e',
-      surface: '#24283b',
-      fg: '#c0caf5',
-      fgMuted: '#9aa5ce',
-      accent: '#7aa2f7',
-      accentFg: '#15161e',
-      border: '#3b4261',
-      codeBg: '#15161e',
-    },
-  },
-  {
-    id: 'nord',
-    nameZh: 'Nord（极地暗色）',
-    nameEn: 'Nord',
-    appearance: 'dark',
-    themeColor: '#2e3440',
-    tokens: {
-      bg: '#2e3440',
-      bgElevated: '#272c36',
-      surface: '#3b4252',
-      fg: '#eceff4',
-      fgMuted: '#d8dee9',
-      accent: '#88c0d0',
-      accentFg: '#2e3440',
-      border: '#4c566a',
-      codeBg: '#242933',
-    },
-  },
-  {
-    id: 'gruvbox-dark',
-    nameZh: 'Gruvbox Dark（暖暗色）',
-    nameEn: 'Gruvbox Dark',
-    appearance: 'dark',
-    themeColor: '#282828',
-    tokens: {
-      bg: '#282828',
-      bgElevated: '#1d2021',
-      surface: '#3c3836',
-      fg: '#ebdbb2',
-      fgMuted: '#bdae93',
-      accent: '#fabd2f',
-      accentFg: '#1d2021',
-      border: '#504945',
-      codeBg: '#1d2021',
-    },
-  },
-  {
-    id: 'one-dark',
-    nameZh: 'One Dark（经典暗色）',
-    nameEn: 'One Dark',
-    appearance: 'dark',
-    themeColor: '#282c34',
-    tokens: {
-      bg: '#282c34',
-      bgElevated: '#21252b',
-      surface: '#2c313c',
-      fg: '#abb2bf',
-      fgMuted: '#7f848e',
-      accent: '#61afef',
-      accentFg: '#1e222a',
-      border: '#3e4451',
-      codeBg: '#1e222a',
-    },
+    id: 'latte',
+    name: 'Latte',
+    nameZh: '拿铁浅灰',
+    description: 'Soft Catppuccin Latte slate paper with crisp violet accent.',
+    descriptionZh: '柔和拿铁灰纸质感配清雅紫罗兰强调色。',
+    appearance: 'light',
+    bg: '#eff1f5',
+    bgElevated: '#e6e9ef',
+    fg: '#4c4f69',
+    accent: '#7235d9',
   },
   {
     id: 'solarized-light',
-    nameZh: 'Solarized Light（护眼亮色）',
-    nameEn: 'Solarized Light',
+    name: 'Solarized Light',
+    nameZh: '暖阳浅米',
+    description: 'Warm parchment low-glare daylight tone with ocean blue.',
+    descriptionZh: '低眩光暖羊皮纸护眼底色配深海蓝主色。',
     appearance: 'light',
-    themeColor: '#fdf6e3',
-    tokens: {
-      bg: '#fdf6e3',
-      bgElevated: '#eee8d5',
-      surface: '#e4ddc8',
-      fg: '#586e75',
-      fgMuted: '#839496',
-      accent: '#268bd2',
-      accentFg: '#fdf6e3',
-      border: '#d6ceb8',
-      codeBg: '#eee8d5',
-    },
+    bg: '#fdf6e3',
+    bgElevated: '#f2ebd8',
+    fg: '#465860',
+    accent: '#1e78b8',
   },
   {
-    id: 'oled-black',
-    nameZh: 'OLED 纯黑（省电）',
-    nameEn: 'OLED Black',
-    appearance: 'dark',
-    themeColor: '#000000',
-    tokens: {
-      bg: '#000000',
-      bgElevated: '#0a0a0c',
-      surface: '#141418',
-      fg: '#f3f4f6',
-      fgMuted: '#9ca3af',
-      accent: '#38bdf8',
-      accentFg: '#000000',
-      border: '#27272a',
-      codeBg: '#09090b',
-    },
+    id: 'gruvbox-light',
+    name: 'Gruvbox Light',
+    nameZh: '复古暖纸',
+    description: 'Warm retro ivory with grounded rust-amber ink.',
+    descriptionZh: '温暖复古象牙纸色配沉稳铁锈琥珀主色。',
+    appearance: 'light',
+    bg: '#fbf1c7',
+    bgElevated: '#f2e5bc',
+    fg: '#3c3836',
+    accent: '#af3a03',
   },
-  {
-    id: 'rose-pine',
-    nameZh: 'Rosé Pine（玫瑰松暗色）',
-    nameEn: 'Rose Pine',
-    appearance: 'dark',
-    themeColor: '#191724',
-    tokens: {
-      bg: '#191724',
-      bgElevated: '#1f1d2e',
-      surface: '#26233a',
-      fg: '#e0def4',
-      fgMuted: '#908caa',
-      accent: '#ebbcba',
-      accentFg: '#191724',
-      border: '#403d52',
-      codeBg: '#14121d',
-    },
-  },
-] as const
 
-export function findBuiltinTheme(id: string): BuiltinThemeDefinition | undefined {
-  return BUILTIN_THEMES.find((t) => t.id === id)
+  // ── Dark (6) ───────────────────────────────────────────────────────────────
+  {
+    id: 'dark-default',
+    name: 'Dark Default',
+    nameZh: '深色默认',
+    description: 'Restrained macOS charcoal neutral dark with clear ice blue.',
+    descriptionZh: '克制中性深炭灰界面配通透冰蓝主色。',
+    appearance: 'dark',
+    bg: '#121316',
+    bgElevated: '#18191d',
+    fg: '#ececef',
+    accent: '#6b9bff',
+  },
+  {
+    id: 'mocha',
+    name: 'Mocha',
+    nameZh: '摩卡夜幕',
+    description: 'Velvet Catppuccin Mocha dark with soothing lavender.',
+    descriptionZh: '丝绒摩卡深紫夜色配柔和薰衣草主色。',
+    appearance: 'dark',
+    bg: '#1e1e2e',
+    bgElevated: '#181825',
+    fg: '#cdd6f4',
+    accent: '#cba6f7',
+  },
+  {
+    id: 'nord',
+    name: 'Nord',
+    nameZh: '北欧冰蓝',
+    description: 'Arctic slate blue-gray with frost cyan accent.',
+    descriptionZh: '北极冰川灰蓝基调配霜青强调色。',
+    appearance: 'dark',
+    bg: '#262b36',
+    bgElevated: '#2e3440',
+    fg: '#eceff4',
+    accent: '#88c0d0',
+  },
+  {
+    id: 'tokyo-night',
+    name: 'Tokyo Night',
+    nameZh: '东京夜景',
+    description: 'Deep twilight indigo with luminous sky blue.',
+    descriptionZh: '深邃暮色靛青配澄澈晴空蓝。',
+    appearance: 'dark',
+    bg: '#1a1b26',
+    bgElevated: '#16161e',
+    fg: '#c0caf5',
+    accent: '#7aa2f7',
+  },
+  {
+    id: 'dracula',
+    name: 'Dracula',
+    nameZh: '德古拉暗紫',
+    description: 'Balanced charcoal-plum canvas with crisp violet.',
+    descriptionZh: '沉静暗紫炭灰底色配清亮紫韵主色。',
+    appearance: 'dark',
+    bg: '#242631',
+    bgElevated: '#1e2029',
+    fg: '#f4f4ee',
+    accent: '#bd93f9',
+  },
+  {
+    id: 'oled',
+    name: 'OLED Black',
+    nameZh: 'OLED 纯黑',
+    description: 'True #000000 canvas with OLED-safe elevated borders and surfaces.',
+    descriptionZh: '纯粹零背光纯黑画布，内置 OLED 暗界保护层级。',
+    appearance: 'dark',
+    bg: '#000000',
+    bgElevated: '#0c0c0e',
+    fg: '#ededed',
+    accent: '#5e95ff',
+  },
+]
+
+export const BUILTIN_THEMES: readonly BuiltinThemeDefinition[] = RAW_BUILTIN_THEMES.map((preset) => ({
+  ...preset,
+  tokens: derivePaletteTokens(preset),
+}))
+
+export const DEFAULT_LIGHT_THEME_ID = 'light-default'
+export const DEFAULT_DARK_THEME_ID = 'dark-default'
+export const CUSTOM_THEME_ID = 'custom'
+
+/**
+ * Removed image-heavy third-party skin IDs and their original appearance polarity
+ * for seamless fallback migration (`light-default` / `dark-default`).
+ */
+export const REMOVED_LEGACY_IMAGE_SKINS: Readonly<Record<string, ThemeAppearance>> = {
+  'blue-fantasy': 'light',
+  'whale-song': 'dark',
+  blueprint: 'dark',
+  'crt-phosphor': 'dark',
+  'maid-atelier': 'dark',
 }
 
-/** Generate scoped CSS custom properties for one lightweight built-in theme. */
+/** Previous builtin theme IDs renamed in v0.2. */
+export const LEGACY_THEME_ALIASES: Readonly<Record<string, string>> = {
+  'catppuccin-mocha': 'mocha',
+  'catppuccin-latte': 'latte',
+  'oled-black': 'oled',
+  'gruvbox-dark': 'dark-default',
+  'one-dark': 'dark-default',
+  'rose-pine': 'dark-default',
+}
+
+export function getBuiltinThemeById(id: string): BuiltinThemeDefinition | undefined {
+  return BUILTIN_THEMES.find((theme) => theme.id === id)
+}
+
+export interface LegacyMigrationResult {
+  readonly themeId: string
+  readonly migratedFromRemovedSkin: boolean
+  readonly originalId?: string
+  readonly appearance: ThemeAppearance
+}
+
+/**
+ * Migrate any legacy persisted selection (old image skin or old v0.1 theme id)
+ * to a valid v0.2 theme id while preserving its light/dark polarity.
+ */
+export function resolveMigratedThemeId(
+  id: string | null | undefined,
+  preferredAppearance?: ThemeAppearance,
+): LegacyMigrationResult {
+  if (!id) {
+    return {
+      themeId: preferredAppearance === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID,
+      migratedFromRemovedSkin: false,
+      appearance: preferredAppearance === 'light' ? 'light' : 'dark',
+    }
+  }
+  const direct = getBuiltinThemeById(id)
+  if (direct) {
+    return { themeId: direct.id, migratedFromRemovedSkin: false, appearance: direct.appearance }
+  }
+  const alias = LEGACY_THEME_ALIASES[id]
+  if (alias) {
+    const target = getBuiltinThemeById(alias)!
+    return { themeId: target.id, migratedFromRemovedSkin: false, appearance: target.appearance }
+  }
+  if (id in REMOVED_LEGACY_IMAGE_SKINS) {
+    const polarity = preferredAppearance ?? REMOVED_LEGACY_IMAGE_SKINS[id]
+    const fallbackId = polarity === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID
+    return {
+      themeId: fallbackId,
+      migratedFromRemovedSkin: true,
+      originalId: id,
+      appearance: polarity,
+    }
+  }
+  const polarity: ThemeAppearance = preferredAppearance === 'light' ? 'light' : 'dark'
+  return {
+    themeId: polarity === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID,
+    migratedFromRemovedSkin: true,
+    originalId: id,
+    appearance: polarity,
+  }
+}
+
+/**
+ * Render scoped CSS variable overrides for a derived 9-token palette targeting
+ * DSH v0.2.2-rc.5's real `--dsw-alias-*`, `--dsw-specific-*`, and `--dsh-*` tokens.
+ */
+export function renderPaletteVariablesCss(
+  themeAttrValue: string,
+  tokens: DerivedPaletteTokens,
+): string {
+  const isLight = tokens.appearance === 'light'
+  const hoverBg = mixOklab(tokens.bgElevated, tokens.fg, isLight ? 0.055 : 0.085)
+  const activeBg = mixOklab(tokens.bgElevated, tokens.fg, isLight ? 0.095 : 0.13)
+  const accentHover = mixOklab(tokens.accent, isLight ? '#000000' : '#ffffff', 0.12)
+  const accentTint = mixOklab(tokens.bg, tokens.accent, isLight ? 0.1 : 0.18)
+  const userBubble = mixOklab(tokens.bg, tokens.fg, isLight ? 0.045 : 0.075)
+  const codeBanner = mixOklab(tokens.codeBg, tokens.fg, isLight ? 0.035 : 0.05)
+  const borderStrong = mixOklab(tokens.border, tokens.fg, isLight ? 0.14 : 0.18)
+  const dimmedFg = mixOklab(tokens.fgMuted, tokens.bg, 0.25)
+
+  const sel = [
+    `:root[data-dsh-theme="${themeAttrValue}"]`,
+    `html[data-dsh-theme="${themeAttrValue}"] body`,
+    `html[data-dsh-theme="${themeAttrValue}"] body[data-ds-dark-theme]`,
+    `html[data-platform="darwin"][data-dsh-theme="${themeAttrValue}"] body`,
+    `html[data-platform="darwin"][data-dsh-theme="${themeAttrValue}"] body[data-ds-dark-theme]`,
+  ].join(',\n')
+
+  return `${sel} {
+  color-scheme: ${tokens.appearance};
+  --dsh-bg: ${tokens.bg};
+  --dsh-bg-elevated: ${tokens.bgElevated};
+  --dsh-surface: ${tokens.surface};
+  --dsh-fg: ${tokens.fg};
+  --dsh-fg-muted: ${tokens.fgMuted};
+  --dsh-border: ${tokens.border};
+  --dsh-code-bg: ${tokens.codeBg};
+  --dsh-accent: ${tokens.accent};
+  --dsh-accent-fg: ${tokens.accentFg};
+
+  /* DSH v0.2.2-rc.5 backgrounds & surfaces */
+  --dsw-alias-bg-base: ${tokens.bg};
+  --dsw-alias-bg-layer-1: ${tokens.bgElevated};
+  --dsw-alias-bg-layer-2: ${tokens.surface};
+  --dsw-alias-bg-layer-3: ${hoverBg};
+  --dsw-alias-bg-overlay: ${tokens.surface};
+  --dsw-alias-bg-module-platform: ${tokens.bgElevated};
+  --dsw-alias-bg-skeleton: ${tokens.surface};
+  --dsw-alias-card-fill: ${tokens.bgElevated};
+  --dsw-alias-card-fill-hover: ${hoverBg};
+  --dsw-alias-card-tile-fill: ${tokens.surface};
+  --dsw-alias-settings-card-fill: ${tokens.bgElevated};
+  --dsw-alias-settings-card-stroke: ${tokens.border};
+
+  /* Sidebar */
+  --dsw-specific-sidebar-fill: ${tokens.bgElevated};
+  --dsw-specific-sidebar-tint: ${tokens.bgElevated};
+  --dsw-specific-sidebar-wash-top: ${tokens.bgElevated};
+  --dsw-specific-sidebar-wash-bottom: ${tokens.bgElevated};
+  --dsw-specific-sidebar-nav-item-active: ${activeBg};
+  --dsw-specific-sidebar-nav-item-active-accent: ${accentTint};
+
+  /* Labels / typography */
+  --dsw-alias-label-primary: ${tokens.fg};
+  --dsw-alias-label-secondary: ${tokens.fgMuted};
+  --dsw-alias-label-tertiary: ${tokens.fgMuted};
+  --dsw-alias-label-caption: ${tokens.fgMuted};
+  --dsw-alias-label-dimmed: ${dimmedFg};
+  --dsw-alias-label-on-color: ${tokens.accentFg};
+  --dsw-alias-link: ${tokens.accent};
+  --dsw-alias-menu-icon: ${tokens.fgMuted};
+
+  /* Borders */
+  --dsw-alias-border-l1: ${tokens.border};
+  --dsw-alias-border-l2: ${tokens.border};
+  --dsw-alias-border-l3: ${borderStrong};
+  --dsw-alias-border-l4: ${borderStrong};
+  --dsw-alias-border-selected: ${tokens.accent};
+  --dsw-elevation-stroke-color: ${tokens.border};
+  --dsw-focus-ring-color: ${tokens.accent};
+
+  /* Interactive & business accent */
+  --dsw-alias-state-business-primary: ${tokens.accent};
+  --dsw-alias-state-business-tertiary: ${accentTint};
+  --dsw-alias-interactive-bg-hover: ${hoverBg};
+  --dsw-alias-interactive-bg-active: ${activeBg};
+  --dsw-alias-interactive-bg-hover-solid: ${hoverBg};
+  --dsw-alias-interactive-bg-hover-accent: ${accentTint};
+  --dsw-alias-button-info-fill: ${tokens.accent};
+  --dsw-alias-button-info-hover: ${accentHover};
+  --dsw-alias-button-elevated-fill: ${tokens.surface};
+  --dsw-alias-button-floating-fill: ${tokens.surface};
+  --dsw-alias-button-floating-hover: ${hoverBg};
+
+  /* Inputs, bubbles, menus, markdown code */
+  --dsw-specific-input-major: ${tokens.bgElevated};
+  --dsw-specific-selector: ${tokens.surface};
+  --dsw-specific-bubble: ${userBubble};
+  --dsw-specific-bubble-highlight: ${accentTint};
+  --dsw-specific-menu: ${tokens.surface};
+  --dsw-menu-surface-fill: ${tokens.surface};
+  --dsw-alias-menu-group-header-fill: ${tokens.bgElevated};
+  --dsw-alias-tooltip-bg: ${isLight ? '#18181b' : tokens.surface};
+  --dsw-alias-hovercard-bg: ${tokens.surface};
+  --dsw-alias-toast-bg: ${isLight ? '#18181b' : tokens.surface};
+  --dsw-alias-markdown-code-block: ${tokens.codeBg};
+  --dsw-alias-markdown-code-block-banner: ${codeBanner};
+  --dsw-alias-markdown-inline-code: ${tokens.codeBg};
+  --dsw-alias-markdown-tag: ${tokens.surface};
+  --shiki-background: ${tokens.codeBg};
+  --shiki-foreground: ${tokens.fg};
+
+  /* Scrollbars */
+  --dsw-alias-scrollbar-bg-l1: ${tokens.border};
+  --dsw-alias-scrollbar-bg-l2: ${tokens.border};
+  --dsw-alias-scrollbar-hover-l1: ${borderStrong};
+  --dsw-alias-scrollbar-hover-l2: ${borderStrong};
+  --dsh-scrollbar-thumb: ${tokens.border};
+  --dsh-scrollbar-thumb-hover: ${borderStrong};
+  --dsh-scrollbar-width: 6px;
+}
+`
+}
+
+/**
+ * Minimalist full-application shell stylesheet (`dsh-mygo-minimal-shell.css`).
+ *
+ * Strictly preserves all native Composer controls (`conversation.input.model`,
+ * `conversation.input.permission`, `conversation.input.plan`) without applying
+ * `transform`, `contain: paint`, or `overflow: hidden` on `[data-composer-card]`.
+ */
+export const MINIMAL_SHELL_CSS = `
+/* dsh-mygo-minimal-shell.css — Restrained macOS minimalist shell for DSH v0.2.2-rc.5 */
+html[data-dsh-theme] {
+  --dsh-chat-content-width: min(740px, 68ch, calc(100% - 48px));
+  --dsh-composer-card-max-width: calc(var(--dsh-chat-content-width) + 28px);
+}
+
+html[data-dsh-theme] body {
+  background-color: var(--dsh-bg, var(--dsw-alias-bg-base));
+  color: var(--dsh-fg, var(--dsw-alias-label-primary));
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Header bar */
+html[data-dsh-theme] header[data-window-drag] {
+  border-bottom: 1px solid var(--dsh-border, var(--dsw-alias-border-l1));
+  background: var(--dsh-bg, var(--dsw-alias-bg-base));
+}
+
+/* Conversation readability & user message surface */
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"] {
+  --dsh-chat-content-width: min(740px, 68ch, calc(100% - 48px));
+}
+
+html[data-dsh-theme] [data-chat-flow-kind="user"] > div {
+  border-radius: 14px;
+}
+
+/* Code blocks */
+html[data-dsh-theme] .md-code-block {
+  border-radius: 10px;
+  border: 1px solid var(--dsh-border, var(--dsw-alias-border-l1));
+  background: var(--dsh-code-bg, var(--dsw-alias-markdown-code-block));
+}
+
+html[data-dsh-theme] .md-code-block [data-code-block-banner] {
+  border-bottom: 1px solid var(--dsh-border, var(--dsw-alias-border-l1));
+  border-top-left-radius: 9px;
+  border-top-right-radius: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-dsh-theme] .md-code-block pre.shiki.css-variables {
+  background: transparent !important;
+}
+
+/* Floating 14px minimalist Composer — NEVER clips/transforms/hides native model, reasoning_effort, or permission selectors */
+html[data-dsh-theme] [data-composer-seat][data-conversation-region="composer"] {
+  z-index: 9;
+}
+
+html[data-dsh-theme] [data-composer-card] {
+  border-radius: 14px;
+  border: 1px solid var(--dsh-border, var(--dsw-alias-border-l2));
+  background: var(--dsw-specific-input-major, var(--dsh-bg-elevated));
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+  overflow: visible;
+}
+
+html[data-dsh-theme] [data-composer-card]:focus-within {
+  border-color: color-mix(in srgb, var(--dsh-accent, var(--dsw-alias-state-business-primary)) 55%, var(--dsh-border, transparent));
+}
+
+/* Explicit legibility & alignment guarantee for native model/reasoning/permission/plan selectors */
+html[data-dsh-theme] [data-slot="conversation.input.model"] button,
+html[data-dsh-theme] [data-slot="conversation.input.permission"] button,
+html[data-dsh-theme] [data-slot="conversation.input.plan"] button {
+  color: var(--dsh-fg, var(--dsw-alias-label-primary));
+  opacity: 1;
+  visibility: visible;
+}
+
+html[data-dsh-theme] [data-slot="conversation.input.model"] button:hover,
+html[data-dsh-theme] [data-slot="conversation.input.permission"] button:hover,
+html[data-dsh-theme] [data-slot="conversation.input.plan"] button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+/* Selection & tabular numerals */
+html[data-dsh-theme] ::selection {
+  background: color-mix(in srgb, var(--dsh-accent, #2b5ce6) 24%, transparent);
+  color: var(--dsh-fg, inherit);
+}
+
+html[data-dsh-theme] [data-composer-dock],
+html[data-dsh-theme] time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 6px ultra-fine scrollbars */
+html[data-dsh-theme] ::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+html[data-dsh-theme] ::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+html[data-dsh-theme] ::-webkit-scrollbar-thumb {
+  background: var(--dsh-border, rgba(128, 128, 128, 0.25));
+  border-radius: 999px;
+}
+
+html[data-dsh-theme] ::-webkit-scrollbar-thumb:hover {
+  background: var(--dsw-alias-scrollbar-hover-l1, rgba(128, 128, 128, 0.45));
+}
+
+/* "Hold to peek entire UI" — strictly scoped to Settings modal & its backdrop only */
+html[data-dsh-peek-shell="true"] body > div[role="presentation"]:has(> [data-shortcut-modal="settings"]) > div[aria-hidden="true"],
+html[data-dsh-peek-shell="true"] [data-shortcut-modal="settings"] {
+  opacity: 0.06 !important;
+  backdrop-filter: none !important;
+  transition: opacity 90ms ease !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-dsh-theme] *,
+  html[data-dsh-theme] *::before,
+  html[data-dsh-theme] *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+  }
+}
+`
+
 export function renderBuiltinThemeCss(theme: BuiltinThemeDefinition): string {
-  const { tokens } = theme
-  const hoverBg = `color-mix(in srgb, ${tokens.fg} 10%, transparent)`
-  const activeBg = `color-mix(in srgb, ${tokens.fg} 16%, transparent)`
-  const glassFill = `color-mix(in srgb, ${tokens.surface} 72%, transparent)`
-  const glassHover = `color-mix(in srgb, ${tokens.surface} 92%, ${tokens.fg} 8%)`
-  return [
-    `:root[data-dsh-theme="${theme.id}"],`,
-    `html[data-dsh-theme="${theme.id}"],`,
-    `html[data-dsh-theme="${theme.id}"] body,`,
-    `html[data-dsh-theme="${theme.id}"] body[data-ds-dark-theme],`,
-    `html[data-dsh-theme="${theme.id}"][data-platform="darwin"] body,`,
-    `html[data-dsh-theme="${theme.id}"][data-platform="darwin"] body[data-ds-dark-theme],`,
-    `html[data-dsh-theme="${theme.id}"] body.light,`,
-    `html[data-dsh-theme="${theme.id}"] body.dark {`,
-    `  color-scheme: ${theme.appearance};`,
-    `  --dsh-bg: ${tokens.bg};`,
-    `  --dsh-bg-elevated: ${tokens.bgElevated};`,
-    `  --dsh-surface: ${tokens.surface};`,
-    `  --dsh-fg: ${tokens.fg};`,
-    `  --dsh-fg-muted: ${tokens.fgMuted};`,
-    `  --dsh-accent: ${tokens.accent};`,
-    `  --dsh-accent-fg: ${tokens.accentFg};`,
-    `  --dsh-border: ${tokens.border};`,
-    `  --dsh-code-bg: ${tokens.codeBg};`,
-    `  --dsw-alias-bg-base: ${tokens.bg};`,
-    `  --dsw-alias-bg-layer-1: ${tokens.bgElevated};`,
-    `  --dsw-alias-bg-layer-2: ${tokens.surface};`,
-    `  --dsw-alias-bg-layer-3: ${tokens.codeBg};`,
-    `  --dsw-alias-bg-module-platform: ${tokens.bgElevated};`,
-    `  --dsw-alias-bg-overlay: ${tokens.surface};`,
-    `  --dsw-alias-bg-document-preview: ${tokens.bgElevated};`,
-    `  --dsw-alias-card-fill: ${tokens.bgElevated};`,
-    `  --dsw-alias-card-fill-hover: ${tokens.surface};`,
-    `  --dsw-alias-label-primary: ${tokens.fg};`,
-    `  --dsw-alias-label-primary-dimmed: ${tokens.fg};`,
-    `  --dsw-alias-label-primary-bluish: ${tokens.fg};`,
-    `  --dsw-alias-label-secondary: ${tokens.fgMuted};`,
-    `  --dsw-alias-label-tertiary: ${tokens.fgMuted};`,
-    `  --dsw-alias-label-caption: ${tokens.fgMuted};`,
-    `  --dsw-alias-menu-icon: ${tokens.fg};`,
-    `  --dsw-alias-border-l1: ${tokens.border};`,
-    `  --dsw-alias-border-l2: ${tokens.border};`,
-    `  --dsw-alias-border-l2-darkmode-thin: ${tokens.border};`,
-    `  --dsw-alias-border-l3: ${tokens.border};`,
-    `  --dsw-alias-border-l4: ${tokens.border};`,
-    `  --dsw-alias-brand-primary: ${tokens.accent};`,
-    `  --dsw-alias-brand-text: ${tokens.accent};`,
-    `  --dsw-alias-link: ${tokens.accent};`,
-    `  --dsw-alias-button-elevated-fill: ${tokens.surface};`,
-    `  --dsw-alias-button-floating-fill: ${tokens.surface};`,
-    `  --dsw-alias-button-floating-hover: ${glassHover};`,
-    `  --dsw-alias-button-primary-fill: ${tokens.accent};`,
-    `  --dsw-alias-label-primary-foreground: ${tokens.accentFg};`,
-    `  --dsw-alias-interactive-bg-hover: ${hoverBg};`,
-    `  --dsw-alias-interactive-bg-hover-solid: ${tokens.surface};`,
-    `  --dsw-alias-interactive-bg-active: ${activeBg};`,
-    `  --dsw-alias-markdown-code-block: ${tokens.codeBg};`,
-    `  --dsw-alias-markdown-code-block-banner: ${tokens.bgElevated};`,
-    `  --dsw-alias-markdown-inline-code: ${tokens.codeBg};`,
-    `  --dsw-specific-sidebar-fill: ${tokens.bgElevated};`,
-    `  --dsw-specific-sidebar-tint: ${tokens.bgElevated};`,
-    `  --dsw-specific-sidebar-glass-fill: ${glassFill};`,
-    `  --dsw-specific-sidebar-glass-hover: ${glassHover};`,
-    `  --dsw-specific-sidebar-nav-item-active: ${tokens.surface};`,
-    `  --dsw-specific-sidebar-nav-item-active-accent: color-mix(in srgb, ${tokens.accent} 22%, ${tokens.surface});`,
-    `  --dsw-specific-input-major: ${tokens.surface};`,
-    `  --dsw-specific-selector: ${tokens.surface};`,
-    `  --dsw-specific-menu: ${tokens.bgElevated};`,
-    `  --dsw-menu-surface-fill: ${tokens.bgElevated};`,
-    `  --dsw-specific-tip: ${tokens.surface};`,
-    `  --dsw-specific-bubble: ${tokens.surface};`,
-    `}`,
-    `html[data-dsh-theme="${theme.id}"] body,`,
-    `html[data-dsh-theme="${theme.id}"] body[data-ds-dark-theme] {`,
-    `  background-color: ${tokens.bg};`,
-    `  color: ${tokens.fg};`,
-    `}`,
-  ].join('\n')
+  return renderPaletteVariablesCss(theme.id, theme.tokens)
 }
 
-/** Render all 10 built-in themes into a single compact CSS bundle. */
 export function renderAllBuiltinThemesCss(): string {
-  return BUILTIN_THEMES.map(renderBuiltinThemeCss).join('\n\n')
+  return `${MINIMAL_SHELL_CSS}\n${BUILTIN_THEMES.map(renderBuiltinThemeCss).join('\n')}`
 }

@@ -1,7 +1,7 @@
-# Built-in Cordis patch for @dsh-mygo/dsh-offline-skins
+# Cordis patch snippet for @dsh-mygo/dsh-offline-skins
 - insert:
     - id: dsh-mygo-offline-skins
       name: '@dsh-mygo/dsh-offline-skins'
       config:
         offlineOnly: true
-        defaultTheme: catppuccin-mocha
+        defaultTheme: dark-default

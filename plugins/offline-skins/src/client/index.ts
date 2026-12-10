@@ -1,46 +1,77 @@
 /**
  * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-mygo/dsh-offline-skins`.
  *
- * Mounts two prominent bilingual UI entrypoints using real DSH `slots` & `locale`:
- *   1. Sidebar quick button (`sidebar.footer.action`) -> opens theme/skin picker modal
- *   2. Settings section (`settings.section`) -> full offline theme & skin gallery
+ * - Removed from left sidebar (`sidebar.footer.action` removed completely).
+ * - Registered in `settings.section` (`id: 'dsh-mygo-offline-skins'`, `order: 220`)
+ *   together with `settings.section.icon` (`id: 'dsh-mygo-offline-skins'`).
+ * - First-frame synchronous restore from `localStorage` prevents flash-of-white.
+ * - Legacy removed image skins migrate smoothly to `light-default` / `dark-default`
+ *   with a one-time notice.
+ * - Live OKLab 4-color palette editor with rAF-throttled in-place CSS updates,
+ *   WCAG contrast readout, "Hold to peek entire UI", Save/Reset, and automatic
+ *   unsaved-draft rollback + toast on close.
  *
- * Applying any theme or local skin immediately updates CSS custom properties and
- * `<meta name="theme-color">` (which triggers native titlebar color sync in Go MyGo).
  * @module @dsh-mygo/dsh-offline-skins/client
  */
 
-import { BUILTIN_THEMES, type ThemeAppearance } from '../themes.ts'
-import { OFFLINE_SKINS_MESSAGES, resolveLocale, t, type SupportedLocale } from './locales.ts'
+import {
+  contrastRatio,
+  derivePaletteTokens,
+  hexToHsl,
+  hslToHex,
+  normalizeHex,
+  validateCorePalette,
+  wcagGrade,
+  type CorePalette,
+  type DerivedPaletteTokens,
+  type ThemeAppearance,
+} from '../color-engine.ts'
+import {
+  BUILTIN_THEMES,
+  CUSTOM_THEME_ID,
+  DEFAULT_DARK_THEME_ID,
+  getBuiltinThemeById,
+  resolveMigratedThemeId,
+  type BuiltinThemeDefinition,
+} from '../themes.ts'
+import {
+  OFFLINE_SKINS_MESSAGES,
+  resolveLocale,
+  t,
+  type OfflineSkinsLocaleKey,
+  type SupportedLocale,
+} from './locales.ts'
 import {
   applyBuiltinTheme,
-  applyOfflineSkin,
-  createOfflineSafeFetch,
-  SKIN_STYLE_ELEMENT_ID,
-  syncDshAppearance,
-  syncThemeColorMeta,
-  THEME_STYLE_ELEMENT_ID,
-  type ClientSkinDescriptor,
-  type MinimalDocumentLike,
+  applyCustomPalette,
+  applyPaletteTheme,
+  setPeekShellMode,
+  type DocumentLike,
 } from './theme-color.ts'
 
-export * from './locales.ts'
+export { OFFLINE_SKINS_MESSAGES, resolveLocale, t } from './locales.ts'
+export * from '../color-engine.ts'
+export * from '../themes.ts'
 export * from './theme-color.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
-export const SETTINGS_PANEL_ID = 'dsh-mygo-offline-skins'
-export const SIDEBAR_TRIGGER_ID = 'dsh-mygo-offline-skins-trigger'
-export const LOCALE_NAMESPACE = 'offlineSkins'
-
-const STORAGE_KEY = 'dsh-mygo:offline-skins:selection:v1'
-const STYLE_TAG_ID = 'dsh-mygo-offline-skins-ui-styles'
+export const LOCALE_NAMESPACE = 'dshMyGoOfflineSkins'
+export const SETTINGS_SECTION_ID = 'dsh-mygo-offline-skins'
+export const STORAGE_KEY_V2 = 'dsh-mygo:offline-skins:state:v2'
+export const LEGACY_STORAGE_KEY_V1 = 'dsh-mygo:offline-skins:selection:v1'
+export const API_CATALOG_URL = './api/dsh-mygo/offline-skins/catalog'
+export const API_STATE_URL = './api/dsh-mygo/offline-skins/state'
+export const UI_STYLE_ELEMENT_ID = 'dsh-mygo-offline-skins-ui-styles'
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
-  useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
+  useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
+  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
+  useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]): T
+  useRef<T>(init: T): { current: T }
 }
 
 function getReact(): ReactLike {
@@ -53,12 +84,7 @@ function getReact(): ReactLike {
 }
 
 interface LocaleServiceLike {
-  register?(
-    ns: string,
-    langOrMap: string | Record<string, Record<string, string>>,
-    dict?: Record<string, string>,
-  ): (() => void) | void
-  registerNamespace?(ns: string, messages: Record<string, Record<string, string>>): (() => void) | void
+  register?(ns: string, lang: string, dict: Record<string, string>): (() => void) | void
   current?: (() => string) | string
   locale?: string
   getSnapshot?: () => { readonly active?: string; readonly locale?: string } | string
@@ -70,77 +96,49 @@ interface SlotRegistryLike {
 }
 
 export interface OfflineSkinsClientContext {
-  readonly document?: MinimalDocumentLike
-  readonly defaultTheme?: string
+  readonly slots: SlotRegistryLike
   readonly locale?: LocaleServiceLike
-  readonly slots?: SlotRegistryLike
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
-  readonly settings?: {
-    registerPanel?: (panel: {
-      readonly id: string
-      readonly titleKey: string
-      readonly namespace: string
-      readonly order?: number
-      readonly themes: typeof BUILTIN_THEMES
-    }) => (() => void) | void
-  }
 }
 
-interface PersistedSelection {
-  readonly kind: 'none' | 'theme' | 'skin'
+export interface StoredClientAppearance {
+  readonly version: 2
+  readonly activeThemeId: string
+  readonly customPalette: CorePalette | null
+  readonly migrationNotice?: {
+    readonly fromId: string
+    readonly toId: string
+  } | null
+}
+
+interface LocalJsonThemeView {
   readonly id: string
+  readonly name: string
+  readonly fileName: string
   readonly appearance: ThemeAppearance
+  readonly bg: string
+  readonly bgElevated: string
+  readonly fg: string
+  readonly accent: string
 }
 
-function readSelection(): PersistedSelection | null {
+interface SkippedSkinFileView {
+  readonly fileName: string
+  readonly reason: string
+}
+
+interface StorageLike {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem?(key: string): void
+}
+
+function getLocalStorage(): StorageLike | null {
   try {
-    if (typeof localStorage === 'undefined') return null
-    const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as Partial<PersistedSelection>
-    if (parsed.kind === 'none' || parsed.kind === 'theme' || parsed.kind === 'skin') {
-      return {
-        kind: parsed.kind,
-        id: typeof parsed.id === 'string' ? parsed.id : '',
-        appearance: parsed.appearance === 'light' ? 'light' : 'dark',
-      }
-    }
+    return typeof localStorage !== 'undefined' ? localStorage : null
   } catch {
-    // Ignore storage read errors
+    return null
   }
-  return null
-}
-
-function writeSelection(sel: PersistedSelection): void {
-  try {
-    if (typeof localStorage === 'undefined') return
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(sel))
-  } catch {
-    // Ignore storage write errors
-  }
-}
-
-function detectCurrentDomAppearance(doc?: MinimalDocumentLike): ThemeAppearance {
-  try {
-    if (doc?.body?.hasAttribute?.('data-ds-dark-theme')) return 'dark'
-    const attr = doc?.documentElement?.getAttribute?.('data-dsh-appearance')
-    if (attr === 'dark' || attr === 'light') return attr
-  } catch {
-    // Ignore DOM inspection errors
-  }
-  return 'light'
-}
-
-export function resetOfflineAppearance(doc: MinimalDocumentLike): void {
-  doc.documentElement.removeAttribute('data-dsh-theme')
-  doc.documentElement.removeAttribute('data-dsh-skin')
-  doc.documentElement.removeAttribute('data-dsh-appearance')
-  doc.documentElement.removeAttribute('data-ds-theme-source')
-  doc.documentElement.style.colorScheme = ''
-  const tEl = doc.head.querySelector(`style#${THEME_STYLE_ELEMENT_ID}`) as { textContent: string | null } | null
-  if (tEl) tEl.textContent = ''
-  const sEl = doc.head.querySelector(`style#${SKIN_STYLE_ELEMENT_ID}`) as { textContent: string | null } | null
-  if (sEl) sEl.textContent = ''
 }
 
 function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
@@ -155,575 +153,1347 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
     if (typeof localeSvc?.current === 'string') return resolveLocale(localeSvc.current)
     if (typeof localeSvc?.locale === 'string') return resolveLocale(localeSvc.locale)
   } catch {
-    // Fallback
+    // fallback
   }
-  const navLang = typeof navigator !== 'undefined' ? navigator.language : 'zh-CN'
-  return resolveLocale(navLang)
+  return resolveLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-CN')
 }
 
-function resolveCatalogUrl(): string {
-  if (typeof window !== 'undefined' && window.location) {
-    return new URL('./api/dsh-mygo/offline-skins/catalog', window.location.href).toString()
+export function readStoredAppearance(storage: StorageLike | null = getLocalStorage()): StoredClientAppearance {
+  if (!storage) {
+    return { version: 2, activeThemeId: DEFAULT_DARK_THEME_ID, customPalette: null }
   }
-  return '/api/dsh-mygo/offline-skins/catalog'
+  // 1. Check v2 storage first
+  try {
+    const rawV2 = storage.getItem(STORAGE_KEY_V2)
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Record<string, unknown>
+      const id = typeof parsed.activeThemeId === 'string' ? parsed.activeThemeId : DEFAULT_DARK_THEME_ID
+      let customPalette: CorePalette | null = null
+      if (parsed.customPalette) {
+        const checked = validateCorePalette(parsed.customPalette)
+        if (checked.ok) customPalette = checked.palette
+      }
+      if (id === CUSTOM_THEME_ID && customPalette) {
+        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette }
+      }
+      if (id.startsWith('local-')) {
+        return { version: 2, activeThemeId: id, customPalette }
+      }
+      const migrated = resolveMigratedThemeId(id)
+      const notice = migrated.migratedFromRemovedSkin && migrated.originalId
+        ? { fromId: migrated.originalId, toId: migrated.themeId }
+        : null
+      return {
+        version: 2,
+        activeThemeId: migrated.themeId,
+        customPalette,
+        ...(notice ? { migrationNotice: notice } : {}),
+      }
+    }
+  } catch {
+    // fall through to v1 check
+  }
+
+  // 2. Migrate legacy v1 storage (including removed image skins!)
+  try {
+    const rawV1 = storage.getItem(LEGACY_STORAGE_KEY_V1)
+    if (rawV1) {
+      const parsed = JSON.parse(rawV1) as { kind?: string; id?: string; appearance?: ThemeAppearance }
+      const polarity: ThemeAppearance | undefined =
+        parsed.appearance === 'light' || parsed.appearance === 'dark' ? parsed.appearance : undefined
+      const migrated = resolveMigratedThemeId(parsed.id, polarity)
+      const next: StoredClientAppearance = {
+        version: 2,
+        activeThemeId: migrated.themeId,
+        customPalette: null,
+        migrationNotice:
+          parsed.kind === 'skin' || migrated.migratedFromRemovedSkin
+            ? { fromId: parsed.id ?? 'legacy-skin', toId: migrated.themeId }
+            : null,
+      }
+      writeStoredAppearance(next, storage)
+      return next
+    }
+  } catch {
+    // ignore corrupt v1
+  }
+
+  return { version: 2, activeThemeId: DEFAULT_DARK_THEME_ID, customPalette: null }
+}
+
+export function writeStoredAppearance(
+  state: StoredClientAppearance,
+  storage: StorageLike | null = getLocalStorage(),
+): void {
+  if (!storage) return
+  try {
+    storage.setItem(
+      STORAGE_KEY_V2,
+      JSON.stringify({
+        version: 2,
+        activeThemeId: state.activeThemeId,
+        customPalette: state.customPalette,
+        ...(state.migrationNotice ? { migrationNotice: state.migrationNotice } : {}),
+      }),
+    )
+  } catch {
+    // storage quota / private mode
+  }
+}
+
+function applyStoredToDocument(
+  doc: DocumentLike | undefined,
+  state: StoredClientAppearance,
+  localThemes: readonly LocalJsonThemeView[] = [],
+): void {
+  if (!doc) return
+  if (state.activeThemeId === CUSTOM_THEME_ID && state.customPalette) {
+    applyCustomPalette(doc, state.customPalette)
+    return
+  }
+  if (state.activeThemeId.startsWith('local-')) {
+    const found = localThemes.find((lt) => lt.id === state.activeThemeId)
+    if (found) {
+      applyPaletteTheme(doc, found.id, found)
+      return
+    }
+  }
+  applyBuiltinTheme(doc, state.activeThemeId)
+}
+
+function showFloatingToast(doc: Document | undefined, message: string): void {
+  if (!doc || !doc.body) return
+  const toast = doc.createElement('div')
+  toast.textContent = message
+  toast.setAttribute('role', 'status')
+  toast.style.position = 'fixed'
+  toast.style.left = '50%'
+  toast.style.bottom = '20px'
+  toast.style.transform = 'translateX(-50%)'
+  toast.style.zIndex = '10200'
+  toast.style.padding = '8px 14px'
+  toast.style.borderRadius = '10px'
+  toast.style.fontSize = '12.5px'
+  toast.style.background = 'var(--dsw-alias-toast-bg, #18181b)'
+  toast.style.color = 'var(--dsw-alias-label-primary-inverted, #ffffff)'
+  toast.style.boxShadow = '0 8px 24px rgba(0,0,0,0.24)'
+  doc.body.appendChild(toast)
+  setTimeout(() => {
+    try {
+      toast.remove()
+    } catch {
+      // ignore
+    }
+  }, 3200)
 }
 
 const UI_CSS = `
-.dsh-mygo-os-btn {
+.dsh-os-wrap {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 32px;
-  padding: 6px 10px;
-  border: none;
-  border-radius: var(--dsw-radius-md, 10px);
-  background: transparent;
-  color: var(--dsw-alias-label-primary, inherit);
+  flex-direction: column;
+  gap: 18px;
+  color: var(--dsw-alias-label-primary, #18181b);
   font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease;
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
-.dsh-mygo-os-btn:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
+.dsh-os-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
-.dsh-mygo-os-btn--rail {
-  justify-content: center;
-  padding: 6px 0;
+.dsh-os-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
 }
-.dsh-mygo-os-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 9998;
-  background: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.55));
-  backdrop-filter: blur(4px);
+.dsh-os-sub {
+  margin: 3px 0 0 0;
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-os-notice {
   display: flex;
   align-items: center;
-  justify-content: center;
-  padding: 20px;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--dsh-accent, #2b5ce6) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--dsh-accent, #2b5ce6) 28%, transparent);
 }
-.dsh-mygo-os-modal {
-  width: min(820px, 94vw);
-  max-height: 86vh;
-  overflow-y: auto;
-  background: var(--dsw-alias-bg-layer-2, var(--dsh-bg-elevated, #181b22));
-  color: var(--dsw-alias-label-primary, var(--dsh-fg, #eef2f6));
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  border-radius: var(--dsw-radius-panel, 16px);
-  box-shadow: var(--dsw-elevation-prominent, 0 24px 60px rgba(0, 0, 0, 0.45));
-  padding: 22px 24px;
+.dsh-os-group-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-tertiary, #71717a);
+  margin: 0 0 8px 0;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
 }
-.dsh-mygo-os-panel {
+.dsh-os-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 8px;
+}
+.dsh-os-card {
+  appearance: none;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  color: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.dsh-os-card:hover {
+  border-color: color-mix(in srgb, var(--dsh-fg, #888) 32%, transparent);
+}
+.dsh-os-card[data-active="true"] {
+  border-color: var(--dsh-accent, #2b5ce6);
+  box-shadow: 0 0 0 1px var(--dsh-accent, #2b5ce6);
+}
+.dsh-os-swatches {
+  display: flex;
+  gap: 4px;
+  height: 18px;
+  border-radius: 5px;
+  overflow: hidden;
+  border: 1px solid rgba(128,128,128,0.2);
+}
+.dsh-os-swatches span {
+  flex: 1 1 0;
+}
+.dsh-os-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.dsh-os-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--dsh-accent, #2b5ce6);
+  color: var(--dsh-accent-fg, #ffffff);
+  font-weight: 600;
+}
+.dsh-os-editor {
+  border-radius: 12px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  padding: 14px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 13px;
 }
-.dsh-mygo-os-panel h2 { margin: 0; font-size: 17px; font-weight: 600; }
-.dsh-mygo-os-panel h3 { margin: 0 0 8px; font-size: 13.5px; font-weight: 600; }
-.dsh-mygo-os-sub {
-  margin: 4px 0 0;
-  color: var(--dsw-alias-label-secondary, #94a3b8);
-  font-size: 12.5px;
-}
-.dsh-mygo-os-bar {
+.dsh-os-editor-top {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
-.dsh-mygo-os-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 11.5px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
-  color: var(--dsw-alias-label-secondary, inherit);
-}
-.dsh-mygo-os-chip {
-  padding: 5px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
-  background: transparent;
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 12px;
-  cursor: pointer;
-}
-.dsh-mygo-os-chip[aria-pressed="true"] {
-  background: var(--dsh-accent, #3b82f6);
-  color: var(--dsh-accent-fg, #ffffff);
-  border-color: transparent;
-}
-.dsh-mygo-os-grid {
+.dsh-os-editor-body {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  grid-template-columns: minmax(0, 1.35fr) minmax(220px, 1fr);
+  gap: 14px;
+}
+@media (max-width: 680px) {
+  .dsh-os-editor-body {
+    grid-template-columns: 1fr;
+  }
+}
+.dsh-os-color-rows {
+  display: flex;
+  flex-direction: column;
   gap: 10px;
 }
-.dsh-mygo-os-card {
+.dsh-os-color-row {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.18));
+  background: var(--dsw-alias-bg-base, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dsh-os-color-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dsh-os-color-inputs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dsh-os-color-picker {
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(128,128,128,0.3);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+.dsh-os-hex-input {
+  width: 78px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.28));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  color: inherit;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+.dsh-os-sliders {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.dsh-os-slider-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-os-slider-field input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.dsh-os-preview-card {
+  border-radius: 10px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
-  min-width: 0;
+  border: 1px solid transparent;
 }
-.dsh-mygo-os-card strong {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.dsh-os-derived-grid {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 5px;
 }
-.dsh-mygo-os-card--active {
-  border-color: var(--dsh-accent, #3b82f6);
-  box-shadow: 0 0 0 1px var(--dsh-accent, #3b82f6);
-}
-.dsh-mygo-os-swatches {
+.dsh-os-derived-chip {
   display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.dsh-os-derived-swatch {
+  height: 18px;
+  border-radius: 4px;
+  border: 1px solid rgba(128,128,128,0.25);
+}
+.dsh-os-wcag-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+.dsh-os-wcag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dsh-os-grade {
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.dsh-os-grade[data-grade="AAA"],
+.dsh-os-grade[data-grade="AA"] {
+  background: rgba(22, 163, 74, 0.16);
+  color: #16a34a;
+}
+.dsh-os-grade[data-grade="LOW"] {
+  background: rgba(220, 38, 38, 0.16);
+  color: #dc2626;
+}
+.dsh-os-btn {
+  appearance: none;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.28));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
   align-items: center;
   gap: 5px;
 }
-.dsh-mygo-os-dot {
-  width: 14px;
-  height: 14px;
-  border-radius: 999px;
-  border: 1px solid rgba(128, 128, 128, 0.35);
+.dsh-os-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+}
+.dsh-os-btn-primary {
+  background: var(--dsh-accent, #2b5ce6);
+  color: var(--dsh-accent-fg, #ffffff);
+  border-color: transparent;
+}
+.dsh-os-btn-primary:hover {
+  opacity: 0.92;
+  background: var(--dsh-accent, #2b5ce6);
+}
+.dsh-os-seg {
+  display: inline-flex;
+  border-radius: 7px;
+  padding: 2px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.24));
+  background: var(--dsw-alias-bg-base, transparent);
+}
+.dsh-os-seg button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.dsh-os-seg button[data-active="true"] {
+  background: var(--dsh-accent, #2b5ce6);
+  color: var(--dsh-accent-fg, #ffffff);
+}
+.dsh-os-select {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.26));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: inherit;
+  font-size: 12px;
+}
+.dsh-os-details {
+  border-radius: 10px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
+  padding: 10px 12px;
+}
+.dsh-os-details summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.dsh-os-skipped-list {
+  margin: 8px 0 0 0;
+  padding-left: 16px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
 }
 `
 
-function ensureUiStyles(): void {
-  if (typeof document === 'undefined' || !document.head) return
-  if (document.getElementById(STYLE_TAG_ID)) return
-  const style = document.createElement('style')
-  style.id = STYLE_TAG_ID
-  style.textContent = UI_CSS
-  document.head.appendChild(style)
+function ensureUiStyles(doc: Document | undefined): void {
+  if (!doc || !doc.head) return
+  let el = doc.getElementById(UI_STYLE_ELEMENT_ID)
+  if (!el) {
+    el = doc.createElement('style')
+    el.id = UI_STYLE_ELEMENT_ID
+    doc.head.appendChild(el)
+  }
+  if (el.textContent !== UI_CSS) el.textContent = UI_CSS
 }
 
-function renderPaletteIcon(React: ReactLike, size: number) {
+function PaletteSectionIcon(props: { readonly size?: number; readonly active?: boolean }): unknown {
+  const React = getReact()
+  const size = typeof props?.size === 'number' ? props.size : 16
   return React.createElement(
     'svg',
     {
       width: size,
       height: size,
-      viewBox: '0 0 24 24',
+      viewBox: '0 0 16 16',
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: 1.9,
+      strokeWidth: 1.5,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
-      'aria-hidden': true,
-      style: { flexShrink: 0, display: 'block' },
+      'aria-hidden': 'true',
     },
     React.createElement('path', {
-      d: 'M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z',
+      d: 'M8 2.25A5.75 5.75 0 1 0 13.75 8c0-.9-.65-1.5-1.45-1.5H10.6a1.1 1.1 0 0 1-1.1-1.1c0-.32.14-.62.35-.86.44-.5.2-1.29-.47-1.66A5.7 5.7 0 0 0 8 2.25Z',
     }),
-    React.createElement('circle', { cx: 13.5, cy: 6.5, r: 0.75, fill: 'currentColor' }),
-    React.createElement('circle', { cx: 17.5, cy: 10.5, r: 0.75, fill: 'currentColor' }),
-    React.createElement('circle', { cx: 8.5, cy: 7.5, r: 0.75, fill: 'currentColor' }),
-    React.createElement('circle', { cx: 6.5, cy: 12.5, r: 0.75, fill: 'currentColor' }),
+    React.createElement('circle', { cx: 5.5, cy: 7.2, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+    React.createElement('circle', { cx: 7.5, cy: 5.2, r: 0.7, fill: 'currentColor', stroke: 'none' }),
+    React.createElement('circle', { cx: 5.8, cy: 10.2, r: 0.7, fill: 'currentColor', stroke: 'none' }),
   )
 }
 
-function createInteractiveSkinsPanel(localeSvc?: LocaleServiceLike) {
-  return function OfflineSkinsInteractivePanel(props?: { readonly hideHeading?: boolean }) {
+function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
+  return function AppearanceSettingsSection(): unknown {
     const React = getReact()
-    const h = React.createElement
-    const locale = detectActiveLocale(localeSvc)
+    const locale = detectActiveLocale(ctx.locale)
 
-    const initial = readSelection()
-    const liveDoc = typeof document !== 'undefined' ? (document as unknown as MinimalDocumentLike) : undefined
-    const [activeThemeId, setActiveThemeId] = React.useState<string | null>(
-      initial?.kind === 'theme' ? initial.id : null,
+    const [savedState, setSavedState] = React.useState<StoredClientAppearance>(() =>
+      readStoredAppearance(),
     )
-    const [activeSkinId, setActiveSkinId] = React.useState<string | null>(
-      initial?.kind === 'skin' ? initial.id : null,
-    )
-    const [appearance, setAppearance] = React.useState<ThemeAppearance>(
-      initial && initial.kind !== 'none'
-        ? initial.appearance
-        : detectCurrentDomAppearance(liveDoc),
-    )
-    const [themeColor, setThemeColor] = React.useState<string>(() => {
-      const meta = liveDoc?.head?.querySelector?.('meta[name="theme-color"]') as { content?: string } | null
-      return meta?.content && /^#[0-9a-f]{6}$/i.test(meta.content) ? meta.content : '#1e1e2e'
-    })
-    const [localSkins, setLocalSkins] = React.useState<readonly ClientSkinDescriptor[]>([])
-
-    React.useEffect(() => {
-      ensureUiStyles()
-      let alive = true
-      const safeFetch = createOfflineSafeFetch(fetch.bind(globalThis))
-      safeFetch(resolveCatalogUrl(), { credentials: 'same-origin' })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((data: { skins?: ClientSkinDescriptor[] } | null) => {
-          if (!alive || !data || !Array.isArray(data.skins)) return
-          setLocalSkins(data.skins)
-        })
-        .catch(() => {
-          // Offline catalog unavailable; built-in 10 themes remain available.
-        })
-      return () => { alive = false }
+    const initialDraftPalette = React.useMemo((): CorePalette => {
+      if (savedState.customPalette) return savedState.customPalette
+      const activePreset = getBuiltinThemeById(savedState.activeThemeId) ?? BUILTIN_THEMES[4]
+      return {
+        appearance: activePreset.appearance,
+        bg: activePreset.bg,
+        bgElevated: activePreset.bgElevated,
+        fg: activePreset.fg,
+        accent: activePreset.accent,
+      }
     }, [])
 
-    const handleSelectTheme = (themeId: string) => {
-      if (typeof document === 'undefined') return
-      const res = applyBuiltinTheme(document as unknown as MinimalDocumentLike, themeId)
-      setActiveThemeId(res.theme.id)
-      setActiveSkinId(null)
-      setAppearance(res.theme.appearance)
-      setThemeColor(res.themeColor)
-      writeSelection({ kind: 'theme', id: res.theme.id, appearance: res.theme.appearance })
-    }
+    const [draftPalette, setDraftPalette] = React.useState<CorePalette>(initialDraftPalette)
+    const [hexInputs, setHexInputs] = React.useState<Record<'bg' | 'bgElevated' | 'fg' | 'accent', string>>({
+      bg: initialDraftPalette.bg,
+      bgElevated: initialDraftPalette.bgElevated,
+      fg: initialDraftPalette.fg,
+      accent: initialDraftPalette.accent,
+    })
+    const [dirty, setDirty] = React.useState(false)
+    const [saving, setSaving] = React.useState(false)
+    const [savedFlash, setSavedFlash] = React.useState(false)
+    const [localThemes, setLocalThemes] = React.useState<readonly LocalJsonThemeView[]>([])
+    const [skippedFiles, setSkippedFiles] = React.useState<readonly SkippedSkinFileView[]>([])
 
-    const handleSelectSkin = (skin: ClientSkinDescriptor, nextAppearance: ThemeAppearance = appearance) => {
-      if (typeof document === 'undefined') return
-      const res = applyOfflineSkin(document as unknown as MinimalDocumentLike, skin, nextAppearance)
-      setActiveSkinId(res.skinId)
-      setActiveThemeId(null)
-      setAppearance(res.appearance)
-      setThemeColor(res.themeColor)
-      writeSelection({ kind: 'skin', id: res.skinId, appearance: res.appearance })
-    }
+    const dirtyRef = React.useRef(dirty)
+    dirtyRef.current = dirty
+    const savedStateRef = React.useRef(savedState)
+    savedStateRef.current = savedState
+    const localThemesRef = React.useRef(localThemes)
+    localThemesRef.current = localThemes
+    const rafRef = React.useRef<number | null>(null)
 
-    const handleAppearanceToggle = (next: ThemeAppearance) => {
-      setAppearance(next)
-      if (activeSkinId) {
-        const found = localSkins.find((s) => s.id === activeSkinId)
-        if (found) handleSelectSkin(found, next)
-      } else if (!activeThemeId && typeof document !== 'undefined') {
-        syncDshAppearance(document as unknown as MinimalDocumentLike, next)
-        writeSelection({ kind: 'none', id: '', appearance: next })
+    React.useEffect(() => {
+      ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
+    }, [])
+
+    // Load catalog (local JSON themes + skipped files) & reconcile with Host persisted state
+    React.useEffect(() => {
+      if (typeof fetch !== 'function') return
+      let cancelled = false
+      ;(async () => {
+        try {
+          const [catRes, stateRes] = await Promise.all([
+            fetch(API_CATALOG_URL, { credentials: 'same-origin' }),
+            fetch(API_STATE_URL, { credentials: 'same-origin' }),
+          ])
+          let loadedLocals: readonly LocalJsonThemeView[] = []
+          if (catRes.ok) {
+            const cat = (await catRes.json()) as {
+              localThemes?: LocalJsonThemeView[]
+              skippedFiles?: SkippedSkinFileView[]
+            }
+            loadedLocals = Array.isArray(cat.localThemes) ? cat.localThemes : []
+            if (!cancelled) {
+              setLocalThemes(loadedLocals)
+              setSkippedFiles(Array.isArray(cat.skippedFiles) ? cat.skippedFiles : [])
+            }
+          }
+          if (stateRes.ok && !cancelled) {
+            const hostState = (await stateRes.json()) as {
+              activeThemeId?: string
+              customPalette?: CorePalette | null
+            }
+            if (hostState && typeof hostState.activeThemeId === 'string') {
+              const merged: StoredClientAppearance = {
+                version: 2,
+                activeThemeId: hostState.activeThemeId,
+                customPalette: hostState.customPalette ?? null,
+                migrationNotice: savedStateRef.current.migrationNotice ?? null,
+              }
+              setSavedState(merged)
+              writeStoredAppearance(merged)
+              if (!dirtyRef.current && typeof document !== 'undefined') {
+                applyStoredToDocument(document as unknown as DocumentLike, merged, loadedLocals)
+              }
+            }
+          }
+        } catch {
+          // Offline / test fallback
+        }
+      })()
+      return () => {
+        cancelled = true
       }
-    }
+    }, [])
 
-    const handleResetDefault = () => {
+    // Revert unsaved draft & release peek mode automatically on unmount / modal close
+    React.useEffect(() => {
+      return () => {
+        if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafRef.current)
+        }
+        if (typeof document !== 'undefined') {
+          setPeekShellMode(document as unknown as DocumentLike, false)
+          if (dirtyRef.current) {
+            applyStoredToDocument(
+              document as unknown as DocumentLike,
+              savedStateRef.current,
+              localThemesRef.current,
+            )
+            showFloatingToast(document, t(locale, 'panel.draftRevertedToast'))
+          }
+        }
+      }
+    }, [locale])
+
+    // Live rAF-throttled in-place CSS preview during palette editing
+    const scheduleLivePreview = React.useCallback((nextPalette: CorePalette) => {
       if (typeof document === 'undefined') return
-      resetOfflineAppearance(document as unknown as MinimalDocumentLike)
-      setActiveThemeId(null)
-      setActiveSkinId(null)
-      writeSelection({ kind: 'none', id: '', appearance })
+      const run = () => {
+        rafRef.current = null
+        applyCustomPalette(document as unknown as DocumentLike, nextPalette)
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafRef.current)
+        }
+        rafRef.current = requestAnimationFrame(run)
+      } else {
+        run()
+      }
+    }, [])
+
+    const persistState = React.useCallback(async (next: StoredClientAppearance) => {
+      setSavedState(next)
+      savedStateRef.current = next
+      writeStoredAppearance(next)
+      if (typeof document !== 'undefined') {
+        applyStoredToDocument(document as unknown as DocumentLike, next, localThemesRef.current)
+      }
+      if (typeof fetch !== 'function') return
+      setSaving(true)
+      try {
+        await fetch(API_STATE_URL, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            activeThemeId: next.activeThemeId,
+            customPalette: next.customPalette,
+          }),
+        })
+        setSavedFlash(true)
+        setTimeout(() => setSavedFlash(false), 1600)
+      } catch {
+        // localStorage already updated
+      } finally {
+        setSaving(false)
+      }
+    }, [])
+
+    const selectPresetOrLocal = React.useCallback(
+      (id: string, palette: CorePalette) => {
+        setDirty(false)
+        dirtyRef.current = false
+        setDraftPalette(palette)
+        setHexInputs({
+          bg: palette.bg,
+          bgElevated: palette.bgElevated,
+          fg: palette.fg,
+          accent: palette.accent,
+        })
+        void persistState({
+          version: 2,
+          activeThemeId: id,
+          customPalette: savedStateRef.current.customPalette,
+          migrationNotice: null,
+        })
+      },
+      [persistState],
+    )
+
+    const updateDraftColor = React.useCallback(
+      (key: 'bg' | 'bgElevated' | 'fg' | 'accent', hex: string) => {
+        const norm = normalizeHex(hex)
+        setHexInputs((prev) => ({ ...prev, [key]: hex }))
+        if (!norm) return
+        setDraftPalette((prev) => {
+          const next: CorePalette = { ...prev, [key]: norm }
+          setDirty(true)
+          dirtyRef.current = true
+          scheduleLivePreview(next)
+          return next
+        })
+      },
+      [scheduleLivePreview],
+    )
+
+    const updateDraftPolarity = React.useCallback(
+      (appearance: ThemeAppearance) => {
+        setDraftPalette((prev) => {
+          const next: CorePalette = { ...prev, appearance }
+          setDirty(true)
+          dirtyRef.current = true
+          scheduleLivePreview(next)
+          return next
+        })
+      },
+      [scheduleLivePreview],
+    )
+
+    const importPresetIntoDraft = React.useCallback(
+      (presetId: string) => {
+        const preset = getBuiltinThemeById(presetId)
+        if (!preset) return
+        const next: CorePalette = {
+          appearance: preset.appearance,
+          bg: preset.bg,
+          bgElevated: preset.bgElevated,
+          fg: preset.fg,
+          accent: preset.accent,
+        }
+        setDraftPalette(next)
+        setHexInputs({
+          bg: next.bg,
+          bgElevated: next.bgElevated,
+          fg: next.fg,
+          accent: next.accent,
+        })
+        setDirty(true)
+        dirtyRef.current = true
+        scheduleLivePreview(next)
+      },
+      [scheduleLivePreview],
+    )
+
+    const handleSaveCustom = React.useCallback(() => {
+      setDirty(false)
+      dirtyRef.current = false
+      void persistState({
+        version: 2,
+        activeThemeId: CUSTOM_THEME_ID,
+        customPalette: draftPalette,
+        migrationNotice: null,
+      })
+    }, [draftPalette, persistState])
+
+    const handleResetDefault = React.useCallback(() => {
+      const def = getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
+      selectPresetOrLocal(def.id, {
+        appearance: def.appearance,
+        bg: def.bg,
+        bgElevated: def.bgElevated,
+        fg: def.fg,
+        accent: def.accent,
+      })
+    }, [selectPresetOrLocal])
+
+    // Hold to peek entire UI (sets html[data-dsh-peek-shell="true"] while pointer held)
+    const startPeek = React.useCallback(() => {
+      if (typeof document !== 'undefined') {
+        setPeekShellMode(document as unknown as DocumentLike, true)
+      }
+      if (typeof window !== 'undefined') {
+        const stop = () => {
+          if (typeof document !== 'undefined') {
+            setPeekShellMode(document as unknown as DocumentLike, false)
+          }
+          window.removeEventListener('pointerup', stop)
+          window.removeEventListener('pointercancel', stop)
+          window.removeEventListener('blur', stop)
+        }
+        window.addEventListener('pointerup', stop)
+        window.addEventListener('pointercancel', stop)
+        window.addEventListener('blur', stop)
+      }
+    }, [])
+
+    const derived: DerivedPaletteTokens = React.useMemo(
+      () => derivePaletteTokens(draftPalette),
+      [draftPalette],
+    )
+
+    const ratios = React.useMemo(
+      () => ({
+        fgBg: contrastRatio(derived.fg, derived.bg),
+        mutedBg: contrastRatio(derived.fgMuted, derived.bg),
+        accentBtn: contrastRatio(derived.accentFg, derived.accent),
+      }),
+      [derived],
+    )
+    const allPassAa = ratios.fgBg >= 4.5 && ratios.mutedBg >= 4.5 && ratios.accentBtn >= 4.5
+
+    const lightPresets = BUILTIN_THEMES.filter((x) => x.appearance === 'light')
+    const darkPresets = BUILTIN_THEMES.filter((x) => x.appearance === 'dark')
+
+    const renderPresetCard = (theme: BuiltinThemeDefinition) => {
+      const active = !dirty && savedState.activeThemeId === theme.id
+      return React.createElement(
+        'button',
+        {
+          key: theme.id,
+          type: 'button',
+          className: 'dsh-os-card',
+          'data-active': active ? 'true' : undefined,
+          onClick: () =>
+            selectPresetOrLocal(theme.id, {
+              appearance: theme.appearance,
+              bg: theme.bg,
+              bgElevated: theme.bgElevated,
+              fg: theme.fg,
+              accent: theme.accent,
+            }),
+        },
+        React.createElement(
+          'div',
+          { className: 'dsh-os-swatches' },
+          React.createElement('span', { style: { background: theme.bg } }),
+          React.createElement('span', { style: { background: theme.bgElevated } }),
+          React.createElement('span', { style: { background: theme.fg } }),
+          React.createElement('span', { style: { background: theme.accent } }),
+        ),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-card-head' },
+          React.createElement('span', null, locale === 'zh' ? theme.nameZh : theme.name),
+          active
+            ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
+            : null,
+        ),
+      )
     }
 
-    return h(
-      'section',
-      { className: 'dsh-mygo-os-panel', 'aria-label': t(locale, 'panel.title') },
-      !props?.hideHeading
-        ? h(
-            'header',
-            null,
-            h('h2', null, t(locale, 'panel.title')),
-            h('p', { className: 'dsh-mygo-os-sub' }, t(locale, 'panel.subtitle')),
-          )
-        : null,
-      h(
+    const colorFields: ReadonlyArray<readonly ['bg' | 'bgElevated' | 'fg' | 'accent', OfflineSkinsLocaleKey]> = [
+      ['bg', 'editor.colorBg'],
+      ['bgElevated', 'editor.colorBgElevated'],
+      ['fg', 'editor.colorFg'],
+      ['accent', 'editor.colorAccent'],
+    ]
+
+    const derivedChips: ReadonlyArray<readonly [string, string]> = [
+      ['surface', derived.surface],
+      ['fgMuted', derived.fgMuted],
+      ['border', derived.border],
+      ['codeBg', derived.codeBg],
+      ['accentFg', derived.accentFg],
+    ]
+
+    return React.createElement(
+      'div',
+      { className: 'dsh-os-wrap', 'data-offline-skins-settings': 'true' },
+      // Top header
+      React.createElement(
         'div',
-        { className: 'dsh-mygo-os-bar' },
-        h('span', { className: 'dsh-mygo-os-badge' }, t(locale, 'badge.offlineOnly')),
-        h('span', { className: 'dsh-mygo-os-badge' }, t(locale, 'themeColor.label', { color: themeColor })),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-mygo-os-chip',
-            'aria-pressed': appearance === 'dark',
-            onClick: () => handleAppearanceToggle('dark'),
-          },
-          t(locale, 'appearance.dark'),
+        { className: 'dsh-os-header' },
+        React.createElement(
+          'div',
+          null,
+          React.createElement('h3', { className: 'dsh-os-title' }, t(locale, 'panel.title')),
+          React.createElement('p', { className: 'dsh-os-sub' }, t(locale, 'panel.subtitle')),
         ),
-        h(
+        React.createElement(
           'button',
           {
             type: 'button',
-            className: 'dsh-mygo-os-chip',
-            'aria-pressed': appearance === 'light',
-            onClick: () => handleAppearanceToggle('light'),
+            className: 'dsh-os-btn',
+            onPointerDown: startPeek,
           },
-          t(locale, 'appearance.light'),
-        ),
-        h(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-mygo-os-chip',
-            onClick: handleResetDefault,
-          },
-          t(locale, 'actions.resetDefault'),
+          t(locale, 'panel.peekHold'),
         ),
       ),
-      h(
+
+      // One-time legacy removed-skin migration notice
+      savedState.migrationNotice
+        ? React.createElement(
+            'div',
+            { className: 'dsh-os-notice', role: 'status' },
+            React.createElement(
+              'span',
+              null,
+              t(locale, 'panel.legacyMigratedNotice', {
+                id: savedState.migrationNotice.fromId,
+                target: savedState.migrationNotice.toId,
+              }),
+            ),
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-os-btn',
+                onClick: () => {
+                  const next = { ...savedState, migrationNotice: null }
+                  setSavedState(next)
+                  writeStoredAppearance(next)
+                },
+              },
+              t(locale, 'panel.dismiss'),
+            ),
+          )
+        : null,
+
+      // Light presets (4)
+      React.createElement(
         'div',
         null,
-        h('h3', null, t(locale, 'section.builtinThemes')),
-        h(
+        React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.lightGroup')),
+        React.createElement('div', { className: 'dsh-os-grid' }, ...lightPresets.map(renderPresetCard)),
+      ),
+
+      // Dark presets (6)
+      React.createElement(
+        'div',
+        null,
+        React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.darkGroup')),
+        React.createElement('div', { className: 'dsh-os-grid' }, ...darkPresets.map(renderPresetCard)),
+      ),
+
+      // 4-Color OKLab Live Palette Editor
+      React.createElement(
+        'div',
+        { className: 'dsh-os-editor' },
+        React.createElement(
           'div',
-          { className: 'dsh-mygo-os-grid' },
-          ...BUILTIN_THEMES.map((theme) => {
-            const isActive = activeThemeId === theme.id
-            const label = locale === 'en' ? theme.nameEn : theme.nameZh
-            return h(
+          { className: 'dsh-os-editor-top' },
+          React.createElement('strong', { style: { fontSize: '13.5px' } }, t(locale, 'editor.title')),
+          React.createElement(
+            'div',
+            { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+            React.createElement(
               'div',
-              {
-                key: theme.id,
-                className: isActive ? 'dsh-mygo-os-card dsh-mygo-os-card--active' : 'dsh-mygo-os-card',
-              },
-              h('strong', { style: { fontSize: '12.5px' } }, label),
-              h(
-                'div',
-                { className: 'dsh-mygo-os-swatches' },
-                h('span', { className: 'dsh-mygo-os-dot', style: { background: theme.tokens.bg } }),
-                h('span', { className: 'dsh-mygo-os-dot', style: { background: theme.tokens.surface } }),
-                h('span', { className: 'dsh-mygo-os-dot', style: { background: theme.tokens.accent } }),
-                h('span', { className: 'dsh-mygo-os-dot', style: { background: theme.tokens.fg } }),
-              ),
-              h(
+              { className: 'dsh-os-seg', role: 'radiogroup', 'aria-label': t(locale, 'editor.basePolarity') },
+              React.createElement(
                 'button',
                 {
                   type: 'button',
-                  className: 'dsh-mygo-os-chip',
-                  'aria-pressed': isActive,
-                  onClick: () => handleSelectTheme(theme.id),
+                  'data-active': draftPalette.appearance === 'light' ? 'true' : undefined,
+                  onClick: () => updateDraftPolarity('light'),
                 },
-                isActive ? t(locale, 'status.active') : t(locale, 'actions.apply'),
+                t(locale, 'editor.light'),
               ),
-            )
-          }),
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  'data-active': draftPalette.appearance === 'dark' ? 'true' : undefined,
+                  onClick: () => updateDraftPolarity('dark'),
+                },
+                t(locale, 'editor.dark'),
+              ),
+            ),
+            React.createElement(
+              'select',
+              {
+                className: 'dsh-os-select',
+                value: '',
+                onChange: (e: Event) => {
+                  const val = (e.target as HTMLSelectElement).value
+                  if (val) importPresetIntoDraft(val)
+                },
+              },
+              React.createElement('option', { value: '' }, t(locale, 'editor.importPreset')),
+              ...BUILTIN_THEMES.map((theme) =>
+                React.createElement(
+                  'option',
+                  { key: theme.id, value: theme.id },
+                  locale === 'zh' ? theme.nameZh : theme.name,
+                ),
+              ),
+            ),
+          ),
         ),
-      ),
-      h(
-        'div',
-        null,
-        h('h3', null, t(locale, 'section.localSkins')),
-        localSkins.length === 0
-          ? h('p', { className: 'dsh-mygo-os-sub' }, t(locale, 'empty.localSkins'))
-          : h(
-              'div',
-              { className: 'dsh-mygo-os-grid' },
-              ...localSkins.map((skin) => {
-                const isActive = activeSkinId === skin.id
-                const label = locale === 'en' ? skin.nameEn : skin.name
-                return h(
+
+        React.createElement(
+          'div',
+          { className: 'dsh-os-editor-body' },
+          // Left: 4 core color rows with color input + hex input + Hue/Lightness sliders
+          React.createElement(
+            'div',
+            { className: 'dsh-os-color-rows' },
+            ...colorFields.map(([key, labelKey]) => {
+              const hsl = hexToHsl(draftPalette[key])
+              return React.createElement(
+                'div',
+                { key, className: 'dsh-os-color-row' },
+                React.createElement(
                   'div',
-                  {
-                    key: skin.id,
-                    className: isActive ? 'dsh-mygo-os-card dsh-mygo-os-card--active' : 'dsh-mygo-os-card',
-                  },
-                  h('strong', { style: { fontSize: '12.5px' } }, label),
-                  h(
+                  { className: 'dsh-os-color-row-head' },
+                  React.createElement('span', { style: { fontSize: '12px', fontWeight: 500 } }, t(locale, labelKey)),
+                  React.createElement(
                     'div',
-                    { className: 'dsh-mygo-os-swatches' },
-                    h('span', { className: 'dsh-mygo-os-dot', style: { background: skin.accent } }),
-                    h('span', { className: 'dsh-mygo-os-dot', style: { background: skin.themeColorDark } }),
-                    h('span', { className: 'dsh-mygo-os-dot', style: { background: skin.themeColorLight } }),
+                    { className: 'dsh-os-color-inputs' },
+                    React.createElement('input', {
+                      type: 'color',
+                      className: 'dsh-os-color-picker',
+                      value: draftPalette[key],
+                      onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
+                    }),
+                    React.createElement('input', {
+                      type: 'text',
+                      className: 'dsh-os-hex-input',
+                      value: hexInputs[key],
+                      maxLength: 7,
+                      onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
+                    }),
                   ),
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'dsh-mygo-os-chip',
-                      'aria-pressed': isActive,
-                      onClick: () => handleSelectSkin(skin),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'dsh-os-sliders' },
+                  React.createElement(
+                    'label',
+                    { className: 'dsh-os-slider-field' },
+                    React.createElement('span', null, t(locale, 'editor.hue')),
+                    React.createElement('input', {
+                      type: 'range',
+                      min: 0,
+                      max: 359,
+                      value: hsl.h,
+                      onChange: (e: Event) => {
+                        const nextH = Number((e.target as HTMLInputElement).value)
+                        updateDraftColor(key, hslToHex({ h: nextH, s: Math.max(hsl.s, 12), l: hsl.l }))
+                      },
+                    }),
+                  ),
+                  React.createElement(
+                    'label',
+                    { className: 'dsh-os-slider-field' },
+                    React.createElement('span', null, t(locale, 'editor.lightness')),
+                    React.createElement('input', {
+                      type: 'range',
+                      min: 0,
+                      max: 100,
+                      value: hsl.l,
+                      onChange: (e: Event) => {
+                        const nextL = Number((e.target as HTMLInputElement).value)
+                        updateDraftColor(key, hslToHex({ h: hsl.h, s: hsl.s, l: nextL }))
+                      },
+                    }),
+                  ),
+                ),
+              )
+            }),
+          ),
+
+          // Right: Live mini preview + 5 derived OKLab swatches + WCAG contrast readout
+          React.createElement(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            React.createElement(
+              'div',
+              {
+                className: 'dsh-os-preview-card',
+                style: {
+                  background: derived.bg,
+                  color: derived.fg,
+                  borderColor: derived.border,
+                },
+              },
+              React.createElement(
+                'div',
+                { style: { fontSize: '11px', color: derived.fgMuted, fontWeight: 500 } },
+                t(locale, 'editor.previewTitle'),
+              ),
+              React.createElement(
+                'div',
+                {
+                  style: {
+                    alignSelf: 'flex-end',
+                    background: derived.surface,
+                    padding: '6px 9px',
+                    borderRadius: '10px',
+                    fontSize: '11.5px',
+                  },
+                },
+                t(locale, 'editor.previewUserMsg'),
+              ),
+              React.createElement(
+                'div',
+                { style: { fontSize: '11.5px', lineHeight: 1.4 } },
+                t(locale, 'editor.previewBotMsg'),
+              ),
+              React.createElement(
+                'pre',
+                {
+                  style: {
+                    margin: 0,
+                    padding: '6px 8px',
+                    borderRadius: '7px',
+                    background: derived.codeBg,
+                    border: `1px solid ${derived.border}`,
+                    fontSize: '11px',
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  },
+                },
+                t(locale, 'editor.previewCode'),
+              ),
+              React.createElement(
+                'div',
+                { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' } },
+                React.createElement('span', { style: { fontSize: '10.5px', color: derived.fgMuted } }, 'DSH MyGo'),
+                React.createElement(
+                  'span',
+                  {
+                    style: {
+                      background: derived.accent,
+                      color: derived.accentFg,
+                      padding: '3px 9px',
+                      borderRadius: '6px',
+                      fontSize: '11px',
+                      fontWeight: 600,
                     },
-                    isActive ? t(locale, 'status.active') : t(locale, 'actions.apply'),
+                  },
+                  t(locale, 'editor.previewAction'),
+                ),
+              ),
+            ),
+
+            // 5 derived OKLab swatches
+            React.createElement(
+              'div',
+              null,
+              React.createElement(
+                'div',
+                { style: { fontSize: '11px', fontWeight: 550, marginBottom: '5px', color: 'var(--dsw-alias-label-secondary)' } },
+                t(locale, 'editor.derivedTitle'),
+              ),
+              React.createElement(
+                'div',
+                { className: 'dsh-os-derived-grid' },
+                ...derivedChips.map(([label, hex]) =>
+                  React.createElement(
+                    'div',
+                    { key: label, className: 'dsh-os-derived-chip', title: `${label}: ${hex}` },
+                    React.createElement('span', { className: 'dsh-os-derived-swatch', style: { background: hex } }),
+                    React.createElement('span', null, label),
+                  ),
+                ),
+              ),
+            ),
+
+            // WCAG contrast checks
+            React.createElement(
+              'div',
+              { className: 'dsh-os-wcag-list' },
+              ...(
+                [
+                  ['editor.contrastFgBg', ratios.fgBg],
+                  ['editor.contrastMutedBg', ratios.mutedBg],
+                  ['editor.contrastAccent', ratios.accentBtn],
+                ] as ReadonlyArray<readonly [OfflineSkinsLocaleKey, number]>
+              ).map(([labelKey, ratio]) => {
+                const grade = wcagGrade(ratio)
+                return React.createElement(
+                  'div',
+                  { key: labelKey, className: 'dsh-os-wcag-row' },
+                  React.createElement('span', null, t(locale, labelKey)),
+                  React.createElement(
+                    'span',
+                    { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+                    React.createElement('span', null, `${ratio.toFixed(2)}:1`),
+                    React.createElement('span', { className: 'dsh-os-grade', 'data-grade': grade }, grade),
                   ),
                 )
               }),
-            ),
-      ),
-    )
-  }
-}
-
-function createSidebarTrigger(
-  PanelComponent: (props?: { readonly hideHeading?: boolean }) => unknown,
-  localeSvc?: LocaleServiceLike,
-) {
-  return function OfflineSkinsSidebarTrigger(props: { readonly wide?: boolean }) {
-    const React = getReact()
-    const h = React.createElement
-    const locale = detectActiveLocale(localeSvc)
-    const wide = props?.wide !== false
-    const [open, setOpen] = React.useState(false)
-
-    React.useEffect(() => {
-      ensureUiStyles()
-      if (!open || typeof window === 'undefined') return
-      const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.key === 'Escape') setOpen(false)
-      }
-      window.addEventListener('keydown', onKeyDown)
-      return () => window.removeEventListener('keydown', onKeyDown)
-    }, [open])
-
-    return h(
-      'div',
-      { style: { width: '100%' } },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: wide ? 'dsh-mygo-os-btn' : 'dsh-mygo-os-btn dsh-mygo-os-btn--rail',
-          title: t(locale, 'sidebar.tooltip'),
-          'aria-label': t(locale, 'sidebar.button'),
-          'data-dsh-mygo-action': 'offline-skins',
-          onClick: () => setOpen(true),
-        },
-        renderPaletteIcon(React, wide ? 16 : 18),
-        wide ? h('span', null, t(locale, 'sidebar.button')) : null,
-      ),
-      open
-        ? h(
-            'div',
-            {
-              className: 'dsh-mygo-os-backdrop',
-              role: 'dialog',
-              'aria-modal': true,
-              'aria-label': t(locale, 'panel.title'),
-              onClick: (ev: { target: unknown; currentTarget: unknown }) => {
-                if (ev.target === ev.currentTarget) setOpen(false)
-              },
-            },
-            h(
-              'div',
-              { className: 'dsh-mygo-os-modal' },
-              h(
+              React.createElement(
                 'div',
-                { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' } },
-                h(
-                  'div',
-                  null,
-                  h('h2', { style: { margin: 0, fontSize: '18px' } }, t(locale, 'panel.title')),
-                  h('p', { className: 'dsh-mygo-os-sub' }, t(locale, 'panel.subtitle')),
-                ),
-                h(
+                { style: { fontSize: '11px', marginTop: '2px', color: allPassAa ? 'var(--dsw-alias-label-secondary)' : '#dc2626' } },
+                t(locale, allPassAa ? 'editor.contrastOk' : 'editor.contrastWarning'),
+              ),
+            ),
+          ),
+        ),
+
+        // Footer actions: Save / Reset
+        React.createElement(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px' } },
+          React.createElement(
+            'button',
+            { type: 'button', className: 'dsh-os-btn', onClick: handleResetDefault },
+            t(locale, 'panel.resetDefault'),
+          ),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-os-btn dsh-os-btn-primary',
+              disabled: saving,
+              onClick: handleSaveCustom,
+            },
+            savedFlash ? t(locale, 'panel.saved') : t(locale, 'panel.save'),
+          ),
+        ),
+      ),
+
+      // Collapsible local JSON extensions & skipped invalid files disclosure
+      React.createElement(
+        'details',
+        { className: 'dsh-os-details' },
+        React.createElement(
+          'summary',
+          null,
+          `${t(locale, 'local.summary')} · ${t(locale, 'local.loadedCount', { count: localThemes.length })}` +
+            (skippedFiles.length > 0
+              ? ` · ${t(locale, 'local.skippedCount', { count: skippedFiles.length })}`
+              : ''),
+        ),
+        localThemes.length === 0 && skippedFiles.length === 0
+          ? React.createElement(
+              'p',
+              { style: { margin: '8px 0 0 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
+              t(locale, 'local.empty'),
+            )
+          : null,
+        localThemes.length > 0
+          ? React.createElement(
+              'div',
+              { className: 'dsh-os-grid', style: { marginTop: '10px' } },
+              ...localThemes.map((lt) => {
+                const active = !dirty && savedState.activeThemeId === lt.id
+                return React.createElement(
                   'button',
                   {
+                    key: lt.id,
                     type: 'button',
-                    className: 'dsh-mygo-os-chip',
-                    onClick: () => setOpen(false),
+                    className: 'dsh-os-card',
+                    'data-active': active ? 'true' : undefined,
+                    onClick: () =>
+                      selectPresetOrLocal(lt.id, {
+                        appearance: lt.appearance,
+                        bg: lt.bg,
+                        bgElevated: lt.bgElevated,
+                        fg: lt.fg,
+                        accent: lt.accent,
+                      }),
                   },
-                  t(locale, 'modal.close'),
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-os-swatches' },
+                    React.createElement('span', { style: { background: lt.bg } }),
+                    React.createElement('span', { style: { background: lt.bgElevated } }),
+                    React.createElement('span', { style: { background: lt.fg } }),
+                    React.createElement('span', { style: { background: lt.accent } }),
+                  ),
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-os-card-head' },
+                    React.createElement('span', { title: lt.fileName }, lt.name),
+                    active
+                      ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
+                      : null,
+                  ),
+                )
+              }),
+            )
+          : null,
+        skippedFiles.length > 0
+          ? React.createElement(
+              'div',
+              { style: { marginTop: '10px' } },
+              React.createElement('div', { style: { fontSize: '12px', fontWeight: 550 } }, t(locale, 'local.skippedTitle')),
+              React.createElement(
+                'ul',
+                { className: 'dsh-os-skipped-list' },
+                ...skippedFiles.map((sf) =>
+                  React.createElement('li', { key: sf.fileName }, `${sf.fileName} — ${sf.reason}`),
                 ),
               ),
-              h(PanelComponent, { hideHeading: true }),
-            ),
-          )
-        : null,
+            )
+          : null,
+      ),
     )
   }
 }
 
-export function apply(ctx: OfflineSkinsClientContext): () => void {
-  const disposers: Array<() => void> = []
+export function apply(ctx: OfflineSkinsClientContext): void {
+  // First-frame synchronous restore from localStorage to prevent flash of white
+  if (typeof document !== 'undefined') {
+    const initial = readStoredAppearance()
+    applyStoredToDocument(document as unknown as DocumentLike, initial)
+  }
 
-  // 1. Register zh/en dictionaries
-  if (ctx.locale?.register) {
-    const registerDicts = () => {
-      const offZh = ctx.locale!.register!(LOCALE_NAMESPACE, 'zh', { ...OFFLINE_SKINS_MESSAGES.zh })
-      const offEn = ctx.locale!.register!(LOCALE_NAMESPACE, 'en', { ...OFFLINE_SKINS_MESSAGES.en })
-      return () => {
-        if (typeof offZh === 'function') offZh()
-        if (typeof offEn === 'function') offEn()
+  // Reconcile asynchronously with Host persisted state (if available)
+  if (typeof document !== 'undefined' && typeof fetch === 'function') {
+    void (async () => {
+      try {
+        const resp = await fetch(API_STATE_URL, { credentials: 'same-origin' })
+        if (!resp.ok) return
+        const hostState = (await resp.json()) as {
+          activeThemeId?: string
+          customPalette?: CorePalette | null
+        }
+        if (hostState && typeof hostState.activeThemeId === 'string') {
+          const prev = readStoredAppearance()
+          const next: StoredClientAppearance = {
+            version: 2,
+            activeThemeId: hostState.activeThemeId,
+            customPalette: hostState.customPalette ?? null,
+            migrationNotice: prev.migrationNotice ?? null,
+          }
+          writeStoredAppearance(next)
+          if (hostState.activeThemeId.startsWith('local-')) {
+            const catRes = await fetch(API_CATALOG_URL, { credentials: 'same-origin' })
+            const cat = catRes.ok ? ((await catRes.json()) as { localThemes?: LocalJsonThemeView[] }) : {}
+            applyStoredToDocument(
+              document as unknown as DocumentLike,
+              next,
+              Array.isArray(cat.localThemes) ? cat.localThemes : [],
+            )
+          } else {
+            applyStoredToDocument(document as unknown as DocumentLike, next)
+          }
+        }
+      } catch {
+        // Keep localStorage state
       }
-    }
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(registerDicts, 'dsh-mygo-offline-skins: dictionaries')
-    } else {
-      disposers.push(registerDicts())
-    }
-  } else if (ctx.locale?.registerNamespace) {
-    const d = ctx.locale.registerNamespace(LOCALE_NAMESPACE, {
-      zh: { ...OFFLINE_SKINS_MESSAGES.zh },
-      en: { ...OFFLINE_SKINS_MESSAGES.en },
-    })
-    if (typeof d === 'function') disposers.push(d)
+    })()
   }
 
-  // 2. Restore previously chosen offline theme on real browser load
-  // Note: never touch uninjected `ctx.document` / `ctx.settings` on a live Cordis context!
-  const isCordisClient = Boolean(ctx.slots)
-  const targetDoc = !isCordisClient && ctx.document
-    ? ctx.document
-    : (typeof document !== 'undefined' ? (document as unknown as MinimalDocumentLike) : undefined)
-  if (targetDoc) {
-    const saved = readSelection()
-    if (saved?.kind === 'theme' && saved.id) {
-      applyBuiltinTheme(targetDoc, saved.id)
-    } else if (saved?.kind === 'skin' && saved.id) {
-      // P1-3: Asynchronously restore previously selected offline skin across page reloads.
-      if (typeof fetch === 'function') {
-        const safeFetch = createOfflineSafeFetch(fetch.bind(globalThis))
-        void safeFetch(resolveCatalogUrl(), { credentials: 'same-origin' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data: { skins?: ClientSkinDescriptor[] } | null) => {
-            if (!data || !Array.isArray(data.skins)) return
-            const matched = data.skins.find((s) => s.id === saved.id)
-            if (matched) {
-              applyOfflineSkin(targetDoc, matched, saved.appearance)
-            }
-          })
-          .catch(() => {
-            // Best-effort offline skin restore; ignore transient boot fetch failure.
-          })
-      }
-    } else if (!isCordisClient && ctx.document && ctx.defaultTheme) {
-      applyBuiltinTheme(ctx.document, ctx.defaultTheme)
+  const registerLocales = () => {
+    const cleanups: Array<() => void> = []
+    if (ctx.locale && typeof ctx.locale.register === 'function') {
+      const cZh = ctx.locale.register(LOCALE_NAMESPACE, 'zh', { ...OFFLINE_SKINS_MESSAGES.zh })
+      const cEn = ctx.locale.register(LOCALE_NAMESPACE, 'en', { ...OFFLINE_SKINS_MESSAGES.en })
+      if (typeof cZh === 'function') cleanups.push(cZh)
+      if (typeof cEn === 'function') cleanups.push(cEn)
+    }
+    return () => {
+      for (const fn of cleanups) fn()
     }
   }
 
-  // 3. Mount real DSH v0.2.2-rc.5 slots: sidebar footer quick button + Settings section
-  if (ctx.slots?.inject && ctx.slots?.register) {
-    const PanelComponent = createInteractiveSkinsPanel(ctx.locale)
-    const SidebarTrigger = createSidebarTrigger(PanelComponent, ctx.locale)
-
-    ctx.slots.inject('sidebar.footer.action', () =>
-      ctx.slots!.register(
-        {
-          name: 'sidebar.footer.action',
-          id: SIDEBAR_TRIGGER_ID,
-          order: 20,
-        },
-        SidebarTrigger,
-      ),
-    )
-
-    ctx.slots.inject('settings.section', () =>
-      ctx.slots!.register(
-        {
-          name: 'settings.section',
-          id: SETTINGS_PANEL_ID,
-          order: 220,
-          label: () => t(detectActiveLocale(ctx.locale), 'panel.title'),
-        },
-        PanelComponent,
-      ),
-    )
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(registerLocales, 'dsh-mygo-offline-skins:locales')
+  } else {
+    registerLocales()
   }
 
-  // Legacy test-harness compatibility (non-Cordis unit tests only)
-  if (!isCordisClient && ctx.settings?.registerPanel) {
-    const d = ctx.settings.registerPanel({
-      id: SETTINGS_PANEL_ID,
-      titleKey: 'panel.title',
-      namespace: LOCALE_NAMESPACE,
-      order: 65,
-      themes: BUILTIN_THEMES,
-    })
-    if (typeof d === 'function') disposers.push(d)
-  }
+  const AppearanceSection = createAppearanceSettingsSection(ctx)
 
-  return () => {
-    for (const dispose of disposers) {
-      dispose()
-    }
-  }
+  // Only register settings.section + settings.section.icon (NO sidebar.footer.action)
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: SETTINGS_SECTION_ID,
+        order: 220,
+        label: () => t(detectActiveLocale(ctx.locale), 'panel.title'),
+      },
+      AppearanceSection,
+    ),
+  )
+
+  ctx.slots.inject('settings.section.icon', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section.icon',
+        id: SETTINGS_SECTION_ID,
+      },
+      PaletteSectionIcon,
+    ),
+  )
 }
-
-export { applyBuiltinTheme, applyOfflineSkin, createOfflineSafeFetch, syncThemeColorMeta }
