@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, readdir, rm, stat } from 'node:fs/promises'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -278,20 +279,23 @@ test('computeSnoozePreset handles 3h, tonight cutoff (<=30m), tomorrow 09:00, ne
   assert.equal(computeSnoozePreset('inf', afternoon), 'inf')
 })
 
-test('Host API enforces 5 fail-closed admission cases, optimistic 409 lock, validation, and atomic 0600 write', async () => {
+test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 409 optimistic lock, validation, and atomic 0600 write', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-task-sidebar-test-'))
+  let server = null
   try {
-    let registeredHandler = null
+    let registeredRoute = null
     let currentConn = undefined
     const mockCtx = {
       reflect: {
         get(svc) {
           if (svc === 'webServer') {
             return {
-              register(spec, handler) {
-                assert.equal(spec.kind, 'exact')
-                assert.equal(spec.path, API_STATE_PATH)
-                registeredHandler = handler
+              register(route) {
+                assert.equal(arguments.length, 1, 'webServer.register must be called with a single route object')
+                assert.equal(route.kind, 'exact')
+                assert.equal(route.path, API_STATE_PATH)
+                assert.equal(typeof route.handler, 'function')
+                registeredRoute = route
                 return () => {}
               },
             }
@@ -306,58 +310,93 @@ test('Host API enforces 5 fail-closed admission cases, optimistic 409 lock, vali
     }
 
     applyHost(mockCtx, { dshHome: dir })
-    assert.ok(registeredHandler, 'state route must be registered')
-    const url = new URL(`http://127.0.0.1:3080${API_STATE_PATH}`)
+    assert.ok(registeredRoute, 'state route must be registered')
+
+    server = http.createServer((req, res) => {
+      const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      if (pathname === registeredRoute.path) {
+        void registeredRoute.handler(req, res)
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+    await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+    const { port } = server.address()
+    const baseUrl = `http://127.0.0.1:${port}${API_STATE_PATH}`
 
     // 1. Missing connection -> 503
     currentConn = undefined
-    let resp = await registeredHandler(new Request(url, { method: 'GET' }), url)
+    let resp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(resp.status, 503)
 
-    // 2. admit() returns 401 rejection -> 401
-    currentConn = { admit: async () => ({ rejection: new Response('unauth', { status: 401 }) }) }
-    resp = await registeredHandler(new Request(url, { method: 'GET' }), url)
+    // 2. connection missing admit() -> 503
+    currentConn = {}
+    resp = await fetch(baseUrl, { method: 'GET' })
+    assert.equal(resp.status, 503)
+
+    // 3. admit() throws -> 503 (strict fail-closed)
+    currentConn = {
+      admit() {
+        throw new Error('connection service crashed')
+      },
+    }
+    resp = await fetch(baseUrl, { method: 'GET' })
+    assert.equal(resp.status, 503)
+
+    // 4. admit() returns synchronous numeric rejection 401 -> 401
+    currentConn = { admit: () => ({ rejection: 401 }) }
+    resp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(resp.status, 401)
 
-    // 3. admit() returns 403 rejection -> 403
-    currentConn = { admit: async () => ({ rejection: new Response('forbidden', { status: 403 }) }) }
-    resp = await registeredHandler(new Request(url, { method: 'GET' }), url)
+    // 5. admit() returns synchronous numeric rejection 403 -> 403
+    currentConn = { admit: () => ({ rejection: 403 }) }
+    resp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(resp.status, 403)
 
-    // 4. non-owner principal ('guest') -> 403
-    currentConn = { admit: async () => ({ peer: { principal: { kind: 'guest' } } }) }
-    resp = await registeredHandler(new Request(url, { method: 'GET' }), url)
+    // 6. non-owner principal ('guest') -> 403
+    currentConn = { admit: () => ({ peer: { principal: { kind: 'guest' } } }) }
+    resp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(resp.status, 403)
 
-    // 5. missing principal -> 403
-    currentConn = { admit: async () => ({ peer: {} }) }
-    resp = await registeredHandler(new Request(url, { method: 'GET' }), url)
+    // 7. missing principal -> 403
+    currentConn = { admit: () => ({ peer: {} }) }
+    resp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(resp.status, 403)
 
-    // Owner principal -> allowed
-    currentConn = { admit: async () => ({ peer: { principal: { kind: 'owner' } } }) }
-    resp = await registeredHandler(new Request(url, { method: 'GET' }), url)
+    // Owner principal -> allowed (verify real IncomingMessage is passed to admit)
+    let sawIncomingMessage = false
+    currentConn = {
+      admit(req) {
+        sawIncomingMessage = req instanceof http.IncomingMessage
+        return { peer: { principal: { kind: 'owner' } } }
+      },
+    }
+    resp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(resp.status, 200)
+    assert.equal(sawIncomingMessage, true, 'conn.admit must receive Node IncomingMessage')
     const initial = await resp.json()
     assert.equal(initial.version, 1)
     assert.equal(initial.revision, 0)
     assert.equal(initial.prefs.viewMode, 'status')
     assert.equal(initial.prefs.autoNext, true)
 
+    // HEAD returns 200 with empty body
+    resp = await fetch(baseUrl, { method: 'HEAD' })
+    assert.equal(resp.status, 200)
+    assert.equal(await resp.text(), '')
+
     // PATCH valid update
     const snoozeIso = '2026-12-11T09:00:00.000Z'
-    resp = await registeredHandler(
-      new Request(url, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          baseRevision: 0,
-          prefs: { viewMode: 'workspace', projectFilter: ['ws-1', '__none'] },
-          sessions: { 'sess-1': { snoozedUntil: snoozeIso } },
-        }),
+    resp = await fetch(baseUrl, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        baseRevision: 0,
+        prefs: { viewMode: 'workspace', projectFilter: ['ws-1', '__none'] },
+        sessions: { 'sess-1': { snoozedUntil: snoozeIso } },
       }),
-      url,
-    )
+    })
     assert.equal(resp.status, 200)
     const updated = await resp.json()
     assert.equal(updated.revision, 1)
@@ -374,17 +413,14 @@ test('Host API enforces 5 fail-closed admission cases, optimistic 409 lock, vali
     }
 
     // Stale baseRevision -> 409 { current }
-    resp = await registeredHandler(
-      new Request(url, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          baseRevision: 0,
-          sessions: { 'sess-2': { settledAt: '2026-12-10T10:00:00.000Z' } },
-        }),
+    resp = await fetch(baseUrl, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        baseRevision: 0,
+        sessions: { 'sess-2': { settledAt: '2026-12-10T10:00:00.000Z' } },
       }),
-      url,
-    )
+    })
     assert.equal(resp.status, 409)
     const conflictBody = await resp.json()
     assert.equal(conflictBody.current.revision, 1)
@@ -400,6 +436,14 @@ test('Host API enforces 5 fail-closed admission cases, optimistic 409 lock, vali
     assert.equal(replayed.state.sessions['sess-1'].snoozedUntil, snoozeIso)
     assert.equal(replayed.state.sessions['sess-2'].settledAt, '2026-12-10T10:00:00.000Z')
 
+    // Malformed JSON -> 400
+    resp = await fetch(baseUrl, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: '{not-valid-json',
+    })
+    assert.equal(resp.status, 400)
+
     // Invalid payloads -> 400
     for (const badBody of [
       { baseRevision: -1 },
@@ -409,40 +453,35 @@ test('Host API enforces 5 fail-closed admission cases, optimistic 409 lock, vali
       { baseRevision: 1, sessions: { s1: { snoozedUntil: 'not-a-date' } } },
       { baseRevision: 1, sessions: { s1: { settledAt: 'inf' } } },
     ]) {
-      resp = await registeredHandler(
-        new Request(url, {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(badBody),
-        }),
-        url,
-      )
+      resp = await fetch(baseUrl, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badBody),
+      })
       assert.equal(resp.status, 400, `expected 400 for ${JSON.stringify(badBody)}`)
     }
 
     // Oversized body (> 1 MiB) -> 413
     const huge = JSON.stringify({ baseRevision: 1, padding: 'x'.repeat(1024 * 1024 + 32) })
-    resp = await registeredHandler(
-      new Request(url, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: huge,
-      }),
-      url,
-    )
+    resp = await fetch(baseUrl, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: huge,
+    })
     assert.equal(resp.status, 413)
 
     // Unsupported method -> 405
-    resp = await registeredHandler(new Request(url, { method: 'DELETE' }), url)
+    resp = await fetch(baseUrl, { method: 'DELETE' })
     assert.equal(resp.status, 405)
 
-    // Fresh store instance reads persisted state back
-    let secondHandler = null
+    // Fresh store instance reads persisted state back via single-arg register
+    let secondRoute = null
     applyHost(
       {
         webServer: {
-          register(_spec, h) {
-            secondHandler = h
+          register(route) {
+            assert.equal(arguments.length, 1)
+            secondRoute = route
             return () => {}
           },
         },
@@ -450,12 +489,16 @@ test('Host API enforces 5 fail-closed admission cases, optimistic 409 lock, vali
       },
       { dshHome: dir },
     )
-    const reloadResp = await secondHandler(new Request(url, { method: 'GET' }), url)
+    registeredRoute = secondRoute
+    const reloadResp = await fetch(baseUrl, { method: 'GET' })
     assert.equal(reloadResp.status, 200)
     const reloaded = await reloadResp.json()
     assert.equal(reloaded.revision, 1)
     assert.equal(reloaded.sessions['sess-1'].snoozedUntil, snoozeIso)
   } finally {
+    if (server) {
+      await new Promise((r) => server.close(r))
+    }
     await rm(dir, { recursive: true, force: true })
   }
 })

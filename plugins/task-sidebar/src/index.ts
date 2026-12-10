@@ -1,14 +1,17 @@
 /**
  * `@dsh-mygo/dsh-task-sidebar` — DSH v0.2.2-rc.5 Host plugin.
  *
- * Exposes `/api/dsh-mygo/task-sidebar/state` (`GET` / `HEAD` / `PATCH`) with
- * strict fail-closed `owner` admission, optimistic locking (`409 { current }`),
- * bounded 1 MiB JSON payloads, schema validation, and atomic `0600` persistence
- * to `$DSH_HOME/task-sidebar-state.json`.
+ * Exposes `/api/dsh-mygo/task-sidebar/state` (`GET` / `HEAD` / `PATCH`) via the
+ * upstream single-argument `webServer.register({ kind, path, handler })` Node
+ * HTTP (`IncomingMessage`, `ServerResponse`) contract, with strict fail-closed
+ * `owner` admission, optimistic locking (`409 { current }`), bounded 1 MiB JSON
+ * payloads, schema validation, and atomic `0600` persistence to
+ * `$DSH_HOME/task-sidebar-state.json`.
  *
  * @module @dsh-mygo/dsh-task-sidebar
  */
 
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
@@ -29,12 +32,10 @@ export interface TaskSidebarPluginConfig {
   readonly defaultViewMode?: ViewMode
 }
 
-export interface HostHttpHandler {
-  (req: Request, url: URL): Response | Promise<Response>
-}
+export type HostHttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 
 export interface ConnectionAdmissionResult {
-  readonly rejection?: Response
+  readonly rejection?: 401 | 403 | number
   readonly peer?: {
     readonly principal?: {
       readonly kind?: string
@@ -43,11 +44,17 @@ export interface ConnectionAdmissionResult {
 }
 
 export interface ConnectionServiceLike {
-  admit?(req: Request): ConnectionAdmissionResult | Promise<ConnectionAdmissionResult>
+  admit?(req: IncomingMessage): ConnectionAdmissionResult
+}
+
+export interface WebServerRouteSpec {
+  readonly kind: 'exact' | 'prefix'
+  readonly path: string
+  readonly handler: HostHttpHandler
 }
 
 export interface WebServerLike {
-  register(spec: { kind: 'exact' | 'prefix'; path: string }, handler: HostHttpHandler): () => void
+  register(route: WebServerRouteSpec): () => void
 }
 
 export interface TaskSidebarHostContext {
@@ -60,16 +67,30 @@ export interface TaskSidebarHostContext {
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
 }
 
-function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-      ...(extraHeaders ?? {}),
-    },
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.writableEnded) return
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    ...(extraHeaders ?? {}),
   })
+  res.end(JSON.stringify(body))
+}
+
+function sendHeadOk(res: ServerResponse): void {
+  if (res.writableEnded) return
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
+  res.end()
 }
 
 function resolveDshHome(config: TaskSidebarPluginConfig): string {
@@ -86,162 +107,180 @@ function resolveConnection(
   wsCtx: TaskSidebarHostContext,
   rootCtx: TaskSidebarHostContext,
 ): ConnectionServiceLike | undefined {
-  const fromChildReflect =
-    typeof wsCtx.reflect?.get === 'function'
-      ? (wsCtx.reflect.get('connection') as ConnectionServiceLike | undefined)
-      : undefined
-  if (fromChildReflect) return fromChildReflect
-  const fromRootReflect =
-    typeof rootCtx.reflect?.get === 'function'
-      ? (rootCtx.reflect.get('connection') as ConnectionServiceLike | undefined)
-      : undefined
-  if (fromRootReflect) return fromRootReflect
-  // Fallback for direct non-Cordis unit tests
-  if (!wsCtx.reflect && !rootCtx.reflect) {
-    return wsCtx.connection ?? rootCtx.connection
+  try {
+    if (typeof wsCtx.reflect?.get === 'function') {
+      const fromChild = wsCtx.reflect.get('connection') as ConnectionServiceLike | undefined
+      if (fromChild) return fromChild
+    }
+    if (typeof rootCtx.reflect?.get === 'function') {
+      const fromRoot = rootCtx.reflect.get('connection') as ConnectionServiceLike | undefined
+      if (fromRoot) return fromRoot
+    }
+    // Fallback for direct non-Cordis unit tests
+    if (!wsCtx.reflect && !rootCtx.reflect) {
+      return wsCtx.connection ?? rootCtx.connection
+    }
+  } catch {
+    return undefined
   }
   return undefined
 }
 
 /**
- * Strict fail-closed owner admission check:
- * - Missing `connection` or `admit()` -> 503
- * - Rejected admission -> returns admission.rejection (401/403)
- * - Missing / non-'owner' principal -> 403
+ * Strict fail-closed owner admission check aligned with upstream
+ * `@deepseek-ai/dsh-client-connection`:
+ * - Missing `connection`, missing `admit()`, or thrown error -> 503
+ * - `{ rejection: 401 | 403 }` -> 401 / 403
+ * - Missing or non-'owner' principal -> 403
  */
-export async function enforceTaskSidebarOwnerAdmission(
+export function enforceTaskSidebarOwnerAdmission(
   conn: ConnectionServiceLike | undefined,
-  req: Request,
-): Promise<Response | null> {
+  req: IncomingMessage,
+): { readonly status: number; readonly error: string } | null {
   if (!conn || typeof conn.admit !== 'function') {
-    return jsonResponse({ error: 'Connection admission service unavailable' }, 503)
+    return { status: 503, error: 'Connection admission service unavailable' }
   }
   let admission: ConnectionAdmissionResult
   try {
-    admission = await conn.admit(req)
+    admission = conn.admit(req)
   } catch {
-    return jsonResponse({ error: 'Admission check failed' }, 403)
+    return { status: 503, error: 'Connection admission service unavailable' }
   }
   if (!admission || typeof admission !== 'object') {
-    return jsonResponse({ error: 'Access denied' }, 403)
+    return { status: 403, error: 'Forbidden' }
   }
-  if ('rejection' in admission && admission.rejection) {
-    return admission.rejection
+  if ('rejection' in admission && typeof admission.rejection === 'number') {
+    return {
+      status: admission.rejection,
+      error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
+    }
   }
   if (admission.peer?.principal?.kind !== 'owner') {
-    return jsonResponse({ error: 'Owner privilege required' }, 403)
+    return { status: 403, error: 'Owner privilege required' }
   }
   return null
 }
 
 async function readBoundedJsonBody(
-  req: Request,
+  req: IncomingMessage,
   maxBytes: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
-  const declaredLen = req.headers.get('content-length')
-  if (declaredLen !== null) {
-    const parsed = Number(declaredLen)
+  const declaredLen = req.headers['content-length']
+  if (declaredLen !== undefined) {
+    const rawLen = Array.isArray(declaredLen) ? declaredLen[0] : declaredLen
+    const parsed = Number(rawLen)
     if (Number.isFinite(parsed) && parsed > maxBytes) {
+      req.resume()
       return { ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` }
     }
   }
 
-  if (!req.body) {
-    return { ok: false, status: 400, error: 'Empty request body' }
-  }
+  return new Promise((resolvePromise) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let exceeded = false
+    let settled = false
 
-  const reader = req.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value) {
-        total += value.byteLength
-        if (total > maxBytes) {
-          try {
-            await reader.cancel()
-          } catch {
-            // ignore cancel errors
-          }
-          return { ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` }
-        }
-        chunks.push(value)
-      }
+    const finish = (
+      result: { ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string },
+    ): void => {
+      if (settled) return
+      settled = true
+      resolvePromise(result)
     }
-  } finally {
-    reader.releaseLock()
-  }
 
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  const text = new TextDecoder('utf-8').decode(merged)
-  if (!text.trim()) {
-    return { ok: false, status: 400, error: 'Empty JSON body' }
-  }
-  try {
-    return { ok: true, value: JSON.parse(text) as unknown }
-  } catch {
-    return { ok: false, status: 400, error: 'Invalid JSON body' }
-  }
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      total += buf.length
+      if (total > maxBytes) {
+        exceeded = true
+        chunks.length = 0
+        if (total > maxBytes * 2) {
+          finish({ ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` })
+        }
+        return
+      }
+      if (!exceeded) {
+        chunks.push(buf)
+      }
+    })
+
+    req.on('end', () => {
+      if (exceeded) {
+        finish({ ok: false, status: 413, error: `Payload exceeds maximum of ${maxBytes} bytes` })
+        return
+      }
+      const text = Buffer.concat(chunks).toString('utf8')
+      if (!text.trim()) {
+        finish({ ok: false, status: 400, error: 'Empty JSON body' })
+        return
+      }
+      try {
+        finish({ ok: true, value: JSON.parse(text) as unknown })
+      } catch {
+        finish({ ok: false, status: 400, error: 'Invalid JSON body' })
+      }
+    })
+
+    req.on('error', () => {
+      finish({ ok: false, status: 400, error: 'Failed to read request body' })
+    })
+  })
 }
 
 export function createTaskSidebarStateHandler(
   store: TaskSidebarStateStore,
   getConnection: () => ConnectionServiceLike | undefined,
 ): HostHttpHandler {
-  return async (req: Request): Promise<Response> => {
-    const denied = await enforceTaskSidebarOwnerAdmission(getConnection(), req)
-    if (denied) return denied
-
-    const method = req.method.toUpperCase()
-    if (method === 'GET' || method === 'HEAD') {
-      const state = await store.getState()
-      if (method === 'HEAD') {
-        return new Response(null, {
-          status: 200,
-          headers: {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff',
-          },
-        })
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    try {
+      const denied = enforceTaskSidebarOwnerAdmission(getConnection(), req)
+      if (denied) {
+        sendJson(res, denied.status, { error: denied.error })
+        return
       }
-      return jsonResponse(state, 200)
+
+      const method = (req.method ?? 'GET').toUpperCase()
+      if (method === 'GET' || method === 'HEAD') {
+        const state = await store.getState()
+        if (method === 'HEAD') {
+          sendHeadOk(res)
+          return
+        }
+        sendJson(res, 200, state)
+        return
+      }
+
+      if (method === 'PATCH') {
+        const parsedBody = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
+        if (!parsedBody.ok) {
+          sendJson(res, parsedBody.status, { error: parsedBody.error })
+          return
+        }
+        const validated = validateStatePatch(parsedBody.value)
+        if (!validated.ok) {
+          sendJson(res, 400, { error: validated.error })
+          return
+        }
+        const outcome = await store.applyPatch(validated.patch)
+        if (outcome.status === 'conflict') {
+          sendJson(res, 409, { error: 'Revision conflict', current: outcome.current })
+          return
+        }
+        if (outcome.status === 'invalid') {
+          sendJson(res, 400, { error: outcome.error })
+          return
+        }
+        sendJson(res, 200, outcome.state)
+        return
+      }
+
+      sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD, PATCH' })
+    } catch (err) {
+      sendJson(res, 500, {
+        error: err instanceof Error ? err.message : String(err),
+      })
     }
-
-    if (method === 'PATCH') {
-      const parsedBody = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
-      if (!parsedBody.ok) {
-        return jsonResponse({ error: parsedBody.error }, parsedBody.status)
-      }
-      const validated = validateStatePatch(parsedBody.value)
-      if (!validated.ok) {
-        return jsonResponse({ error: validated.error }, 400)
-      }
-      const outcome = await store.applyPatch(validated.patch)
-      if (outcome.status === 'conflict') {
-        return jsonResponse(
-          { error: 'Revision conflict', current: outcome.current },
-          409,
-        )
-      }
-      if (outcome.status === 'invalid') {
-        return jsonResponse({ error: outcome.error }, 400)
-      }
-      return jsonResponse(outcome.state, 200)
-    }
-
-    return jsonResponse(
-      { error: `Method ${method} not allowed` },
-      405,
-      { allow: 'GET, HEAD, PATCH' },
-    )
   }
 }
 
@@ -261,7 +300,11 @@ export function apply(
 
     const handler = createTaskSidebarStateHandler(store, () => resolveConnection(wsCtx, ctx))
     const registerRoute = () =>
-      webServer.register({ kind: 'exact', path: API_STATE_PATH }, handler)
+      webServer.register({
+        kind: 'exact',
+        path: API_STATE_PATH,
+        handler,
+      })
 
     if (typeof wsCtx.effect === 'function') {
       wsCtx.effect(registerRoute, 'dsh-mygo-task-sidebar:state-route')

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdtemp, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test, { describe, it } from 'node:test'
@@ -250,9 +251,10 @@ describe('local JSON-only $DSH_HOME/skins/ scanner', () => {
   })
 })
 
-describe('Host routes fail-closed owner admission & atomic state persistence', () => {
+describe('Host routes single-arg Node HTTP contract, fail-closed owner admission & atomic state persistence', () => {
   it('enforces 503/401/403 on both catalog & state routes and persists custom palette atomically', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-skins-host-'))
+    let server = null
     try {
       const routes = new Map()
       let currentConn = undefined
@@ -261,9 +263,11 @@ describe('Host routes fail-closed owner admission & atomic state persistence', (
           get(svc) {
             if (svc === 'webServer') {
               return {
-                register(spec, handler) {
-                  assert.equal(spec.kind, 'exact')
-                  routes.set(spec.path, handler)
+                register(route) {
+                  assert.equal(arguments.length, 1, 'webServer.register must be called with a single route object')
+                  assert.equal(route.kind, 'exact')
+                  assert.equal(typeof route.handler, 'function')
+                  routes.set(route.path, route.handler)
                   return () => {}
                 },
               }
@@ -282,36 +286,81 @@ describe('Host routes fail-closed owner admission & atomic state persistence', (
       assert.equal(routes.has(API_STATE_PATH), true)
       assert.equal(routes.size, 2, 'Legacy /assets route must be removed')
 
-      const invoke = async (path, method = 'GET', body) => {
-        const url = new URL(`http://127.0.0.1:3080${path}`)
-        const req = new Request(url, {
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end('not found')
+      })
+      await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+      const { port } = server.address()
+
+      const invoke = async (path, method = 'GET', body, rawBody = undefined) => {
+        const url = `http://127.0.0.1:${port}${path}`
+        return fetch(url, {
           method,
-          headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
-          body: body !== undefined ? JSON.stringify(body) : undefined,
+          headers: (body !== undefined || rawBody !== undefined)
+            ? { 'content-type': 'application/json' }
+            : undefined,
+          body: rawBody !== undefined ? rawBody : (body !== undefined ? JSON.stringify(body) : undefined),
         })
-        return routes.get(path)(req, url)
       }
 
-      // Fail-closed checks
+      // Fail-closed checks: missing connection -> 503
       currentConn = undefined
       assert.equal((await invoke(API_CATALOG_PATH)).status, 503)
       assert.equal((await invoke(API_STATE_PATH)).status, 503)
 
-      currentConn = { admit: async () => ({ rejection: new Response('no', { status: 401 }) }) }
+      // Missing admit() -> 503
+      currentConn = {}
+      assert.equal((await invoke(API_CATALOG_PATH)).status, 503)
+      assert.equal((await invoke(API_STATE_PATH)).status, 503)
+
+      // admit() throws -> 503
+      currentConn = {
+        admit() {
+          throw new Error('auth service error')
+        },
+      }
+      assert.equal((await invoke(API_CATALOG_PATH)).status, 503)
+      assert.equal((await invoke(API_STATE_PATH)).status, 503)
+
+      // Numeric rejection 401 & 403
+      currentConn = { admit: () => ({ rejection: 401 }) }
       assert.equal((await invoke(API_CATALOG_PATH)).status, 401)
       assert.equal((await invoke(API_STATE_PATH)).status, 401)
 
-      currentConn = { admit: async () => ({ peer: { principal: { kind: 'guest' } } }) }
+      currentConn = { admit: () => ({ rejection: 403 }) }
       assert.equal((await invoke(API_CATALOG_PATH)).status, 403)
       assert.equal((await invoke(API_STATE_PATH)).status, 403)
 
-      // Owner allowed
-      currentConn = { admit: async () => ({ peer: { principal: { kind: 'owner' } } }) }
+      // Non-owner principal -> 403
+      currentConn = { admit: () => ({ peer: { principal: { kind: 'guest' } } }) }
+      assert.equal((await invoke(API_CATALOG_PATH)).status, 403)
+      assert.equal((await invoke(API_STATE_PATH)).status, 403)
+
+      // Owner allowed (assert IncomingMessage received)
+      let sawIncomingMessage = false
+      currentConn = {
+        admit(req) {
+          sawIncomingMessage = req instanceof http.IncomingMessage
+          return { peer: { principal: { kind: 'owner' } } }
+        },
+      }
       const catRes = await invoke(API_CATALOG_PATH)
       assert.equal(catRes.status, 200)
+      assert.equal(sawIncomingMessage, true, 'conn.admit must receive Node IncomingMessage')
       const cat = await catRes.json()
       assert.equal(cat.themes.length, 10)
       assert.equal(cat.defaultTheme, 'dark-default')
+
+      // HEAD works on both routes
+      assert.equal((await invoke(API_CATALOG_PATH, 'HEAD')).status, 200)
+      assert.equal((await invoke(API_STATE_PATH, 'HEAD')).status, 200)
 
       // PUT custom palette
       const customPalette = {
@@ -332,9 +381,20 @@ describe('Host routes fail-closed owner admission & atomic state persistence', (
         assert.equal(st.mode & 0o777, 0o600)
       }
 
+      // Malformed JSON -> 400
+      assert.equal((await invoke(API_STATE_PATH, 'PUT', undefined, '{bad-json')).status, 400)
+
       // Invalid PUT rejected with 400
       assert.equal((await invoke(API_STATE_PATH, 'PUT', { activeThemeId: 'custom' })).status, 400)
       assert.equal((await invoke(API_STATE_PATH, 'PUT', { activeThemeId: 'maid-atelier' })).status, 400)
+
+      // Oversized body (> 64 KiB) -> 413
+      const huge = JSON.stringify({ activeThemeId: 'oled', pad: 'x'.repeat(65 * 1024) })
+      assert.equal((await invoke(API_STATE_PATH, 'PUT', undefined, huge)).status, 413)
+
+      // Unsupported method -> 405
+      assert.equal((await invoke(API_CATALOG_PATH, 'POST')).status, 405)
+      assert.equal((await invoke(API_STATE_PATH, 'DELETE')).status, 405)
 
       // GET reads persisted state back
       const getRes = await invoke(API_STATE_PATH)
@@ -343,6 +403,9 @@ describe('Host routes fail-closed owner admission & atomic state persistence', (
       assert.equal(saved.activeThemeId, CUSTOM_THEME_ID)
       assert.deepEqual(saved.customPalette, customPalette)
     } finally {
+      if (server) {
+        await new Promise((r) => server.close(r))
+      }
       await rm(dir, { recursive: true, force: true })
     }
   })

@@ -1,7 +1,9 @@
 /**
  * `@dsh-mygo/dsh-offline-skins` — DSH v0.2.2-rc.5 Host plugin.
  *
- * Exposes two strict fail-closed owner-authenticated endpoints:
+ * Exposes two strict fail-closed owner-authenticated endpoints via the upstream
+ * single-argument `webServer.register({ kind, path, handler })` Node HTTP
+ * (`IncomingMessage`, `ServerResponse`) contract:
  * - `GET/HEAD /api/dsh-mygo/offline-skins/catalog`: 10 WCAG builtin themes +
  *   validated pure-JSON `$DSH_HOME/skins/*.json` extensions + `skippedFiles`.
  * - `GET/HEAD/PUT /api/dsh-mygo/offline-skins/state`: persisted active theme &
@@ -15,6 +17,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
@@ -60,12 +63,10 @@ export interface OfflineSkinsPluginConfig {
   readonly defaultTheme?: string
 }
 
-export interface HostHttpHandler {
-  (req: Request, url: URL): Response | Promise<Response>
-}
+export type HostHttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 
 export interface ConnectionAdmissionResult {
-  readonly rejection?: Response
+  readonly rejection?: 401 | 403 | number
   readonly peer?: {
     readonly principal?: {
       readonly kind?: string
@@ -74,11 +75,17 @@ export interface ConnectionAdmissionResult {
 }
 
 export interface ConnectionServiceLike {
-  admit?(req: Request): ConnectionAdmissionResult | Promise<ConnectionAdmissionResult>
+  admit?(req: IncomingMessage): ConnectionAdmissionResult
+}
+
+export interface WebServerRouteSpec {
+  readonly kind: 'exact' | 'prefix'
+  readonly path: string
+  readonly handler: HostHttpHandler
 }
 
 export interface WebServerLike {
-  register(spec: { kind: 'exact' | 'prefix'; path: string }, handler: HostHttpHandler): () => void
+  register(route: WebServerRouteSpec): () => void
 }
 
 export interface OfflineSkinsHostContext {
@@ -99,16 +106,30 @@ export interface OfflineSkinsCatalogPayload {
   readonly themesCss: string
 }
 
-function jsonResponse(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'x-content-type-options': 'nosniff',
-      ...(extraHeaders ?? {}),
-    },
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  extraHeaders?: Record<string, string>,
+): void {
+  if (res.writableEnded) return
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    ...(extraHeaders ?? {}),
   })
+  res.end(JSON.stringify(body))
+}
+
+function sendHeadOk(res: ServerResponse): void {
+  if (res.writableEnded) return
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+  })
+  res.end()
 }
 
 function resolveDshHome(config: OfflineSkinsPluginConfig): string {
@@ -125,51 +146,55 @@ function resolveConnection(
   wsCtx: OfflineSkinsHostContext,
   rootCtx: OfflineSkinsHostContext,
 ): ConnectionServiceLike | undefined {
-  const fromChild =
-    typeof wsCtx.reflect?.get === 'function'
-      ? (wsCtx.reflect.get('connection') as ConnectionServiceLike | undefined)
-      : undefined
-  if (fromChild) return fromChild
-  const fromRoot =
-    typeof rootCtx.reflect?.get === 'function'
-      ? (rootCtx.reflect.get('connection') as ConnectionServiceLike | undefined)
-      : undefined
-  if (fromRoot) return fromRoot
-  if (!wsCtx.reflect && !rootCtx.reflect) {
-    return wsCtx.connection ?? rootCtx.connection
+  try {
+    if (typeof wsCtx.reflect?.get === 'function') {
+      const fromChild = wsCtx.reflect.get('connection') as ConnectionServiceLike | undefined
+      if (fromChild) return fromChild
+    }
+    if (typeof rootCtx.reflect?.get === 'function') {
+      const fromRoot = rootCtx.reflect.get('connection') as ConnectionServiceLike | undefined
+      if (fromRoot) return fromRoot
+    }
+    if (!wsCtx.reflect && !rootCtx.reflect) {
+      return wsCtx.connection ?? rootCtx.connection
+    }
+  } catch {
+    return undefined
   }
   return undefined
 }
 
 /**
- * Strict fail-closed owner admission check:
- * - Missing `connection` or `admit` -> 503
- * - Rejected admission -> admission.rejection (401/403)
- * - Missing / non-'owner' principal -> 403
+ * Strict fail-closed owner admission check aligned with upstream
+ * `@deepseek-ai/dsh-client-connection`:
+ * - Missing `connection`, missing `admit()`, or thrown error -> 503
+ * - `{ rejection: 401 | 403 }` -> 401 / 403
+ * - Missing or non-'owner' principal -> 403
  */
-export async function enforceSkinsOwnerAdmission(
+export function enforceSkinsOwnerAdmission(
   conn: ConnectionServiceLike | undefined,
-  req: Request,
-): Promise<Response | null> {
+  req: IncomingMessage,
+): { readonly status: number; readonly error: string } | null {
   if (!conn || typeof conn.admit !== 'function') {
-    return jsonResponse({ error: 'Connection admission service unavailable' }, 503)
+    return { status: 503, error: 'Connection admission service unavailable' }
   }
   let admission: ConnectionAdmissionResult
   try {
-    admission = await conn.admit(req)
+    admission = conn.admit(req)
   } catch {
-    return jsonResponse({ error: 'Admission check failed' }, 403)
+    return { status: 503, error: 'Connection admission service unavailable' }
   }
   if (!admission || typeof admission !== 'object') {
-    return jsonResponse({ error: 'Access denied' }, 403)
+    return { status: 403, error: 'Forbidden' }
   }
-  if ('rejection' in admission && admission.rejection) {
-    if (admission.rejection instanceof Response) return admission.rejection
-    const code = typeof admission.rejection === 'number' ? admission.rejection : 403
-    return jsonResponse({ error: 'Admission rejected' }, code)
+  if ('rejection' in admission && typeof admission.rejection === 'number') {
+    return {
+      status: admission.rejection,
+      error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
+    }
   }
   if (admission.peer?.principal?.kind !== 'owner') {
-    return jsonResponse({ error: 'Owner privilege required' }, 403)
+    return { status: 403, error: 'Owner privilege required' }
   }
   return null
 }
@@ -207,51 +232,70 @@ async function atomicWriteJsonFile(targetPath: string, payload: unknown): Promis
 }
 
 async function readBoundedJsonBody(
-  req: Request,
+  req: IncomingMessage,
   maxBytes: number,
 ): Promise<{ ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string }> {
-  const contentLen = req.headers.get('content-length')
-  if (contentLen !== null) {
-    const n = Number(contentLen)
+  const contentLen = req.headers['content-length']
+  if (contentLen !== undefined) {
+    const rawLen = Array.isArray(contentLen) ? contentLen[0] : contentLen
+    const n = Number(rawLen)
     if (Number.isFinite(n) && n > maxBytes) {
+      req.resume()
       return { ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` }
     }
   }
-  if (!req.body) return { ok: false, status: 400, error: 'Empty body' }
-  const reader = req.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value) {
-        total += value.byteLength
-        if (total > maxBytes) {
-          try {
-            await reader.cancel()
-          } catch {
-            // ignore
-          }
-          return { ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` }
-        }
-        chunks.push(value)
-      }
+
+  return new Promise((resolvePromise) => {
+    const chunks: Buffer[] = []
+    let total = 0
+    let exceeded = false
+    let settled = false
+
+    const finish = (
+      result: { ok: true; value: unknown } | { ok: false; status: 400 | 413; error: string },
+    ): void => {
+      if (settled) return
+      settled = true
+      resolvePromise(result)
     }
-  } finally {
-    reader.releaseLock()
-  }
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const c of chunks) {
-    merged.set(c, offset)
-    offset += c.byteLength
-  }
-  try {
-    return { ok: true, value: JSON.parse(new TextDecoder('utf-8').decode(merged)) as unknown }
-  } catch {
-    return { ok: false, status: 400, error: 'Invalid JSON body' }
-  }
+
+    req.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+      total += buf.length
+      if (total > maxBytes) {
+        exceeded = true
+        chunks.length = 0
+        if (total > maxBytes * 2) {
+          finish({ ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` })
+        }
+        return
+      }
+      if (!exceeded) {
+        chunks.push(buf)
+      }
+    })
+
+    req.on('end', () => {
+      if (exceeded) {
+        finish({ ok: false, status: 413, error: `Payload exceeds ${maxBytes} bytes` })
+        return
+      }
+      const text = Buffer.concat(chunks).toString('utf8')
+      if (!text.trim()) {
+        finish({ ok: false, status: 400, error: 'Empty body' })
+        return
+      }
+      try {
+        finish({ ok: true, value: JSON.parse(text) as unknown })
+      } catch {
+        finish({ ok: false, status: 400, error: 'Invalid JSON body' })
+      }
+    })
+
+    req.on('error', () => {
+      finish({ ok: false, status: 400, error: 'Failed to read request body' })
+    })
+  })
 }
 
 export function validateAppearanceStateUpdate(
@@ -359,68 +403,87 @@ export function apply(
 
     const getConn = () => resolveConnection(wsCtx, ctx)
 
-    const catalogHandler: HostHttpHandler = async (req) => {
-      const denied = await enforceSkinsOwnerAdmission(getConn(), req)
-      if (denied) return denied
-      const method = req.method.toUpperCase()
-      if (method !== 'GET' && method !== 'HEAD') {
-        return jsonResponse({ error: `Method ${method} not allowed` }, 405, { allow: 'GET, HEAD' })
+    const catalogHandler: HostHttpHandler = async (req, res) => {
+      try {
+        const denied = enforceSkinsOwnerAdmission(getConn(), req)
+        if (denied) {
+          sendJson(res, denied.status, { error: denied.error })
+          return
+        }
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD' })
+          return
+        }
+        const scanned = await scanLocalJsonThemes(skinsDir)
+        if (method === 'HEAD') {
+          sendHeadOk(res)
+          return
+        }
+        const payload: OfflineSkinsCatalogPayload = {
+          offlineOnly: true,
+          defaultTheme,
+          themes: BUILTIN_THEMES,
+          localThemes: scanned.themes,
+          skippedFiles: scanned.skippedFiles,
+          minimalShellCss: MINIMAL_SHELL_CSS,
+          themesCss: renderAllBuiltinThemesCss(),
+        }
+        sendJson(res, 200, payload)
+      } catch (err) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
       }
-      const scanned = await scanLocalJsonThemes(skinsDir)
-      if (method === 'HEAD') {
-        return new Response(null, {
-          status: 200,
-          headers: {
-            'content-type': 'application/json; charset=utf-8',
-            'cache-control': 'no-store',
-            'x-content-type-options': 'nosniff',
-          },
-        })
-      }
-      const payload: OfflineSkinsCatalogPayload = {
-        offlineOnly: true,
-        defaultTheme,
-        themes: BUILTIN_THEMES,
-        localThemes: scanned.themes,
-        skippedFiles: scanned.skippedFiles,
-        minimalShellCss: MINIMAL_SHELL_CSS,
-        themesCss: renderAllBuiltinThemesCss(),
-      }
-      return jsonResponse(payload, 200)
     }
 
-    const stateHandler: HostHttpHandler = async (req) => {
-      const denied = await enforceSkinsOwnerAdmission(getConn(), req)
-      if (denied) return denied
-      const method = req.method.toUpperCase()
-      if (method === 'GET' || method === 'HEAD') {
-        const state = await store.getState()
-        if (method === 'HEAD') {
-          return new Response(null, {
-            status: 200,
-            headers: {
-              'content-type': 'application/json; charset=utf-8',
-              'cache-control': 'no-store',
-              'x-content-type-options': 'nosniff',
-            },
-          })
+    const stateHandler: HostHttpHandler = async (req, res) => {
+      try {
+        const denied = enforceSkinsOwnerAdmission(getConn(), req)
+        if (denied) {
+          sendJson(res, denied.status, { error: denied.error })
+          return
         }
-        return jsonResponse(state, 200)
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method === 'GET' || method === 'HEAD') {
+          const state = await store.getState()
+          if (method === 'HEAD') {
+            sendHeadOk(res)
+            return
+          }
+          sendJson(res, 200, state)
+          return
+        }
+        if (method === 'PUT') {
+          const parsed = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
+          if (!parsed.ok) {
+            sendJson(res, parsed.status, { error: parsed.error })
+            return
+          }
+          const validated = validateAppearanceStateUpdate(parsed.value)
+          if (!validated.ok) {
+            sendJson(res, 400, { error: validated.error })
+            return
+          }
+          const saved = await store.saveState(validated.state)
+          sendJson(res, 200, saved)
+          return
+        }
+        sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD, PUT' })
+      } catch (err) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
       }
-      if (method === 'PUT') {
-        const parsed = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES)
-        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status)
-        const validated = validateAppearanceStateUpdate(parsed.value)
-        if (!validated.ok) return jsonResponse({ error: validated.error }, 400)
-        const saved = await store.saveState(validated.state)
-        return jsonResponse(saved, 200)
-      }
-      return jsonResponse({ error: `Method ${method} not allowed` }, 405, { allow: 'GET, HEAD, PUT' })
     }
 
     const registerRoutes = () => {
-      const u1 = webServer.register({ kind: 'exact', path: API_CATALOG_PATH }, catalogHandler)
-      const u2 = webServer.register({ kind: 'exact', path: API_STATE_PATH }, stateHandler)
+      const u1 = webServer.register({
+        kind: 'exact',
+        path: API_CATALOG_PATH,
+        handler: catalogHandler,
+      })
+      const u2 = webServer.register({
+        kind: 'exact',
+        path: API_STATE_PATH,
+        handler: stateHandler,
+      })
       return () => {
         u1()
         u2()
