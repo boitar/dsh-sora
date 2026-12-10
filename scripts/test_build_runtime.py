@@ -311,8 +311,15 @@ async function run() {
             (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
             # Mismatched src/catalog.ts that cannot cleanly apply the patch -> must raise RuntimeError!
             (pkg_dir / "src" / "catalog.ts").write_text("export const mismatched = true;\n", encoding="utf-8")
+            (pkg_dir / "src" / "config.ts").write_text("export const c = true;\n", encoding="utf-8")
+            (pkg_dir / "src" / "adapter.ts").write_text("export const a = true;\n", encoding="utf-8")
             patch_file = Path(__file__).resolve().parent.parent / "runtime" / "patches" / "0001-llm-pi-ai-request-body-patch.patch"
             with self.assertRaises(RuntimeError):
+                patch_llm_pi_ai_package(pkg_dir, patch_file)
+
+            # When src/ directory exists but src/catalog.ts is missing -> must also raise RuntimeError!
+            (pkg_dir / "src" / "catalog.ts").unlink()
+            with self.assertRaisesRegex(RuntimeError, "missing"):
                 patch_llm_pi_ai_package(pkg_dir, patch_file)
 
 

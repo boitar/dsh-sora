@@ -9,6 +9,7 @@
  * @module @dsh-mygo/dsh-session-import/core/security
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { lstat, mkdir, open, readdir, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
@@ -18,12 +19,22 @@ export const DEFAULT_MAX_JSONL_RECORDS = 200_000
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
 
 const activePathLocks = new Map<string, Promise<unknown>>()
+const heldPathLocks = new AsyncLocalStorage<ReadonlySet<string>>()
 
 /**
  * Serialize async critical sections keyed by canonical resource path so
  * concurrent read-modify-write operations never lose messages or index entries.
+ *
+ * Re-entrant within the same async execution chain via `AsyncLocalStorage`:
+ * nested calls for a key already held by the current chain execute immediately
+ * without deadlocking and leave lock release to the outermost owner.
  */
 export async function withPathLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
+  const held = heldPathLocks.getStore()
+  if (held?.has(lockKey)) {
+    return await fn()
+  }
+
   const prev = activePathLocks.get(lockKey) ?? Promise.resolve()
   let release!: () => void
   const current = new Promise<void>((res) => {
@@ -34,7 +45,9 @@ export async function withPathLock<T>(lockKey: string, fn: () => Promise<T>): Pr
 
   try {
     await prev.catch(() => {})
-    return await fn()
+    const nextHeld = new Set<string>(held)
+    nextHeld.add(lockKey)
+    return await heldPathLocks.run(nextHeld, fn)
   } finally {
     release()
     if (activePathLocks.get(lockKey) === tail) {

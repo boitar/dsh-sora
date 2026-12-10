@@ -19,6 +19,7 @@ import {
   persistNewV4Session,
   readV4SessionFile,
   sanitizeSessionDirName,
+  withPathLock,
 } from '../src/index.ts'
 import { DesktopShellBridge } from '../src/client/bridge.ts'
 import { SESSION_IMPORT_MESSAGES, t } from '../src/client/locales.ts'
@@ -543,5 +544,61 @@ describe('@dsh-mygo/dsh-session-import', () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it('withPathLock allows same-chain re-entrancy without deadlock while serializing concurrent callers', async () => {
+    const key = 'test-reentrant-lock-key'
+    const events = []
+
+    const outer = withPathLock(key, async () => {
+      events.push('outer-start')
+      await new Promise((r) => setTimeout(r, 10))
+      const innerVal = await withPathLock(key, async () => {
+        events.push('inner-start')
+        await new Promise((r) => setTimeout(r, 10))
+        events.push('inner-end')
+        return 42
+      })
+      assert.equal(innerVal, 42)
+      // Still holding outer lock; concurrent waiter must not have entered yet
+      await new Promise((r) => setTimeout(r, 10))
+      events.push('outer-end')
+      return 'outer-done'
+    })
+
+    // Start an independent concurrent caller competing for the same key
+    const waiter = withPathLock(key, async () => {
+      events.push('waiter-start')
+      await new Promise((r) => setTimeout(r, 5))
+      events.push('waiter-end')
+      return 'waiter-done'
+    })
+
+    const [r1, r2] = await Promise.all([outer, waiter])
+    assert.equal(r1, 'outer-done')
+    assert.equal(r2, 'waiter-done')
+    assert.deepEqual(events, [
+      'outer-start',
+      'inner-start',
+      'inner-end',
+      'outer-end',
+      'waiter-start',
+      'waiter-end',
+    ])
+
+    // Verify strict mutual exclusion across 6 concurrent independent tasks
+    let inFlight = 0
+    let maxInFlight = 0
+    await Promise.all(
+      Array.from({ length: 6 }, () =>
+        withPathLock('test-mutex-key', async () => {
+          inFlight += 1
+          maxInFlight = Math.max(maxInFlight, inFlight)
+          await new Promise((r) => setTimeout(r, 5))
+          inFlight -= 1
+        }),
+      ),
+    )
+    assert.equal(maxInFlight, 1, 'concurrent callers on same key must never overlap')
   })
 })

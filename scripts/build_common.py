@@ -759,10 +759,22 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
     src_patched = False
 
     src_dir = pkg_dir / "src"
-    catalog_ts = src_dir / "catalog.ts"
-    if src_dir.is_dir() and catalog_ts.is_file():
+    if src_dir.is_dir():
         if not patch_file.is_file():
             raise FileNotFoundError(f"Required llm-pi-ai source patch missing: {patch_file}")
+
+        expected_symbols = (
+            (src_dir / "catalog.ts", "applyRequestBodyPatch"),
+            (src_dir / "config.ts", "requestBodyPatch"),
+            (src_dir / "adapter.ts", "onPayload"),
+        )
+        missing_sources = [str(src_file) for src_file, _sym in expected_symbols if not src_file.is_file()]
+        if missing_sources:
+            raise RuntimeError(
+                f"Expected llm-pi-ai source file(s) missing under {src_dir}: {', '.join(missing_sources)}"
+            )
+
+        catalog_ts = src_dir / "catalog.ts"
         if "applyRequestBodyPatch" not in catalog_ts.read_text(encoding="utf-8"):
             patch_bin = shutil.which("patch")
             if not patch_bin:
@@ -782,13 +794,8 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
             src_patched = True
 
         # Verify expected patched symbols exist in src/{catalog,config,adapter}.ts.
-        expected_symbols = (
-            (src_dir / "catalog.ts", "applyRequestBodyPatch"),
-            (src_dir / "config.ts", "requestBodyPatch"),
-            (src_dir / "adapter.ts", "onPayload"),
-        )
         for src_file, symbol in expected_symbols:
-            if not src_file.is_file() or symbol not in src_file.read_text(encoding="utf-8"):
+            if symbol not in src_file.read_text(encoding="utf-8"):
                 raise RuntimeError(
                     f"Source patch verification failed: expected symbol {symbol!r} in {src_file}"
                 )
