@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "brand": {
+    "appName": "Acme AI Studio",
+    "appId": "com.example.acme-ai-studio",
+    "windowTitle": "Acme AI Studio"
+  },
+  "defaults": {
+    "preset": "vllm-qwen4",
+    "provider": "acme-gateway",
+    "displayName": "Acme Local Gateway",
+    "baseURL": "http://127.0.0.1:8000/v1",
+    "model": "qwen4-35b",
+    "apiKeyEnv": "ACME_LLM_API_KEY",
+    "reasoning": "low",
+    "disableGpu": false
+  },
+  "plugins": {
+    "profile": "standard",
+    "extra": [
+      {
+        "name": "dsh-basics-panel",
+        "version": "0.4.3"
+      }
+    ],
+    "disabledIds": [
+      "ui-plugin-manager"
+    ]
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "project": {
+    "name": "DSH MyGo",
+    "appId": "io.github.dsh-mygo.app",
+    "module": "github.com/dsh-mygo/dsh-mygo"
+  },
+  "upstream": {
+    "deepseekHarness": {
+      "repo": "https://github.com/deepseek-ai/deepseek-harness",
+      "tag": "dsh-v0.2.2-rc.5",
+      "commit": "9c2670d3bce5275e0d1610272958121af87787bb",
+      "license": "MIT",
+      "patches": [
+        "runtime/patches/0001-llm-pi-ai-request-body-patch.patch"
+      ]
+    },
+    "mygo": {
+      "repo": "https://github.com/egoist/mygo",
+      "version": "v1.0.0-beta.10.0.20261210032104-0100a3c737a5",
+      "commit": "0100a3c737a5ad5eebd1a31fbb0e85b693bc3cbd",
+      "goVersion": "1.27.3",
+      "license": "MIT"
+    },
+    "node": {
+      "version": "24.24.0",
+      "targets": {
+        "windows-amd64": {
+          "archive": "node-v24.24.0-win-x64.zip",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-win-x64.zip"
+        },
+        "darwin-arm64": {
+          "archive": "node-v24.24.0-darwin-arm64.tar.gz",
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz"
+        }
+      }
+    }
+  },
+  "profiles": {
+    "minimal": {
+      "description": "Lean zero-telemetry core with built-in session import readiness and curated offline themes.",
+      "basePatch": "runtime/cordis.base-clean.yml",
+      "features": [
+        "zero-telemetry",
+        "loopback-only",
+        "offline-themes",
+        "session-import-ready"
+      ],
+      "communityPlugins": []
+    },
+    "standard": {
+      "description": "Minimal core plus pinned, compatibility-verified community productivity plugins.",
+      "extends": "minimal",
+      "basePatch": "runtime/cordis.base-clean.yml",
+      "communityPlugins": [
+        {
+          "name": "dsh-basics-panel",
+          "version": "0.4.3"
+        },
+        {
+          "name": "dsh-context",
+          "version": "0.92.0"
+        },
+        {
+          "name": "@changfenhuang/dsh-genui",
+          "version": "0.18.0"
+        },
+        {
+          "name": "dsh-better-sidebar",
+          "version": "0.33.0",
+          "notes": "Pinned strictly to 0.33.0; do not upgrade to incompatible 0.34.0-alpha."
+        }
+      ]
+    }
+  }
+}

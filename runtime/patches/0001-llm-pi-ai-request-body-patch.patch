@@ -1,0 +1,456 @@
+diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts
+index f3f9ac00..bfec3a60 100644
+--- a/packages/llm/llm-pi-ai/src/adapter.ts
++++ b/packages/llm/llm-pi-ai/src/adapter.ts
+@@ -35,6 +35,7 @@ import type {
+   ModelThinkingLevel,
+   MutableModels,
+   SimpleStreamOptions,
++  ThinkingBudgets,
+   ThinkingLevel,
+ } from '@earendil-works/pi-ai'
+ import {
+@@ -58,6 +59,7 @@ import type {
+ } from '@deepseek-ai/dsh-llm'
+ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+ import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
++import { applyRequestBodyPatch } from './catalog.ts'
+ import type { ResolvedPiAiProviderProfile } from './config.ts'
+ import { requestImageTarget, toPiContext } from './context.ts'
+ import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
+@@ -472,11 +474,30 @@ export class PiAiAdapter extends LlmAdapter {
+       const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
+         this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
+       })
++      const bodyPatchRules = profile.requestBodyPatches.get(model.id)
++      const thinkingEnabled = reasoning !== undefined && reasoning !== 'off'
++      const mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : undefined
++      const thinkingEffort = thinkingEnabled
++        ? (typeof mappedEffort === 'string' && mappedEffort.length > 0 ? mappedEffort : reasoning)
++        : undefined
++      const thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== undefined
++        && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning)
++        ? profile.thinkingBudgets[reasoning as keyof ThinkingBudgets]
++        : undefined
+       const events = snapshot.models.streamSimple(model, context, {
+         ...profileOptions(profile, reasoning, apiKey),
+         ...options.temperature === undefined ? {} : { temperature: options.temperature },
+         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
+         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
++        ...bodyPatchRules === undefined || bodyPatchRules.length === 0
++          ? {}
++          : {
++            onPayload: (payload: unknown) => applyRequestBodyPatch(payload, bodyPatchRules, {
++              enabled: thinkingEnabled,
++              ...thinkingEffort === undefined ? {} : { effort: thinkingEffort },
++              ...thinkingBudget === undefined ? {} : { budget: thinkingBudget },
++            }),
++          },
+         signal: watchdog.signal,
+         headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
+       })
+diff --git a/packages/llm/llm-pi-ai/src/catalog.ts b/packages/llm/llm-pi-ai/src/catalog.ts
+index b2103095..60493d54 100644
+--- a/packages/llm/llm-pi-ai/src/catalog.ts
++++ b/packages/llm/llm-pi-ai/src/catalog.ts
+@@ -163,6 +163,218 @@ const CHAT_TEMPLATE_VAR_GATE: Record<PiAiChatTemplateVar, true> = {
+ /** The request-state placeholders a profile may name. */
+ export const CHAT_TEMPLATE_VARS = Object.keys(CHAT_TEMPLATE_VAR_GATE) as readonly PiAiChatTemplateVar[]
+ 
++/** Thinking-state selectors admitted by {@link PiAiRequestBodyPatchRule.whenThinking}. */
++export type PiAiRequestBodyPatchWhenThinking = 'always' | 'on' | 'off'
++
++/** Every thinking-state selector a {@link PiAiRequestBodyPatchRule} may name. */
++export const REQUEST_BODY_PATCH_WHEN_THINKING = ['always', 'on', 'off'] as const satisfies readonly PiAiRequestBodyPatchWhenThinking[]
++
++/** One declarative value written by {@link PiAiRequestBodyPatchRule.set}. */
++export type PiAiRequestBodyPatchValue = ChatTemplateKwargValue
++
++/** One declarative rule patching the outgoing provider request body via pi-ai's `onPayload` hook. */
++export interface PiAiRequestBodyPatchRule {
++  /** Thinking-state condition controlling when this rule runs (defaults to `'always'`). */
++  whenThinking?: PiAiRequestBodyPatchWhenThinking
++  /** Key/value pairs to set on the outgoing JSON payload; dot-separated paths target nested objects. */
++  set?: Record<string, PiAiRequestBodyPatchValue>
++  /** Top-level keys or dot-separated paths to delete from the outgoing JSON payload. */
++  delete?: string[]
++}
++
++/** Request thinking state supplied to {@link applyRequestBodyPatch}. */
++export interface RequestBodyPatchThinkingState {
++  /** Whether reasoning / thinking is enabled for this request. */
++  enabled: boolean
++  /** Wire reasoning effort string when thinking is enabled. */
++  effort?: string
++  /** Resolved reasoning token budget when configured and thinking is enabled. */
++  budget?: number
++}
++
++/** Path segments refused everywhere to prevent prototype pollution. */
++const FORBIDDEN_PATCH_PATH_SEGMENTS: ReadonlySet<string> = new Set([
++  '__proto__',
++  'constructor',
++  'prototype',
++])
++
++/**
++ * Split and validate a dot-separated JSON object path for {@link PiAiRequestBodyPatchRule}.
++ * Rejects empty paths, empty segments, and prototype-chain segment names.
++ */
++export function parseRequestBodyPatchPath(path: string): readonly string[] {
++  if (typeof path !== 'string' || path.length === 0) {
++    throw new Error('requestBodyPatch path must be a non-empty string')
++  }
++  const segments = path.split('.')
++  for (const segment of segments) {
++    if (segment.length === 0) {
++      throw new Error(`requestBodyPatch path "${path}" contains an empty segment`)
++    }
++    if (FORBIDDEN_PATCH_PATH_SEGMENTS.has(segment)) {
++      throw new Error(`requestBodyPatch path "${path}" uses forbidden prototype segment "${segment}"`)
++    }
++  }
++  return segments
++}
++
++/** Whether a value is a non-null plain record safe to traverse and patch. */
++function isPlainRecord(value: unknown): value is Record<string, unknown> {
++  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
++  const proto = Object.getPrototypeOf(value)
++  return proto === Object.prototype || proto === null
++}
++
++/** Resolve one literal or `$var` placeholder against the request's thinking state. */
++function resolvePatchValue(
++  value: PiAiRequestBodyPatchValue,
++  state: RequestBodyPatchThinkingState,
++): { readonly apply: boolean; readonly resolved?: string | number | boolean | null } {
++  if (typeof value === 'object' && value !== null && '$var' in value) {
++    if (value.omitWhenOff === true && !state.enabled) {
++      return { apply: false }
++    }
++    switch (value.$var) {
++      case 'thinking.enabled':
++        return { apply: true, resolved: state.enabled }
++      case 'thinking.effort':
++        return state.effort === undefined ? { apply: false } : { apply: true, resolved: state.effort }
++      case 'thinking.budget':
++        return state.budget === undefined ? { apply: false } : { apply: true, resolved: state.budget }
++    }
++  }
++  return { apply: true, resolved: value }
++}
++
++/** Safely set an own property at a validated dot-separated path without touching prototypes. */
++function setSafePath(root: Record<string, unknown>, path: string, value: unknown): void {
++  const segments = parseRequestBodyPatchPath(path)
++  let current: Record<string, unknown> = root
++  for (let i = 0; i < segments.length - 1; i += 1) {
++    const seg = segments[i]!
++    const hasOwn = Object.prototype.hasOwnProperty.call(current, seg)
++    const existing = hasOwn ? current[seg] : undefined
++    if (isPlainRecord(existing)) {
++      current = existing
++    } else {
++      const next: Record<string, unknown> = {}
++      Object.defineProperty(current, seg, {
++        value: next,
++        writable: true,
++        enumerable: true,
++        configurable: true,
++      })
++      current = next
++    }
++  }
++  const leaf = segments[segments.length - 1]!
++  Object.defineProperty(current, leaf, {
++    value,
++    writable: true,
++    enumerable: true,
++    configurable: true,
++  })
++}
++
++/** Safely delete an own property at a validated dot-separated path without touching prototypes. */
++function deleteSafePath(root: Record<string, unknown>, path: string): void {
++  const segments = parseRequestBodyPatchPath(path)
++  let current: Record<string, unknown> = root
++  for (let i = 0; i < segments.length - 1; i += 1) {
++    const seg = segments[i]!
++    if (!Object.prototype.hasOwnProperty.call(current, seg)) return
++    const next = current[seg]
++    if (!isPlainRecord(next)) return
++    current = next
++  }
++  const leaf = segments[segments.length - 1]!
++  if (Object.prototype.hasOwnProperty.call(current, leaf)) {
++    delete current[leaf]
++  }
++}
++
++/**
++ * Apply declarative {@link PiAiRequestBodyPatchRule} entries to a cloned provider payload.
++ * Returns `undefined` when `rules` is empty or `payload` is not a plain object, preserving
++ * pi-ai's `onPayload` contract.
++ */
++export function applyRequestBodyPatch(
++  payload: unknown,
++  rules: readonly PiAiRequestBodyPatchRule[],
++  state: RequestBodyPatchThinkingState,
++): unknown {
++  if (rules.length === 0 || !isPlainRecord(payload)) return undefined
++  const cloned = structuredClone(payload)
++  for (const rule of rules) {
++    const condition = rule.whenThinking ?? 'always'
++    if (condition === 'on' && !state.enabled) continue
++    if (condition === 'off' && state.enabled) continue
++    if (rule.set !== undefined) {
++      for (const [path, rawValue] of Object.entries(rule.set)) {
++        const { apply, resolved } = resolvePatchValue(rawValue, state)
++        if (apply) {
++          setSafePath(cloned, path, resolved)
++        } else {
++          // Validate path even when omitted at runtime so forbidden paths never slip through.
++          parseRequestBodyPatchPath(path)
++        }
++      }
++    }
++    if (rule.delete !== undefined) {
++      for (const path of rule.delete) {
++        deleteSafePath(cloned, path)
++      }
++    }
++  }
++  return cloned
++}
++
++/** Validate a configured `requestBodyPatch` array at profile-resolution time. */
++function validateRequestBodyPatchRules(
++  provider: string,
++  site: string,
++  rules: unknown,
++): void {
++  if (!Array.isArray(rules)) {
++    invalid(provider, `${site} sets compat "requestBodyPatch", which must be an array of patch rules`)
++  }
++  for (let i = 0; i < rules.length; i += 1) {
++    const rule = rules[i] as PiAiRequestBodyPatchRule | null | undefined
++    if (!isPlainRecord(rule)) {
++      invalid(provider, `${site} compat.requestBodyPatch[${i}] must be an object`)
++    }
++    if (rule.whenThinking !== undefined
++      && !(REQUEST_BODY_PATCH_WHEN_THINKING as readonly string[]).includes(rule.whenThinking)) {
++      invalid(provider, `${site} compat.requestBodyPatch[${i}].whenThinking must be one of ${REQUEST_BODY_PATCH_WHEN_THINKING.join(', ')}`)
++    }
++    if (rule.set !== undefined) {
++      if (!isPlainRecord(rule.set)) {
++        invalid(provider, `${site} compat.requestBodyPatch[${i}].set must be an object`)
++      }
++      for (const path of Object.keys(rule.set)) {
++        try {
++          parseRequestBodyPatchPath(path)
++        } catch (error) {
++          invalid(provider, `${site} compat.requestBodyPatch[${i}].set: ${(error as Error).message}`)
++        }
++      }
++    }
++    if (rule.delete !== undefined) {
++      if (!Array.isArray(rule.delete)) {
++        invalid(provider, `${site} compat.requestBodyPatch[${i}].delete must be an array of strings`)
++      }
++      for (const path of rule.delete) {
++        try {
++          parseRequestBodyPatchPath(path)
++        } catch (error) {
++          invalid(provider, `${site} compat.requestBodyPatch[${i}].delete: ${(error as Error).message}`)
++        }
++      }
++    }
++  }
++}
++
+ let providerIndex: Map<string, Provider> | undefined
+ 
+ /**
+@@ -458,8 +670,19 @@ export interface PiAiCompatProfile {
+   allowEmptySignature?: boolean
+   /** Whether the endpoint accepts Anthropic strict tool schemas; `anthropic-messages`. */
+   supportsStrictTools?: boolean
++  /**
++   * Declarative request-body patch rules applied through pi-ai's `onPayload`
++   * callback before dispatch; works across all wire protocols.
++   */
++  requestBodyPatch?: PiAiRequestBodyPatchRule[]
+ }
+ 
++/** Adapter-owned compat extension fields applied outside pi-ai's upstream compat schema. */
++type AdapterExtensionCompatField = 'requestBodyPatch'
++
++/** Subset of {@link PiAiCompatProfile} forwarded to pi-ai's upstream `Model.compat`. */
++type UpstreamPiAiCompatProfile = Omit<PiAiCompatProfile, AdapterExtensionCompatField>
++
+ /** Compile-time constraint that `T` is `never`. */
+ type AssertNever<T extends never> = T
+ 
+@@ -467,14 +690,14 @@ type AssertNever<T extends never> = T
+  * Proof that every documented field is one a gate offers. A field the profile
+  * declares past the gates fails compilation with its own name in the error.
+  */
+-export type EveryProfileFieldIsOffered = AssertNever<Exclude<keyof PiAiCompatProfile, OfferedCompatField>>
++export type EveryProfileFieldIsOffered = AssertNever<Exclude<keyof UpstreamPiAiCompatProfile, OfferedCompatField>>
+ 
+ /**
+  * Proof that every offered field is documented. A gate entry flipped to
+  * `offer` without a profile field fails compilation with its own name in the
+  * error, which is the half a schema alone cannot catch.
+  */
+-export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatField, keyof PiAiCompatProfile>>
++export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatField, keyof UpstreamPiAiCompatProfile>>
+ 
+ /** Compile-time constraint that `T` is `true`. */
+ type AssertTrue<T extends true> = T
+@@ -492,8 +715,8 @@ type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & Anthropi
+  * union would otherwise leave configuration silently behind.
+  */
+ export type EveryProfileFieldMatchesUpstream = AssertTrue<
+-  PiAiCompatProfile extends Partial<Pick<UpstreamCompat, OfferedCompatField>>
+-    ? Partial<Pick<UpstreamCompat, OfferedCompatField>> extends PiAiCompatProfile ? true : false
++  UpstreamPiAiCompatProfile extends Partial<Pick<UpstreamCompat, OfferedCompatField>>
++    ? Partial<Pick<UpstreamCompat, OfferedCompatField>> extends UpstreamPiAiCompatProfile ? true : false
+     : false
+ >
+ 
+@@ -513,12 +736,19 @@ export type EveryProfileFieldMatchesUpstream = AssertTrue<
+  */
+ function configuredCompatEntries(compat: PiAiCompatProfile | undefined): readonly (readonly [string, unknown])[] {
+   return Object.entries(compat ?? {}).flatMap(([field, value]) => {
++    if (field === 'requestBodyPatch') return []
+     const empty = typeof value === 'object' && value !== null && !Array.isArray(value)
+       && Object.keys(value as object).length === 0
+     return empty ? [] : [[field, value] as const]
+   })
+ }
+ 
++/** Return the non-empty `requestBodyPatch` rules on a compat block, if any. */
++function configuredRequestBodyPatch(compat: PiAiCompatProfile | undefined): readonly PiAiRequestBodyPatchRule[] | undefined {
++  const rules = compat?.requestBodyPatch
++  return rules === undefined || rules.length === 0 ? undefined : rules
++}
++
+ /**
+  * The protocols offering one compat field, in {@link COMPAT_GATES} order.
+  * @param field - configured compat field name.
+@@ -573,6 +803,13 @@ function assertOfferedCompatFields(
+   // name is never in the schema, so schemastery cannot have materialized it —
+   // whatever its value, a person wrote it and expects it to do something.
+   for (const [field, value] of Object.entries(compat ?? {})) {
++    if (field === 'requestBodyPatch') {
++      if (value == null) {
++        invalid(provider, `${site} sets compat "requestBodyPatch" with no value; give it an array of patch rules or remove the key`)
++      }
++      validateRequestBodyPatchRules(provider, site, value)
++      continue
++    }
+     // The name is judged before the value, so a withheld or misspelled key
+     // written bare is refused for being that name rather than for being empty:
+     // the other order sends someone to supply a value the key would be refused
+@@ -844,6 +1081,8 @@ export interface RouteCatalog {
+    * picked, so only an explicit configuration lands here.
+    */
+   configuredMaxTokens: ReadonlyMap<string, number>
++  /** Effective declarative `onPayload` request-body patch rules, by model id. */
++  requestBodyPatches: ReadonlyMap<string, readonly PiAiRequestBodyPatchRule[]>
+ }
+ 
+ /**
+@@ -909,6 +1148,8 @@ export function resolveRouteModels(
+   assertOfferedCompatFields(provider, 'route', request.compat)
+   const seen = new Set<string>()
+   const configuredMaxTokens = new Map<string, number>()
++  const requestBodyPatches = new Map<string, readonly PiAiRequestBodyPatchRule[]>()
++  const routeRequestBodyPatch = configuredRequestBodyPatch(request.compat)
+   const resolveEntry = (entry: PiAiModelProfile): Model<Api> => {
+     assertOfferedCompatFields(provider, `model "${entry.id}"`, entry.compat)
+     if (entry.id.length === 0) invalid(provider, 'has a model with an empty id')
+@@ -939,6 +1180,8 @@ export function resolveRouteModels(
+     // Only a value the profile named is a deployment choice; the catalog's is
+     // the model's capability and stays out of request defaults.
+     if (entry.maxTokens !== undefined) configuredMaxTokens.set(entry.id, entry.maxTokens)
++    const effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch
++    if (effectiveBodyPatch !== undefined) requestBodyPatches.set(entry.id, effectiveBodyPatch)
+     return {
+       // The installed entry lays the floor, and the fields below override it.
+       // Enumerating instead would silently drop every `Model` field this
+@@ -983,5 +1226,5 @@ export function resolveRouteModels(
+     invalid(provider, `sets compat "${field}", but no model on the route speaks a protocol that takes it;`
+       + ` it exists on ${takers.join(', ')}`)
+   }
+-  return { models: serviceableModels, configuredMaxTokens, modelErrors }
++  return { models: serviceableModels, configuredMaxTokens, requestBodyPatches, modelErrors }
+ }
+diff --git a/packages/llm/llm-pi-ai/src/config.ts b/packages/llm/llm-pi-ai/src/config.ts
+index 9de6c441..db4e4edd 100644
+--- a/packages/llm/llm-pi-ai/src/config.ts
++++ b/packages/llm/llm-pi-ai/src/config.ts
+@@ -28,6 +28,7 @@ import {
+   MAX_TOKENS_FIELDS,
+   MODALITIES,
+   PiAiCatalogError,
++  REQUEST_BODY_PATCH_WHEN_THINKING,
+   resolveRouteModels,
+   SUPPORTED_THINKING_FORMATS,
+   THINKING_LEVELS,
+@@ -39,6 +40,7 @@ import type {
+   PiAiModelOverride,
+   PiAiModelProfile,
+   PiAiReasoningEfforts,
++  PiAiRequestBodyPatchRule,
+   RouteCatalog,
+ } from './catalog.ts'
+ import { buildProvider, supportedProtocols } from './provider.ts'
+@@ -98,6 +100,7 @@ export type {
+   PiAiModelOverride,
+   PiAiModelProfile,
+   PiAiReasoningEfforts,
++  PiAiRequestBodyPatchRule,
+   PiAiThinkingFormat,
+ } from './catalog.ts'
+ 
+@@ -245,6 +248,8 @@ export interface ResolvedPiAiProviderProfile
+    * own, so a catalog capability must not appear here.
+    */
+   configuredMaxTokens: ReadonlyMap<string, number>
++  /** Effective declarative `onPayload` request-body patch rules, by model id. */
++  requestBodyPatches: ReadonlyMap<string, readonly PiAiRequestBodyPatchRule[]>
+ }
+ 
+ /** Plugin configuration: the provider routes this instance owns. */
+@@ -284,6 +289,12 @@ const chatTemplateKwarg: z<ChatTemplateKwargValue> = z.union([
+   }),
+ ])
+ 
++const requestBodyPatchRule: z<PiAiRequestBodyPatchRule> = z.object({
++  whenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING),
++  set: z.dict(chatTemplateKwarg),
++  delete: z.array(z.string()),
++})
++
+ const compatProfile: z<PiAiCompatProfile> = z.object({
+   supportsStore: z.boolean(),
+   supportsDeveloperRole: z.boolean(),
+@@ -311,6 +322,7 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
+   forceAdaptiveThinking: z.boolean(),
+   allowEmptySignature: z.boolean(),
+   supportsStrictTools: z.boolean(),
++  requestBodyPatch: z.array(requestBodyPatchRule),
+ })
+ 
+ /**
+@@ -542,6 +554,7 @@ export function resolveProfiles(
+       ...rest.headers === undefined ? {} : { headers: { ...rest.headers } },
+       ...rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } },
+       configuredMaxTokens: catalog?.configuredMaxTokens ?? new Map(),
++      requestBodyPatches: catalog?.requestBodyPatches ?? new Map(),
+       modelErrors: catalog?.modelErrors ?? new Map(),
+       ...piProvider === undefined ? {} : { piProvider },
+       ...catalogError === undefined ? {} : { catalogError },

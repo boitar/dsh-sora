@@ -1,0 +1,25 @@
+# Build & packaging outputs
+dist/
+.build/
+build/
+out/
+*.exe
+*.app/
+*.dmg
+*.zip
+
+# Local private overlays & secrets (never track)
+overlay.local/
+.credentials.yaml
+.env
+.env.*
+*.local.*
+
+# Node / Python / OS artifacts
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+coverage/
+*.test

@@ -1,0 +1,120 @@
+package credentials
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestSetRefCreatesVersion1NestedSchemaAndMode0600(t *testing.T) {
+	tmp := t.TempDir()
+	secret := "test-token-value-12345"
+
+	doc, err := SetRef(tmp, "MY_GATEWAY_KEY", secret)
+	if err != nil {
+		t.Fatalf("SetRef() error = %v", err)
+	}
+	if doc.Version != 1 || doc.Refs["MY_GATEWAY_KEY"] != secret {
+		t.Fatalf("unexpected doc: %+v", doc)
+	}
+
+	raw, err := os.ReadFile(Path(tmp))
+	if err != nil {
+		t.Fatalf("read file: %v", err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "version: 1") || !strings.Contains(text, "refs:") || !strings.Contains(text, "MY_GATEWAY_KEY:") {
+		t.Fatalf("unexpected YAML output:\n%s", text)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(Path(tmp))
+		if err != nil {
+			t.Fatalf("stat: %v", err)
+		}
+		if got := info.Mode().Perm(); got != 0o600 {
+			t.Fatalf("file permissions = %o, want 0600", got)
+		}
+	}
+
+	// Reload and verify round-trip + HasAnyCredential
+	has, loaded, err := HasAnyCredential(tmp)
+	if err != nil {
+		t.Fatalf("HasAnyCredential() error = %v", err)
+	}
+	if !has || loaded.Refs["MY_GATEWAY_KEY"] != secret {
+		t.Fatalf("expected credential to be detected on reload")
+	}
+}
+
+func TestLegacyFlatLayoutDetectedAndPreservedOnUpgrade(t *testing.T) {
+	tmp := t.TempDir()
+	legacy := "EXISTING_KEY: alpha-secret\nSECOND_KEY: beta-secret\n"
+	if err := os.WriteFile(filepath.Join(tmp, Filename), []byte(legacy), 0o600); err != nil {
+		t.Fatalf("write legacy file: %v", err)
+	}
+
+	doc, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !doc.LegacyFlatDetected || doc.LegacyWarning == "" {
+		t.Fatalf("expected LegacyFlatDetected with warning, got %+v", doc)
+	}
+	if doc.Refs["EXISTING_KEY"] != "alpha-secret" || doc.Refs["SECOND_KEY"] != "beta-secret" {
+		t.Fatalf("legacy refs not preserved: %+v", doc.Refs)
+	}
+
+	// Adding a new key must upgrade to version: 1 without losing legacy keys.
+	upgraded, err := SetRef(tmp, "THIRD_KEY", "gamma-secret")
+	if err != nil {
+		t.Fatalf("SetRef() on legacy doc error = %v", err)
+	}
+	if upgraded.LegacyFlatDetected {
+		t.Fatalf("upgraded document should clear LegacyFlatDetected")
+	}
+	reloaded, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("reload error = %v", err)
+	}
+	if reloaded.LegacyFlatDetected {
+		t.Fatalf("reloaded upgraded document should be version 1")
+	}
+	for k, want := range map[string]string{
+		"EXISTING_KEY": "alpha-secret",
+		"SECOND_KEY":   "beta-secret",
+		"THIRD_KEY":    "gamma-secret",
+	} {
+		if reloaded.Refs[k] != want {
+			t.Errorf("reloaded.Refs[%q] = %q, want %q", k, reloaded.Refs[k], want)
+		}
+	}
+}
+
+func TestPreservesRecordsAndRejectsInvalidRef(t *testing.T) {
+	tmp := t.TempDir()
+	initial := "version: 1\nrefs:\n  KEY_A: val-a\nrecords:\n  client-connection/browser-session:\n    kind: grant\n    payload:\n      version: 1\n"
+	if err := os.WriteFile(Path(tmp), []byte(initial), 0o600); err != nil {
+		t.Fatalf("write initial: %v", err)
+	}
+
+	if _, err := SetRef(tmp, "bad-key-name", "val"); err == nil {
+		t.Fatalf("expected error for non-POSIX ref name")
+	}
+
+	if _, err := SetRef(tmp, "KEY_B", "val-b"); err != nil {
+		t.Fatalf("SetRef(KEY_B) error = %v", err)
+	}
+	reloaded, err := Load(tmp)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if reloaded.Refs["KEY_A"] != "val-a" || reloaded.Refs["KEY_B"] != "val-b" {
+		t.Fatalf("refs mismatch: %+v", reloaded.Refs)
+	}
+	if _, ok := reloaded.Records["client-connection/browser-session"]; !ok {
+		t.Fatalf("records entry was lost on save: %+v", reloaded.Records)
+	}
+}

@@ -1,0 +1,271 @@
+package webview
+
+import (
+	"fmt"
+	"image/color"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+
+	"github.com/dsh-mygo/dsh-mygo/internal/config"
+	"github.com/egoist/mygo"
+)
+
+const (
+	// EnvWebView2UserDataFolder pins WebView2 profile data to a non-roaming local folder.
+	EnvWebView2UserDataFolder = "WEBVIEW2_USER_DATA_FOLDER"
+	// EnvWebView2AdditionalBrowserArgs passes extra Chromium switches to WebView2.
+	EnvWebView2AdditionalBrowserArgs = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+	// DisableGPUArg disables hardware GPU compositing in RDP / software-only sessions.
+	DisableGPUArg = "--disable-gpu"
+)
+
+// GPUProbeResult summarizes platform display/GPU environment checks.
+type GPUProbeResult struct {
+	IsRemoteSession      bool
+	SoftwareRendererOnly bool
+	Reason               string
+}
+
+// EnvSummary records environment variables configured prior to first window creation.
+type EnvSummary struct {
+	UserDataFolder string
+	BrowserArgs    string
+	GPUDisabled    bool
+	GPUProbe       GPUProbeResult
+}
+
+// EnvIO abstracts environment variable lookup/mutation for deterministic unit tests.
+type EnvIO struct {
+	Getenv func(string) string
+	Setenv func(string, string) error
+	GOOS   string
+	Probe  func() GPUProbeResult
+}
+
+// PrepareEnvironment configures WEBVIEW2_USER_DATA_FOLDER (non-roaming local
+// directory, respecting any pre-set value) and conditionally appends
+// `--disable-gpu` to WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS before any window is
+// created.
+func PrepareEnvironment(cfg config.AppConfig) (EnvSummary, error) {
+	return prepareEnvironmentWithIO(cfg, EnvIO{
+		Getenv: os.Getenv,
+		Setenv: os.Setenv,
+		GOOS:   runtime.GOOS,
+		Probe:  detectGPUEnvironment,
+	})
+}
+
+func prepareEnvironmentWithIO(cfg config.AppConfig, io EnvIO) (EnvSummary, error) {
+	var summary EnvSummary
+	if io.Getenv == nil {
+		io.Getenv = os.Getenv
+	}
+	if io.Setenv == nil {
+		io.Setenv = os.Setenv
+	}
+	if io.GOOS == "" {
+		io.GOOS = runtime.GOOS
+	}
+	if io.Probe == nil {
+		io.Probe = detectGPUEnvironment
+	}
+
+	// 1. Pin WEBVIEW2_USER_DATA_FOLDER to a non-roaming local path (respect external override).
+	existingUDF := strings.TrimSpace(io.Getenv(EnvWebView2UserDataFolder))
+	if existingUDF != "" {
+		summary.UserDataFolder = existingUDF
+	} else {
+		udf := defaultWebView2UserDataFolder(cfg, io.Getenv, io.GOOS)
+		if udf != "" {
+			if err := io.Setenv(EnvWebView2UserDataFolder, udf); err != nil {
+				return summary, fmt.Errorf("set %s: %w", EnvWebView2UserDataFolder, err)
+			}
+			summary.UserDataFolder = udf
+		}
+	}
+
+	// 2. Check explicit --disable-gpu flag, RDP session, and DXGI software-only adapters.
+	probeRes := io.Probe()
+	summary.GPUProbe = probeRes
+	shouldDisableGPU := cfg.DisableGPU || probeRes.IsRemoteSession || probeRes.SoftwareRendererOnly
+
+	existingArgs := io.Getenv(EnvWebView2AdditionalBrowserArgs)
+	if shouldDisableGPU {
+		nextArgs := AppendBrowserArg(existingArgs, DisableGPUArg)
+		if err := io.Setenv(EnvWebView2AdditionalBrowserArgs, nextArgs); err != nil {
+			return summary, fmt.Errorf("set %s: %w", EnvWebView2AdditionalBrowserArgs, err)
+		}
+		summary.BrowserArgs = nextArgs
+		summary.GPUDisabled = true
+	} else {
+		summary.BrowserArgs = existingArgs
+	}
+
+	return summary, nil
+}
+
+// AppendBrowserArg safely appends arg to a whitespace-separated Chromium CLI
+// string without overwriting existing arguments or duplicating arg.
+func AppendBrowserArg(existing, arg string) string {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return existing
+	}
+	fields := strings.Fields(existing)
+	for _, f := range fields {
+		if f == arg {
+			return strings.TrimSpace(existing)
+		}
+	}
+	if len(fields) == 0 {
+		return arg
+	}
+	return strings.TrimSpace(existing) + " " + arg
+}
+
+func defaultWebView2UserDataFolder(cfg config.AppConfig, getenv func(string) string, goos string) string {
+	appFolder := sanitizeFolderName(cfg.AppName)
+	if appFolder == "" {
+		appFolder = "DSH MyGo"
+	}
+	if goos == "windows" {
+		if localAppData := strings.TrimSpace(getenv("LOCALAPPDATA")); localAppData != "" {
+			return filepath.Join(localAppData, appFolder, "WebView2")
+		}
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		return filepath.Join(cacheDir, appFolder, "WebView2")
+	}
+	if cfg.DSHHome != "" {
+		return filepath.Join(cfg.DSHHome, "webview2-data")
+	}
+	return ""
+}
+
+func sanitizeFolderName(name string) string {
+	replacer := strings.NewReplacer(
+		"/", "-",
+		"\\", "-",
+		":", "-",
+		"*", "-",
+		"?", "-",
+		"\"", "",
+		"<", "",
+		">", "",
+		"|", "-",
+	)
+	return strings.TrimSpace(replacer.Replace(name))
+}
+
+// RunOptions wires the desktop shell window to the proxy and shutdown lifecycle.
+type RunOptions struct {
+	Config    config.AppConfig
+	StartURL  string
+	OnCleanup func()
+	// OnWindowReady receives a focus callback invoked when a second instance wakes this one.
+	OnWindowReady func(focusFn func(), win *mygo.Window)
+}
+
+// Run launches the egoist/mygo application loop, checks WebView availability
+// with graceful fallback to the default browser, binds theme color sync, and
+// executes cleanup on close/quit.
+func Run(opts RunOptions) error {
+	var cleanupOnce sync.Once
+	runCleanup := func() {
+		cleanupOnce.Do(func() {
+			if opts.OnCleanup != nil {
+				opts.OnCleanup()
+			}
+		})
+	}
+
+	mygo.App.SetName(opts.Config.AppName)
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		runCleanup()
+	})
+
+	mygo.App.WhenReady(func() {
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+
+		if !mygo.WebViewAvailable() {
+			res, _ := mygo.Dialog.Message(mygo.MessageOptions{
+				Type:    mygo.MessageWarning,
+				Title:   opts.Config.AppName,
+				Message: "未检测到系统 WebView 运行时（WebView2 / WKWebView）",
+				Detail:  "将在系统默认浏览器中打开本地安全代理地址。关闭此提示或退出程序后本地服务将停止。",
+				Buttons: []string{"在浏览器中打开", "退出"},
+			})
+			if res.Button == 0 {
+				_ = mygo.Shell.OpenExternal(opts.StartURL)
+				// Keep the app alive until the user confirms exit.
+				_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+					Type:    mygo.MessageInfo,
+					Title:   opts.Config.AppName,
+					Message: opts.Config.AppName + " 正在浏览器中运行",
+					Detail:  "地址: " + opts.StartURL + "\n\n点击确定后将安全停止本地 DSH 后台服务并退出。",
+					Buttons: []string{"停止服务并退出"},
+				})
+			}
+			runCleanup()
+			mygo.App.Quit()
+			return
+		}
+
+		win := mygo.NewWindow(mygo.WindowOptions{
+			Title:           opts.Config.WindowTitle,
+			Width:           opts.Config.WindowWidth,
+			Height:          opts.Config.WindowHeight,
+			BackgroundColor: "light-dark(#f8fafc, #0f172a)",
+			Page: mygo.PageOptions{
+				BackgroundThrottling: mygo.ThrottlingOff,
+			},
+		})
+
+		win.Page().OnThemeColorChanged(func(c color.NRGBA, ok bool) {
+			if !ok {
+				mygo.Theme.SetSource(mygo.ThemeSystem)
+				_ = win.SetBackgroundColor("light-dark(#f8fafc, #0f172a)")
+				return
+			}
+			if isDarkColor(c) {
+				mygo.Theme.SetSource(mygo.ThemeDark)
+			} else {
+				mygo.Theme.SetSource(mygo.ThemeLight)
+			}
+			_ = win.SetBackgroundColor(fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B))
+		})
+
+		win.OnClose(func(e *mygo.CloseEvent) {
+			runCleanup()
+			mygo.App.Quit()
+		})
+
+		if opts.OnWindowReady != nil {
+			opts.OnWindowReady(func() {
+				if win.IsDestroyed() {
+					return
+				}
+				if win.IsMinimized() {
+					win.Restore()
+				}
+				win.Show()
+				win.Focus()
+			}, win)
+		}
+
+		_ = win.Page().LoadURL(opts.StartURL)
+	})
+
+	err := mygo.App.Run()
+	runCleanup()
+	return err
+}
+
+// isDarkColor determines whether c has dark perceived luminance (ITU-R BT.709).
+func isDarkColor(c color.NRGBA) bool {
+	lum := 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+	return lum < 128.0
+}

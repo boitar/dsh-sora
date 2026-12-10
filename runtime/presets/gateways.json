@@ -1,0 +1,226 @@
+{
+  "schemaVersion": 1,
+  "presets": [
+    {
+      "id": "vllm-qwen4",
+      "name": "vLLM / SGLang + Qwen4",
+      "description": "Self-hosted vLLM or SGLang serving Qwen4 models with chat-template thinking control (omits unsupported medium effort).",
+      "api": "openai-completions",
+      "defaultBaseURL": "http://127.0.0.1:8000/v1",
+      "defaultModel": "qwen4-35b",
+      "defaultApiKeyEnv": "VLLM_API_KEY",
+      "defaultReasoning": "low",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "high": "high",
+        "xhigh": "xhigh"
+      },
+      "compat": {
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+          "enable_thinking": {
+            "$var": "thinking.enabled"
+          },
+          "reasoning_effort": {
+            "$var": "thinking.effort",
+            "omitWhenOff": true
+          }
+        },
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "supportsStore": false
+      }
+    },
+    {
+      "id": "local-qwen3",
+      "name": "vLLM / llama.cpp / oMLX + Qwen3 / 3.5 / 3.8",
+      "description": "Local inference servers running Qwen3 series with chat-template enable_thinking and low/medium/xhigh reasoning effort mapping.",
+      "api": "openai-completions",
+      "defaultBaseURL": "http://127.0.0.1:8000/v1",
+      "defaultModel": "qwen3-32b",
+      "defaultApiKeyEnv": "LOCAL_LLM_API_KEY",
+      "defaultReasoning": "medium",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "xhigh": "xhigh"
+      },
+      "compat": {
+        "thinkingFormat": "chat-template",
+        "chatTemplateKwargs": {
+          "enable_thinking": {
+            "$var": "thinking.enabled"
+          },
+          "reasoning_effort": {
+            "$var": "thinking.effort",
+            "omitWhenOff": true
+          }
+        },
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "supportsStore": false
+      }
+    },
+    {
+      "id": "dashscope-qwen",
+      "name": "DashScope Qwen (OpenAI Compatible)",
+      "description": "Alibaba Cloud DashScope OpenAI-compatible endpoint using top-level qwen thinkingFormat.",
+      "api": "openai-completions",
+      "defaultBaseURL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "defaultModel": "qwen3-235b-a22b",
+      "defaultApiKeyEnv": "DASHSCOPE_API_KEY",
+      "defaultReasoning": "medium",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      },
+      "compat": {
+        "thinkingFormat": "qwen",
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "supportsStore": false
+      }
+    },
+    {
+      "id": "deepseek-kimi",
+      "name": "DeepSeek / Kimi Compatible Gateway",
+      "description": "DeepSeek or Moonshot Kimi compatible gateways requiring deepseek thinkingFormat and reasoning_content replay on assistant turns.",
+      "api": "openai-completions",
+      "defaultBaseURL": "https://api.deepseek.com/v1",
+      "defaultModel": "deepseek-reasoner",
+      "defaultApiKeyEnv": "DEEPSEEK_COMPAT_API_KEY",
+      "defaultReasoning": "high",
+      "reasoningEfforts": {
+        "off": null,
+        "medium": "medium",
+        "high": "high"
+      },
+      "compat": {
+        "thinkingFormat": "deepseek",
+        "requiresReasoningContentOnAssistantMessages": true,
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "supportsStore": false
+      }
+    },
+    {
+      "id": "glm-zai",
+      "name": "GLM / Z.ai",
+      "description": "Zhipu GLM / Z.ai OpenAI-compatible API with zai thinkingFormat, system role, max_tokens, and store disabled.",
+      "api": "openai-completions",
+      "defaultBaseURL": "https://api.z.ai/api/paas/v4",
+      "defaultModel": "glm-4.5",
+      "defaultApiKeyEnv": "ZAI_API_KEY",
+      "defaultReasoning": "high",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "high": "high"
+      },
+      "compat": {
+        "thinkingFormat": "zai",
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "supportsStore": false
+      }
+    },
+    {
+      "id": "ollama-thinking",
+      "name": "Ollama Local Thinking Models",
+      "description": "Local Ollama OpenAI-compatible server using requestBodyPatch to inject top-level think: true/false per thinking state.",
+      "api": "openai-completions",
+      "defaultBaseURL": "http://127.0.0.1:11434/v1",
+      "defaultModel": "qwen3:32b",
+      "defaultApiKeyEnv": "OLLAMA_API_KEY",
+      "defaultReasoning": "medium",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      },
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "maxTokensField": "max_tokens",
+        "supportsStore": false,
+        "requestBodyPatch": [
+          {
+            "whenThinking": "on",
+            "set": {
+              "think": true
+            }
+          },
+          {
+            "whenThinking": "off",
+            "set": {
+              "think": false
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "oneapi-litellm",
+      "name": "One-API / New-API / LiteLLM Relay",
+      "description": "Multi-model relay gateways that reject store/developer role/stream_options/prompt_cache_key and require omitting reasoning_effort when thinking is off.",
+      "api": "openai-completions",
+      "defaultBaseURL": "http://127.0.0.1:3000/v1",
+      "defaultModel": "gpt-4.1",
+      "defaultApiKeyEnv": "RELAY_API_KEY",
+      "defaultReasoning": "off",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      },
+      "compat": {
+        "supportsStore": false,
+        "supportsDeveloperRole": false,
+        "maxTokensField": "max_tokens",
+        "supportsUsageInStreaming": false,
+        "requestBodyPatch": [
+          {
+            "whenThinking": "off",
+            "delete": [
+              "reasoning_effort"
+            ]
+          },
+          {
+            "whenThinking": "always",
+            "delete": [
+              "stream_options",
+              "prompt_cache_key"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "openai-standard",
+      "name": "OpenAI / OpenRouter Standard",
+      "description": "Standard OpenAI or OpenRouter chat-completions endpoint with developer role and max_completion_tokens.",
+      "api": "openai-completions",
+      "defaultBaseURL": "https://api.openai.com/v1",
+      "defaultModel": "gpt-4.1",
+      "defaultApiKeyEnv": "OPENAI_API_KEY",
+      "defaultReasoning": "medium",
+      "reasoningEfforts": {
+        "off": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high"
+      },
+      "compat": {
+        "supportsDeveloperRole": true,
+        "maxTokensField": "max_completion_tokens",
+        "supportsStore": true
+      }
+    }
+  ]
+}
