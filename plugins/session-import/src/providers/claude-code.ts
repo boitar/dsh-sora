@@ -9,6 +9,7 @@
 
 import { basename, dirname, join } from 'node:path'
 import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import { isCrossPlatformAbsolutePath, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -20,17 +21,17 @@ import { deriveTitle, extractTextAndReasoning, normalizeTimestamp, parseJsonlRec
 
 const FIRST_MESSAGE_DEDUP_WINDOW_MS = 5_000
 
-/** Decode Claude Code's encoded project folder name into a filesystem path. */
+/** Decode Claude Code's encoded project folder name with hyphen-safe FS probing. */
 export function decodeClaudeProjectDir(encoded: string): string | undefined {
   if (!encoded || encoded === '.' || encoded === '..') return undefined
-  // Windows style: C--Users-alice-repo -> C:\Users\alice\repo
+  // Windows style: C--Users-alice-my-repo -> C:\Users\alice\my-repo
   const winMatch = /^([A-Za-z])--(.*)$/.exec(encoded)
   if (winMatch) {
-    return `${winMatch[1]}:\\${winMatch[2]!.replace(/-/g, '\\')}`
+    return reconstructHyphenEncodedPath(winMatch[2]!, { windowsDrive: winMatch[1]! })
   }
-  // POSIX style: -Users-alice-repo -> /Users/alice/repo
+  // POSIX style: -Users-alice-my-repo -> /Users/alice/my-repo (preserving hyphenated dirs on disk)
   if (encoded.startsWith('-')) {
-    return `/${encoded.slice(1).replace(/-/g, '/')}`
+    return reconstructHyphenEncodedPath(encoded.slice(1))
   }
   return undefined
 }
@@ -48,23 +49,32 @@ function parseClaudeRecords(
   filePath: string,
 ): ParsedClaudeFile[] {
   const bySession = new Map<string, {
-    cwd?: string
+    explicitCwd?: string
     title?: string
     messages: NormalizedMessage[]
     toolNames: Map<string, string>
   }>()
 
   const fallbackSessionId = basename(filePath, '.jsonl')
-  const folderCwd = decodeClaudeProjectDir(basename(dirname(filePath)))
+  let cachedFolderCwd: string | undefined | null = null
+  const getFolderCwdFallback = (): string | undefined => {
+    if (cachedFolderCwd === null) {
+      cachedFolderCwd = decodeClaudeProjectDir(basename(dirname(filePath)))
+    }
+    return cachedFolderCwd
+  }
 
   for (const rec of records) {
     if (rec.isSidechain === true || rec.isMeta === true) continue
     const recType = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
     if (recType === 'summary') {
       const sid = typeof rec.sessionId === 'string' && rec.sessionId.length > 0 ? rec.sessionId : fallbackSessionId
-      const bucket = bySession.get(sid) ?? { cwd: folderCwd, messages: [], toolNames: new Map() }
+      const bucket = bySession.get(sid) ?? { messages: [], toolNames: new Map() }
       if (typeof rec.summary === 'string' && rec.summary.trim().length > 0) {
         bucket.title = rec.summary.trim()
+      }
+      if (typeof rec.cwd === 'string' && isCrossPlatformAbsolutePath(rec.cwd)) {
+        bucket.explicitCwd = rec.cwd.trim()
       }
       bySession.set(sid, bucket)
       continue
@@ -77,12 +87,12 @@ function parseClaudeRecords(
       : fallbackSessionId
     let bucket = bySession.get(sid)
     if (!bucket) {
-      bucket = { cwd: folderCwd, messages: [], toolNames: new Map() }
+      bucket = { messages: [], toolNames: new Map() }
       bySession.set(sid, bucket)
     }
 
-    if (typeof rec.cwd === 'string' && rec.cwd.length > 0) {
-      bucket.cwd = rec.cwd
+    if (typeof rec.cwd === 'string' && isCrossPlatformAbsolutePath(rec.cwd)) {
+      bucket.explicitCwd = rec.cwd.trim()
     }
 
     const msgObj = (rec.message && typeof rec.message === 'object')
@@ -179,9 +189,10 @@ function parseClaudeRecords(
   const out: ParsedClaudeFile[] = []
   for (const [sessionId, bucket] of bySession.entries()) {
     if (bucket.messages.length === 0) continue
+    const resolvedCwd = bucket.explicitCwd ?? getFolderCwdFallback()
     out.push({
       sessionId,
-      ...(bucket.cwd ? { cwd: bucket.cwd } : {}),
+      ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
       ...(bucket.title ? { title: bucket.title } : {}),
       filePath,
       messages: bucket.messages,

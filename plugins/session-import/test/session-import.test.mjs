@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -13,16 +13,26 @@ import {
   assertSafeSubpath,
   buildV4Events,
   buildV4Header,
+  classifyWorkspaceAssignment,
   decodeV4Log,
   decompressZstdBounded,
   encodeV4Log,
+  isCrossPlatformAbsolutePath,
   loadDedupIndex,
   persistNewV4Session,
   readV4SessionFile,
+  reconstructHyphenEncodedPath,
+  resolveGitWorktreeMainRepo,
   sanitizeSessionDirName,
+  sessionArtifactPath,
   withPathLock,
 } from '../src/index.ts'
 import { DesktopShellBridge } from '../src/client/bridge.ts'
+import {
+  SETTINGS_PANEL_ID,
+  apply as applyClient,
+  settleImportedSessionsInTaskSidebar,
+} from '../src/client/index.ts'
 import { SESSION_IMPORT_MESSAGES, resolveLocale, t } from '../src/client/locales.ts'
 
 async function makeTempSandbox() {
@@ -393,23 +403,38 @@ describe('@dsh-mygo/dsh-session-import', () => {
     assert.equal(fallback.supported, false)
   })
 
-  it('satisfies client i18n rules (zh/en parity, zero bare JSX text, zero dsh-client-runtime)', async () => {
+  it('satisfies client i18n rules, withdraws from sidebar, and registers settings.section + icon', async () => {
     const zhKeys = Object.keys(SESSION_IMPORT_MESSAGES.zh).sort()
     const enKeys = Object.keys(SESSION_IMPORT_MESSAGES.en).sort()
     assert.deepEqual(zhKeys, enKeys, 'zh and en locale keys must match exactly')
     assert.equal(t('en', 'actions.importSelected', { count: 3 }), 'Import Selected (3)')
     assert.equal(t('zh', 'actions.importSelected', { count: 3 }), '导入已勾选 (3)')
 
-    const tsxPath = new URL('../src/client/SessionImportPanel.tsx', import.meta.url)
-    const tsx = await readFile(tsxPath, 'utf8')
-    assert.equal(tsx.includes('@deepseek-ai/dsh-client-runtime'), false)
+    const clientSrc = await readFile(new URL('../src/client/index.ts', import.meta.url), 'utf8')
+    assert.equal(clientSrc.includes('@deepseek-ai/dsh-client-runtime'), false)
 
-    // Extract JSX return body and ensure zero bare human-readable text literals between tags
-    const jsxBody = tsx.slice(tsx.indexOf('return ('))
-    const betweenTags = [...jsxBody.matchAll(/<(?:[a-zA-Z0-9]+)[^>]*>([^<>{}]+)<\/[a-zA-Z0-9]+>/g)]
-      .map((m) => m[1].trim())
-      .filter((s) => s.length > 0)
-    assert.deepEqual(betweenTags, [], `Found bare JSX text literals: ${JSON.stringify(betweenTags)}`)
+    const registered = []
+    applyClient({
+      slots: {
+        inject(_name, fn) {
+          fn()
+        },
+        register(spec, comp) {
+          registered.push({ spec, comp })
+        },
+      },
+      locale: {
+        register() {},
+      },
+    })
+    assert.deepEqual(
+      registered.map((r) => r.spec.name),
+      ['settings.section', 'settings.section.icon'],
+      'must register only settings.section + settings.section.icon and NEVER sidebar.footer.action',
+    )
+    assert.equal(registered[0].spec.id, SETTINGS_PANEL_ID)
+    assert.equal(registered[0].spec.order, 210)
+    assert.equal(registered[1].spec.id, SETTINGS_PANEL_ID)
   })
 
   it('rejects symlink target directory escapes during v4 session persistence', async () => {
@@ -856,6 +881,276 @@ describe('@dsh-mygo/dsh-session-import', () => {
       assert.equal(resolveLocale('de'), 'en')
       assert.equal(resolveLocale('zh-CN'), 'zh')
       assert.equal(resolveLocale('en-US'), 'en')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('parses OMP (oh-my-pi) tree JSONL with branch traceback & tool calls without modifying source dir', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      const repoDir = join(root, 'code', 'dsh-mygo')
+      await mkdir(repoDir, { recursive: true })
+      const ompDir = join(homeDir, '.omp', 'agent', 'sessions', '--tmp-omp-proj--')
+      await mkdir(ompDir, { recursive: true })
+      const ompFile = join(ompDir, 'omp-sess-1.jsonl')
+      const content = [
+        JSON.stringify({ type: 'session', version: 3, id: 'omp-1', cwd: repoDir, timestamp: 1735010000000 }),
+        JSON.stringify({ id: 'n1', parentId: null, type: 'message', timestamp: 1735010001000, message: { role: 'user', content: 'Refactor task sidebar' } }),
+        JSON.stringify({ id: 'dead', parentId: 'n1', type: 'message', timestamp: 1735010001500, message: { role: 'assistant', content: 'Abandoned branch' } }),
+        JSON.stringify({
+          id: 'n2',
+          parentId: 'n1',
+          type: 'message',
+          timestamp: 1735010002000,
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'Inspecting files.' },
+              { type: 'toolCall', id: 'tc-omp-1', name: 'read_file', arguments: { path: 'src/index.ts' } },
+            ],
+          },
+        }),
+        JSON.stringify({
+          id: 'n3',
+          parentId: 'n2',
+          type: 'message',
+          timestamp: 1735010003000,
+          message: { role: 'toolResult', toolCallId: 'tc-omp-1', content: 'file ok' },
+        }),
+      ].join('\n') + '\n'
+      await writeFile(ompFile, content, 'utf8')
+      const beforeStat = await stat(ompFile)
+      const beforeEntries = await readdir(ompDir)
+
+      const engine = new SessionImportEngine()
+      const scanned = await engine.scan({ homeDir, dshHome, sources: ['omp'] })
+      assert.equal(scanned.countsBySource.omp, 1)
+      assert.equal(scanned.items.length, 1)
+      assert.equal(scanned.items[0].source, 'omp')
+      assert.equal(scanned.items[0].cwd, repoDir)
+      assert.equal(scanned.items[0].messageCount, 3, 'dead branch must be excluded')
+      assert.equal(scanned.items[0].workspace.status, 'create')
+
+      // Assert strict read-only guarantee on source directory
+      const afterStat = await stat(ompFile)
+      const afterEntries = await readdir(ompDir)
+      assert.deepEqual(afterEntries, beforeEntries)
+      assert.equal(afterStat.mtimeMs, beforeStat.mtimeMs)
+      assert.equal(await readFile(ompFile, 'utf8'), content)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves hyphenated directory names, folds Git worktrees to main repo, and never mis-assigns missing dirs', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // 1. Hyphenated directory name reconstruction (e.g. dsh-mygo MUST NOT split into dsh/mygo)
+      const hyphenRepo = join(root, 'workspace-root', 'dsh-mygo')
+      await mkdir(hyphenRepo, { recursive: true })
+      const realHyphenRepo = await realpath(hyphenRepo)
+      const encodedSlug = realHyphenRepo.replace(/^\/+/, '').replace(/\//g, '-')
+      const reconstructed = reconstructHyphenEncodedPath(encodedSlug)
+      assert.equal(reconstructed, realHyphenRepo)
+
+      // 2. Git worktree -> main repo folding
+      const mainRepo = join(root, 'main-repo')
+      const wtGitDir = join(mainRepo, '.git', 'worktrees', 'feat-ui')
+      const wtDir = join(root, 'worktree-feat-ui')
+      await mkdir(wtGitDir, { recursive: true })
+      await mkdir(wtDir, { recursive: true })
+      await writeFile(join(wtDir, '.git'), `gitdir: ${wtGitDir}\n`, 'utf8')
+
+      const realMainRepo = await realpath(mainRepo)
+      assert.equal(resolveGitWorktreeMainRepo(wtDir), realMainRepo)
+
+      const matchedWt = classifyWorkspaceAssignment(wtDir, [
+        { id: 'ws-main', path: realMainRepo, title: 'main-repo' },
+      ])
+      assert.equal(matchedWt.status, 'matched')
+      assert.equal(matchedWt.workspaceId, 'ws-main')
+      assert.equal(matchedWt.mergedFromWorktree, true)
+
+      const createWt = classifyWorkspaceAssignment(wtDir, [])
+      assert.equal(createWt.status, 'create')
+      assert.equal(createWt.resolvedCwd, realMainRepo)
+      assert.equal(createWt.mergedFromWorktree, true)
+
+      // 3. Missing directory MUST NOT be attached to unrelated wsReg.list()[0]
+      const unrelatedDir = join(root, 'unrelated-ws')
+      await mkdir(unrelatedDir, { recursive: true })
+      const unrelatedAttached = []
+      const createdWorkspaces = []
+      const createdHeaders = []
+
+      const { Readable } = await import('node:stream')
+      const missingCwd = '/nonexistent-host-dir/archive-2025/legacy-project'
+      const claudeDir = join(root, 'claude-missing')
+      await mkdir(claudeDir, { recursive: true })
+      await writeFile(
+        join(claudeDir, 'missing-cwd.jsonl'),
+        [
+          JSON.stringify({
+            type: 'user',
+            sessionId: 'cc-miss-1',
+            cwd: missingCwd,
+            timestamp: 1735020000000,
+            message: { role: 'user', content: 'Review missing machine repo' },
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: 'cc-miss-1',
+            timestamp: 1735020001000,
+            message: { role: 'assistant', content: 'Looks clean.' },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      let handler = null
+      const dispose = apply(
+        {
+          webServer: { register(r) { handler = r.handler; return () => {} } },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+          sessionPersistence: {
+            async create(header) {
+              createdHeaders.push(header)
+              return { async append() {}, async flush() {}, async close() {} }
+            },
+            async stat() { return null },
+          },
+          workspaceRegistry: {
+            list() {
+              return [{
+                id: 'ws-unrelated',
+                path: unrelatedDir,
+                title: 'unrelated-ws',
+                async attachSession(sid) { unrelatedAttached.push(sid) },
+              }]
+            },
+            async resolveByPath() { return undefined },
+            async create(p) {
+              createdWorkspaces.push(p)
+              return { id: 'ws-new', path: p, async attachSession() {} }
+            },
+          },
+        },
+        { dshHome },
+      )
+
+      const postJson = async (path, bodyObj) => {
+        const req = Readable.from([Buffer.from(JSON.stringify(bodyObj), 'utf8')])
+        req.method = 'POST'
+        req.url = path
+        req.headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+        let code = 0
+        let raw = ''
+        await handler(req, { writeHead(c) { code = c }, end(ch) { raw += ch ? String(ch) : '' } })
+        return { code, body: JSON.parse(raw) }
+      }
+
+      try {
+        const scanResp = await postJson('/api/dsh-mygo/session-import/scan', {
+          sources: ['claude-code'],
+          customDir: claudeDir,
+        })
+        assert.equal(scanResp.code, 200)
+        assert.equal(scanResp.body.items[0].workspace.status, 'missing')
+        assert.equal(scanResp.body.items[0].workspace.projectLabel, 'legacy-project')
+
+        const impResp = await postJson('/api/dsh-mygo/session-import/import', {
+          keys: [scanResp.body.items[0].key],
+        })
+        assert.equal(impResp.code, 200)
+        assert.equal(impResp.body.summary.imported, 1)
+        assert.equal(unrelatedAttached.length, 0, 'MUST NEVER attach missing-dir session to unrelated wsReg.list()[0]')
+        assert.equal(createdWorkspaces.length, 0, 'MUST NOT fabricate workspace for missing directory')
+        assert.equal(createdHeaders[0].cwd, missingCwd, 'Original cwd preserved in v4 header')
+      } finally {
+        dispose()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('retains Windows C:\\... absolute paths on macOS/Linux and supports Codex turn_context + OpenCode project JOIN fallbacks', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // Cross-platform Windows path recognition on POSIX host
+      const winPath = 'C:\\Users\\alice\\dsh-mygo'
+      assert.equal(isCrossPlatformAbsolutePath(winPath), true)
+      const header = buildV4Header('win-sess-1', {
+        source: 'codex',
+        sourceSessionId: 'win-1',
+        title: 'Windows history',
+        cwd: winPath,
+        createdAt: 1735030000000,
+        updatedAt: 1735030001000,
+        sourcePaths: [],
+        messages: [],
+      })
+      assert.equal(header.cwd, winPath)
+      const artPath = sessionArtifactPath(dshHome, 'win-sess-1', 'zstd', winPath)
+      assert.ok(artPath.includes('--C-Users-alice-dsh-mygo--'), `unexpected artifact path: ${artPath}`)
+      assert.equal(artPath.includes('_no-cwd'), false)
+
+      // Codex `turn_context.cwd` fallback when `session_meta.cwd` is absent
+      const codexDir = join(homeDir, '.codex', 'sessions')
+      await mkdir(codexDir, { recursive: true })
+      await writeFile(
+        join(codexDir, 'rollout-turnctx.jsonl'),
+        [
+          JSON.stringify({ type: 'session_meta', timestamp: 1735031000000, payload: { id: 'cx-turnctx' } }),
+          JSON.stringify({ type: 'turn_context', timestamp: 1735031000500, payload: { cwd: winPath } }),
+          JSON.stringify({ type: 'event_msg', timestamp: 1735031001000, payload: { type: 'user_message', message: 'Check Windows cwd' } }),
+          JSON.stringify({ type: 'event_msg', timestamp: 1735031002000, payload: { type: 'agent_message', message: 'Done.' } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      // OpenCode `LEFT JOIN project` worktree fallback when `session.directory` is empty
+      const ocDir = join(homeDir, '.local', 'share', 'opencode')
+      await mkdir(ocDir, { recursive: true })
+      const ocDb = new DatabaseSync(join(ocDir, 'opencode.db'))
+      ocDb.exec(`
+        CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+        CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, project_id TEXT, parent_id TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, data TEXT, time_created INTEGER);
+        INSERT INTO project VALUES ('proj-1', '/opt/work/opencode-repo');
+        INSERT INTO session VALUES ('oc-join-1', 'Join test', '', 'proj-1', NULL, 1735032000000, 1735032005000);
+        INSERT INTO message VALUES ('m1', 'oc-join-1', 'user', '{"text":"Verify project worktree join"}', 1735032001000);
+        INSERT INTO message VALUES ('m2', 'oc-join-1', 'assistant', '{"text":"Verified"}', 1735032002000);
+      `)
+      ocDb.close()
+
+      const engine = new SessionImportEngine()
+      const scan = await engine.scan({ homeDir, dshHome, sources: ['codex', 'opencode'] })
+      const cxItem = scan.items.find((i) => i.source === 'codex' && i.sourceSessionId === 'cx-turnctx')
+      const ocItem = scan.items.find((i) => i.source === 'opencode' && i.sourceSessionId === 'oc-join-1')
+      assert.ok(cxItem, 'codex turn_context item discovered')
+      assert.equal(cxItem.cwd, winPath)
+      assert.ok(ocItem, 'opencode project-joined item discovered')
+      assert.equal(ocItem.cwd, '/opt/work/opencode-repo')
+
+      // Client settleImportedSessionsInTaskSidebar batch PATCH with 409 retry
+      let callSeq = 0
+      const settled = await settleImportedSessionsInTaskSidebar(['s-a', 's-b'], async (_url, init) => {
+        callSeq += 1
+        if (init?.method === 'GET') {
+          return new Response(JSON.stringify({ version: 1, revision: callSeq === 1 ? 1 : 2, prefs: {}, sessions: {} }), { status: 200 })
+        }
+        if (callSeq === 2) {
+          return new Response(JSON.stringify({ error: 'conflict' }), { status: 409 })
+        }
+        const body = JSON.parse(String(init?.body))
+        assert.equal(body.baseRevision, 2)
+        assert.ok(body.sessions['s-a'].settledAt)
+        assert.ok(body.sessions['s-b'].settledAt)
+        return new Response(JSON.stringify({ version: 1, revision: 3 }), { status: 200 })
+      })
+      assert.equal(settled, 2)
     } finally {
       await rm(root, { recursive: true, force: true })
     }

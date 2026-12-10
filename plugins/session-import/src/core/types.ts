@@ -5,6 +5,7 @@
 
 export type ImportSourceId =
   | 'pi'
+  | 'omp'
   | 'pi-desktop'
   | 'opencode'
   | 'claude-code'
@@ -12,6 +13,23 @@ export type ImportSourceId =
   | 'dsh'
 
 export type ImportStatus = 'new' | 'appendable' | 'imported'
+
+export type WorkspaceAssignmentStatus = 'matched' | 'create' | 'missing' | 'nocwd'
+
+export interface ScannedWorkspaceAssignment {
+  readonly status: WorkspaceAssignmentStatus
+  readonly workspaceId?: string
+  readonly workspaceTitle?: string
+  readonly resolvedCwd?: string
+  readonly originalCwd?: string
+  readonly mergedFromWorktree?: boolean
+  readonly projectLabel?: string
+}
+
+export interface SimilarSessionHint {
+  readonly matchedTitle: string
+  readonly matchedSource: string
+}
 
 export interface NormalizedToolCall {
   readonly callId: string
@@ -60,6 +78,8 @@ export interface ScannedSessionItem {
   readonly status: ImportStatus
   readonly targetSessionId?: string
   readonly sourcePaths: readonly string[]
+  readonly workspace?: ScannedWorkspaceAssignment
+  readonly similar?: SimilarSessionHint
 }
 
 export interface ScanWarning {
@@ -114,7 +134,7 @@ export interface HostSessionPersistence {
   appendEvents?(sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void>
   attachSession?(sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void>
   hasSession?(sessionId: string): Promise<boolean>
-  resolveWorkspaceCwd?(preferredCwd?: string): Promise<string>
+  resolveWorkspaceCwd?(preferredCwd?: string): Promise<string | undefined>
 }
 
 export interface ImportBatchOptions {

@@ -74,19 +74,32 @@ function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSes
     const sessionCols = getColumns(db, 'session')
     if (!sessionCols.has('id')) return []
 
-    // Dynamic column selection via PRAGMA table_info(session) for version compatibility.
-    const selectCols = ['id']
+    // Dynamic column selection via PRAGMA table_info(session) + optional LEFT JOIN project(worktree) fallback.
+    const hasProjectJoin = tableExists(db, 'project') && sessionCols.has('project_id')
+    const projectCols = hasProjectJoin ? getColumns(db, 'project') : new Set<string>()
+    const projectWorktreeCol = projectCols.has('worktree')
+      ? 'worktree'
+      : (projectCols.has('directory') ? 'directory' : (projectCols.has('path') ? 'path' : undefined))
+    const canJoinProject = hasProjectJoin && projectCols.has('id') && projectWorktreeCol !== undefined
+
+    const selectCols = ['s.id AS id']
     for (const col of ['title', 'directory', 'cwd', 'parent_id', 'time_created', 'time_updated', 'created_at', 'updated_at']) {
-      if (sessionCols.has(col)) selectCols.push(col)
+      if (sessionCols.has(col)) selectCols.push(`s.${col} AS ${col}`)
+    }
+    if (canJoinProject) {
+      selectCols.push(`p.${projectWorktreeCol} AS project_worktree`)
     }
 
-    const whereClause = sessionCols.has('parent_id') ? 'WHERE parent_id IS NULL' : ''
+    const fromClause = canJoinProject
+      ? 'FROM session s LEFT JOIN project p ON s.project_id = p.id'
+      : 'FROM session s'
+    const whereClause = sessionCols.has('parent_id') ? 'WHERE s.parent_id IS NULL' : ''
     const orderCol = sessionCols.has('time_updated')
-      ? 'time_updated'
-      : (sessionCols.has('time_created') ? 'time_created' : (sessionCols.has('created_at') ? 'created_at' : 'rowid'))
+      ? 's.time_updated'
+      : (sessionCols.has('time_created') ? 's.time_created' : (sessionCols.has('created_at') ? 's.created_at' : 's.rowid'))
 
     const sessionRows = db
-      .prepare(`SELECT ${selectCols.join(', ')} FROM session ${whereClause} ORDER BY ${orderCol} DESC`)
+      .prepare(`SELECT ${selectCols.join(', ')} ${fromClause} ${whereClause} ORDER BY ${orderCol} DESC`)
       .all() as Array<Record<string, unknown>>
 
     if (sessionRows.length === 0 || !tableExists(db, 'message')) return []
@@ -228,8 +241,11 @@ function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSes
 
       if (messages.length === 0) continue
 
-      const cwdRaw = sRow.directory ?? sRow.cwd
-      const cwd = typeof cwdRaw === 'string' && cwdRaw.length > 0 ? cwdRaw : undefined
+      const cwdRaw =
+        (typeof sRow.directory === 'string' && sRow.directory.trim().length > 0 ? sRow.directory : undefined)
+        ?? (typeof sRow.cwd === 'string' && sRow.cwd.trim().length > 0 ? sRow.cwd : undefined)
+        ?? (typeof sRow.project_worktree === 'string' && sRow.project_worktree.trim().length > 0 ? sRow.project_worktree : undefined)
+      const cwd = typeof cwdRaw === 'string' && cwdRaw.trim().length > 0 ? cwdRaw.trim() : undefined
       const createdAt = normalizeTimestamp(sRow.time_created ?? sRow.created_at, messages[0]!.timestamp)
       const updatedAt = normalizeTimestamp(sRow.time_updated ?? sRow.updated_at, messages[messages.length - 1]!.timestamp)
       const title = deriveTitle(sRow.title, messages, sessionId)

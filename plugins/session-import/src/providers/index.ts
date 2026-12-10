@@ -1,5 +1,5 @@
 /**
- * Registry of all 6 built-in read-only session import providers.
+ * Registry of all 7 built-in read-only session import providers.
  * @module @dsh-mygo/dsh-session-import/providers
  */
 
@@ -7,12 +7,14 @@ import type { ImportSourceId, SessionProvider } from '../core/types.ts'
 import { claudeCodeProvider } from './claude-code.ts'
 import { codexProvider } from './codex.ts'
 import { dshProvider } from './dsh.ts'
+import { ompProvider } from './omp.ts'
 import { opencodeProvider } from './opencode.ts'
 import { piDesktopProvider } from './pi-desktop.ts'
 import { piProvider } from './pi.ts'
 
 export {
   piProvider,
+  ompProvider,
   piDesktopProvider,
   opencodeProvider,
   claudeCodeProvider,
@@ -22,6 +24,7 @@ export {
 
 export const ALL_SOURCES: readonly ImportSourceId[] = [
   'pi',
+  'omp',
   'pi-desktop',
   'opencode',
   'claude-code',
@@ -31,6 +34,7 @@ export const ALL_SOURCES: readonly ImportSourceId[] = [
 
 export const ALL_PROVIDERS: readonly SessionProvider[] = [
   piProvider,
+  ompProvider,
   piDesktopProvider,
   opencodeProvider,
   claudeCodeProvider,

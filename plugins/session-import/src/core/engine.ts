@@ -32,6 +32,10 @@ import type {
   SessionProvider,
 } from './types.ts'
 import {
+  classifyWorkspaceAssignment,
+  type ExistingWorkspaceInfo,
+} from './workspace-match.ts'
+import {
   appendV4SessionMessages,
   listExistingTargetSessionIds,
   persistNewV4Session,
@@ -45,6 +49,7 @@ export interface EngineScanOptions {
   readonly sources?: readonly ImportSourceId[]
   readonly customDir?: string
   readonly maxFileBytes?: number
+  readonly existingWorkspaces?: readonly ExistingWorkspaceInfo[]
 }
 
 export class SessionImportEngine {
@@ -98,12 +103,32 @@ export class SessionImportEngine {
       }),
     )
 
-    const allDiscovered = discoveredLists.flat()
+    const rawDiscovered = discoveredLists.flat()
+    // When scanning a shared customDir with both `pi` and `omp` enabled, avoid emitting
+    // duplicate records for the exact same JSONL file: `.omp` paths belong to `omp`, others to `pi`.
+    const ompFileSet = new Set<string>()
+    const piFileSet = new Set<string>()
+    for (const s of rawDiscovered) {
+      const p0 = s.sourcePaths[0]
+      if (!p0) continue
+      if (s.source === 'omp') ompFileSet.add(p0)
+      if (s.source === 'pi') piFileSet.add(p0)
+    }
+    const allDiscovered = rawDiscovered.filter((s) => {
+      const p0 = s.sourcePaths[0]
+      if (!p0 || (s.source !== 'pi' && s.source !== 'omp')) return true
+      if (!ompFileSet.has(p0) || !piFileSet.has(p0)) return true
+      const isOmpPath = /(?:^|[/\\])\.omp(?:[/\\]|$)/i.test(p0)
+      return isOmpPath ? s.source === 'omp' : s.source === 'pi'
+    })
+
     const index = await loadDedupIndex(dshHome)
     const existingTargetIds = await listExistingTargetSessionIds(dshHome)
+    const existingWorkspaces = options.existingWorkspaces ?? []
 
     const countsBySource: Record<ImportSourceId, number> = {
       'pi': 0,
+      'omp': 0,
       'pi-desktop': 0,
       'opencode': 0,
       'claude-code': 0,
@@ -116,17 +141,44 @@ export class SessionImportEngine {
       imported: 0,
     }
 
+    // Track first-user-message fingerprints to surface `similar` cross-source hints.
+    const firstUserSig = (session: DiscoveredSession): string | undefined => {
+      const firstUser = session.messages.find((m) => m.role === 'user' && m.content.trim().length > 0)
+      if (!firstUser) return undefined
+      const norm = firstUser.content.trim().replace(/\s+/g, ' ').slice(0, 160).toLowerCase()
+      return norm.length >= 8 ? norm : undefined
+    }
+
     this.lastDiscovered.clear()
     const items: ScannedSessionItem[] = []
+    const sigOwners = new Map<string, { readonly key: string; readonly title: string; readonly source: ImportSourceId; readonly status: ImportStatus }>()
 
+    const classifiedList = []
     for (const session of allDiscovered) {
       const key = makeDedupKey(session.source, session.sourceSessionId)
       if (this.lastDiscovered.has(key)) continue
       this.lastDiscovered.set(key, session)
-
       const cls = classifySession(session, index, existingTargetIds)
+      const sig = firstUserSig(session)
+      if (sig) {
+        const prev = sigOwners.get(sig)
+        if (!prev || (prev.status !== 'imported' && cls.status === 'imported')) {
+          sigOwners.set(sig, { key, title: session.title, source: session.source, status: cls.status })
+        }
+      }
+      classifiedList.push({ session, key, cls, sig })
+    }
+
+    for (const { session, key, cls, sig } of classifiedList) {
       countsBySource[session.source] += 1
       countsByStatus[cls.status] += 1
+
+      const workspace = classifyWorkspaceAssignment(session.cwd, existingWorkspaces)
+      const owner = sig ? sigOwners.get(sig) : undefined
+      const similar =
+        cls.status === 'new' && owner && owner.key !== key
+          ? { matchedTitle: owner.title, matchedSource: owner.source }
+          : undefined
 
       items.push({
         key,
@@ -141,6 +193,8 @@ export class SessionImportEngine {
         status: cls.status,
         ...(cls.targetSessionId ? { targetSessionId: cls.targetSessionId } : {}),
         sourcePaths: session.sourcePaths,
+        workspace,
+        ...(similar ? { similar } : {}),
       })
     }
 

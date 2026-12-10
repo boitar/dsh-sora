@@ -161,6 +161,30 @@ function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSe
       : (msgCols.has('created_at') ? 'ORDER BY created_at ASC, rowid ASC' : 'ORDER BY rowid ASC')
     const msgStmt = db.prepare(`SELECT * FROM ${messageTable} WHERE ${fkCol} = ? ${msgOrder}`)
 
+    // Build optional lookup maps from related `workspaces` / `projects` tables for cwd fallback.
+    const relatedPathById = new Map<string, string>()
+    for (const relTable of ['workspaces', 'workspace', 'projects', 'project']) {
+      if (!tables.has(relTable)) continue
+      const cols = getColumnNames(db, relTable)
+      if (!cols.has('id')) continue
+      const pathCol = ['path', 'cwd', 'directory', 'worktree', 'root_path'].find((c) => cols.has(c))
+      if (!pathCol) continue
+      try {
+        const rows = db.prepare(`SELECT id, ${pathCol} AS rel_path FROM ${relTable}`).all() as Array<{
+          id?: unknown
+          rel_path?: unknown
+        }>
+        for (const r of rows) {
+          if (r.id != null && typeof r.rel_path === 'string' && r.rel_path.trim().length > 0) {
+            relatedPathById.set(`${relTable}:${String(r.id)}`, r.rel_path.trim())
+            relatedPathById.set(String(r.id), r.rel_path.trim())
+          }
+        }
+      } catch {
+        // Non-fatal fallback lookup
+      }
+    }
+
     const sessions: DiscoveredSession[] = []
     for (const sRow of sessionRows) {
       const id = String(sRow.id ?? '')
@@ -173,8 +197,20 @@ function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSe
       }
       if (messages.length === 0) continue
 
-      const cwdRaw = sRow.cwd ?? sRow.workspace_path ?? sRow.directory
-      const cwd = typeof cwdRaw === 'string' && cwdRaw.length > 0 ? cwdRaw : undefined
+      const directCwd = [sRow.cwd, sRow.workspace_path, sRow.directory, sRow.project_path].find(
+        (v): v is string => typeof v === 'string' && v.trim().length > 0,
+      )
+      const fkWorkspace = sRow.workspace_id != null
+        ? (relatedPathById.get(`workspaces:${String(sRow.workspace_id)}`)
+          ?? relatedPathById.get(`workspace:${String(sRow.workspace_id)}`)
+          ?? relatedPathById.get(String(sRow.workspace_id)))
+        : undefined
+      const fkProject = sRow.project_id != null
+        ? (relatedPathById.get(`projects:${String(sRow.project_id)}`)
+          ?? relatedPathById.get(`project:${String(sRow.project_id)}`)
+          ?? relatedPathById.get(String(sRow.project_id)))
+        : undefined
+      const cwd = (directCwd ?? fkWorkspace ?? fkProject)?.trim() || undefined
       const createdAt = normalizeTimestamp(sRow.created_at, messages[0]!.timestamp)
       const updatedAt = normalizeTimestamp(sRow.updated_at, messages[messages.length - 1]!.timestamp)
       const title = deriveTitle(sRow.title ?? sRow.name, messages, id)

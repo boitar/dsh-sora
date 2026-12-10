@@ -9,6 +9,7 @@
 
 import { basename, dirname, join } from 'node:path'
 import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import { isCrossPlatformAbsolutePath, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -18,19 +19,39 @@ import type {
 } from '../core/types.ts'
 import { deriveTitle, extractTextAndReasoning, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
 
-/** Decode Pi's `--<encoded-path>--` folder name back into a workspace path. */
+/** Decode Pi / OMP's `--<encoded-path>--` folder name with hyphen-safe FS probing. */
 export function decodePiDirName(folderName: string): string | undefined {
   if (!folderName.startsWith('--') || !folderName.endsWith('--') || folderName.length <= 4) {
     return undefined
   }
   const inner = folderName.slice(2, -2)
   if (inner.length === 0) return undefined
-  // Windows drive pattern e.g. C--Users-alice-proj
+  // Windows drive pattern e.g. C--Users-alice-my-proj
   const winDrive = /^([A-Za-z])--(.*)$/.exec(inner)
   if (winDrive) {
-    return `${winDrive[1]}:\\${winDrive[2]!.replace(/-/g, '\\')}`
+    return reconstructHyphenEncodedPath(winDrive[2]!, { windowsDrive: winDrive[1]! })
   }
-  return `/${inner.replace(/-/g, '/')}`
+  return reconstructHyphenEncodedPath(inner)
+}
+
+/** Extract true `cwd` from Pi/OMP header or any transcript record before folder fallback. */
+export function extractCwdFromPiRecords(
+  header: Record<string, unknown> | undefined,
+  records: readonly Record<string, unknown>[],
+): string | undefined {
+  const candidates: unknown[] = [header?.cwd, header?.workingDirectory]
+  for (const rec of records) {
+    if (typeof rec.cwd === 'string') candidates.push(rec.cwd)
+    if (typeof rec.workingDirectory === 'string') candidates.push(rec.workingDirectory)
+    const msg = rec.message && typeof rec.message === 'object' ? (rec.message as Record<string, unknown>) : undefined
+    if (msg && typeof msg.cwd === 'string') candidates.push(msg.cwd)
+  }
+  for (const c of candidates) {
+    if (typeof c === 'string' && isCrossPlatformAbsolutePath(c)) {
+      return c.trim()
+    }
+  }
+  return undefined
 }
 
 interface PiEntry {
@@ -111,7 +132,7 @@ export function tracePiMainChain(records: readonly Record<string, unknown>[]): {
   return { header, chain }
 }
 
-function parsePiMessages(chain: readonly Record<string, unknown>[]): NormalizedMessage[] {
+export function parsePiMessages(chain: readonly Record<string, unknown>[]): NormalizedMessage[] {
   const messages: NormalizedMessage[] = []
   const toolNameByCallId = new Map<string, string>()
 
@@ -250,9 +271,7 @@ export const piProvider: SessionProvider = {
         if (messages.length === 0) continue
 
         const parentFolder = basename(dirname(filePath))
-        const cwd = (typeof header?.cwd === 'string' && header.cwd.length > 0)
-          ? header.cwd
-          : decodePiDirName(parentFolder)
+        const cwd = extractCwdFromPiRecords(header, records) ?? decodePiDirName(parentFolder)
         const sourceSessionId = (typeof header?.id === 'string' && header.id.length > 0)
           ? header.id
           : basename(filePath, '.jsonl')

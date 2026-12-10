@@ -10,12 +10,15 @@
  * @module @dsh-mygo/dsh-session-import
  */
 
-import { mkdir, realpath, stat } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { join } from 'node:path'
 import { SessionImportEngine } from './core/engine.ts'
 import { DEFAULT_MAX_FILE_BYTES } from './core/security.ts'
+import {
+  classifyWorkspaceAssignment,
+  type ExistingWorkspaceInfo,
+} from './core/workspace-match.ts'
 import type {
   HostSessionPersistence,
   ImportSourceId,
@@ -26,6 +29,7 @@ import type {
 export * from './core/types.ts'
 export * from './core/security.ts'
 export * from './core/dedup.ts'
+export * from './core/workspace-match.ts'
 export * from './core/v4-writer.ts'
 export * from './core/engine.ts'
 export * from './providers/index.ts'
@@ -73,6 +77,7 @@ interface DshSessionPersistenceLike {
 interface DshWorkspaceEntityLike {
   readonly id: string
   readonly path: string
+  readonly title?: string
   attachSession(sessionId: string): Promise<void>
 }
 
@@ -159,17 +164,6 @@ function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<st
   })
 }
 
-async function resolveExistingDirectory(candidate: string | undefined): Promise<string | undefined> {
-  if (!candidate || !isAbsolute(candidate)) return undefined
-  try {
-    const real = await realpath(candidate)
-    if ((await stat(real)).isDirectory()) return real
-  } catch {
-    // Missing or unreadable directory
-  }
-  return undefined
-}
-
 /**
  * Strictly fail-closed owner authentication guard.
  * Returns `null` when authorized as `'owner'`, or `{ status, error }` otherwise.
@@ -234,20 +228,28 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
 
     if (!sp && !wsReg && !sessionsSvc?.attachSession) return undefined
 
-    const resolveWorkspaceCwd = async (preferredCwd?: string): Promise<string> => {
-      const existingPreferred = await resolveExistingDirectory(preferredCwd)
-      if (existingPreferred) return existingPreferred
+    const listExistingWorkspaces = (): ExistingWorkspaceInfo[] => {
+      if (!wsReg || typeof wsReg.list !== 'function') return []
+      return wsReg.list().map((ws) => ({
+        id: ws.id,
+        path: ws.path,
+        ...(ws.title ? { title: ws.title } : {}),
+      }))
+    }
 
-      if (wsReg && typeof wsReg.list === 'function') {
-        for (const ws of wsReg.list()) {
-          const valid = await resolveExistingDirectory(ws.path)
-          if (valid) return valid
-        }
+    /**
+     * Strictly match/fold a session's `cwd` to a real local workspace directory:
+     * - Existing local worktree -> folded to main repo root
+     * - Longest-prefix match against existing workspaces -> matched workspace path
+     * - Existing local directory without workspace -> returns local realpath for dedicated creation
+     * - Missing local directory or missing cwd -> returns `undefined` (NEVER attaches to `wsReg.list()[0]`)
+     */
+    const resolveWorkspaceCwd = async (preferredCwd?: string): Promise<string | undefined> => {
+      const assignment = classifyWorkspaceAssignment(preferredCwd, listExistingWorkspaces())
+      if (assignment.status === 'matched' || assignment.status === 'create') {
+        return assignment.resolvedCwd
       }
-
-      const fallbackDir = join(dshHome, 'imported-workspace')
-      await mkdir(fallbackDir, { recursive: true })
-      return await realpath(fallbackDir)
+      return undefined
     }
 
     // Native DSH v0.2.2-rc.5 `SessionPersistence` (handle-based `create`/`open`/`stat`)
@@ -317,9 +319,22 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const attachSession = async (sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void> => {
       if (wsReg && typeof wsReg.create === 'function') {
         const cwdRaw = typeof metadata?.cwd === 'string' ? metadata.cwd : undefined
-        const cwd = await resolveWorkspaceCwd(cwdRaw)
-        const workspace = (await wsReg.resolveByPath(cwd)) ?? (await wsReg.create(cwd))
-        await workspace.attachSession(sessionId)
+        const assignment = classifyWorkspaceAssignment(cwdRaw, listExistingWorkspaces())
+        if (assignment.status === 'matched' && assignment.resolvedCwd) {
+          const existingEntity = wsReg.list().find((w) => w.id === assignment.workspaceId)
+            ?? (await wsReg.resolveByPath(assignment.resolvedCwd))
+          if (existingEntity) {
+            await existingEntity.attachSession(sessionId)
+            return
+          }
+        }
+        if (assignment.status === 'create' && assignment.resolvedCwd) {
+          const workspace = (await wsReg.resolveByPath(assignment.resolvedCwd))
+            ?? (await wsReg.create(assignment.resolvedCwd))
+          await workspace.attachSession(sessionId)
+          return
+        }
+        // `missing` or `nocwd`: leave intentionally ungrouped (never mis-assign to an unrelated workspace).
         return
       }
       if (sp?.attachSession) {
@@ -340,16 +355,26 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
   }
 
-  const handleScan = async (body: Record<string, unknown>) => {
+  const handleScan = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext) => {
     const sources = Array.isArray(body.sources)
       ? body.sources.filter((s): s is ImportSourceId => typeof s === 'string')
       : undefined
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
       : undefined
+    const wsReg = sourceCtx ? safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry') : undefined
+    const existingWorkspaces: ExistingWorkspaceInfo[] =
+      wsReg && typeof wsReg.list === 'function'
+        ? wsReg.list().map((w) => ({
+            id: w.id,
+            path: w.path,
+            ...(w.title ? { title: w.title } : {}),
+          }))
+        : []
     const result = await engine.scan({
       dshHome,
       maxFileBytes,
+      existingWorkspaces,
       ...(sources ? { sources } : {}),
       ...(customDir ? { customDir } : {}),
     })
@@ -399,7 +424,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           }
           const body = await readJsonBody(req, MAX_API_BODY_BYTES)
           if (pathname === API_SCAN_PATH) {
-            sendJson(res, 200, await handleScan(body))
+            sendJson(res, 200, await handleScan(body, wsCtx))
             return
           }
           if (pathname === API_IMPORT_PATH) {
@@ -437,7 +462,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     if (ctx.web?.registerRoute) {
       const d1 = ctx.web.registerRoute('POST', API_SCAN_PATH, async (req) => {
         const body = (req.body && typeof req.body === 'object') ? (req.body as Record<string, unknown>) : {}
-        return { status: 200, body: await handleScan(body) }
+        return { status: 200, body: await handleScan(body, ctx) }
       })
       if (typeof d1 === 'function') disposers.push(d1)
 

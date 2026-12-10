@@ -15,8 +15,9 @@
 
 import { randomUUID } from 'node:crypto'
 import { readdir, rename, stat, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
+import { isCrossPlatformAbsolutePath } from './workspace-match.ts'
 import {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_JSONL_RECORDS,
@@ -113,7 +114,7 @@ export function sessionArtifactPath(
   const safeId = sanitizeSessionDirName(sessionId)
   const dirName = encodeSegment(safeId)
   const fileName = compression === 'zstd' ? V4_ZSTD_FILENAME : V4_PLAIN_FILENAME
-  const validCwd = cwd && isAbsolute(cwd) ? cwd : undefined
+  const validCwd = isCrossPlatformAbsolutePath(cwd) ? cwd.trim() : undefined
   return join(projectDir(sessionsRootDir(dshHome), validCwd), dirName, fileName)
 }
 
@@ -223,7 +224,7 @@ export function buildV4Header(
   overrideCwd?: string,
 ): SessionFormatHeaderV4 {
   const chosenCwd = overrideCwd ?? session.cwd
-  const validCwd = typeof chosenCwd === 'string' && isAbsolute(chosenCwd) ? chosenCwd : undefined
+  const validCwd = isCrossPlatformAbsolutePath(chosenCwd) ? chosenCwd.trim() : undefined
   return {
     type: 'session',
     version: SESSION_FORMAT_VERSION_V4,
@@ -610,11 +611,13 @@ export async function persistNewV4Session(params: {
   readonly hostPersistence?: HostSessionPersistence
 }): Promise<{ readonly artifactPath?: string; readonly lastSeq: number }> {
   return await withPathLock(sessionLockKey(params.dshHome, params.targetSessionId), async () => {
-    const resolvedCwd = params.hostPersistence?.resolveWorkspaceCwd
+    const resolvedWorkspaceCwd = params.hostPersistence?.resolveWorkspaceCwd
       ? await params.hostPersistence.resolveWorkspaceCwd(params.session.cwd)
-      : params.session.cwd
+      : undefined
+    // Preserve original cross-platform cwd in header even when local directory is missing
+    const headerCwd = resolvedWorkspaceCwd ?? params.session.cwd
 
-    const header = buildV4Header(params.targetSessionId, params.session, resolvedCwd)
+    const header = buildV4Header(params.targetSessionId, params.session, headerCwd)
     const { events, nextSeq } = buildV4Events(params.session.messages, {
       title: params.session.title,
       source: params.session.source,

@@ -1,10 +1,15 @@
 /**
  * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-mygo/dsh-session-import`.
  *
- * Mounts two prominent, zero-bare-text bilingual UI entrypoints using real DSH
- * `slots` & `locale` services (zero dependency on removed `dsh-client-runtime`):
- *   1. Sidebar quick button (`sidebar.footer.action`) -> opens interactive modal
- *   2. Settings section (`settings.section`) -> full interactive import panel
+ * - Withdrawn from left sidebar (`sidebar.footer.action` removed).
+ * - Registered exclusively in `settings.section` (`id: 'dsh-mygo-session-import'`,
+ *   `order: 210`) + `settings.section.icon` (`id: 'dsh-mygo-session-import'`).
+ * - Features 7 read-only sources (incl. OMP), Project / Workspace assignment badges
+ *   (5 states incl. worktree folding), grouped/flat toggle with tri-state group
+ *   checkboxes, `imported`/`similar` dedup badges, sticky bottom summary bar,
+ *   default-checked "Place into Settled" integration with `task-sidebar`, and
+ *   immediate `ctx.sessions.refresh()` upon import completion.
+ *
  * @module @dsh-mygo/dsh-session-import/client
  */
 
@@ -36,13 +41,14 @@ declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
 export const SETTINGS_PANEL_ID = 'dsh-mygo-session-import'
-export const SIDEBAR_TRIGGER_ID = 'dsh-mygo-session-import-trigger'
 export const LOCALE_NAMESPACE = 'sessionImport'
+export const TASK_SIDEBAR_STATE_URL = './api/dsh-mygo/task-sidebar/state'
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
   useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
+  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
 }
 
 function getReact(): ReactLike {
@@ -71,24 +77,27 @@ interface SlotRegistryLike {
   register(spec: Record<string, unknown>, component: unknown): unknown
 }
 
+interface SessionsRefreshLike {
+  refresh?(): Promise<void>
+}
+
+interface WorkspacesRefreshLike {
+  refresh?(): Promise<void>
+}
+
 export interface ClientPluginContext {
   readonly locale?: LocaleServiceLike
   readonly slots?: SlotRegistryLike
+  readonly reflect?: { get?(name: string): unknown }
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
-  readonly settings?: {
-    registerPanel?: (panel: {
-      readonly id: string
-      readonly titleKey: string
-      readonly namespace: string
-      readonly order?: number
-      readonly bridge: DesktopShellBridge
-    }) => (() => void) | void
-  }
+  readonly sessions?: SessionsRefreshLike
+  readonly workspaces?: WorkspacesRefreshLike
 }
 
 const SOURCE_OPTIONS: readonly (ImportSourceId | 'all')[] = [
   'all',
   'pi',
+  'omp',
   'pi-desktop',
   'opencode',
   'claude-code',
@@ -104,6 +113,21 @@ function statusLabelKey(status: ScannedSessionItem['status']): SessionImportLoca
   return `status.${status}` as SessionImportLocaleKey
 }
 
+function safeGetService<T>(ctx: ClientPluginContext, serviceName: string): T | undefined {
+  try {
+    if (typeof ctx.reflect?.get === 'function') {
+      const val = ctx.reflect.get(serviceName)
+      if (val !== undefined) return val as T
+    }
+  } catch {
+    // ignore Cordis reflect error
+  }
+  if (!ctx.reflect) {
+    return (ctx as unknown as Record<string, unknown>)[serviceName] as T | undefined
+  }
+  return undefined
+}
+
 function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   try {
     if (typeof localeSvc?.getSnapshot === 'function') {
@@ -112,349 +136,449 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
       if (snap && typeof snap.active === 'string') return resolveLocale(snap.active)
       if (snap && typeof snap.locale === 'string') return resolveLocale(snap.locale)
     }
-    if (typeof localeSvc?.current === 'function') {
-      return resolveLocale(localeSvc.current())
-    }
-    if (typeof localeSvc?.current === 'string') {
-      return resolveLocale(localeSvc.current)
-    }
-    if (typeof localeSvc?.locale === 'string') {
-      return resolveLocale(localeSvc.locale)
-    }
+    if (typeof localeSvc?.current === 'function') return resolveLocale(localeSvc.current())
+    if (typeof localeSvc?.current === 'string') return resolveLocale(localeSvc.current)
+    if (typeof localeSvc?.locale === 'string') return resolveLocale(localeSvc.locale)
   } catch {
-    // Fall back to navigator language
+    // fallback
   }
-  const navLang = typeof navigator !== 'undefined' ? navigator.language : 'zh-CN'
-  return resolveLocale(navLang)
+  return resolveLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-CN')
 }
 
-function resolveApiUrl(suffix: string): string {
-  const clean = suffix.replace(/^\/+/, '')
-  if (typeof window !== 'undefined' && window.location) {
-    return new URL(`./api/dsh-mygo/session-import/${clean}`, window.location.href).toString()
-  }
-  return `/api/dsh-mygo/session-import/${clean}`
-}
-
-const STYLE_TAG_ID = 'dsh-mygo-session-import-styles'
-const PANEL_CSS = `
-.dsh-mygo-si-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 32px;
-  padding: 6px 10px;
-  border: none;
-  border-radius: var(--dsw-radius-md, 10px);
-  background: transparent;
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 13px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease;
-  text-align: left;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.dsh-mygo-si-btn:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.14));
-}
-.dsh-mygo-si-btn--rail {
-  justify-content: center;
-  padding: 6px 0;
-}
-.dsh-mygo-si-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 9998;
-  background: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.55));
-  backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-}
-.dsh-mygo-si-modal {
-  width: min(860px, 94vw);
-  max-height: 86vh;
-  overflow-y: auto;
-  background: var(--dsw-alias-bg-layer-2, var(--dsh-bg-elevated, #181b22));
-  color: var(--dsw-alias-label-primary, var(--dsh-fg, #eef2f6));
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  border-radius: var(--dsw-radius-panel, 16px);
-  box-shadow: var(--dsw-elevation-prominent, 0 24px 60px rgba(0, 0, 0, 0.45));
-  padding: 22px 24px;
-}
-.dsh-mygo-si-modal-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.dsh-mygo-si-panel {
+const UI_STYLE_ID = 'dsh-mygo-session-import-ui-styles'
+const UI_CSS = `
+.dsh-si-wrap {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  color: var(--dsw-alias-label-primary, inherit);
+  color: var(--dsw-alias-label-primary, #18181b);
   font-size: 13px;
-  line-height: 1.5;
+  padding-bottom: 64px;
+  position: relative;
 }
-.dsh-mygo-si-panel h2 {
+.dsh-si-title {
   margin: 0;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 600;
 }
-.dsh-mygo-si-sub {
-  margin: 4px 0 0;
-  color: var(--dsw-alias-label-secondary, #94a3b8);
+.dsh-si-sub {
+  margin: 3px 0 0 0;
   font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
 }
-.dsh-mygo-si-row {
+.dsh-si-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
-.dsh-mygo-si-action {
-  padding: 7px 13px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 12.5px;
+.dsh-si-btn {
+  appearance: none;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.26));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: inherit;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
 }
-.dsh-mygo-si-action:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.18));
+.dsh-si-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
 }
-.dsh-mygo-si-action:disabled {
-  opacity: 0.48;
+.dsh-si-btn:disabled {
+  opacity: 0.45;
   cursor: not-allowed;
 }
-.dsh-mygo-si-action--primary {
-  background: var(--dsh-accent, #3b82f6);
+.dsh-si-btn-primary {
+  background: var(--dsw-alias-state-business-primary, #2b5ce6);
+  color: var(--dsw-alias-label-on-color, #ffffff);
   border-color: transparent;
-  color: var(--dsh-accent-fg, #ffffff);
 }
-.dsh-mygo-si-action--primary:hover:not(:disabled) {
-  filter: brightness(1.08);
-  background: var(--dsh-accent, #3b82f6);
+.dsh-si-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--dsw-alias-state-business-primary, #2b5ce6);
 }
-.dsh-mygo-si-input {
-  flex: 1;
-  min-width: 220px;
-  padding: 7px 11px;
-  border-radius: 8px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.3));
-  background: var(--dsw-alias-bg-base, rgba(0, 0, 0, 0.14));
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 12.5px;
+.dsh-si-custom-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
 }
-.dsh-mygo-si-tabs {
+.dsh-si-input {
+  flex: 1 1 220px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.26));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: inherit;
+  font-size: 12px;
+}
+.dsh-si-tabs {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  align-items: center;
+  justify-content: space-between;
 }
-.dsh-mygo-si-tab {
-  padding: 4px 10px;
+.dsh-si-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.dsh-si-pill {
+  appearance: none;
+  height: 26px;
+  padding: 0 9px;
   border-radius: 999px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
   background: transparent;
-  color: var(--dsw-alias-label-secondary, inherit);
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dsh-si-pill[data-active="true"] {
+  background: var(--dsw-alias-state-business-primary, #2b5ce6);
+  color: var(--dsw-alias-label-on-color, #ffffff);
+  border-color: transparent;
+}
+.dsh-si-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
+}
+.dsh-si-seg button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.dsh-si-seg button[data-active="true"] {
+  background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
+  color: var(--dsw-alias-label-primary, inherit);
+  font-weight: 550;
+}
+.dsh-si-banner {
+  padding: 9px 12px;
+  border-radius: 9px;
+  font-size: 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+}
+.dsh-si-banner-err {
+  border-color: rgba(220, 38, 38, 0.4);
+  background: rgba(220, 38, 38, 0.08);
+  color: #dc2626;
+}
+.dsh-si-group-box {
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2));
+  border-radius: 10px;
+  overflow: hidden;
+  margin-bottom: 10px;
+}
+.dsh-si-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.06));
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.16));
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.dsh-si-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.dsh-si-table th,
+.dsh-si-table td {
+  padding: 7px 9px;
+  text-align: left;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+  vertical-align: middle;
+}
+.dsh-si-table th {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--dsw-alias-label-tertiary, #71717a);
+}
+.dsh-si-table tr:last-child td {
+  border-bottom: 0;
+}
+.dsh-si-row-imported {
+  opacity: 0.56;
+}
+.dsh-si-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.dsh-si-badge[data-tone="matched"] {
+  background: rgba(22, 163, 74, 0.14);
+  color: #16a34a;
+}
+.dsh-si-badge[data-tone="create"] {
+  background: rgba(37, 99, 235, 0.14);
+  color: #2563eb;
+}
+.dsh-si-badge[data-tone="missing"] {
+  background: rgba(217, 119, 6, 0.14);
+  color: #d97706;
+}
+.dsh-si-badge[data-tone="nocwd"] {
+  background: rgba(113, 113, 122, 0.14);
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-si-badge[data-tone="worktree"] {
+  background: rgba(124, 58, 237, 0.14);
+  color: #7c3aed;
+}
+.dsh-si-badge[data-tone="similar"] {
+  background: rgba(217, 119, 6, 0.15);
+  color: #b45309;
+}
+.dsh-si-sticky-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-layer-1, #ffffff));
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
+  box-shadow: 0 -4px 18px rgba(0, 0, 0, 0.08);
+}
+.dsh-si-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   cursor: pointer;
 }
-.dsh-mygo-si-tab[aria-selected="true"] {
-  background: var(--dsh-accent, #3b82f6);
-  color: var(--dsh-accent-fg, #ffffff);
-  border-color: transparent;
-}
-.dsh-mygo-si-table-wrap {
-  max-height: 320px;
-  overflow-y: auto;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
-  border-radius: 10px;
-}
-.dsh-mygo-si-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-.dsh-mygo-si-table th,
-.dsh-mygo-si-table td {
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.15));
-  text-align: left;
-}
-.dsh-mygo-si-table th {
-  font-weight: 600;
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
-  position: sticky;
-  top: 0;
-}
-.dsh-mygo-si-banner {
-  padding: 10px 12px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
-}
-.dsh-mygo-si-banner--error {
-  border-color: #ef4444;
-  color: #f87171;
-}
-.dsh-mygo-si-banner--ok {
-  border-color: #22c55e;
-}
 `
 
-function ensureStyles(): void {
-  if (typeof document === 'undefined' || !document.head) return
-  if (document.getElementById(STYLE_TAG_ID)) return
-  const style = document.createElement('style')
-  style.id = STYLE_TAG_ID
-  style.textContent = PANEL_CSS
-  document.head.appendChild(style)
+function ensureUiStyles(doc: Document | undefined): void {
+  if (!doc || !doc.head) return
+  let el = doc.getElementById(UI_STYLE_ID)
+  if (!el) {
+    el = doc.createElement('style')
+    el.id = UI_STYLE_ID
+    doc.head.appendChild(el)
+  }
+  if (el.textContent !== UI_CSS) el.textContent = UI_CSS
 }
 
-function renderImportIcon(React: ReactLike, size: number) {
+function ImportSectionIcon(props: { readonly size?: number; readonly active?: boolean }): unknown {
+  const React = getReact()
+  const size = typeof props?.size === 'number' ? props.size : 16
   return React.createElement(
     'svg',
     {
       width: size,
       height: size,
-      viewBox: '0 0 24 24',
+      viewBox: '0 0 16 16',
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: 1.9,
+      strokeWidth: 1.5,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
-      'aria-hidden': true,
-      style: { flexShrink: 0, display: 'block' },
+      'aria-hidden': 'true',
     },
-    React.createElement('path', { d: 'M12 3v12' }),
-    React.createElement('path', { d: 'm7 10 5 5 5-5' }),
-    React.createElement('path', { d: 'M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2' }),
+    React.createElement('path', { d: 'M8 2.5v7.25' }),
+    React.createElement('path', { d: 'M5.25 7.25 8 10l2.75-2.75' }),
+    React.createElement('path', { d: 'M2.75 10.5v1.75A1.25 1.25 0 0 0 4 13.5h8a1.25 1.25 0 0 0 1.25-1.25V10.5' }),
   )
 }
 
-function createInteractivePanel(bridge: DesktopShellBridge, localeSvc?: LocaleServiceLike) {
-  return function SessionImportInteractivePanel(props?: { readonly hideHeading?: boolean }) {
-    const React = getReact()
-    const h = React.createElement
-    const locale = detectActiveLocale(localeSvc)
+/**
+ * Batch-mark newly imported sessions as `settled` via `@dsh-mygo/dsh-task-sidebar`'s
+ * Host state route (best-effort with 409 retry; silently skipped if task-sidebar is disabled).
+ */
+export async function settleImportedSessionsInTaskSidebar(
+  sessionIds: readonly string[],
+  fetchImpl: typeof fetch = fetch,
+): Promise<number> {
+  if (sessionIds.length === 0 || typeof fetchImpl !== 'function') return 0
+  const settledIso = new Date().toISOString()
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const getRes = await fetchImpl(TASK_SIDEBAR_STATE_URL, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      })
+      if (!getRes.ok) return 0
+      const current = (await getRes.json()) as { revision?: number }
+      if (typeof current?.revision !== 'number') return 0
+      const sessionsPatch: Record<string, { snoozedUntil: null; settledAt: string }> = {}
+      for (const sid of sessionIds) {
+        sessionsPatch[sid] = { snoozedUntil: null, settledAt: settledIso }
+      }
+      const patchRes = await fetchImpl(TASK_SIDEBAR_STATE_URL, {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ baseRevision: current.revision, sessions: sessionsPatch }),
+      })
+      if (patchRes.ok) return sessionIds.length
+      if (patchRes.status !== 409) return 0
+    } catch {
+      return 0
+    }
+  }
+  return 0
+}
 
+function projectGroupKeyOf(item: ScannedSessionItem): string {
+  const ws = item.workspace
+  if (!ws || ws.status === 'nocwd') return 'ungrouped:__nocwd'
+  if (ws.status === 'matched' && ws.workspaceId) return `matched:${ws.workspaceId}`
+  if (ws.status === 'create' && ws.resolvedCwd) return `create:${ws.resolvedCwd}`
+  return `missing:${ws.projectLabel ?? ws.originalCwd ?? '__missing'}`
+}
+
+function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: DesktopShellBridge) {
+  return function SessionImportInteractivePanel(): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+
+    const [scanResult, setScanResult] = React.useState<ScanResult | null>(null)
     const [scanning, setScanning] = React.useState(false)
     const [importing, setImporting] = React.useState(false)
-    const [activeSource, setActiveSource] = React.useState<ImportSourceId | 'all'>('all')
-    const [customDir, setCustomDir] = React.useState('')
-    const [nativePickerAvailable, setNativePickerAvailable] = React.useState(false)
-    const [scanResult, setScanResult] = React.useState<ScanResult | null>(null)
+    const [sourceFilter, setSourceFilter] = React.useState<ImportSourceId | 'all'>('all')
+    const [viewMode, setViewMode] = React.useState<'grouped' | 'flat'>('grouped')
     const [selectedKeys, setSelectedKeys] = React.useState<readonly string[]>([])
+    const [settleAfterImport, setSettleAfterImport] = React.useState(true)
+    const [customDir, setCustomDir] = React.useState('')
+    const [canPickDirectory, setCanPickDirectory] = React.useState(false)
+    const [bridgeNotice, setBridgeNotice] = React.useState(false)
+    const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
     const [importResult, setImportResult] = React.useState<ImportBatchResult | null>(null)
-    const [errorMessage, setErrorMessage] = React.useState<string | null>(null)
+    const [settledCount, setSettledCount] = React.useState(0)
 
     React.useEffect(() => {
-      ensureStyles()
-      let alive = true
-      bridge.probe().then((res) => {
-        if (alive) setNativePickerAvailable(res.available)
-      }).catch(() => {
-        if (alive) setNativePickerAvailable(false)
+      ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
+      let cancelled = false
+      void bridge.probe().then((caps) => {
+        if (!cancelled) {
+          setCanPickDirectory(Boolean(caps.pickDirectory))
+        }
       })
-      return () => { alive = false }
+      return () => {
+        cancelled = true
+      }
     }, [])
 
     const runScan = async (overrideCustomDir?: string) => {
-      setErrorMessage(null)
-      setImportResult(null)
       setScanning(true)
+      setErrorMsg(null)
       try {
-        const body: Record<string, unknown> = {}
-        const targetDir = (overrideCustomDir ?? '').trim()
-        if (targetDir) body.customDir = targetDir
-        const resp = await fetch(resolveApiUrl('scan'), {
+        const dirToUse = overrideCustomDir !== undefined ? overrideCustomDir.trim() : ''
+        const resp = await fetch('./api/dsh-mygo/session-import/scan', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(dirToUse ? { customDir: dirToUse } : {}),
         })
-        const data = await resp.json() as ScanResult & { ok?: boolean; error?: string }
+        const data = (await resp.json()) as ScanResult & { ok?: boolean; error?: string }
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
         setScanResult(data)
-        const actionable = (data.items ?? [])
-          .filter((item) => item.status !== 'imported')
-          .map((item) => item.key)
+        const actionable = data.items.filter((it) => it.status !== 'imported').map((it) => it.key)
         setSelectedKeys(actionable)
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err)
-        setErrorMessage(t(locale, 'errors.scanFailed', { reason }))
+        setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
         setScanning(false)
       }
     }
 
-    const handlePickDirectory = async () => {
-      setErrorMessage(null)
-      const outcome = await bridge.pickDirectory(t(locale, 'customDir.dialogTitle'))
-      if (outcome.error) {
-        setErrorMessage(t(locale, 'errors.pickFailed', { reason: outcome.error }))
-        return
-      }
-      if (!outcome.canceled && outcome.path) {
-        setCustomDir(outcome.path)
-        await runScan(outcome.path)
+    const handlePickDir = async () => {
+      setErrorMsg(null)
+      try {
+        const picked = await bridge.pickDirectory(t(locale, 'customDir.dialogTitle'))
+        if (picked) {
+          setCustomDir(picked)
+          setBridgeNotice(false)
+        } else if (!canPickDirectory) {
+          setBridgeNotice(true)
+        }
+      } catch (err) {
+        setErrorMsg(t(locale, 'errors.pickFailed', { reason: err instanceof Error ? err.message : String(err) }))
       }
     }
 
-    const handleImportSelected = async () => {
+    const handleImport = async () => {
       if (selectedKeys.length === 0) return
-      setErrorMessage(null)
       setImporting(true)
+      setErrorMsg(null)
+      setSettledCount(0)
       try {
-        const resp = await fetch(resolveApiUrl('import'), {
+        const resp = await fetch('./api/dsh-mygo/session-import/import', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ keys: [...selectedKeys] }),
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ keys: selectedKeys }),
         })
-        const data = await resp.json() as ImportBatchResult & { ok?: boolean; error?: string }
+        const data = (await resp.json()) as ImportBatchResult & { ok?: boolean; error?: string }
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
         setImportResult(data)
-        // Refresh scan table statuses after import
-        const refreshResp = await fetch(resolveApiUrl('scan'), {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(customDir.trim() ? { customDir: customDir.trim() } : {}),
-        })
-        if (refreshResp.ok) {
-          const refreshed = await refreshResp.json() as ScanResult & { ok?: boolean }
-          if (refreshed.ok !== false) {
-            setScanResult(refreshed)
+
+        // Optionally place newly imported sessions into task-sidebar's Settled section
+        if (settleAfterImport) {
+          const newTargetIds = data.results
+            .filter((r) => r.action === 'imported' && r.targetSessionId)
+            .map((r) => r.targetSessionId)
+          if (newTargetIds.length > 0) {
+            const count = await settleImportedSessionsInTaskSidebar(newTargetIds)
+            setSettledCount(count)
           }
         }
-        setSelectedKeys([])
+
+        // Immediately refresh DSH sessions & workspaces so imported groups appear without reload
+        const sessionsSvc = safeGetService<SessionsRefreshLike>(ctx, 'sessions')
+        const workspacesSvc = safeGetService<WorkspacesRefreshLike>(ctx, 'workspaces')
+        await Promise.allSettled([
+          typeof sessionsSvc?.refresh === 'function' ? sessionsSvc.refresh() : Promise.resolve(),
+          typeof workspacesSvc?.refresh === 'function' ? workspacesSvc.refresh() : Promise.resolve(),
+        ])
+
+        await runScan(customDir || undefined)
       } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err)
-        setErrorMessage(t(locale, 'errors.importFailed', { reason }))
+        setErrorMsg(t(locale, 'errors.importFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
         setImporting(false)
       }
     }
 
-    const visibleItems = scanResult
-      ? scanResult.items.filter((item) => activeSource === 'all' || item.source === activeSource)
-      : []
-    const selectedSet = new Set(selectedKeys)
+    const allItems = scanResult?.items ?? []
+    const visibleItems = React.useMemo(
+      () => (sourceFilter === 'all' ? allItems : allItems.filter((it) => it.source === sourceFilter)),
+      [allItems, sourceFilter],
+    )
+
+    const selectedSet = React.useMemo(() => new Set(selectedKeys), [selectedKeys])
 
     const toggleKey = (key: string) => {
       setSelectedKeys((prev) =>
@@ -462,135 +586,207 @@ function createInteractivePanel(bridge: DesktopShellBridge, localeSvc?: LocaleSe
       )
     }
 
-    const selectActionable = () => {
-      setSelectedKeys(visibleItems.filter((item) => item.status !== 'imported').map((item) => item.key))
+    const toggleGroupKeys = (keys: readonly string[], checked: boolean) => {
+      setSelectedKeys((prev) => {
+        const set = new Set(prev)
+        for (const k of keys) {
+          if (checked) set.add(k)
+          else set.delete(k)
+        }
+        return [...set]
+      })
     }
 
-    return h(
-      'section',
-      { className: 'dsh-mygo-si-panel', 'aria-label': t(locale, 'panel.title') },
-      !props?.hideHeading
-        ? h(
-            'header',
-            null,
-            h('h2', null, t(locale, 'panel.title')),
-            h('p', { className: 'dsh-mygo-si-sub' }, t(locale, 'panel.subtitle')),
-          )
-        : null,
-      h(
+    const groupedItems = React.useMemo(() => {
+      const map = new Map<string, { label: string; items: ScannedSessionItem[] }>()
+      for (const item of visibleItems) {
+        const gKey = projectGroupKeyOf(item)
+        const existing = map.get(gKey)
+        if (existing) {
+          existing.items.push(item)
+        } else {
+          const label =
+            item.workspace?.workspaceTitle
+            ?? item.workspace?.projectLabel
+            ?? t(locale, 'workspace.ungrouped')
+          map.set(gKey, { label, items: [item] })
+        }
+      }
+      return [...map.entries()]
+    }, [visibleItems, locale])
+
+    const selectedStats = React.useMemo(() => {
+      let newCount = 0
+      let appendableCount = 0
+      for (const it of allItems) {
+        if (!selectedSet.has(it.key)) continue
+        if (it.status === 'new') newCount += 1
+        else if (it.status === 'appendable') appendableCount += 1
+      }
+      return { total: newCount + appendableCount, newCount, appendableCount }
+    }, [allItems, selectedSet])
+
+    const renderWorkspaceCell = (item: ScannedSessionItem) => {
+      const ws = item.workspace
+      const status = ws?.status ?? 'nocwd'
+      const badgeKey = `workspace.${status}` as SessionImportLocaleKey
+      const primaryName = ws?.workspaceTitle ?? ws?.projectLabel ?? t(locale, 'workspace.ungrouped')
+      return React.createElement(
         'div',
-        { className: 'dsh-mygo-si-row' },
-        h(
+        { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+        React.createElement(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+          React.createElement('span', { style: { fontWeight: 500 }, title: item.cwd ?? '' }, primaryName),
+          ws?.mergedFromWorktree
+            ? React.createElement(
+                'span',
+                { className: 'dsh-si-badge', 'data-tone': 'worktree' },
+                t(locale, 'workspace.worktreeMerged'),
+              )
+            : null,
+        ),
+        React.createElement(
+          'span',
+          { className: 'dsh-si-badge', 'data-tone': status, style: { alignSelf: 'flex-start' } },
+          t(locale, badgeKey),
+        ),
+      )
+    }
+
+    const renderRow = (item: ScannedSessionItem) => {
+      const isImported = item.status === 'imported'
+      const checked = selectedSet.has(item.key)
+      return React.createElement(
+        'tr',
+        { key: item.key, className: isImported ? 'dsh-si-row-imported' : undefined },
+        React.createElement(
+          'td',
+          null,
+          React.createElement('input', {
+            type: 'checkbox',
+            checked,
+            disabled: isImported,
+            onChange: () => toggleKey(item.key),
+          }),
+        ),
+        React.createElement('td', null, t(locale, sourceLabelKey(item.source))),
+        React.createElement('td', null, renderWorkspaceCell(item)),
+        React.createElement(
+          'td',
+          null,
+          React.createElement('div', { style: { fontWeight: 500 } }, item.title),
+          item.similar
+            ? React.createElement(
+                'span',
+                {
+                  className: 'dsh-si-badge',
+                  'data-tone': 'similar',
+                  style: { marginTop: '3px' },
+                  title: item.similar.matchedTitle,
+                },
+                t(locale, 'status.similar', { source: item.similar.matchedSource }),
+              )
+            : null,
+        ),
+        React.createElement(
+          'td',
+          { style: { fontVariantNumeric: 'tabular-nums' } },
+          String(item.messageCount),
+        ),
+        React.createElement('td', null, t(locale, statusLabelKey(item.status))),
+      )
+    }
+
+    return React.createElement(
+      'div',
+      { className: 'dsh-si-wrap', 'data-session-import-settings': 'true' },
+      React.createElement(
+        'div',
+        null,
+        React.createElement('h3', { className: 'dsh-si-title' }, t(locale, 'panel.title')),
+        React.createElement('p', { className: 'dsh-si-sub' }, t(locale, 'panel.subtitle')),
+      ),
+
+      // Primary actions
+      React.createElement(
+        'div',
+        { className: 'dsh-si-toolbar' },
+        React.createElement(
           'button',
           {
             type: 'button',
-            className: 'dsh-mygo-si-action dsh-mygo-si-action--primary',
-            disabled: scanning || importing,
-            onClick: () => { void runScan() },
+            className: 'dsh-si-btn dsh-si-btn-primary',
+            disabled: scanning,
+            onClick: () => void runScan(''),
           },
           scanning ? t(locale, 'actions.scanning') : t(locale, 'actions.scanAll'),
         ),
-        h(
+        React.createElement(
           'button',
           {
             type: 'button',
-            className: 'dsh-mygo-si-action',
-            disabled: scanning || importing || visibleItems.length === 0,
-            onClick: selectActionable,
+            className: 'dsh-si-btn',
+            disabled: visibleItems.length === 0,
+            onClick: () =>
+              setSelectedKeys(
+                visibleItems.filter((it) => it.status !== 'imported').map((it) => it.key),
+              ),
           },
           t(locale, 'actions.selectActionable'),
         ),
-        h(
+        React.createElement(
           'button',
           {
             type: 'button',
-            className: 'dsh-mygo-si-action',
-            disabled: selectedKeys.length === 0 || importing,
+            className: 'dsh-si-btn',
+            disabled: selectedKeys.length === 0,
             onClick: () => setSelectedKeys([]),
           },
           t(locale, 'actions.clearSelection'),
         ),
-        h(
+      ),
+
+      // Custom directory picker
+      React.createElement(
+        'div',
+        { className: 'dsh-si-custom-row' },
+        React.createElement('input', {
+          type: 'text',
+          className: 'dsh-si-input',
+          value: customDir,
+          placeholder: t(locale, 'customDir.placeholder'),
+          'aria-label': t(locale, 'customDir.label'),
+          onChange: (e: Event) => setCustomDir((e.target as HTMLInputElement).value),
+        }),
+        React.createElement(
+          'button',
+          { type: 'button', className: 'dsh-si-btn', onClick: () => void handlePickDir() },
+          t(locale, 'actions.pickDirectory'),
+        ),
+        React.createElement(
           'button',
           {
             type: 'button',
-            className: 'dsh-mygo-si-action dsh-mygo-si-action--primary',
-            disabled: selectedKeys.length === 0 || importing,
-            onClick: () => { void handleImportSelected() },
+            className: 'dsh-si-btn',
+            disabled: scanning || !customDir.trim(),
+            onClick: () => void runScan(customDir),
           },
-          importing
-            ? t(locale, 'actions.importing')
-            : t(locale, 'actions.importSelected', { count: selectedKeys.length }),
+          t(locale, 'actions.scanCustomDir'),
         ),
       ),
-      h(
-        'div',
-        null,
-        h(
-          'label',
-          { htmlFor: 'dsh-mygo-custom-dir-input', style: { display: 'block', marginBottom: '6px', fontWeight: 500 } },
-          t(locale, 'customDir.label'),
-        ),
-        h(
-          'div',
-          { className: 'dsh-mygo-si-row' },
-          h('input', {
-            id: 'dsh-mygo-custom-dir-input',
-            className: 'dsh-mygo-si-input',
-            type: 'text',
-            value: customDir,
-            placeholder: t(locale, 'customDir.placeholder'),
-            onChange: (ev: { target: { value: string } }) => setCustomDir(ev.target.value),
-          }),
-          nativePickerAvailable
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dsh-mygo-si-action',
-                  disabled: scanning || importing,
-                  onClick: () => { void handlePickDirectory() },
-                },
-                t(locale, 'actions.pickDirectory'),
-              )
-            : null,
-          h(
-            'button',
-            {
-              type: 'button',
-              className: 'dsh-mygo-si-action',
-              disabled: scanning || importing || customDir.trim().length === 0,
-              onClick: () => { void runScan(customDir) },
-            },
-            t(locale, 'actions.scanCustomDir'),
-          ),
-        ),
-        !nativePickerAvailable
-          ? h('p', { className: 'dsh-mygo-si-sub' }, t(locale, 'customDir.fallbackNotice'))
-          : null,
-      ),
-      h(
-        'div',
-        { className: 'dsh-mygo-si-tabs', role: 'tablist' },
-        ...SOURCE_OPTIONS.map((src) =>
-          h(
-            'button',
-            {
-              key: src,
-              type: 'button',
-              role: 'tab',
-              className: 'dsh-mygo-si-tab',
-              'aria-selected': activeSource === src,
-              onClick: () => setActiveSource(src),
-            },
-            t(locale, sourceLabelKey(src)),
-          ),
-        ),
-      ),
+      bridgeNotice
+        ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'customDir.fallbackNotice'))
+        : null,
+
+      // Error / scan / import banners
+      errorMsg
+        ? React.createElement('div', { className: 'dsh-si-banner dsh-si-banner-err', role: 'alert' }, errorMsg)
+        : null,
       scanResult
-        ? h(
+        ? React.createElement(
             'div',
-            { className: 'dsh-mygo-si-banner' },
+            { className: 'dsh-si-banner' },
             t(locale, 'stats.summary', {
               total: scanResult.items.length,
               newCount: scanResult.countsByStatus.new,
@@ -600,10 +796,10 @@ function createInteractivePanel(bridge: DesktopShellBridge, localeSvc?: LocaleSe
           )
         : null,
       importResult
-        ? h(
+        ? React.createElement(
             'div',
-            { className: 'dsh-mygo-si-banner dsh-mygo-si-banner--ok', role: 'status' },
-            h(
+            { className: 'dsh-si-banner' },
+            React.createElement(
               'div',
               null,
               t(locale, 'result.summary', {
@@ -613,229 +809,270 @@ function createInteractivePanel(bridge: DesktopShellBridge, localeSvc?: LocaleSe
                 failed: importResult.summary.failed,
               }),
             ),
-            h('div', { className: 'dsh-mygo-si-sub' }, t(locale, 'result.refreshHint')),
+            React.createElement(
+              'div',
+              { style: { marginTop: '3px', color: 'var(--dsw-alias-label-secondary)' } },
+              settledCount > 0
+                ? t(locale, 'result.settledHint', { count: settledCount })
+                : t(locale, 'result.refreshedHint'),
+            ),
           )
         : null,
-      errorMessage
-        ? h('div', { className: 'dsh-mygo-si-banner dsh-mygo-si-banner--error', role: 'alert' }, errorMessage)
-        : null,
+
+      // Source filter tabs + Grouped/Flat view switcher
+      React.createElement(
+        'div',
+        { className: 'dsh-si-tabs' },
+        React.createElement(
+          'div',
+          { className: 'dsh-si-pill-row' },
+          ...SOURCE_OPTIONS.map((src) => {
+            const count =
+              src === 'all'
+                ? allItems.length
+                : (scanResult?.countsBySource?.[src] ?? 0)
+            return React.createElement(
+              'button',
+              {
+                key: src,
+                type: 'button',
+                className: 'dsh-si-pill',
+                'data-active': sourceFilter === src ? 'true' : undefined,
+                onClick: () => setSourceFilter(src),
+              },
+              `${t(locale, sourceLabelKey(src))} (${count})`,
+            )
+          }),
+        ),
+        React.createElement(
+          'div',
+          { className: 'dsh-si-seg' },
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              'data-active': viewMode === 'grouped' ? 'true' : undefined,
+              onClick: () => setViewMode('grouped'),
+            },
+            t(locale, 'actions.viewGrouped'),
+          ),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              'data-active': viewMode === 'flat' ? 'true' : undefined,
+              onClick: () => setViewMode('flat'),
+            },
+            t(locale, 'actions.viewFlat'),
+          ),
+        ),
+      ),
+
+      // Sessions table (grouped with tri-state checkbox OR flat)
       visibleItems.length === 0
-        ? h('p', { className: 'dsh-mygo-si-sub' }, t(locale, 'table.empty'))
-        : h(
-            'div',
-            { className: 'dsh-mygo-si-table-wrap' },
-            h(
-              'table',
-              { className: 'dsh-mygo-si-table' },
-              h(
-                'thead',
-                null,
-                h(
-                  'tr',
-                  null,
-                  h('th', null, t(locale, 'table.select')),
-                  h('th', null, t(locale, 'table.source')),
-                  h('th', null, t(locale, 'table.title')),
-                  h('th', null, t(locale, 'table.messages')),
-                  h('th', null, t(locale, 'table.status')),
-                ),
-              ),
-              h(
-                'tbody',
-                null,
-                ...visibleItems.map((item) =>
-                  h(
-                    'tr',
-                    { key: item.key },
-                    h(
-                      'td',
-                      null,
-                      h('input', {
+        ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'table.empty'))
+        : viewMode === 'grouped'
+          ? React.createElement(
+              'div',
+              null,
+              ...groupedItems.map(([gKey, group]) => {
+                const actionableKeys = group.items
+                  .filter((it) => it.status !== 'imported')
+                  .map((it) => it.key)
+                const selectedInGroup = actionableKeys.filter((k) => selectedSet.has(k)).length
+                const allChecked = actionableKeys.length > 0 && selectedInGroup === actionableKeys.length
+                const indeterminate = selectedInGroup > 0 && selectedInGroup < actionableKeys.length
+                return React.createElement(
+                  'div',
+                  { key: gKey, className: 'dsh-si-group-box' },
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-si-group-head' },
+                    React.createElement(
+                      'label',
+                      { className: 'dsh-si-check-label' },
+                      React.createElement('input', {
                         type: 'checkbox',
-                        'aria-label': item.title,
-                        checked: selectedSet.has(item.key),
-                        disabled: item.status === 'imported',
-                        onChange: () => toggleKey(item.key),
+                        checked: allChecked,
+                        disabled: actionableKeys.length === 0,
+                        ref: (el: HTMLInputElement | null) => {
+                          if (el) el.indeterminate = indeterminate
+                        },
+                        onChange: () => toggleGroupKeys(actionableKeys, !allChecked),
                       }),
+                      React.createElement('span', null, group.label),
                     ),
-                    h('td', null, t(locale, sourceLabelKey(item.source))),
-                    h('td', null, item.title),
-                    h('td', null, String(item.messageCount)),
-                    h('td', null, t(locale, statusLabelKey(item.status))),
+                    React.createElement(
+                      'span',
+                      { style: { fontVariantNumeric: 'tabular-nums', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary)' } },
+                      `${selectedInGroup}/${group.items.length}`,
+                    ),
+                  ),
+                  React.createElement(
+                    'table',
+                    { className: 'dsh-si-table' },
+                    React.createElement(
+                      'thead',
+                      null,
+                      React.createElement(
+                        'tr',
+                        null,
+                        React.createElement('th', null, t(locale, 'table.select')),
+                        React.createElement('th', null, t(locale, 'table.source')),
+                        React.createElement('th', null, t(locale, 'table.project')),
+                        React.createElement('th', null, t(locale, 'table.title')),
+                        React.createElement('th', null, t(locale, 'table.messages')),
+                        React.createElement('th', null, t(locale, 'table.status')),
+                      ),
+                    ),
+                    React.createElement('tbody', null, ...group.items.map(renderRow)),
+                  ),
+                )
+              }),
+            )
+          : React.createElement(
+              'div',
+              { className: 'dsh-si-group-box' },
+              React.createElement(
+                'table',
+                { className: 'dsh-si-table' },
+                React.createElement(
+                  'thead',
+                  null,
+                  React.createElement(
+                    'tr',
+                    null,
+                    React.createElement('th', null, t(locale, 'table.select')),
+                    React.createElement('th', null, t(locale, 'table.source')),
+                    React.createElement('th', null, t(locale, 'table.project')),
+                    React.createElement('th', null, t(locale, 'table.title')),
+                    React.createElement('th', null, t(locale, 'table.messages')),
+                    React.createElement('th', null, t(locale, 'table.status')),
                   ),
                 ),
+                React.createElement('tbody', null, ...visibleItems.map(renderRow)),
               ),
             ),
-          ),
+
+      // Warnings disclosure
       scanResult && scanResult.warnings.length > 0
-        ? h(
+        ? React.createElement(
             'details',
-            null,
-            h('summary', null, t(locale, 'warnings.heading', { count: scanResult.warnings.length })),
-            h(
+            { className: 'dsh-si-banner' },
+            React.createElement(
+              'summary',
+              { style: { cursor: 'pointer', fontWeight: 550 } },
+              t(locale, 'warnings.heading', { count: scanResult.warnings.length }),
+            ),
+            React.createElement(
               'ul',
-              null,
+              { style: { margin: '6px 0 0 0', paddingLeft: '16px' } },
               ...scanResult.warnings.map((w, idx) =>
-                h('li', { key: `${w.source}-${idx}` }, `${w.source}: ${w.message}`),
+                React.createElement(
+                  'li',
+                  { key: `${w.source}-${idx}` },
+                  `[${w.source}] ${w.path ? `${w.path}: ` : ''}${w.message}`,
+                ),
               ),
             ),
           )
         : null,
-    )
-  }
-}
 
-function createSidebarTrigger(
-  PanelComponent: (props?: { readonly hideHeading?: boolean }) => unknown,
-  localeSvc?: LocaleServiceLike,
-) {
-  return function SessionImportSidebarTrigger(props: { readonly wide?: boolean }) {
-    const React = getReact()
-    const h = React.createElement
-    const locale = detectActiveLocale(localeSvc)
-    const wide = props?.wide !== false
-    const [open, setOpen] = React.useState(false)
-
-    React.useEffect(() => {
-      ensureStyles()
-      if (!open || typeof window === 'undefined') return
-      const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.key === 'Escape') setOpen(false)
-      }
-      window.addEventListener('keydown', onKeyDown)
-      return () => window.removeEventListener('keydown', onKeyDown)
-    }, [open])
-
-    return h(
-      'div',
-      { style: { width: '100%' } },
-      h(
-        'button',
-        {
-          type: 'button',
-          className: wide ? 'dsh-mygo-si-btn' : 'dsh-mygo-si-btn dsh-mygo-si-btn--rail',
-          title: t(locale, 'sidebar.tooltip'),
-          'aria-label': t(locale, 'sidebar.button'),
-          'data-dsh-mygo-action': 'session-import',
-          onClick: () => setOpen(true),
-        },
-        renderImportIcon(React, wide ? 16 : 18),
-        wide ? h('span', null, t(locale, 'sidebar.button')) : null,
+      // Sticky bottom summary & import action bar
+      React.createElement(
+        'div',
+        { className: 'dsh-si-sticky-bar' },
+        React.createElement(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          React.createElement(
+            'span',
+            { style: { fontSize: '12px', fontWeight: 550 } },
+            t(locale, 'sticky.selectionSummary', {
+              count: selectedStats.total,
+              newCount: selectedStats.newCount,
+              appendableCount: selectedStats.appendableCount,
+            }),
+          ),
+          React.createElement(
+            'label',
+            { className: 'dsh-si-check-label' },
+            React.createElement('input', {
+              type: 'checkbox',
+              checked: settleAfterImport,
+              onChange: (e: Event) => setSettleAfterImport((e.target as HTMLInputElement).checked),
+            }),
+            React.createElement('span', null, t(locale, 'actions.settleAfterImport')),
+          ),
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-si-btn dsh-si-btn-primary',
+            disabled: importing || selectedStats.total === 0,
+            onClick: () => void handleImport(),
+          },
+          importing
+            ? t(locale, 'actions.importing')
+            : t(locale, 'actions.importSelected', { count: selectedStats.total }),
+        ),
       ),
-      open
-        ? h(
-            'div',
-            {
-              className: 'dsh-mygo-si-backdrop',
-              role: 'dialog',
-              'aria-modal': true,
-              'aria-label': t(locale, 'panel.title'),
-              onClick: (ev: { target: unknown; currentTarget: unknown }) => {
-                if (ev.target === ev.currentTarget) setOpen(false)
-              },
-            },
-            h(
-              'div',
-              { className: 'dsh-mygo-si-modal' },
-              h(
-                'div',
-                { className: 'dsh-mygo-si-modal-top' },
-                h(
-                  'div',
-                  null,
-                  h('h2', { style: { margin: 0, fontSize: '18px' } }, t(locale, 'panel.title')),
-                  h('p', { className: 'dsh-mygo-si-sub' }, t(locale, 'panel.subtitle')),
-                ),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-mygo-si-action',
-                    onClick: () => setOpen(false),
-                  },
-                  t(locale, 'modal.close'),
-                ),
-              ),
-              h(PanelComponent, { hideHeading: true }),
-            ),
-          )
-        : null,
     )
   }
 }
 
-export function apply(ctx: ClientPluginContext): () => void {
-  const disposers: Array<() => void> = []
+export function apply(ctx: ClientPluginContext): void {
   const bridge = new DesktopShellBridge()
 
-  // 1. Register zh/en dictionaries with real DSH locale service
-  if (ctx.locale?.register) {
-    const registerDicts = () => {
-      const offZh = ctx.locale!.register!(LOCALE_NAMESPACE, 'zh', { ...SESSION_IMPORT_MESSAGES.zh })
-      const offEn = ctx.locale!.register!(LOCALE_NAMESPACE, 'en', { ...SESSION_IMPORT_MESSAGES.en })
-      return () => {
-        if (typeof offZh === 'function') offZh()
-        if (typeof offEn === 'function') offEn()
-      }
+  const registerLocales = () => {
+    const cleanups: Array<() => void> = []
+    if (ctx.locale && typeof ctx.locale.register === 'function') {
+      const cZh = ctx.locale.register(LOCALE_NAMESPACE, 'zh', { ...SESSION_IMPORT_MESSAGES.zh })
+      const cEn = ctx.locale.register(LOCALE_NAMESPACE, 'en', { ...SESSION_IMPORT_MESSAGES.en })
+      if (typeof cZh === 'function') cleanups.push(cZh)
+      if (typeof cEn === 'function') cleanups.push(cEn)
+    } else if (ctx.locale && typeof ctx.locale.registerNamespace === 'function') {
+      const c = ctx.locale.registerNamespace(LOCALE_NAMESPACE, {
+        zh: { ...SESSION_IMPORT_MESSAGES.zh },
+        en: { ...SESSION_IMPORT_MESSAGES.en },
+      })
+      if (typeof c === 'function') cleanups.push(c)
     }
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(registerDicts, 'dsh-mygo-session-import: dictionaries')
-    } else {
-      disposers.push(registerDicts())
-    }
-  } else if (ctx.locale?.registerNamespace) {
-    const d = ctx.locale.registerNamespace(LOCALE_NAMESPACE, {
-      zh: { ...SESSION_IMPORT_MESSAGES.zh },
-      en: { ...SESSION_IMPORT_MESSAGES.en },
-    })
-    if (typeof d === 'function') disposers.push(d)
-  }
-
-  // 2. Mount real DSH v0.2.2-rc.5 slots: sidebar footer quick button + Settings section
-  if (ctx.slots?.inject && ctx.slots?.register) {
-    const PanelComponent = createInteractivePanel(bridge, ctx.locale)
-    const SidebarTrigger = createSidebarTrigger(PanelComponent, ctx.locale)
-
-    ctx.slots.inject('sidebar.footer.action', () =>
-      ctx.slots!.register(
-        {
-          name: 'sidebar.footer.action',
-          id: SIDEBAR_TRIGGER_ID,
-          order: 10,
-        },
-        SidebarTrigger,
-      ),
-    )
-
-    ctx.slots.inject('settings.section', () =>
-      ctx.slots!.register(
-        {
-          name: 'settings.section',
-          id: SETTINGS_PANEL_ID,
-          order: 210,
-          label: () => t(detectActiveLocale(ctx.locale), 'panel.title'),
-        },
-        PanelComponent,
-      ),
-    )
-  }
-
-  // Legacy test-harness compatibility (non-Cordis unit tests only; never touch
-  // uninjected `ctx.settings` on a live browser Cordis context).
-  if (!ctx.slots && ctx.settings?.registerPanel) {
-    const d = ctx.settings.registerPanel({
-      id: SETTINGS_PANEL_ID,
-      titleKey: 'panel.title',
-      namespace: LOCALE_NAMESPACE,
-      order: 60,
-      bridge,
-    })
-    if (typeof d === 'function') disposers.push(d)
-  }
-
-  return () => {
-    for (const dispose of disposers) {
-      dispose()
+    return () => {
+      for (const fn of cleanups) fn()
     }
   }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(registerLocales, 'dsh-mygo-session-import:locales')
+  } else {
+    registerLocales()
+  }
+
+  if (!ctx.slots) return
+  const Panel = createSessionImportSettingsSection(ctx, bridge)
+
+  // Only settings.section + settings.section.icon (NO sidebar.footer.action)
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: SETTINGS_PANEL_ID,
+        order: 210,
+        label: () => t(detectActiveLocale(ctx.locale), 'panel.title'),
+      },
+      Panel,
+    ),
+  )
+
+  ctx.slots.inject('settings.section.icon', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section.icon',
+        id: SETTINGS_PANEL_ID,
+      },
+      ImportSectionIcon,
+    ),
+  )
 }

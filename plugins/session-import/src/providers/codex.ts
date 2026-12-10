@@ -55,10 +55,23 @@ function parseCodexRollout(
       if (typeof parentRaw === 'string' && parentRaw.length > 0) parentId = parentRaw
       const rootRaw = payload.root_id ?? payload.rootSessionId ?? payload.genealogy_root
       if (typeof rootRaw === 'string' && rootRaw.length > 0) rootHint = rootRaw
-      if (typeof payload.cwd === 'string' && payload.cwd.length > 0) cwd = payload.cwd
+      if (typeof payload.cwd === 'string' && payload.cwd.trim().length > 0) cwd = payload.cwd.trim()
       if (typeof payload.title === 'string' && payload.title.length > 0) title = payload.title
       createdAt = normalizeTimestamp(payload.timestamp ?? rec.timestamp, ts)
       continue
+    }
+
+    // Fallback: extract cwd from `turn_context` records when `session_meta.cwd` is absent
+    if (recType === 'turn_context') {
+      const ctxCwd = payload.cwd ?? rec.cwd
+      if (!cwd && typeof ctxCwd === 'string' && ctxCwd.trim().length > 0) {
+        cwd = ctxCwd.trim()
+      }
+      continue
+    }
+
+    if (!cwd && typeof payload.cwd === 'string' && payload.cwd.trim().length > 0) {
+      cwd = payload.cwd.trim()
     }
 
     if (recType === 'event_msg') {
