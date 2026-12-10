@@ -9,9 +9,36 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
+
+var (
+	pathLocksMu sync.Mutex
+	pathLocks   = map[string]*sync.Mutex{}
+)
+
+// lockForPath returns a process-wide mutex keyed by the canonicalized target file path.
+func lockForPath(dshHome string) *sync.Mutex {
+	target := Path(dshHome)
+	if abs, err := filepath.Abs(target); err == nil {
+		target = abs
+	}
+	target = filepath.Clean(target)
+	if runtime.GOOS == "windows" {
+		target = strings.ToLower(target)
+	}
+
+	pathLocksMu.Lock()
+	defer pathLocksMu.Unlock()
+	mu, ok := pathLocks[target]
+	if !ok {
+		mu = &sync.Mutex{}
+		pathLocks[target] = mu
+	}
+	return mu
+}
 
 const (
 	// Filename is the credentials document name under $DSH_HOME.
@@ -51,6 +78,13 @@ func ValidateRef(name string) error {
 // safely parsed with LegacyFlatDetected=true and a non-empty LegacyWarning so
 // callers can surface migration guidance without losing any data.
 func Load(dshHome string) (*Document, error) {
+	mu := lockForPath(dshHome)
+	mu.Lock()
+	defer mu.Unlock()
+	return loadUnlocked(dshHome)
+}
+
+func loadUnlocked(dshHome string) (*Document, error) {
 	path := Path(dshHome)
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -169,14 +203,19 @@ func SetRef(dshHome, refName, secretValue string) (*Document, error) {
 	if strings.TrimSpace(secretValue) == "" {
 		return nil, fmt.Errorf("credential value for %q must not be empty", refName)
 	}
-	doc, err := Load(dshHome)
+
+	mu := lockForPath(dshHome)
+	mu.Lock()
+	defer mu.Unlock()
+
+	doc, err := loadUnlocked(dshHome)
 	if err != nil {
 		return nil, err
 	}
 	doc.Refs[refName] = secretValue
 	doc.LegacyFlatDetected = false
 	doc.LegacyWarning = ""
-	if err := Save(dshHome, doc); err != nil {
+	if err := saveUnlocked(dshHome, doc); err != nil {
 		return nil, err
 	}
 	return doc, nil
@@ -186,6 +225,13 @@ func SetRef(dshHome, refName, secretValue string) (*Document, error) {
 // version: 1 + refs: schema. On POSIX platforms, directory mode is 0700 and file
 // mode is strictly 0600 before rename.
 func Save(dshHome string, doc *Document) error {
+	mu := lockForPath(dshHome)
+	mu.Lock()
+	defer mu.Unlock()
+	return saveUnlocked(dshHome, doc)
+}
+
+func saveUnlocked(dshHome string, doc *Document) error {
 	if doc == nil {
 		return errors.New("nil credentials document")
 	}

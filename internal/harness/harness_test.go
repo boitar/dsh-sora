@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 func TestParseAndSanitizeTokenURL(t *testing.T) {
@@ -94,5 +95,46 @@ process.on('SIGTERM', () => {
 	case <-proc.ExitCh():
 	case <-time.After(3 * time.Second):
 		t.Fatalf("child process did not exit after Stop()")
+	}
+}
+
+func TestEncodeWindowsEnvBlock(t *testing.T) {
+	block := encodeWindowsEnvBlock([]string{
+		"Z_VAR=1",
+		"dsh_home=C:\\first",
+		"DSH_HOME=C:\\Users\\Alice\\.dsh",
+		"BAD_NO_EQ",
+		"=EMPTY_KEY",
+		"HAS_NUL=abc\x00def",
+		"A_VAR=hello",
+	})
+	if len(block) < 2 || block[len(block)-1] != 0 || block[len(block)-2] != 0 {
+		t.Fatalf("expected double-NUL terminated UTF-16 env block, got tail %v", block)
+	}
+
+	// Decode entries back from UTF-16 block.
+	var decoded []string
+	start := 0
+	for i := 0; i < len(block)-1; i++ {
+		if block[i] == 0 {
+			if i > start {
+				decoded = append(decoded, string(utf16.Decode(block[start:i])))
+			}
+			start = i + 1
+		}
+	}
+
+	want := []string{
+		"A_VAR=hello",
+		"DSH_HOME=C:\\Users\\Alice\\.dsh",
+		"Z_VAR=1",
+	}
+	if len(decoded) != len(want) {
+		t.Fatalf("decoded env entries = %v, want %v", decoded, want)
+	}
+	for i := range want {
+		if decoded[i] != want[i] {
+			t.Errorf("decoded[%d] = %q, want %q", i, decoded[i], want[i])
+		}
 	}
 }

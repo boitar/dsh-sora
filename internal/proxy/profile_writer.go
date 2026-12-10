@@ -6,10 +6,36 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/dsh-mygo/dsh-mygo/runtime/presets"
 	"gopkg.in/yaml.v3"
 )
+
+var (
+	patchLocksMu sync.Mutex
+	patchLocks   = map[string]*sync.Mutex{}
+)
+
+func lockForPatchPath(patchPath string) *sync.Mutex {
+	key := patchPath
+	if abs, err := filepath.Abs(key); err == nil {
+		key = abs
+	}
+	key = filepath.Clean(key)
+	if runtime.GOOS == "windows" {
+		key = strings.ToLower(key)
+	}
+
+	patchLocksMu.Lock()
+	defer patchLocksMu.Unlock()
+	mu, ok := patchLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		patchLocks[key] = mu
+	}
+	return mu
+}
 
 // ProviderSetupInput captures user-confirmed gateway settings from the setup page.
 type ProviderSetupInput struct {
@@ -33,6 +59,10 @@ func UserProfilePatchPath(dshHome string) string {
 // `agent-default-model`, preserving all unrelated rows and existing providers.
 func WriteUserProviderPatch(dshHome string, preset presets.GatewayPreset, in ProviderSetupInput) (string, error) {
 	patchPath := UserProfilePatchPath(dshHome)
+
+	mu := lockForPatchPath(patchPath)
+	mu.Lock()
+	defer mu.Unlock()
 
 	var rows []map[string]any
 	if raw, err := os.ReadFile(patchPath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -102,5 +104,62 @@ func TestProbeHandlesUnauthorizedCleanly(t *testing.T) {
 	}
 	if !report.DeveloperRole.Skipped {
 		t.Errorf("expected subsequent probes to be skipped on 401")
+	}
+}
+
+func TestProbeDoesNotFollowRedirectOrLeakAuthorization(t *testing.T) {
+	var targetHits atomic.Int32
+	var leakedAuth atomic.Value
+
+	// Target on the same host (127.0.0.1) but a different port: Go's default
+	// http.Client preserves Authorization across same-host different-port redirects.
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			leakedAuth.Store(auth)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"should-never-be-called"}`))
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/v1/chat/completions", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	// Test both nil client (default path) and caller-supplied client.
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+	}{
+		{name: "default_nil_client", client: nil},
+		{name: "caller_supplied_client", client: redirectSrv.Client()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report, err := Run(context.Background(), Request{
+				BaseURL: redirectSrv.URL + "/v1",
+				Model:   "gpt-4.1",
+				APIKey:  "secret-do-not-redirect",
+			}, tc.client)
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if targetHits.Load() != 0 {
+				t.Fatalf("redirect target received %d request(s), leaked auth=%v", targetHits.Load(), leakedAuth.Load())
+			}
+			if !report.Reachable || report.AuthOK {
+				t.Fatalf("expected reachable=true authOk=false on 302, got %+v", report)
+			}
+			if report.Connectivity.StatusCode != http.StatusFound {
+				t.Errorf("Connectivity.StatusCode = %d, want 302", report.Connectivity.StatusCode)
+			}
+			if !report.DeveloperRole.Skipped {
+				t.Errorf("expected subsequent probes to be skipped on redirect")
+			}
+			if !strings.Contains(strings.Join(report.Diagnostics, " "), "redirect") {
+				t.Errorf("expected redirect diagnostic, got %v", report.Diagnostics)
+			}
+		})
 	}
 }

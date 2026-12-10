@@ -60,16 +60,23 @@ type LaunchInfo struct {
 
 // Process manages the lifecycle of a running DSH Node child process.
 type Process struct {
-	cmd             *exec.Cmd
+	child           *startedChild
 	info            LaunchInfo
 	shutdownTimeout time.Duration
-	platformState   *platformProcessState
 
 	mu         sync.Mutex
 	stopped    bool
 	exitCh     chan struct{}
 	exitErr    error
 	recentLogs []string
+}
+
+type startedChild struct {
+	pid    int
+	stdout io.ReadCloser
+	stderr io.ReadCloser
+	wait   func() error
+	stop   func(grace time.Duration) error
 }
 
 var (
@@ -203,37 +210,18 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	}
 
 	args := buildCommandArgs(disc, port, opts.ExtraArgs)
-	cmd := exec.Command(disc.NodeBin, args...)
-	cmd.Env = buildChildEnv(opts)
-	configurePlatformCmd(cmd)
-
-	stdout, err := cmd.StdoutPipe()
+	child, err := startPlatformProcess(disc.NodeBin, args, buildChildEnv(opts), "")
 	if err != nil {
-		return nil, fmt.Errorf("harness: stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, fmt.Errorf("harness: stderr pipe: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("harness: start node process: %w", err)
 	}
 
-	platState, err := attachPlatformProcess(cmd)
-	if err != nil {
-		_ = terminatePlatformProcess(cmd, nil, time.Second)
-		return nil, fmt.Errorf("harness: attach process supervisor: %w", err)
-	}
-
 	p := &Process{
-		cmd:             cmd,
+		child:           child,
 		shutdownTimeout: opts.ShutdownTimeout,
-		platformState:   platState,
 		exitCh:          make(chan struct{}),
 		info: LaunchInfo{
 			Port:         port,
-			PID:          cmd.Process.Pid,
+			PID:          child.pid,
 			Discovery:    disc,
 			StartedAtUTC: time.Now().UTC(),
 		},
@@ -244,16 +232,18 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	streamWG.Add(2)
 	go func() {
 		defer streamWG.Done()
-		p.scanStream("stdout", stdout, tokenCh, opts.LogLine)
+		defer child.stdout.Close()
+		p.scanStream("stdout", child.stdout, tokenCh, opts.LogLine)
 	}()
 	go func() {
 		defer streamWG.Done()
-		p.scanStream("stderr", stderr, tokenCh, opts.LogLine)
+		defer child.stderr.Close()
+		p.scanStream("stderr", child.stderr, tokenCh, opts.LogLine)
 	}()
 
 	go func() {
 		streamWG.Wait()
-		err := cmd.Wait()
+		err := child.wait()
 		p.mu.Lock()
 		p.exitErr = err
 		p.mu.Unlock()
@@ -266,7 +256,7 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 	var launch LaunchInfo
 	select {
 	case launch = <-tokenCh:
-		launch.PID = cmd.Process.Pid
+		launch.PID = child.pid
 		launch.Discovery = disc
 		launch.StartedAtUTC = p.info.StartedAtUTC
 		p.info = launch
@@ -328,7 +318,10 @@ func (p *Process) Stop() error {
 	p.stopped = true
 	p.mu.Unlock()
 
-	err := terminatePlatformProcess(p.cmd, p.platformState, p.shutdownTimeout)
+	var err error
+	if p.child != nil && p.child.stop != nil {
+		err = p.child.stop(p.shutdownTimeout)
+	}
 	select {
 	case <-p.exitCh:
 	case <-time.After(p.shutdownTimeout + time.Second):

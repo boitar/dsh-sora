@@ -2,6 +2,10 @@ package singleinstance
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,5 +55,100 @@ func TestSingleInstanceLockAndWakeSignal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Acquire after close error = %v", err)
 	}
-	_ = third.Close()
+	// Closing twice must be idempotent.
+	if err := third.Close(); err != nil {
+		t.Fatalf("first third.Close() error = %v", err)
+	}
+	if err := third.Close(); err != nil {
+		t.Fatalf("second third.Close() error = %v", err)
+	}
+}
+
+func TestSingleInstanceConcurrentContendersAndStableLockInode(t *testing.T) {
+	dir := t.TempDir()
+	const appID = "io.github.dsh-mygo.race"
+
+	// Acquire and release once to capture lock file inode on Unix.
+	first, err := Acquire(appID, dir, nil)
+	if err != nil {
+		t.Fatalf("initial Acquire error = %v", err)
+	}
+	var lockFilePath string
+	var initialStat os.FileInfo
+	if runtime.GOOS != "windows" {
+		absDir, _ := filepath.Abs(dir)
+		lockFilePath = filepath.Join(dir, ".dsh-mygo-"+instanceKey(appID, absDir)+".lock")
+		initialStat, err = os.Stat(lockFilePath)
+		if err != nil {
+			t.Fatalf("stat lock file: %v", err)
+		}
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("first.Close() error = %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		afterCloseStat, err := os.Stat(lockFilePath)
+		if err != nil {
+			t.Fatalf("lock file must NOT be unlinked on Close: %v", err)
+		}
+		if !os.SameFile(initialStat, afterCloseStat) {
+			t.Fatalf("lock file inode changed across Close")
+		}
+	}
+
+	// Hammer Acquire concurrently across rounds: at most one contender may hold the lock at a time.
+	for round := 0; round < 5; round++ {
+		const workers = 12
+		var (
+			wg        sync.WaitGroup
+			winners   atomic.Int32
+			winnerMu  sync.Mutex
+			winnerG   *Guard
+			otherErrs atomic.Int32
+		)
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				g, err := Acquire(appID, dir, nil)
+				if err == nil {
+					winners.Add(1)
+					winnerMu.Lock()
+					if winnerG == nil {
+						winnerG = g
+					} else {
+						_ = g.Close()
+					}
+					winnerMu.Unlock()
+					return
+				}
+				if !errors.Is(err, ErrAlreadyRunning) {
+					otherErrs.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if otherErrs.Load() != 0 {
+			t.Fatalf("round %d: unexpected non-ErrAlreadyRunning errors: %d", round, otherErrs.Load())
+		}
+		if got := winners.Load(); got != 1 {
+			t.Fatalf("round %d: expected exactly 1 lock holder, got %d", round, got)
+		}
+		if err := winnerG.Close(); err != nil {
+			t.Fatalf("round %d: winner.Close() error = %v", round, err)
+		}
+		// Idempotent double-close.
+		_ = winnerG.Close()
+	}
+
+	if runtime.GOOS != "windows" {
+		finalStat, err := os.Stat(lockFilePath)
+		if err != nil || !os.SameFile(initialStat, finalStat) {
+			t.Fatalf("lock file inode did not remain stable across concurrent rounds")
+		}
+	}
 }

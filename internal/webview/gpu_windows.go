@@ -31,8 +31,12 @@ var (
 	procCreateDXGIFactory1  = dxgiDLL.NewProc("CreateDXGIFactory1")
 )
 
-type comObject struct {
-	vtbl uintptr
+type dxgiFactory1 struct {
+	vtbl *dxgiFactory1Vtbl
+}
+
+type dxgiAdapter1 struct {
+	vtbl *dxgiAdapter1Vtbl
 }
 
 type dxgiFactory1Vtbl struct {
@@ -109,46 +113,43 @@ func isDXGISoftwareOnly() bool {
 		return false
 	}
 
-	var factoryPtr uintptr
+	var factory *dxgiFactory1
 	hr, _, _ := procCreateDXGIFactory1.Call(
 		uintptr(unsafe.Pointer(&iidIDXGIFactory1)),
-		uintptr(unsafe.Pointer(&factoryPtr)),
+		uintptr(unsafe.Pointer(&factory)),
 	)
-	if int32(hr) < 0 || factoryPtr == 0 {
+	if int32(hr) < 0 || factory == nil || factory.vtbl == nil {
 		return false
 	}
-	factory := (*comObject)(unsafe.Pointer(factoryPtr))
-	fvtbl := (*dxgiFactory1Vtbl)(unsafe.Pointer(factory.vtbl))
-	defer syscall.SyscallN(fvtbl.Release, factoryPtr)
+	fvtbl := factory.vtbl
+	defer syscall.SyscallN(fvtbl.Release, uintptr(unsafe.Pointer(factory)))
 
 	totalAdapters := 0
 	hardwareAdapters := 0
 
 	for i := uint32(0); i < 32; i++ {
-		var adapterPtr uintptr
+		var adapter *dxgiAdapter1
 		enumHR, _, _ := syscall.SyscallN(
 			fvtbl.EnumAdapters1,
-			factoryPtr,
+			uintptr(unsafe.Pointer(factory)),
 			uintptr(i),
-			uintptr(unsafe.Pointer(&adapterPtr)),
+			uintptr(unsafe.Pointer(&adapter)),
 		)
 		if uint32(enumHR) == dxgiErrorNotFound {
 			break
 		}
-		if int32(enumHR) < 0 || adapterPtr == 0 {
+		if int32(enumHR) < 0 || adapter == nil || adapter.vtbl == nil {
 			break
 		}
 
-		adapter := (*comObject)(unsafe.Pointer(adapterPtr))
-		avtbl := (*dxgiAdapter1Vtbl)(unsafe.Pointer(adapter.vtbl))
-
+		avtbl := adapter.vtbl
 		var desc dxgiAdapterDesc1
 		descHR, _, _ := syscall.SyscallN(
 			avtbl.GetDesc1,
-			adapterPtr,
+			uintptr(unsafe.Pointer(adapter)),
 			uintptr(unsafe.Pointer(&desc)),
 		)
-		syscall.SyscallN(avtbl.Release, adapterPtr)
+		syscall.SyscallN(avtbl.Release, uintptr(unsafe.Pointer(adapter)))
 
 		if int32(descHR) < 0 {
 			continue

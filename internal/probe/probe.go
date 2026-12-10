@@ -87,9 +87,21 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 	if timeout <= 0 {
 		timeout = 12 * time.Second
 	}
-	if client == nil {
-		client = &http.Client{Timeout: timeout}
+	// Always clone/construct a client that strictly refuses HTTP redirects so
+	// Authorization headers can never be forwarded to a different port or host.
+	probeClient := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+	if client != nil {
+		probeClient.Transport = client.Transport
+		if client.Timeout > 0 {
+			probeClient.Timeout = client.Timeout
+		}
+	}
+	client = probeClient
 
 	report := Report{
 		Endpoint:        endpoint,
@@ -105,7 +117,7 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 		"max_tokens": 1,
 		"stream":     false,
 	}
-	status, body, callErr := doProbePost(ctx, client, endpoint, req.APIKey, basePayload)
+	status, body, location, callErr := doProbePost(ctx, client, endpoint, req.APIKey, basePayload)
 	report.LatencyMs = time.Since(start).Milliseconds()
 
 	if callErr != nil {
@@ -119,6 +131,23 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 	}
 
 	report.Reachable = true
+	if status >= 300 && status < 400 {
+		detail := fmt.Sprintf("gateway returned HTTP %d redirect (not followed)", status)
+		if location != "" {
+			detail = fmt.Sprintf("gateway returned HTTP %d redirect to %q (not followed)", status, truncateSnippet(location))
+		}
+		report.Connectivity = CheckResult{
+			Supported:  false,
+			StatusCode: status,
+			Detail:     detail,
+		}
+		report.Diagnostics = append(
+			report.Diagnostics,
+			"Gateway responded with an HTTP redirect; redirects are intentionally not followed to prevent Authorization header leakage. Please enter the final canonical Base URL directly.",
+		)
+		markSkipped(&report)
+		return report, nil
+	}
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		report.Connectivity = CheckResult{
 			Supported:  false,
@@ -138,7 +167,7 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 				"max_completion_tokens": 1,
 				"stream":                false,
 			}
-			altStatus, altBody, altErr := doProbePost(ctx, client, endpoint, req.APIKey, altPayload)
+			altStatus, altBody, _, altErr := doProbePost(ctx, client, endpoint, req.APIKey, altPayload)
 			if altErr == nil && altStatus >= 200 && altStatus < 300 {
 				report.AuthOK = true
 				report.Connectivity = CheckResult{Supported: true, StatusCode: altStatus, Detail: "connected (via max_completion_tokens)"}
@@ -187,7 +216,7 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 		delete(devPayload, "max_tokens")
 		devPayload["max_completion_tokens"] = 1
 	}
-	if s, b, err := doProbePost(ctx, client, endpoint, req.APIKey, devPayload); err != nil {
+	if s, b, _, err := doProbePost(ctx, client, endpoint, req.APIKey, devPayload); err != nil {
 		report.DeveloperRole = CheckResult{Supported: false, Detail: fmt.Sprintf("probe error: %v", err)}
 	} else if s >= 200 && s < 300 {
 		report.DeveloperRole = CheckResult{Supported: true, StatusCode: s, Detail: "accepts developer role"}
@@ -206,7 +235,7 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 			"max_completion_tokens": 1,
 			"stream":                false,
 		}
-		if s, b, err := doProbePost(ctx, client, endpoint, req.APIKey, mctPayload); err != nil {
+		if s, b, _, err := doProbePost(ctx, client, endpoint, req.APIKey, mctPayload); err != nil {
 			report.MaxCompletionTokens = CheckResult{Supported: false, Detail: fmt.Sprintf("probe error: %v", err)}
 		} else if s >= 200 && s < 300 {
 			report.MaxCompletionTokens = CheckResult{Supported: true, StatusCode: s, Detail: "accepts max_completion_tokens"}
@@ -232,7 +261,7 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 		delete(ctkPayload, "max_tokens")
 		ctkPayload["max_completion_tokens"] = 1
 	}
-	if s, b, err := doProbePost(ctx, client, endpoint, req.APIKey, ctkPayload); err != nil {
+	if s, b, _, err := doProbePost(ctx, client, endpoint, req.APIKey, ctkPayload); err != nil {
 		report.ChatTemplateKwargs = CheckResult{Supported: false, Detail: fmt.Sprintf("probe error: %v", err)}
 	} else if s >= 200 && s < 300 {
 		report.ChatTemplateKwargs = CheckResult{Supported: true, StatusCode: s, Detail: "accepts chat_template_kwargs"}
@@ -260,7 +289,7 @@ func Run(ctx context.Context, req Request, client *http.Client) (Report, error) 
 	} else {
 		medPayload["reasoning_effort"] = "medium"
 	}
-	if s, b, err := doProbePost(ctx, client, endpoint, req.APIKey, medPayload); err != nil {
+	if s, b, _, err := doProbePost(ctx, client, endpoint, req.APIKey, medPayload); err != nil {
 		report.MediumEffort = CheckResult{Supported: false, Detail: fmt.Sprintf("probe error: %v", err)}
 	} else if s >= 200 && s < 300 {
 		report.MediumEffort = CheckResult{Supported: true, StatusCode: s, Detail: "accepts reasoning_effort=\"medium\""}
@@ -302,14 +331,14 @@ func recommendPreset(current string, r Report) string {
 	return "openai-standard"
 }
 
-func doProbePost(ctx context.Context, client *http.Client, endpoint, apiKey string, payload map[string]any) (int, string, error) {
+func doProbePost(ctx context.Context, client *http.Client, endpoint, apiKey string, payload map[string]any) (int, string, string, error) {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "application/json")
@@ -319,12 +348,12 @@ func doProbePost(ctx context.Context, client *http.Client, endpoint, apiKey stri
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
 	defer resp.Body.Close()
 
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return resp.StatusCode, string(raw), nil
+	return resp.StatusCode, string(raw), resp.Header.Get("Location"), nil
 }
 
 func markSkipped(r *Report) {

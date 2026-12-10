@@ -1,10 +1,12 @@
 package credentials
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -116,5 +118,69 @@ func TestPreservesRecordsAndRejectsInvalidRef(t *testing.T) {
 	}
 	if _, ok := reloaded.Records["client-connection/browser-session"]; !ok {
 		t.Fatalf("records entry was lost on save: %+v", reloaded.Records)
+	}
+}
+
+func TestSetRefConcurrentNoLostUpdates(t *testing.T) {
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+
+	const workers = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+	start := make(chan struct{})
+
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			ref := fmt.Sprintf("CONCURRENT_KEY_%02d", i)
+			val := fmt.Sprintf("value-%02d", i)
+			if _, err := SetRef(homeA, ref, val); err != nil {
+				errCh <- fmt.Errorf("homeA %s: %w", ref, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			ref := fmt.Sprintf("OTHER_HOME_KEY_%02d", i)
+			val := fmt.Sprintf("other-%02d", i)
+			if _, err := SetRef(homeB, ref, val); err != nil {
+				errCh <- fmt.Errorf("homeB %s: %w", ref, err)
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent SetRef failed: %v", err)
+	}
+
+	docA, err := Load(homeA)
+	if err != nil {
+		t.Fatalf("Load(homeA) error = %v", err)
+	}
+	if len(docA.Refs) != workers {
+		t.Fatalf("homeA has %d refs, want %d (lost update detected)", len(docA.Refs), workers)
+	}
+	for i := 0; i < workers; i++ {
+		ref := fmt.Sprintf("CONCURRENT_KEY_%02d", i)
+		want := fmt.Sprintf("value-%02d", i)
+		if docA.Refs[ref] != want {
+			t.Errorf("homeA.Refs[%q] = %q, want %q", ref, docA.Refs[ref], want)
+		}
+	}
+
+	docB, err := Load(homeB)
+	if err != nil {
+		t.Fatalf("Load(homeB) error = %v", err)
+	}
+	if len(docB.Refs) != workers {
+		t.Fatalf("homeB has %d refs, want %d (lost update detected)", len(docB.Refs), workers)
 	}
 }

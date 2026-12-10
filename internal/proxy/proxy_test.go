@@ -5,16 +5,21 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/dsh-mygo/dsh-mygo/internal/config"
 	"github.com/dsh-mygo/dsh-mygo/internal/credentials"
+	"github.com/dsh-mygo/dsh-mygo/runtime/presets"
 	"github.com/gorilla/websocket"
+	"gopkg.in/yaml.v3"
 )
 
 func newMockDSHBackend(t *testing.T) *httptest.Server {
@@ -258,4 +263,88 @@ func TestProxyCookieExchangeSSEWebSocketAndSecurityGuards(t *testing.T) {
 
 	// Give goroutines a moment to settle before test exit.
 	time.Sleep(20 * time.Millisecond)
+}
+
+func TestWriteUserProviderPatchConcurrentNoLostUpdates(t *testing.T) {
+	dshHome := t.TempDir()
+	patchPath := UserProfilePatchPath(dshHome)
+	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
+		t.Fatalf("mkdir profile dir: %v", err)
+	}
+	// Pre-populate an unrelated user row to verify concurrent writes preserve it.
+	seed := "- id: custom-user-row\n  config:\n    keep: true\n"
+	if err := os.WriteFile(patchPath, []byte(seed), 0o600); err != nil {
+		t.Fatalf("write seed patch: %v", err)
+	}
+
+	preset, ok, err := presets.Find("vllm-qwen4")
+	if err != nil || !ok {
+		t.Fatalf("presets.Find(vllm-qwen4) = %v, %v", ok, err)
+	}
+
+	const workers = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	start := make(chan struct{})
+
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			pid := fmt.Sprintf("provider-%02d", i)
+			_, err := WriteUserProviderPatch(dshHome, preset, ProviderSetupInput{
+				PresetID:   preset.ID,
+				ProviderID: pid,
+				BaseURL:    fmt.Sprintf("http://127.0.0.1:%d/v1", 8000+i),
+				Model:      fmt.Sprintf("model-%02d", i),
+				ApiKeyEnv:  fmt.Sprintf("API_KEY_%02d", i),
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent WriteUserProviderPatch failed: %v", err)
+	}
+
+	raw, err := os.ReadFile(patchPath)
+	if err != nil {
+		t.Fatalf("read final cordis.patch.yml: %v", err)
+	}
+	var rows []map[string]any
+	if err := yaml.Unmarshal(raw, &rows); err != nil {
+		t.Fatalf("unmarshal final cordis.patch.yml: %v\ncontent:\n%s", err, string(raw))
+	}
+
+	foundCustom := false
+	var providers map[string]any
+	for _, row := range rows {
+		switch row["id"] {
+		case "custom-user-row":
+			foundCustom = true
+		case "llm-pi-ai":
+			cfg, _ := row["config"].(map[string]any)
+			providers, _ = cfg["providers"].(map[string]any)
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("unrelated custom-user-row was lost during concurrent writes")
+	}
+	if len(providers) != workers {
+		t.Fatalf("expected %d providers in llm-pi-ai, got %d (lost update detected)", workers, len(providers))
+	}
+	for i := 0; i < workers; i++ {
+		pid := fmt.Sprintf("provider-%02d", i)
+		if _, exists := providers[pid]; !exists {
+			t.Errorf("provider %q missing after concurrent writes", pid)
+		}
+	}
 }

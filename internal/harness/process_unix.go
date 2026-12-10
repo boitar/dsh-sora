@@ -4,35 +4,53 @@ package harness
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
 	"syscall"
 	"time"
 )
 
-type platformProcessState struct {
-	pgid int
-}
-
-func configurePlatformCmd(cmd *exec.Cmd) {
+func startPlatformProcess(bin string, args []string, env []string, dir string) (*startedChild, error) {
+	cmd := exec.Command(bin, args...)
+	cmd.Env = env
+	if dir != "" {
+		cmd.Dir = dir
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 	}
-}
 
-func attachPlatformProcess(cmd *exec.Cmd) (*platformProcessState, error) {
-	if cmd == nil || cmd.Process == nil {
-		return nil, errors.New("process not started")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
 	}
-	return &platformProcessState{pgid: cmd.Process.Pid}, nil
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stderr pipe: %w", err)
+	}
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	pgid := cmd.Process.Pid
+	return &startedChild{
+		pid:    pgid,
+		stdout: stdout,
+		stderr: stderr,
+		wait:   cmd.Wait,
+		stop: func(grace time.Duration) error {
+			return terminateUnixProcessGroup(cmd, pgid, grace)
+		},
+	}, nil
 }
 
-func terminatePlatformProcess(cmd *exec.Cmd, state *platformProcessState, grace time.Duration) error {
+func terminateUnixProcessGroup(cmd *exec.Cmd, pgid int, grace time.Duration) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	pgid := cmd.Process.Pid
-	if state != nil && state.pgid > 0 {
-		pgid = state.pgid
+	if pgid <= 0 {
+		pgid = cmd.Process.Pid
 	}
 
 	// Send SIGTERM to the entire child process group.

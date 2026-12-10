@@ -42,11 +42,12 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
-		_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
 		_ = lockFile.Close()
 		return nil, fmt.Errorf("singleinstance: listen unix socket: %w", err)
 	}
 	_ = os.Chmod(sockPath, 0o600)
+	// Record socket inode so Close only removes the socket created by this instance.
+	sockStat, _ := os.Stat(sockPath)
 
 	stopCh := make(chan struct{})
 	go serveUnixWake(ln, stopCh, onWake)
@@ -60,12 +61,20 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 				if err := ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 					closeErr = err
 				}
-				_ = os.Remove(sockPath)
-				_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
+				// Clean up our wake socket while still holding the exclusive flock.
+				if sockStat != nil {
+					if cur, err := os.Stat(sockPath); err == nil && os.SameFile(sockStat, cur) {
+						_ = os.Remove(sockPath)
+					}
+				} else {
+					_ = os.Remove(sockPath)
+				}
+				// Never unlink the flock lock file (prevents inode race where a waiter
+				// locks the old inode while a new contender creates and locks a new inode).
+				// Closing lockFile atomically releases the flock in the kernel.
 				if err := lockFile.Close(); err != nil && closeErr == nil {
 					closeErr = err
 				}
-				_ = os.Remove(lockPath)
 			})
 			return closeErr
 		},
