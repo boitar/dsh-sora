@@ -52,6 +52,7 @@ from build_common import (
     find_host_node24,
     find_symlinks,
     inspect_binary_arch,
+    patch_brand_document_title,
     patch_dsh_annotation_fail_closed,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
@@ -1070,9 +1071,14 @@ def build_runtime(
         )
         apply_overlay(repo_dir, overlay_dir, overlay_stage, standard_cordis_text=std_text)
         try:
-            staged_app_cfg = json.loads((overlay_stage / "app.json").read_text(encoding="utf-8"))
-            if isinstance(staged_app_cfg.get("appName"), str) and staged_app_cfg["appName"].strip():
-                overlay_brand_name = staged_app_cfg["appName"].strip()
+            overlay_manifest_raw = json.loads((overlay_dir / "overlay.json").read_text(encoding="utf-8"))
+            brand_block = overlay_manifest_raw.get("brand") if isinstance(overlay_manifest_raw, dict) else None
+            if isinstance(brand_block, dict) and isinstance(brand_block.get("displayName"), str) and brand_block["displayName"].strip():
+                overlay_brand_name = brand_block["displayName"].strip()
+            else:
+                staged_app_cfg = json.loads((overlay_stage / "app.json").read_text(encoding="utf-8"))
+                if isinstance(staged_app_cfg.get("appName"), str) and staged_app_cfg["appName"].strip():
+                    overlay_brand_name = staged_app_cfg["appName"].strip()
         except (OSError, json.JSONDecodeError):
             pass
         overlay_plugins = json.loads((overlay_stage / "plugins.lock.json").read_text(encoding="utf-8"))
@@ -1251,6 +1257,8 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-settings-general/lib/client.js")
     version_label_patch_results = [patch_settings_general_version_label(p) for p in ui_general_dirs]
 
+    brand_title_patch_results = patch_brand_document_title(dsh_nm, brand_name=overlay_brand_name)
+
     # 6c. Mandatory security hardening patch for `dsh-annotation`: fail-closed HTTP 503
     # whenever the connection auth service is missing, incomplete, or throws.
     annotation_dirs = [
@@ -1363,6 +1371,7 @@ def build_runtime(
         "welcomeNoticeRemoved": welcome_patch_results,
         "previewBadgeRemoved": preview_patch_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
+        "brandDocumentTitle": brand_title_patch_results,
         "dshAnnotationFailClosed": annotation_patch_results,
     }
     size_report["skills"] = skills_info

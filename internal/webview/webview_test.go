@@ -73,3 +73,80 @@ func TestIsDarkColor(t *testing.T) {
 		t.Errorf("expected slate-50 to be light")
 	}
 }
+
+func TestSanitizeWindowTitle(t *testing.T) {
+	cases := []struct {
+		name  string
+		raw   string
+		brand string
+		want  string
+	}{
+		{
+			name:  "empty falls back to brand",
+			raw:   "   \t\n ",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "blocks http url",
+			raw:   "http://127.0.0.1:41234/?token=secret123",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "blocks https url",
+			raw:   "https://example.invalid/chat",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "blocks localhost leak",
+			raw:   "localhost:3080 — Chat",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "blocks token query leak",
+			raw:   "Setup?TOKEN=abc123",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "replaces upstream brand case-insensitively",
+			raw:   "Debug auth flow — deepseek harness",
+			brand: "Acme Studio",
+			want:  "Debug auth flow — Acme Studio",
+		},
+		{
+			name:  "collapses duplicate brand with em-dash",
+			raw:   "Acme Studio — DeepSeek Harness",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "collapses duplicate brand with hyphen",
+			raw:   "Acme Studio - Acme Studio",
+			brand: "Acme Studio",
+			want:  "Acme Studio",
+		},
+		{
+			name:  "strips control chars and preserves normal contextual title",
+			raw:   "Fix\x00\x07 bug\nin\tparser — Acme Studio",
+			brand: "Acme Studio",
+			want:  "Fix bug in parser — Acme Studio",
+		},
+		{
+			name:  "truncates titles longer than 120 runes",
+			raw:   strings.Repeat("汉", 150),
+			brand: "Acme Studio",
+			want:  strings.Repeat("汉", 120),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SanitizeWindowTitle(tc.raw, tc.brand); got != tc.want {
+				t.Fatalf("SanitizeWindowTitle(%q, %q) = %q, want %q", tc.raw, tc.brand, got, tc.want)
+			}
+		})
+	}
+}

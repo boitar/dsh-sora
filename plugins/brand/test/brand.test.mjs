@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { BRAND_RELEASE_VERSION, DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, FAVICON_ROUTE_PATH, apply as applyHost } from '../src/index.ts'
+import {
+  BRAND_RELEASE_VERSION,
+  DEFAULT_BRAND_NAME,
+  DEFAULT_BRAND_SVG,
+  FAVICON_ROUTE_PATH,
+  apply as applyHost,
+  buildBrandHeadBootstrapScript,
+  serializeJsonForInlineScript,
+} from '../src/index.ts'
 import {
   ABOUT_SECTION_ID,
   BRAND_ABOUT_MESSAGES,
@@ -47,15 +55,29 @@ describe('@dsh-mygo/dsh-brand', () => {
 
     const scriptRow = table.find((r) => r.kind === 'script' && String(r.text).includes('__DSH_LOCALE__'))
     assert.ok(scriptRow)
-    // Execute injected bootstrap script in an isolated globalThis stub
+    const brandHeadRow = table.find((r) => r.kind === 'script' && r.placement === 'head' && String(r.text).includes('__DSH_MYGO_BRAND__'))
+    assert.ok(brandHeadRow)
+    assert.ok(String(brandHeadRow.text).includes('document.title='))
+    // Execute injected bootstrap scripts in an isolated globalThis stub
     const prevBridge = globalThis.__DSH_LOCALE__
+    const prevBrand = globalThis.__DSH_MYGO_BRAND__
+    const prevDoc = globalThis.document
     delete globalThis.__DSH_LOCALE__
+    delete globalThis.__DSH_MYGO_BRAND__
+    globalThis.document = { title: 'DeepSeek Harness' }
     try {
+      new Function(String(brandHeadRow.text))()
+      assert.equal(globalThis.__DSH_MYGO_BRAND__?.name, 'Custom Brand')
+      assert.equal(globalThis.document.title, 'Custom Brand')
       new Function(String(scriptRow.text))()
       assert.ok(globalThis.__DSH_LOCALE__ && typeof globalThis.__DSH_LOCALE__.read === 'function')
     } finally {
       if (prevBridge === undefined) delete globalThis.__DSH_LOCALE__
       else globalThis.__DSH_LOCALE__ = prevBridge
+      if (prevBrand === undefined) delete globalThis.__DSH_MYGO_BRAND__
+      else globalThis.__DSH_MYGO_BRAND__ = prevBrand
+      if (prevDoc === undefined) delete globalThis.document
+      else globalThis.document = prevDoc
     }
 
     let status = 0
@@ -152,5 +174,26 @@ describe('@dsh-mygo/dsh-brand', () => {
     assert.equal(resolveLocale('fr-FR'), 'en')
     assert.equal(resolveLocale('de'), 'en')
     assert.equal(resolveLocale('zh-CN'), 'zh')
+  })
+
+  it('serializeJsonForInlineScript escapes script-breakout and JS line separators', () => {
+    const raw = '</script><img src=x>&\u2028\u2029'
+    const encoded = serializeJsonForInlineScript(raw)
+    assert.ok(!encoded.includes('<'))
+    assert.ok(!encoded.includes('>'))
+    assert.ok(!encoded.includes('&'))
+    assert.ok(!encoded.includes('\u2028'))
+    assert.ok(!encoded.includes('\u2029'))
+    assert.equal(JSON.parse(encoded), raw)
+
+    const headScript = buildBrandHeadBootstrapScript({
+      name: raw,
+      version: BRAND_RELEASE_VERSION,
+      svgDataUri: 'data:image/svg+xml,<svg/>',
+      faviconPath: FAVICON_ROUTE_PATH,
+    })
+    assert.ok(!headScript.includes('</script>'))
+    assert.ok(!headScript.includes('\u2028'))
+    assert.ok(!headScript.includes('\u2029'))
   })
 })

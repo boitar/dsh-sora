@@ -15,6 +15,7 @@ Provides:
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -1434,3 +1435,94 @@ def patch_settings_general_version_label(pkg_dir: Path) -> dict[str, bool]:
                 locales_ts.write_text(ts_text, encoding="utf-8")
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_brand_document_title(
+    dsh_nm_dir: Path,
+    brand_name: str = "DSH MyGo",
+) -> dict[str, bool]:
+    """
+    Replace hardcoded `DeepSeek Harness` document title defaults so dynamic
+    contextual titles (`{session} — {Brand}`) render with the active brand from
+    first paint:
+      1. `@deepseek-ai/dsh-web-frontend/dist/index.html`: `<title>DeepSeek Harness</title>`
+         -> `<title>{html.escape(brand_name, quote=True)}</title>`.
+      2. `@deepseek-ai/dsh-client-ui-layout/lib/client.js`:
+         `const productTitle=`DeepSeek Harness`;` -> dynamic lookup of
+         `globalThis.__DSH_MYGO_BRAND__?.name` with `json.dumps(brand_name)` fallback
+         (never raw template-literal interpolation).
+      3. `@deepseek-ai/dsh-client-ui-layout/src/client/AppFrame.tsx` (if present):
+         updates `const productTitle = ...` consistently.
+
+    Idempotent; raises FileNotFoundError if required files are missing and
+    RuntimeError if any expected upstream anchor cannot be found.
+    """
+    safe_brand = (brand_name or "DSH MyGo").strip() or "DSH MyGo"
+
+    # 1. @deepseek-ai/dsh-web-frontend/dist/index.html
+    index_html = dsh_nm_dir / "@deepseek-ai" / "dsh-web-frontend" / "dist" / "index.html"
+    if not index_html.is_file():
+        raise FileNotFoundError(f"Expected dsh-web-frontend index.html missing: {index_html}")
+
+    html_text = index_html.read_text(encoding="utf-8")
+    escaped_title = html.escape(safe_brand, quote=True)
+    title_old = "<title>DeepSeek Harness</title>"
+    title_new = f"<title>{escaped_title}</title>"
+    html_patched = False
+    if title_new not in html_text:
+        if title_old not in html_text:
+            raise RuntimeError(
+                f"Failed to patch dsh-web-frontend index.html ({index_html}): "
+                "<title>DeepSeek Harness</title> anchor not found"
+            )
+        html_text = html_text.replace(title_old, title_new, 1)
+        index_html.write_text(html_text, encoding="utf-8")
+        html_patched = True
+
+    # 2. @deepseek-ai/dsh-client-ui-layout/lib/client.js (+ optional src/client/AppFrame.tsx)
+    layout_dir = dsh_nm_dir / "@deepseek-ai" / "dsh-client-ui-layout"
+    layout_js = layout_dir / "lib" / "client.js"
+    if not layout_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-client-ui-layout client bundle missing: {layout_js}")
+
+    brand_json = json.dumps(safe_brand, ensure_ascii=False)
+    marker = "/* dsh-mygo-brand-title */"
+    js_old = "const productTitle=`DeepSeek Harness`;"
+    js_new = f"const productTitle={marker}(globalThis.__DSH_MYGO_BRAND__?.name||{brand_json});"
+
+    js_text = layout_js.read_text(encoding="utf-8")
+    layout_js_patched = False
+    if marker not in js_text:
+        if js_old not in js_text:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-layout lib/client.js ({layout_js}): "
+                "productTitle=`DeepSeek Harness` anchor not found"
+            )
+        js_text = js_text.replace(js_old, js_new, 1)
+        layout_js.write_text(js_text, encoding="utf-8")
+        layout_js_patched = True
+
+    app_frame_tsx = layout_dir / "src" / "client" / "AppFrame.tsx"
+    layout_src_patched = False
+    if app_frame_tsx.is_file():
+        tsx_text = app_frame_tsx.read_text(encoding="utf-8")
+        tsx_old = "const productTitle = process.env.DSH_CLIENT_TITLE ?? t('brand.localBuild')"
+        tsx_new = (
+            f"const productTitle = {marker} "
+            f"((globalThis as {{ __DSH_MYGO_BRAND__?: {{ name?: string }} }}).__DSH_MYGO_BRAND__?.name || {brand_json})"
+        )
+        if marker not in tsx_text:
+            if tsx_old not in tsx_text:
+                raise RuntimeError(
+                    f"Failed to patch dsh-client-ui-layout AppFrame.tsx ({app_frame_tsx}): "
+                    "productTitle anchor not found"
+                )
+            tsx_text = tsx_text.replace(tsx_old, tsx_new, 1)
+            app_frame_tsx.write_text(tsx_text, encoding="utf-8")
+            layout_src_patched = True
+
+    return {
+        "indexHtmlPatched": html_patched,
+        "layoutJsPatched": layout_js_patched,
+        "layoutSrcPatched": layout_src_patched,
+    }

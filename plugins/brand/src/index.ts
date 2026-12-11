@@ -72,6 +72,38 @@ function escapeHtmlAttr(value: string): string {
     .replaceAll('>', '&gt;')
 }
 
+/**
+ * Safely serialize arbitrary JSON data for embedding inside an inline HTML
+ * `<script>` tag, escaping `<`, `>`, `&`, U+2028, and U+2029 so `</script>`
+ * or JS line-separator breakout is impossible.
+ */
+export function serializeJsonForInlineScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+    .replaceAll('\u2028', '\\u2028')
+    .replaceAll('\u2029', '\\u2029')
+}
+
+export function buildBrandHeadBootstrapScript(payload: {
+  readonly name: string
+  readonly version: string
+  readonly svgDataUri: string
+  readonly faviconPath: string
+  readonly defaultLocale?: string
+}): string {
+  const payloadJson = serializeJsonForInlineScript(payload)
+  const nameJson = serializeJsonForInlineScript(payload.name)
+  return (
+    '(function(){'
+    + `var b=${payloadJson};`
+    + 'globalThis.__DSH_MYGO_BRAND__=b;'
+    + `if(typeof document!=="undefined"){document.title=${nameJson};}`
+    + '})();'
+  )
+}
+
 function resolveDefaultLocale(raw?: string): string | undefined {
   if (typeof raw !== 'string') return undefined
   const trimmed = raw.trim()
@@ -82,7 +114,7 @@ function resolveDefaultLocale(raw?: string): string | undefined {
 }
 
 function buildLocaleBootstrapScript(defaultLocale?: string): string {
-  const preferredJson = defaultLocale ? JSON.stringify(defaultLocale) : 'null'
+  const preferredJson = defaultLocale ? serializeJsonForInlineScript(defaultLocale) : 'null'
   return (
     '(function(){'
     + 'if(globalThis.__DSH_LOCALE__!==undefined)return;'
@@ -116,16 +148,22 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
     if (typeof hostCtx.on === 'function') {
       const off = hostCtx.on('webserver/index-inject', (table) => {
         if (!Array.isArray(table)) return
+        const brandPayload = {
+          name: brandName,
+          version: BRAND_RELEASE_VERSION,
+          svgDataUri,
+          faviconPath: FAVICON_ROUTE_PATH,
+          ...(defaultLocale ? { defaultLocale } : {}),
+        }
         table.push({
           kind: 'global',
           name: '__DSH_MYGO_BRAND__',
-          value: {
-            name: brandName,
-            version: BRAND_RELEASE_VERSION,
-            svgDataUri,
-            faviconPath: FAVICON_ROUTE_PATH,
-            ...(defaultLocale ? { defaultLocale } : {}),
-          },
+          value: brandPayload,
+        })
+        table.push({
+          kind: 'script',
+          placement: 'head',
+          text: buildBrandHeadBootstrapScript(brandPayload),
         })
         table.push({
           kind: 'script',

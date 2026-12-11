@@ -5,9 +5,11 @@ import (
 	"image/color"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/dsh-mygo/dsh-mygo/internal/config"
 	"github.com/egoist/mygo"
@@ -224,6 +226,23 @@ func Run(opts RunOptions) error {
 			},
 		})
 
+		brandTitle := strings.TrimSpace(opts.Config.WindowTitle)
+		if brandTitle == "" {
+			brandTitle = strings.TrimSpace(opts.Config.AppName)
+		}
+		if brandTitle == "" {
+			brandTitle = "DSH MyGo"
+		}
+
+		// Sanitize native window title updates on macOS & Windows: preserve dynamic
+		// contextual `{session} — {Brand}` titles while blocking URL/token leaks
+		// and residual upstream product names. `TitleChanged` runs synchronously on
+		// the main thread and skips its own SetTitle once PreventDefault() is called.
+		win.Page().OnPageTitleUpdated(func(e *mygo.TitleEvent) {
+			e.PreventDefault()
+			win.SetTitle(SanitizeWindowTitle(e.Title, brandTitle))
+		})
+
 		win.Page().OnThemeColorChanged(func(c color.NRGBA, ok bool) {
 			if !ok {
 				mygo.Theme.SetSource(mygo.ThemeSystem)
@@ -268,4 +287,99 @@ func Run(opts RunOptions) error {
 func isDarkColor(c color.NRGBA) bool {
 	lum := 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
 	return lum < 128.0
+}
+
+const maxWindowTitleRunes = 120
+
+var upstreamTitleBrandRe = regexp.MustCompile(`(?i)deepseek\s+harness`)
+
+// SanitizeWindowTitle normalizes a page-reported `<title>` before applying it
+// to the native macOS/Windows title bar:
+//   - Strips control characters and collapses whitespace.
+//   - Forces fallback to brandTitle when empty or when containing URL/loopback/
+//     token substrings (`http://`, `https://`, `127.0.0.1`, `localhost`, `token=`)
+//     so first-frame boot URLs never leak into Windows GetWindowText.
+//   - Case-insensitively replaces residual `DeepSeek Harness` with brandTitle.
+//   - Collapses duplicated `<brand> — <brand>` / `<brand> - <brand>` forms.
+//   - Caps length at 120 runes.
+func SanitizeWindowTitle(rawTitle, brandTitle string) string {
+	brand := strings.TrimSpace(brandTitle)
+	if brand == "" {
+		brand = "DSH MyGo"
+	}
+
+	cleaned := stripControlAndCollapseSpaces(rawTitle)
+	if cleaned == "" {
+		return brand
+	}
+
+	lower := strings.ToLower(cleaned)
+	for _, forbidden := range []string{"http://", "https://", "127.0.0.1", "localhost", "token="} {
+		if strings.Contains(lower, forbidden) {
+			return brand
+		}
+	}
+
+	replaced := upstreamTitleBrandRe.ReplaceAllString(cleaned, brand)
+	replaced = collapseDuplicateBrandTitle(replaced, brand)
+	replaced = strings.TrimSpace(replaced)
+	if replaced == "" {
+		return brand
+	}
+
+	runes := []rune(replaced)
+	if len(runes) > maxWindowTitleRunes {
+		replaced = strings.TrimSpace(string(runes[:maxWindowTitleRunes]))
+		if replaced == "" {
+			return brand
+		}
+	}
+	return replaced
+}
+
+func stripControlAndCollapseSpaces(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	prevSpace := false
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsControl(r) {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func collapseDuplicateBrandTitle(title, brand string) string {
+	if brand == "" {
+		return title
+	}
+	// Collapse repeated `<brand> — <brand>`, `<brand> – <brand>`, or `<brand> - <brand>`
+	// anywhere in the title (e.g. when both page prefix and product suffix are brand).
+	quoted := regexp.QuoteMeta(brand)
+	dupRe := regexp.MustCompile(`(?i)` + quoted + `\s*[—–-]\s*` + quoted)
+	cur := title
+	for {
+		next := dupRe.ReplaceAllString(cur, brand)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
 }

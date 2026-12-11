@@ -961,6 +961,52 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 patch_settings_general_version_label(pkg)
 
+    def test_patch_brand_document_title_escaping_idempotent_and_strict(self) -> None:
+        from build_common import patch_brand_document_title
+
+        with tempfile.TemporaryDirectory() as tmp:
+            nm = Path(tmp) / "node_modules"
+            fe_dist = nm / "@deepseek-ai" / "dsh-web-frontend" / "dist"
+            fe_dist.mkdir(parents=True)
+            (fe_dist / "index.html").write_text(
+                "<!doctype html><html><head><title>DeepSeek Harness</title></head><body></body></html>\n",
+                encoding="utf-8",
+            )
+            layout = nm / "@deepseek-ai" / "dsh-client-ui-layout"
+            (layout / "lib").mkdir(parents=True)
+            (layout / "src" / "client").mkdir(parents=True)
+            (layout / "lib" / "client.js").write_text(
+                "const a=1;const productTitle=`DeepSeek Harness`;const b=2;\n",
+                encoding="utf-8",
+            )
+            (layout / "src" / "client" / "AppFrame.tsx").write_text(
+                "const productTitle = process.env.DSH_CLIENT_TITLE ?? t('brand.localBuild')\n",
+                encoding="utf-8",
+            )
+
+            # Brand containing HTML metachars and JS template chars must be safely escaped.
+            tricky_brand = 'Acme <AI> & `Studio` ${alert(1)}'
+            r1 = patch_brand_document_title(nm, brand_name=tricky_brand)
+            self.assertEqual(r1, {"indexHtmlPatched": True, "layoutJsPatched": True, "layoutSrcPatched": True})
+
+            html_after = (fe_dist / "index.html").read_text(encoding="utf-8")
+            self.assertIn("<title>Acme &lt;AI&gt; &amp; `Studio` ${alert(1)}</title>", html_after)
+            self.assertNotIn("<title>DeepSeek Harness</title>", html_after)
+
+            js_after = (layout / "lib" / "client.js").read_text(encoding="utf-8")
+            self.assertIn("globalThis.__DSH_MYGO_BRAND__?.name||", js_after)
+            self.assertIn(json.dumps(tricky_brand, ensure_ascii=False), js_after)
+            self.assertNotIn("const productTitle=`DeepSeek Harness`;", js_after)
+
+            # Idempotent second call
+            r2 = patch_brand_document_title(nm, brand_name=tricky_brand)
+            self.assertEqual(r2, {"indexHtmlPatched": False, "layoutJsPatched": False, "layoutSrcPatched": False})
+
+            # Missing anchor must raise RuntimeError
+            (layout / "lib" / "client.js").write_text("const productTitle = 'other';\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_brand_document_title(nm, brand_name="DSH MyGo")
+
 
 if __name__ == "__main__":
     unittest.main()
