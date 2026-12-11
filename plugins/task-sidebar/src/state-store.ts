@@ -15,6 +15,7 @@ import {
   createDefaultPrefs,
   createDefaultState,
   isValidIsoUtc,
+  type SortDirection,
   type TaskSessionMeta,
   type TaskSidebarPatchPayload,
   type TaskSidebarState,
@@ -68,6 +69,11 @@ function sanitizeLoadedState(
       ? rawPrefs.viewMode
       : defaults.viewMode
 
+  const sortDirection: SortDirection =
+    rawPrefs.sortDirection === 'asc' || rawPrefs.sortDirection === 'desc'
+      ? rawPrefs.sortDirection
+      : defaults.sortDirection
+
   const projectFilter: string[] = []
   if (Array.isArray(rawPrefs.projectFilter)) {
     const seen = new Set<string>()
@@ -110,6 +116,7 @@ function sanitizeLoadedState(
           ? rawPrefs.showArchivedInWorkspace
           : defaults.showArchivedInWorkspace,
       autoNext: typeof rawPrefs.autoNext === 'boolean' ? rawPrefs.autoNext : defaults.autoNext,
+      sortDirection,
       projectFilter,
     },
     sessions,

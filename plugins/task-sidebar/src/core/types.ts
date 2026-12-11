@@ -8,9 +8,12 @@ export const MAX_STATE_BODY_BYTES = 1024 * 1024 // 1 MiB
 export const MAX_PROJECT_FILTER_ITEMS = 200
 export const MAX_TASK_SESSIONS = 50_000
 export const UNGROUPED_PROJECT_KEY = '__none' as const
-export const SETTLED_PAGE_SIZE = 30
+export const SETTLED_INITIAL_VISIBLE = 10
+export const SETTLED_LOAD_MORE_STEP = 25
+export const SETTLED_PAGE_SIZE = SETTLED_LOAD_MORE_STEP
 
 export type ViewMode = 'workspace' | 'status'
+export type SortDirection = 'desc' | 'asc'
 
 export type TaskSectionId =
   | 'archived'
@@ -34,6 +37,7 @@ export interface TaskSidebarPrefs {
   readonly showWorking: boolean
   readonly showArchivedInWorkspace: boolean
   readonly autoNext: boolean
+  readonly sortDirection: SortDirection
   readonly projectFilter: readonly string[]
 }
 
@@ -54,6 +58,7 @@ export interface TaskSidebarPrefsPatch {
   readonly showWorking?: boolean
   readonly showArchivedInWorkspace?: boolean
   readonly autoNext?: boolean
+  readonly sortDirection?: SortDirection
   readonly projectFilter?: readonly string[]
 }
 
@@ -97,6 +102,7 @@ export function createDefaultPrefs(defaultViewMode: ViewMode = 'status'): TaskSi
     showWorking: true,
     showArchivedInWorkspace: false,
     autoNext: true,
+    sortDirection: 'desc',
     projectFilter: [],
   }
 }

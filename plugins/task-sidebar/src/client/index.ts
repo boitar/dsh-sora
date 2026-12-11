@@ -5,13 +5,27 @@
  * (without re-declaring native child slots) so disabling this plugin restores
  * the official `WorkspaceBrowser` (`priority: 0`) untouched.
  *
+ * Wave 3 upgrades:
+ * - #7 P0 fix: all React Hooks strictly unconditional at top of component +
+ *   dedicated `<TaskSidebarRail>` child component (zero Rules of Hooks violations
+ *   across `wide: true <-> false` round-trips).
+ * - #1 Sort direction toggle (`↓ Newest` / `↑ Oldest`) in Mode B sub-toolbar with
+ *   urgent `pending`/`error` rows pinned to the top of Active.
+ * - #11 `t3-code`-grade UX: quiet-recede attention model, right single-slot
+ *   status/action reuse without title jitter, 500ms `RowShiftGuard`, 150ms FLIP +
+ *   bottom `releasePadding`, 2s Working exit grace with instant pending/error
+ *   penetration, inline aggregated footer undo bar with first-hit composer `⌘Z`
+ *   hijack, Drag-to-Settle vertical action sweep, long-press `Alt` `1–9` jump
+ *   keycaps, 350ms portaled hover detail card, keyboard flow + inline rename, and
+ *   localStorage-persisted collapse states.
+ *
  * @module @dsh-sora/dsh-task-sidebar/client
  */
 
 import {
-  SETTLED_PAGE_SIZE,
+  SETTLED_INITIAL_VISIBLE,
+  SETTLED_LOAD_MORE_STEP,
   UNGROUPED_PROJECT_KEY,
-  applyStatePatch,
   buildPinClearPatch,
   canSnoozeOrSettle,
   computeSnoozePreset,
@@ -19,31 +33,83 @@ import {
   hasPersistentContinuationError,
   isAttention,
   isPendingInteraction,
-  mergePendingPatches,
   normalizeTaskState,
+  parseIsoMs,
   pickAutoNextSessionId,
   sectionOf,
   shouldMarkReadOnTransition,
   sortActiveSessions,
   sortSettledSessions,
   sortSnoozedSessions,
+  sortWorkingSessions,
   type PendingInteractionKind,
-  type SessionEvalInput,
   type SnoozePresetId,
+  type SortDirection,
   type TaskSectionId,
-  type TaskSessionMeta,
   type TaskSessionMetaPatch,
   type TaskSidebarPatchPayload,
   type TaskSidebarState,
   type ViewMode,
 } from '../core/rules.ts'
 import {
+  beginActionSweep,
+  cancelActionSweep,
+  extendActionSweep,
+  isSessionEligibleForSweep,
+  type ActionSweepState,
+  type SweepActionKind,
+} from './action-sweep.ts'
+import { ExternalRowSlot } from './external-slot.ts'
+import {
+  HOVER_CARD_DELAY_MS,
+  SessionHoverCard,
+  type HoverAnchorRect,
+} from './hover-card.ts'
+import {
   TASK_SIDEBAR_MESSAGES,
-  resolveLocale,
   t,
-  type SupportedLocale,
   type TaskSidebarLocaleKey,
 } from './locales.ts'
+import {
+  WORKING_EXIT_GRACE_MS,
+  WorkingExitGraceTracker,
+  animateFlipRows,
+  captureRowBoxes,
+  computeReleasePadding,
+  type CapturedRowBox,
+} from './motion.ts'
+import { TaskSidebarRail } from './rail-view.ts'
+import {
+  ICONS,
+  IconSvg,
+  defaultCustomDatetimeValue,
+  detectActiveLocale,
+  extractProjectionErrorSummary,
+  formatRelativeShort,
+  formatRunningElapsed,
+  formatSnoozeTarget,
+  getReact,
+  renderHighlightedText,
+  safeGetService,
+  type EnrichedSession,
+  type RemoteServiceLike,
+  type SessionListStateLike,
+  type SessionStatusLike,
+  type SessionsServiceLike,
+  type SlotPropsLike,
+  type TaskSidebarClientContext,
+  type UiWorkspaceServiceLike,
+  type WorkspaceSnapshotLike,
+  type WorkspaceViewLike,
+  type WorkspacesServiceLike,
+} from './react-bridge.ts'
+import { RowShiftGuard, measureRowTops } from './shift-guard.ts'
+import {
+  SIDEBAR_NAV_SETTINGS_ORDER,
+  SIDEBAR_NAV_SETTINGS_SECTION_ID,
+  SidebarNavSectionIcon,
+  createSidebarNavSettingsSection,
+} from './sidebar-nav-settings.ts'
 import { TASK_SIDEBAR_CSS, TASK_SIDEBAR_STYLE_ID } from './styles.ts'
 import {
   BACKOFF_DELAYS_MS,
@@ -52,17 +118,25 @@ import {
   type TaskSidebarSyncStatus,
 } from './sync-controller.ts'
 import {
-  SIDEBAR_NAV_SETTINGS_ORDER,
-  SIDEBAR_NAV_SETTINGS_SECTION_ID,
-  SidebarNavSectionIcon,
-  createSidebarNavSettingsSection,
-  movePanelInOrder,
-  resolveSidebarPanelPrefsService,
-  sortSidebarPanels,
-  type SidebarPanelEntry,
-  type SidebarPanelPrefsService,
-  type SidebarPanelPrefsSnapshot,
-} from './sidebar-nav-settings.ts'
+  UNDO_WINDOW_MS,
+  buildUndoRestorePlan,
+  formatUndoBatchMessage,
+  markComposerTyped,
+  pushUndoAction,
+  shouldHijackUndoShortcut,
+  type AggregatedUndoBatch,
+  type UndoActionKind,
+  type UndoEntrySnapshot,
+} from './undo-batch.ts'
+import {
+  deriveRowTrailingStatus,
+  isWorkingRowVisual,
+  loadCollapseState,
+  saveCollapseState,
+  shouldRecedeRow,
+  type SidebarCollapseState,
+  type TrailingStatusDescriptor,
+} from './visual-model.ts'
 
 export { TASK_SIDEBAR_MESSAGES, resolveLocale, t } from './locales.ts'
 export {
@@ -87,214 +161,74 @@ export {
   type TaskSidebarSyncControllerOptions,
   type TaskSidebarSyncStatus,
 } from './sync-controller.ts'
+export { resolveExternalEntryProps } from './external-slot.ts'
+export {
+  RowShiftGuard,
+  SHIFT_GUARD_THRESHOLD_PX,
+  SHIFT_GUARD_WINDOW_MS,
+  USER_ACTION_EXEMPT_MS,
+  measureRowTops,
+} from './shift-guard.ts'
+export {
+  FLIP_DURATION_MS,
+  FLIP_EASING,
+  WORKING_EXIT_GRACE_MS,
+  WorkingExitGraceTracker,
+  animateFlipRows,
+  captureRowBoxes,
+  computeReleasePadding,
+} from './motion.ts'
+export {
+  UNDO_WINDOW_MS,
+  buildUndoRestorePlan,
+  formatUndoBatchMessage,
+  markComposerTyped,
+  pushUndoAction,
+  shouldHijackUndoShortcut,
+  type AggregatedUndoBatch,
+  type UndoActionKind,
+  type UndoEntrySnapshot,
+} from './undo-batch.ts'
+export {
+  COLLAPSE_STORAGE_KEY,
+  DEFAULT_COLLAPSE_STATE,
+  deriveRowTrailingStatus,
+  isWorkingRowVisual,
+  loadCollapseState,
+  saveCollapseState,
+  shouldRecedeRow,
+  type SidebarCollapseState,
+  type TrailingStatusDescriptor,
+} from './visual-model.ts'
+export {
+  beginActionSweep,
+  cancelActionSweep,
+  extendActionSweep,
+  isSessionEligibleForSweep,
+  type ActionSweepState,
+  type SweepActionKind,
+} from './action-sweep.ts'
+export {
+  HOVER_CARD_DELAY_MS,
+  SessionHoverCard,
+  computeHoverCardPosition,
+  type HoverAnchorRect,
+  type HoverCardPosition,
+} from './hover-card.ts'
+export { TaskSidebarRail } from './rail-view.ts'
 export * from '../core/rules.ts'
-
-declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
 export const LOCALE_NAMESPACE = 'dshSoraTaskSidebar'
 export const API_STATE_URL = './api/dsh-sora/task-sidebar/state'
 export const SIDEBAR_SLOT_PRIORITY = -10
-export const UNDO_TOAST_MS = 5000
+export const UNDO_TOAST_MS = UNDO_WINDOW_MS
 export const SEARCH_DEBOUNCE_MS = 150
+export const ALT_KEYCAP_HOLD_MS = 200
 
-interface ReactLike {
-  createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
-  Component?: new (props: Record<string, unknown>) => {
-    props: Record<string, unknown>
-    state: Record<string, unknown>
-    render(): unknown
-  }
-  Fragment?: unknown
-  useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
-  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
-  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
-  useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]): T
-  useRef<T>(init: T): { current: T }
-  useSyncExternalStore?<T>(
-    subscribe: (onStoreChange: () => void) => () => void,
-    getSnapshot: () => T,
-    getServerSnapshot?: () => T,
-  ): T
-}
-
-function getReact(): ReactLike {
-  if (typeof __dshRequire === 'function') {
-    return __dshRequire('react') as ReactLike
-  }
-  const g = globalThis as { __DSH_TEST_REACT__?: ReactLike }
-  if (g.__DSH_TEST_REACT__) return g.__DSH_TEST_REACT__
-  throw new Error('React runtime unavailable outside DSH client bundle')
-}
-
-interface SessionSummaryLike {
-  readonly id: string
-  readonly title?: string
-  readonly displayTitle?: string
-  readonly cwd?: string
-  readonly parentId?: string
-  readonly origin?: string
-  readonly running?: boolean
-  readonly retainedBy?: Readonly<Record<string, number>>
-  readonly blank?: boolean
-  readonly updatedAt?: number
-}
-
-interface SessionListStateLike {
-  readonly ids: readonly string[]
-  readonly byId: Readonly<Record<string, SessionSummaryLike>>
-  readonly phase?: string
-  readonly projectionsBySession?: Readonly<Record<string, unknown>>
-}
-
-interface SessionStatusLike {
-  readonly running?: boolean
-  readonly pendingInteraction?: { readonly kind?: string } | null
-  readonly completionUnread?: boolean
-}
-
-interface WorkspaceViewLike {
-  readonly workspaceId: string
-  readonly path: string
-  readonly title: string
-  readonly sessionIds: readonly string[]
-  readonly createdAt?: string
-  readonly updatedAt?: string
-}
-
-interface WorkspaceSnapshotLike {
-  readonly items: readonly WorkspaceViewLike[]
-  readonly archivedSessionIds: readonly string[]
-  readonly pinnedSessionIds: readonly string[]
-  readonly state?: string
-  readonly phase?: string
-}
-
-interface SessionsServiceLike {
-  refresh?(): Promise<void>
-  search?(query: string, signal?: AbortSignal): Promise<{ ok?: boolean; value?: { items?: Array<{ sessionId: string; snippet?: string }>; hasMore?: boolean }; items?: Array<{ sessionId: string; snippet?: string }> }>
-}
-
-interface WorkspacesServiceLike {
-  create?(input: { path: string }): Promise<unknown>
-  rename?(workspaceId: string, title: string): Promise<unknown>
-  delete?(workspaceId: string): Promise<unknown>
-  insertBefore?(workspaceId: string, beforeWorkspaceId?: string): Promise<unknown>
-  insertSessionBefore?(workspaceId: string, sessionId: string, beforeSessionId?: string): Promise<unknown>
-  archiveSession?(sessionId: string, opts?: { stopActivity?: boolean }): Promise<unknown>
-  unarchiveSession?(sessionId: string): Promise<unknown>
-  pinSession?(sessionId: string): Promise<unknown>
-  unpinSession?(sessionId: string): Promise<unknown>
-}
-
-interface UiWorkspaceServiceLike {
-  openSession?(sessionId: string): unknown
-  startSession?(workspaceId?: string, opts?: unknown): unknown
-  archiveSession?(sessionId: string, opts?: unknown): Promise<unknown>
-  unarchiveSession?(sessionId: string): Promise<unknown>
-  pinSession?(sessionId: string): Promise<unknown>
-  unpinSession?(sessionId: string): Promise<unknown>
-  pickDirectory?(): Promise<string | { path?: string } | null | undefined>
-}
-
-interface RemoteServiceLike {
-  $on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
-}
-
-interface ObservableSourceLike {
-  subscribe?(fn: () => void): (() => void) | void
-  getSnapshot?(): unknown
-}
-
-interface KeyedObservableSourceLike {
-  subscribe?(key: string, fn: () => void): (() => void) | void
-  getSnapshot?(key: string): unknown
-}
-
-interface StoredSlotEntryLike {
-  readonly component?: unknown
-  readonly inject?: (() => Record<string, unknown>) | Record<string, unknown>
-  readonly locale?: string
-  readonly options?: {
-    readonly id?: string
-    readonly order?: number
-    readonly inject?: (() => Record<string, unknown>) | Record<string, unknown>
-    readonly locale?: string
-  }
-}
-
-interface SlotRegistryLike {
-  inject(slotName: string, factory: () => unknown): unknown
-  register(spec: Record<string, unknown>, component: unknown): unknown
-  entriesOfSlot?(key: string): readonly StoredSlotEntryLike[]
-  entries?(key: string): readonly StoredSlotEntryLike[]
-  subscribe?(key: string, fn: () => void): () => void
-}
-
-interface LocaleServiceLike {
-  register?(ns: string, lang: string, dict: Record<string, string>): (() => void) | void
-  bind?(ns: string): (key: string, ...args: unknown[]) => string
-  current?: (() => string) | string
-  locale?: string
-  getSnapshot?: () => { readonly active?: string; readonly locale?: string } | string
-}
-
-export interface TaskSidebarClientContext {
-  readonly slots: SlotRegistryLike
-  readonly locale?: LocaleServiceLike
-  readonly reflect?: { get?(name: string): unknown }
-  readonly get?: (name: string) => unknown
-  readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
-  readonly sessions?: SessionsServiceLike
-  readonly workspaces?: WorkspacesServiceLike
-  readonly uiWorkspace?: UiWorkspaceServiceLike
-  readonly remote?: RemoteServiceLike
-}
-
-interface SlotPropsLike {
-  readonly wide?: boolean
-  readonly expandSidebar?: () => void
-  readonly useSectionScroller?: () => { readonly bindScrollerRef?: (el: HTMLElement | null) => void }
-  readonly useSessions?: <T>(selector: (s: SessionListStateLike) => T) => T
-  readonly useSessionStatus?: <T>(selector: (m: ReadonlyMap<string, SessionStatusLike>) => T) => T
-  readonly useWorkspaces?: <T>(selector: (w: WorkspaceSnapshotLike) => T) => T
-  readonly usePanelInfo?: <T>(selector: (p: { readonly activePanelId: string | null }) => T) => T
-  readonly useContextMenu?: () => {
-    readonly getTriggerProps?: (target: unknown, handlers?: Record<string, unknown>) => Record<string, unknown>
-  }
-  readonly renderFactorySlot?: (name: string, props?: Record<string, unknown>) => unknown
-}
-
-function safeGetService<T>(ctx: TaskSidebarClientContext, serviceName: string): T | undefined {
-  try {
-    if (typeof ctx.reflect?.get === 'function') {
-      const svc = ctx.reflect.get(serviceName)
-      if (svc !== undefined) return svc as T
-    }
-  } catch {
-    // ignore Cordis reflect errors
-  }
-  if (!ctx.reflect) {
-    return (ctx as unknown as Record<string, unknown>)[serviceName] as T | undefined
-  }
-  return undefined
-}
-
-function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
-  try {
-    if (typeof localeSvc?.getSnapshot === 'function') {
-      const snap = localeSvc.getSnapshot()
-      if (typeof snap === 'string') return resolveLocale(snap)
-      if (snap && typeof snap.active === 'string') return resolveLocale(snap.active)
-      if (snap && typeof snap.locale === 'string') return resolveLocale(snap.locale)
-    }
-    if (typeof localeSvc?.current === 'function') return resolveLocale(localeSvc.current())
-    if (typeof localeSvc?.current === 'string') return resolveLocale(localeSvc.current)
-    if (typeof localeSvc?.locale === 'string') return resolveLocale(localeSvc.locale)
-  } catch {
-    // fallback
-  }
-  return resolveLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-CN')
+interface PopoverAnchor {
+  readonly x: number
+  readonly y: number
 }
 
 function ensureStyles(doc: Document | undefined): void {
@@ -310,327 +244,50 @@ function ensureStyles(doc: Document | undefined): void {
   }
 }
 
-/** 1.55px fine-stroke minimal icons */
-function IconSvg(
-  React: ReactLike,
-  size: number,
-  paths: readonly string[],
-  extra?: Record<string, unknown>,
+function isEditableElement(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null
+  if (!el || typeof el !== 'object') return false
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : ''
+  return tag === 'INPUT' || tag === 'TEXTAREA' || Boolean(el.isContentEditable)
+}
+
+function parseAltDigit(e: KeyboardEvent): number | null {
+  if (typeof e.code === 'string') {
+    const m = /^Digit([1-9])$/.exec(e.code)
+    if (m) return Number(m[1])
+  }
+  if (typeof e.key === 'string' && /^[1-9]$/.test(e.key)) {
+    return Number(e.key)
+  }
+  return null
+}
+
+function renderStatusChipIcon(
+  React: ReturnType<typeof getReact>,
+  desc: TrailingStatusDescriptor,
 ): unknown {
-  return React.createElement(
-    'svg',
-    {
-      width: size,
-      height: size,
-      viewBox: '0 0 16 16',
-      fill: 'none',
-      stroke: 'currentColor',
-      strokeWidth: 1.55,
-      strokeLinecap: 'round',
-      strokeLinejoin: 'round',
-      'aria-hidden': 'true',
-      ...(extra ?? {}),
-    },
-    ...paths.map((d, idx) => React.createElement('path', { key: idx, d })),
-  )
-}
-
-const ICONS = {
-  folder: ['M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.6l1.2 1.5H12.5A1.25 1.25 0 0 1 13.75 5.75v6A1.25 1.25 0 0 1 12.5 13h-9A1.25 1.25 0 0 1 2.25 11.75v-7.5Z'],
-  inbox: ['M2.5 9.25V4.5A1.5 1.5 0 0 1 4 3h8a1.5 1.5 0 0 1 1.5 1.5v4.75', 'M2.5 9.25h3.1l1.1 1.75h2.6l1.1-1.75h3.1v2.25A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5V9.25Z'],
-  search: ['M7.25 12a4.75 4.75 0 1 0 0-9.5 4.75 4.75 0 0 0 0 9.5Z', 'M10.8 10.8 13.75 13.75'],
-  plus: ['M8 3.25v9.5', 'M3.25 8h9.5'],
-  sliders: ['M2.5 4.5h11', 'M2.5 8h11', 'M2.5 11.5h11', 'M5.5 3v3', 'M10.5 6.5v3', 'M7 10v3'],
-  pin: ['M9.5 2.75 13.25 6.5 11.5 8.25 10.75 7.5 8.5 9.75 9.25 10.5 7.75 12 5.75 10 2.75 13', 'M5.75 10 3.75 8 5.25 6.5 6 7.25 8.25 5 7.5 4.25 9.5 2.75'],
-  clock: ['M8 13.5a5.5 5.5 0 1 0 0-11 5.5 5.5 0 0 0 0 11Z', 'M8 5v3.25l2.25 1.25'],
-  check: ['M3.25 8.25 6.4 11.4 12.75 4.75'],
-  reopen: ['M4.25 5.5H2.5V3.75', 'M2.75 5.25A5.5 5.5 0 1 1 3 10.5'],
-  chevronDown: ['M4.25 6.25 8 10l3.75-3.75'],
-  chevronRight: ['M6.25 4.25 10 8l-3.75 3.75'],
-  filter: ['M2.5 3.5h11L9.25 8.25v4l-2.5 1v-5L2.5 3.5Z'],
-  close: ['M4 4l8 8', 'M12 4l-8 8'],
-  pencil: ['M10.75 2.75 13.25 5.25 5.75 12.75 2.75 13.25 3.25 10.25 10.75 2.75Z'],
-  more: ['M4 8h.01', 'M8 8h.01', 'M12 8h.01'],
-} as const
-
-function formatRelativeShort(tsMs: number, nowMs: number, locale: SupportedLocale): string {
-  const diffSec = Math.max(0, Math.floor((nowMs - tsMs) / 1000))
-  if (diffSec < 60) return locale === 'zh' ? '刚刚' : 'now'
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return locale === 'zh' ? `${diffMin}m` : `${diffMin}m`
-  const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h`
-  const diffDay = Math.floor(diffHr / 24)
-  if (diffDay < 30) return `${diffDay}d`
-  const d = new Date(tsMs)
-  return `${d.getMonth() + 1}/${d.getDate()}`
-}
-
-function formatSnoozeTarget(until: string | null, locale: SupportedLocale): string {
-  if (!until) return ''
-  if (until === 'inf') return t(locale, 'snooze.untilInf')
-  const ms = Date.parse(until)
-  if (!Number.isFinite(ms)) return ''
-  const d = new Date(ms)
-  const hh = String(d.getHours()).padStart(2, '0')
-  const mm = String(d.getMinutes()).padStart(2, '0')
-  const now = new Date()
-  const sameDay =
-    d.getFullYear() === now.getFullYear() &&
-    d.getMonth() === now.getMonth() &&
-    d.getDate() === now.getDate()
-  if (sameDay) return `${hh}:${mm}`
-  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`
-}
-
-function defaultCustomDatetimeValue(): string {
-  const d = new Date(Date.now() + 2 * 60 * 60 * 1000)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-function renderHighlightedText(React: ReactLike, text: string, query: string): unknown {
-  const q = query.trim()
-  if (!q) return text
-  const lower = text.toLowerCase()
-  const qLower = q.toLowerCase()
-  const parts: unknown[] = []
-  let pos = 0
-  let key = 0
-  while (pos < text.length) {
-    const idx = lower.indexOf(qLower, pos)
-    if (idx === -1) {
-      parts.push(text.slice(pos))
-      break
-    }
-    if (idx > pos) parts.push(text.slice(pos, idx))
-    parts.push(React.createElement('mark', { key: `m-${key++}` }, text.slice(idx, idx + q.length)))
-    pos = idx + q.length
+  if (desc.kind === 'approval' || desc.kind === 'plan-review') {
+    return IconSvg(React, 12, ICONS.alertTriangle)
   }
-  return parts
+  if (desc.kind === 'question') {
+    return IconSvg(React, 12, ICONS.helpCircle)
+  }
+  if (desc.kind === 'error') {
+    return IconSvg(React, 12, ICONS.xCircle)
+  }
+  if (desc.kind === 'unread') {
+    return IconSvg(React, 12, ICONS.checkCircle)
+  }
+  if (desc.kind === 'woke') {
+    return IconSvg(React, 12, ICONS.bell)
+  }
+  if (desc.kind === 'running') {
+    return IconSvg(React, 12, ICONS.loader, { className: 'dsh-ts-status-spin' })
+  }
+  return null
 }
 
-function standardHookPropName(name: string): string {
-  if (!name) return 'use'
-  return `use${name[0]!.toUpperCase()}${name.slice(1)}`
-}
-
-function createObservableHook(React: ReactLike, source: ObservableSourceLike) {
-  const subscribe = (fn: () => void): (() => void) => {
-    if (typeof source?.subscribe !== 'function') return () => {}
-    const off = source.subscribe(fn)
-    return typeof off === 'function' ? off : () => {}
-  }
-  const getSnap = (): unknown => (typeof source?.getSnapshot === 'function' ? source.getSnapshot() : undefined)
-  return function useObservable(selector?: (snap: unknown) => unknown): unknown {
-    const raw =
-      typeof React.useSyncExternalStore === 'function'
-        ? React.useSyncExternalStore(subscribe, getSnap, getSnap)
-        : getSnap()
-    return typeof selector === 'function' ? selector(raw) : raw
-  }
-}
-
-function createKeyedObservableHook(React: ReactLike, source: KeyedObservableSourceLike) {
-  return function useKeyedObservable(key: string, selector?: (snap: unknown) => unknown): unknown {
-    const subscribe = React.useCallback(
-      (fn: () => void): (() => void) => {
-        if (typeof source?.subscribe !== 'function') return () => {}
-        const off = source.subscribe(key, fn)
-        return typeof off === 'function' ? off : () => {}
-      },
-      [key],
-    )
-    const getSnap = React.useCallback(
-      (): unknown => (typeof source?.getSnapshot === 'function' ? source.getSnapshot(key) : undefined),
-      [key],
-    )
-    const raw =
-      typeof React.useSyncExternalStore === 'function'
-        ? React.useSyncExternalStore(subscribe, getSnap, getSnap)
-        : getSnap()
-    return typeof selector === 'function' ? selector(raw) : raw
-  }
-}
-
-const resolvedEntryPropsCache = new WeakMap<object, Record<string, unknown>>()
-
-/**
- * Resolve and cache injected props & `hooks` / `keyedHooks` -> `use<Name>` bindings
- * for a third-party DSH child slot entry (matching `dsh-client-ui-renderer` contract).
- */
-export function resolveExternalEntryProps(
-  React: ReactLike,
-  entry: StoredSlotEntryLike,
-  localeSvc?: LocaleServiceLike,
-): Record<string, unknown> {
-  const cached = resolvedEntryPropsCache.get(entry as unknown as object)
-  if (cached) return cached
-
-  const rawInject = entry.inject ?? entry.options?.inject
-  const face =
-    typeof rawInject === 'function'
-      ? rawInject()
-      : rawInject && typeof rawInject === 'object'
-        ? rawInject
-        : {}
-
-  const bound: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(face)) {
-    if (k === 'hooks' || k === 'keyedHooks') continue
-    bound[k] = v
-  }
-  const hooksMap = face.hooks as Record<string, ObservableSourceLike> | undefined
-  if (hooksMap && typeof hooksMap === 'object') {
-    for (const [hookKey, source] of Object.entries(hooksMap)) {
-      if (source && typeof source === 'object') {
-        bound[standardHookPropName(hookKey)] = createObservableHook(React, source)
-      }
-    }
-  }
-  const keyedHooksMap = face.keyedHooks as Record<string, KeyedObservableSourceLike> | undefined
-  if (keyedHooksMap && typeof keyedHooksMap === 'object') {
-    for (const [hookKey, source] of Object.entries(keyedHooksMap)) {
-      if (source && typeof source === 'object') {
-        bound[standardHookPropName(hookKey)] = createKeyedObservableHook(React, source)
-      }
-    }
-  }
-
-  const localeNs = entry.locale ?? entry.options?.locale
-  if (typeof localeNs === 'string' && localeNs && typeof localeSvc?.bind === 'function') {
-    bound.t = localeSvc.bind(localeNs)
-  }
-  resolvedEntryPropsCache.set(entry as unknown as object, bound)
-  return bound
-}
-
-const boundaryClassCache = new WeakMap<object, unknown>()
-
-function getExternalSlotBoundary(React: ReactLike): unknown {
-  const cached = boundaryClassCache.get(React as unknown as object)
-  if (cached) return cached
-  const BaseComponent = React.Component
-  if (typeof BaseComponent !== 'function') {
-    const Passthrough = (props: { readonly children?: unknown }) => props.children ?? null
-    boundaryClassCache.set(React as unknown as object, Passthrough)
-    return Passthrough
-  }
-  class ExternalSlotBoundary extends BaseComponent {
-    static getDerivedStateFromError(): Record<string, unknown> {
-      return { hasError: true }
-    }
-    constructor(props: Record<string, unknown>) {
-      super(props)
-      this.state = { hasError: false }
-    }
-    componentDidCatch(): void {
-      // Strictly isolate third-party row decoration render errors so they never
-      // crash or abdicate `sidebar.workspaces`.
-    }
-    render(): unknown {
-      if (this.state?.hasError) return null
-      return this.props.children ?? null
-    }
-  }
-  boundaryClassCache.set(React as unknown as object, ExternalSlotBoundary)
-  return ExternalSlotBoundary
-}
-
-/**
- * Safely render third-party entries registered on already-declared DSH child slots
- * (e.g. `sidebar.session.row.leading` / `.trailing` / `.hover` for Worktree / Forge badges)
- * without re-declaring those slots on our `sidebar.workspaces` override.
- */
-function ExternalRowSlot(props: {
-  readonly React: ReactLike
-  readonly slots: SlotRegistryLike
-  readonly localeSvc?: LocaleServiceLike
-  readonly parentSlotProps?: SlotPropsLike
-  readonly slotName: string
-  readonly sessionId: string
-}): unknown {
-  const { React, slots, localeSvc, parentSlotProps, slotName, sessionId } = props
-  const [, setTick] = React.useState(0)
-
-  React.useEffect(() => {
-    if (typeof slots.subscribe !== 'function') return
-    return slots.subscribe(slotName, () => {
-      setTick((n) => n + 1)
-    })
-  }, [slots, slotName])
-
-  const rawEntries =
-    typeof slots.entriesOfSlot === 'function'
-      ? slots.entriesOfSlot(slotName)
-      : typeof slots.entries === 'function'
-        ? slots.entries(slotName)
-        : []
-
-  if (!rawEntries || rawEntries.length === 0) return null
-
-  const sorted = [...rawEntries].sort(
-    (a, b) => (a.options?.order ?? 0) - (b.options?.order ?? 0),
-  )
-
-  const inherited: Record<string, unknown> = {}
-  if (parentSlotProps) {
-    if (typeof parentSlotProps.useSessions === 'function') inherited.useSessions = parentSlotProps.useSessions
-    if (typeof parentSlotProps.useSessionStatus === 'function') inherited.useSessionStatus = parentSlotProps.useSessionStatus
-    if (typeof parentSlotProps.useWorkspaces === 'function') inherited.useWorkspaces = parentSlotProps.useWorkspaces
-    if (typeof parentSlotProps.usePanelInfo === 'function') inherited.usePanelInfo = parentSlotProps.usePanelInfo
-    if (typeof parentSlotProps.useContextMenu === 'function') inherited.useContextMenu = parentSlotProps.useContextMenu
-    if (typeof parentSlotProps.renderFactorySlot === 'function') inherited.renderFactorySlot = parentSlotProps.renderFactorySlot
-  }
-
-  const Boundary = getExternalSlotBoundary(React)
-  const rendered: unknown[] = []
-  for (let i = 0; i < sorted.length; i++) {
-    const entry = sorted[i]
-    const Comp = entry?.component
-    if (typeof Comp !== 'function') continue
-    try {
-      const injected = resolveExternalEntryProps(React, entry, localeSvc)
-      const entryKey = entry.options?.id ?? `${slotName}-${i}`
-      const child = React.createElement(Comp, {
-        ...inherited,
-        sessionId,
-        ...injected,
-      })
-      if (child !== null && child !== undefined) {
-        rendered.push(React.createElement(Boundary, { key: entryKey }, child))
-      }
-    } catch {
-      // Isolate third-party row decoration failures
-    }
-  }
-
-  if (rendered.length === 0) return null
-  return React.createElement('span', { className: 'dsh-ts-ext-slot', 'data-ext-slot': slotName }, ...rendered)
-}
-
-interface EnrichedSession extends SessionEvalInput {
-  readonly title: string
-  readonly workspaceId: string | null
-  readonly workspaceTitle: string
-  readonly projectKey: string
-  readonly blank: boolean
-  readonly selected: boolean
-}
-
-interface UndoRecord {
-  readonly sessionId: string
-  readonly message: string
-  readonly previousMeta: TaskSessionMeta | null
-  readonly expiresAt: number
-}
-
-interface PopoverAnchor {
-  readonly x: number
-  readonly y: number
-}
-
-function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
+export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
   return function TaskSidebarBrowser(slotProps: SlotPropsLike): unknown {
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
@@ -641,7 +298,11 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     const uiWorkspaceSvc = safeGetService<UiWorkspaceServiceLike>(ctx, 'uiWorkspace')
     const remoteSvc = safeGetService<RemoteServiceLike>(ctx, 'remote')
 
-    // Native DSH reactive snapshots
+    // -------------------------------------------------------------------------
+    // ALL HOOKS STRICTLY UNCONDITIONAL AT TOP OF COMPONENT (#7 P0 FIX)
+    // -------------------------------------------------------------------------
+
+    // 1. Native DSH reactive snapshots
     const sessionList: SessionListStateLike =
       typeof slotProps.useSessions === 'function'
         ? slotProps.useSessions((s) => s)
@@ -668,7 +329,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     const scroller =
       typeof slotProps.useSectionScroller === 'function' ? slotProps.useSectionScroller() : null
 
-    // Persistent task-sidebar state (Host-backed with optimistic replay, backoff & rollback)
+    // 2. Persistent task-sidebar state (Host-backed with optimistic replay, backoff & rollback)
     const [taskState, setTaskState] = React.useState<TaskSidebarState>(() =>
       createDefaultState('status'),
     )
@@ -697,24 +358,20 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       })
     }
 
-    React.useEffect(() => {
-      const controller = syncControllerRef.current
-      return () => {
-        controller?.dispose()
-      }
-    }, [])
-
-    // Real-time error map from `api-session/error`
-    const [realtimeErrors, setRealtimeErrors] = React.useState<Record<string, number>>({})
-    // Locally marked-read timestamps (Rule R6)
+    // 3. Real-time error, read cutoff, woke badges, optimistic renames, wall clock
+    const [realtimeErrors, setRealtimeErrors] = React.useState<Record<string, { at: number; message?: string }>>({})
     const [locallyReadAt, setLocallyReadAt] = React.useState<Record<string, number>>({})
-    // Current wall clock tick (bumped on snooze wake timer / focus / visibilitychange)
+    const [wokeIds, setWokeIds] = React.useState<Record<string, number>>({})
+    const [optimisticTitles, setOptimisticTitles] = React.useState<Record<string, string>>({})
     const [nowMs, setNowMs] = React.useState<number>(() => Date.now())
 
-    // UI transient states
-    const [settledCollapsed, setSettledCollapsed] = React.useState(true)
-    const [settledVisibleCount, setSettledVisibleCount] = React.useState(SETTLED_PAGE_SIZE)
-    const [collapsedWorkspaces, setCollapsedWorkspaces] = React.useState<Record<string, boolean>>({})
+    // 4. Persisted collapse states & pagination
+    const [collapseState, setCollapseState] = React.useState<SidebarCollapseState>(() =>
+      loadCollapseState(),
+    )
+    const [settledVisibleCount, setSettledVisibleCount] = React.useState(SETTLED_INITIAL_VISIBLE)
+
+    // 5. Search, popovers, inline rename, undo batch, sweep, Alt keycaps, hover card
     const [searchOpen, setSearchOpen] = React.useState(false)
     const [railSearchOpen, setRailSearchOpen] = React.useState(false)
     const [searchQuery, setSearchQuery] = React.useState('')
@@ -726,9 +383,14 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     const [optionsMenuOpen, setOptionsMenuOpen] = React.useState(false)
     const [snoozeMenu, setSnoozeMenu] = React.useState<{ sessionId: string; anchor: PopoverAnchor } | null>(null)
     const [customDt, setCustomDt] = React.useState<string>(defaultCustomDatetimeValue)
-    const [undoToast, setUndoToast] = React.useState<UndoRecord | null>(null)
 
-    // Drag & drop state for Mode A (workspace tree)
+    const [undoBatch, setUndoBatch] = React.useState<AggregatedUndoBatch | null>(null)
+    const [sweepState, setSweepState] = React.useState<ActionSweepState | null>(null)
+    const [altJumpVisible, setAltJumpVisible] = React.useState(false)
+    const [hoverCard, setHoverCard] = React.useState<{ sessionId: string; anchor: HoverAnchorRect } | null>(null)
+    const [renaming, setRenaming] = React.useState<{ sessionId: string; draft: string } | null>(null)
+
+    // 6. Drag & drop state for Mode A (workspace tree)
     const [dragState, setDragState] = React.useState<
       | { kind: 'workspace'; id: string }
       | { kind: 'session'; id: string; workspaceId: string }
@@ -736,13 +398,42 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     >(null)
     const [dragOverKey, setDragOverKey] = React.useState<string | null>(null)
 
+    // 7. Refs for DOM motion, ShiftGuard, Working grace, timers, and latest callbacks
     const searchInputRef = React.useRef<HTMLInputElement | null>(null)
+    const listElRef = React.useRef<HTMLDivElement | null>(null)
+    const shiftGuardRef = React.useRef<RowShiftGuard | null>(null)
+    if (!shiftGuardRef.current) {
+      shiftGuardRef.current = new RowShiftGuard()
+    }
+    const workingGraceRef = React.useRef<WorkingExitGraceTracker | null>(null)
+    if (!workingGraceRef.current) {
+      workingGraceRef.current = new WorkingExitGraceTracker(WORKING_EXIT_GRACE_MS)
+    }
+    const prevBoxesRef = React.useRef<Map<string, CapturedRowBox>>(new Map())
+    const prevScrollHeightRef = React.useRef<number>(0)
+    const releasePaddingRef = React.useRef<number>(0)
+    const hoverTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+    const altTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+    const sweepRef = React.useRef<ActionSweepState | null>(null)
+    sweepRef.current = sweepState
+    const suppressNextClickRef = React.useRef<boolean>(false)
+    const undoBatchRef = React.useRef<AggregatedUndoBatch | null>(null)
+    undoBatchRef.current = undoBatch
+
+    // 8. Lifecycle effects (sync dispose, styles, initial GET, realtime events)
+    React.useEffect(() => {
+      const controller = syncControllerRef.current
+      return () => {
+        controller?.dispose()
+        if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current)
+        if (altTimerRef.current) clearTimeout(altTimerRef.current)
+      }
+    }, [])
 
     React.useEffect(() => {
       ensureStyles(typeof document !== 'undefined' ? document : undefined)
     }, [])
 
-    // Initial GET from Host API
     React.useEffect(() => {
       if (typeof fetch !== 'function') return
       let cancelled = false
@@ -777,12 +468,17 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       [],
     )
 
-    // Subscribe to realtime `api-session/error` & `api-session/status`
     React.useEffect(() => {
       if (!remoteSvc || typeof remoteSvc.$on !== 'function') return
-      const unsubErr = remoteSvc.$on('api-session/error', (sid: unknown) => {
+      const unsubErr = remoteSvc.$on('api-session/error', (sid: unknown, detail?: unknown) => {
         if (typeof sid !== 'string' || !sid) return
-        setRealtimeErrors((prev) => ({ ...prev, [sid]: Date.now() }))
+        const msg =
+          typeof detail === 'string'
+            ? detail.trim().slice(0, 180)
+            : detail && typeof detail === 'object' && typeof (detail as { message?: unknown }).message === 'string'
+              ? ((detail as { message: string }).message).trim().slice(0, 180)
+              : undefined
+        setRealtimeErrors((prev) => ({ ...prev, [sid]: { at: Date.now(), message: msg } }))
       })
       const unsubStatus = remoteSvc.$on('api-session/status', (sid: unknown, running: unknown) => {
         if (typeof sid !== 'string' || running !== true) return
@@ -799,7 +495,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       }
     }, [remoteSvc])
 
-    // Build enriched session model from DSH native hooks
+    // 9. Derived session model + 2s Working exit grace tracker
     const workspaceBySessionId = React.useMemo(() => {
       const map = new Map<string, WorkspaceViewLike>()
       for (const ws of workspaceSnap.items ?? []) {
@@ -819,8 +515,8 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       [workspaceSnap.pinnedSessionIds],
     )
 
-    const enrichedSessions = React.useMemo((): EnrichedSession[] => {
-      const list: EnrichedSession[] = []
+    const enrichedBundle = React.useMemo(() => {
+      const rawList: EnrichedSession[] = []
       const byId = sessionList.byId ?? {}
       const projections = sessionList.projectionsBySession ?? {}
       const ids = sessionList.ids ?? Object.keys(byId)
@@ -834,32 +530,54 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         const pendingInteraction: PendingInteractionKind | null = isPendingInteraction(rawPending)
           ? rawPending
           : null
-        const updatedAt = typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0
-        const hasError =
-          Boolean(realtimeErrors[id]) || hasPersistentContinuationError(projections[id])
+        const updatedAt =
+          typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0
+        const rtErr = realtimeErrors[id]
+        const persistentErr = hasPersistentContinuationError(projections[id])
+        const hasError = Boolean(rtErr) || persistentErr
+        const errorSummary =
+          rtErr?.message || (persistentErr ? extractProjectionErrorSummary(projections[id]) : null)
         const readCutoff = locallyReadAt[id] ?? 0
         const completionUnread = Boolean(st?.completionUnread) && updatedAt > readCutoff
-        const running = st?.running !== undefined ? Boolean(st.running) : Boolean(s.running)
-        const selected = activePanelId === null && ((s.retainedBy?.mainView ?? 0) > 0)
+        const rawRunning = st?.running !== undefined ? Boolean(st.running) : Boolean(s.running)
+        const selected = activePanelId === null && (s.retainedBy?.mainView ?? 0) > 0
+        const rawTitle = (s.displayTitle || s.title || id).trim()
+        const optimistic = optimisticTitles[id]
+        const title = optimistic && optimistic !== rawTitle ? optimistic : rawTitle
 
-        list.push({
+        rawList.push({
           id,
-          title: (s.displayTitle || s.title || id).trim(),
+          title,
           workspaceId: ws?.workspaceId ?? null,
           workspaceTitle: ws?.title || t(locale, 'section.ungrouped'),
+          workspacePath: ws?.path ?? null,
+          cwd: typeof s.cwd === 'string' && s.cwd.trim() ? s.cwd.trim() : null,
           projectKey: ws?.workspaceId ?? UNGROUPED_PROJECT_KEY,
           archived: archivedSet.has(id),
           pinned: pinnedSet.has(id),
-          running,
+          running: rawRunning,
           pendingInteraction,
           hasError,
+          errorSummary,
           completionUnread,
           lastActivityAt: updatedAt,
           blank: Boolean(s.blank),
           selected,
         })
       }
-      return list
+
+      const graceSnap = workingGraceRef.current!.update(rawList, nowMs)
+      const list = rawList.map((item) => {
+        const effectiveRunning = graceSnap.effectiveRunningById.get(item.id) ?? item.running
+        return effectiveRunning === item.running ? item : { ...item, running: effectiveRunning }
+      })
+
+      return {
+        sessions: list,
+        runningSinceById: graceSnap.runningSinceById,
+        nextGraceExpiryAtMs: graceSnap.nextExpiryAtMs,
+        hasAnyRunning: list.some((s) => s.running && !s.archived && !s.blank),
+      }
     }, [
       sessionList.ids,
       sessionList.byId,
@@ -868,23 +586,61 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       statusMap,
       realtimeErrors,
       locallyReadAt,
+      optimisticTitles,
       activePanelId,
       archivedSet,
       pinnedSet,
       locale,
+      nowMs,
     ])
 
-    // R1–R4 normalization & single wake timer + visibilitychange/focus re-check
+    const enrichedSessions = enrichedBundle.sessions
+
+    // Schedule 2s Working exit grace expiry timer
+    React.useEffect(() => {
+      if (enrichedBundle.nextGraceExpiryAtMs === null) return
+      const delay = Math.max(40, enrichedBundle.nextGraceExpiryAtMs - Date.now() + 25)
+      const timer = setTimeout(() => setNowMs(Date.now()), delay)
+      return () => clearTimeout(timer)
+    }, [enrichedBundle.nextGraceExpiryAtMs])
+
+    // Live 1s elapsed timer tick while at least one session is running
+    React.useEffect(() => {
+      if (!enrichedBundle.hasAnyRunning) return
+      const interval = setInterval(() => setNowMs(Date.now()), 1000)
+      return () => clearInterval(interval)
+    }, [enrichedBundle.hasAnyRunning])
+
+    // 10. R1–R4 normalization & single wake timer + visibilitychange/focus re-check
     const normalized = React.useMemo(
       () => normalizeTaskState(enrichedSessions, taskState.sessions, nowMs),
       [enrichedSessions, taskState.sessions, nowMs],
     )
 
     React.useEffect(() => {
-      if (normalized.hasChanges && !readOnly) {
+      if (!normalized.hasChanges) return
+      // Detect snooze expirations (R3) so they receive the "Woke" attention state
+      const wokeNow: string[] = []
+      for (const [sid, patch] of Object.entries(normalized.sessionPatches)) {
+        const prevMeta = taskState.sessions[sid]
+        if (patch.snoozedUntil === null && prevMeta?.snoozedUntil && prevMeta.snoozedUntil !== 'inf') {
+          const ms = parseIsoMs(prevMeta.snoozedUntil)
+          if (ms !== null && ms <= nowMs) {
+            wokeNow.push(sid)
+          }
+        }
+      }
+      if (wokeNow.length > 0) {
+        setWokeIds((prev) => {
+          const next = { ...prev }
+          for (const sid of wokeNow) next[sid] = nowMs
+          return next
+        })
+      }
+      if (!readOnly) {
         commitPatch({ sessions: normalized.sessionPatches })
       }
-    }, [normalized.hasChanges, normalized.sessionPatches, readOnly, commitPatch])
+    }, [normalized.hasChanges, normalized.sessionPatches, taskState.sessions, nowMs, readOnly, commitPatch])
 
     React.useEffect(() => {
       if (normalized.nextWakeAtMs === null) return
@@ -909,142 +665,13 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       }
     }, [])
 
-    // Global shortcuts: ⌘K / Ctrl+K for search, ⌘Z / Ctrl+Z for Undo Toast, Esc to dismiss popovers
-    const triggerUndo = React.useCallback(() => {
-      setUndoToast((current) => {
-        if (!current) return null
-        const restore: TaskSessionMetaPatch = current.previousMeta
-          ? {
-              snoozedUntil: current.previousMeta.snoozedUntil,
-              settledAt: current.previousMeta.settledAt,
-            }
-          : { snoozedUntil: null, settledAt: null }
-        commitPatch({ sessions: { [current.sessionId]: restore } })
-        return null
-      })
-    }, [commitPatch])
-
-    React.useEffect(() => {
-      if (!undoToast) return
-      const remain = Math.max(0, undoToast.expiresAt - Date.now())
-      const timer = setTimeout(() => setUndoToast(null), remain)
-      return () => clearTimeout(timer)
-    }, [undoToast])
-
-    React.useEffect(() => {
-      if (typeof window === 'undefined') return
-      const onKeyDown = (e: KeyboardEvent) => {
-        const mod = e.metaKey || e.ctrlKey
-        if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
-          e.preventDefault()
-          if (wide) {
-            setSearchOpen(true)
-          } else {
-            setRailSearchOpen(true)
-          }
-          setTimeout(() => searchInputRef.current?.focus(), 20)
-          return
-        }
-        if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z' && undoToast) {
-          const target = e.target as HTMLElement | null
-          const isInput =
-            target &&
-            (target.tagName === 'INPUT' ||
-              target.tagName === 'TEXTAREA' ||
-              target.isContentEditable)
-          if (!isInput) {
-            e.preventDefault()
-            triggerUndo()
-          }
-          return
-        }
-        if (e.key === 'Escape') {
-          setSnoozeMenu(null)
-          setFilterMenuOpen(false)
-          setOptionsMenuOpen(false)
-          if (railSearchOpen) {
-            setRailSearchOpen(false)
-            setSearchQuery('')
-          } else if (searchOpen && !searchQuery.trim()) {
-            setSearchOpen(false)
-          }
-        }
-      }
-      window.addEventListener('keydown', onKeyDown)
-      return () => window.removeEventListener('keydown', onKeyDown)
-    }, [wide, undoToast, triggerUndo, railSearchOpen, searchOpen, searchQuery])
-
-    // Dismiss popovers on outside click
-    React.useEffect(() => {
-      if (!snoozeMenu && !filterMenuOpen && !optionsMenuOpen) return
-      if (typeof document === 'undefined') return
-      const onPointerDown = (e: MouseEvent) => {
-        const target = e.target as HTMLElement | null
-        if (target?.closest?.('[data-dsh-ts-popover="true"]')) return
-        setSnoozeMenu(null)
-        setFilterMenuOpen(false)
-        setOptionsMenuOpen(false)
-      }
-      document.addEventListener('mousedown', onPointerDown)
-      return () => document.removeEventListener('mousedown', onPointerDown)
-    }, [snoozeMenu, filterMenuOpen, optionsMenuOpen])
-
-    // Global ⌘K search (150ms debounce, ignores project filter, includes settled & archived)
-    React.useEffect(() => {
-      const q = searchQuery.trim()
-      if (!q) {
-        setSearchHits(null)
-        setSearchLoading(false)
-        return
-      }
-      let cancelled = false
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined
-      setSearchLoading(true)
-      const timer = setTimeout(() => {
-        ;(async () => {
-          try {
-            if (sessionsSvc && typeof sessionsSvc.search === 'function') {
-              const res = await sessionsSvc.search(q, controller?.signal)
-              if (cancelled) return
-              const items = res?.value?.items ?? res?.items ?? []
-              setSearchHits(
-                items.map((it) => ({ sessionId: it.sessionId, snippet: it.snippet ?? '' })),
-              )
-              setSearchLoading(false)
-              return
-            }
-          } catch {
-            if (cancelled) return
-          }
-          // Fallback local substring search over all loaded sessions (including settled & archived)
-          const qLow = q.toLowerCase()
-          const localHits = enrichedSessions
-            .filter(
-              (s) =>
-                s.title.toLowerCase().includes(qLow) ||
-                s.workspaceTitle.toLowerCase().includes(qLow),
-            )
-            .map((s) => ({ sessionId: s.id, snippet: s.workspaceTitle }))
-          if (!cancelled) {
-            setSearchHits(localHits)
-            setSearchLoading(false)
-          }
-        })()
-      }, SEARCH_DEBOUNCE_MS)
-
-      return () => {
-        cancelled = true
-        clearTimeout(timer)
-        controller?.abort()
-      }
-    }, [searchQuery, sessionsSvc, enrichedSessions])
-
-    // Partition sessions for Mode B
+    // 11. Partition sessions for Mode B (honoring sortDirection + D1 urgent-on-top)
     const effectiveMeta = normalized.nextSessions
     const filterSet = React.useMemo(
       () => new Set(taskState.prefs.projectFilter),
       [taskState.prefs.projectFilter],
     )
+    const sortDirection: SortDirection = taskState.prefs.sortDirection === 'asc' ? 'asc' : 'desc'
 
     const partitioned = React.useMemo(() => {
       const pinnedOrder = new Map<string, number>()
@@ -1068,42 +695,197 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         else if (sec === 'settled') settled.push(s)
       }
 
+      // Pinned ALWAYS stays at top in pin order (never flipped by sortDirection)
       pinned.sort((a, b) => (pinnedOrder.get(a.id) ?? 9999) - (pinnedOrder.get(b.id) ?? 9999))
 
       return {
         pinned,
-        active: sortActiveSessions(active),
-        working: [...working].sort((a, b) => b.lastActivityAt - a.lastActivityAt),
-        snoozed: sortSnoozedSessions(snoozed, effectiveMeta),
-        settled: sortSettledSessions(settled, effectiveMeta),
+        active: sortActiveSessions(active, sortDirection),
+        working: sortWorkingSessions(working, sortDirection),
+        snoozed: sortSnoozedSessions(snoozed, effectiveMeta, sortDirection),
+        settled: sortSettledSessions(settled, effectiveMeta, sortDirection),
       }
-    }, [enrichedSessions, filterSet, effectiveMeta, taskState.prefs, nowMs, workspaceSnap.pinnedSessionIds])
+    }, [
+      enrichedSessions,
+      filterSet,
+      effectiveMeta,
+      taskState.prefs,
+      sortDirection,
+      nowMs,
+      workspaceSnap.pinnedSessionIds,
+    ])
 
     const attentionCount = React.useMemo(
       () => enrichedSessions.filter((s) => !s.archived && !s.blank && isAttention(s)).length,
       [enrichedSessions],
     )
 
-    // Actions
+    // 12. Project filter choices & label (previously placed after `if (!wide)` — now strictly top-level!)
+    const projectChoices = React.useMemo(() => {
+      const items: Array<{ key: string; label: string }> = (workspaceSnap.items ?? []).map((ws) => ({
+        key: ws.workspaceId,
+        label: ws.title,
+      }))
+      const hasUngrouped = enrichedSessions.some((s) => !s.archived && !s.blank && s.workspaceId === null)
+      if (hasUngrouped || filterSet.has(UNGROUPED_PROJECT_KEY)) {
+        items.push({ key: UNGROUPED_PROJECT_KEY, label: t(locale, 'filter.ungrouped') })
+      }
+      return items
+    }, [workspaceSnap.items, enrichedSessions, filterSet, locale])
+
+    const filterLabel = React.useMemo(() => {
+      if (filterSet.size === 0) return t(locale, 'filter.allProjects')
+      if (filterSet.size === 1) {
+        const onlyKey = taskState.prefs.projectFilter[0]
+        const found = projectChoices.find((p) => p.key === onlyKey)
+        return found?.label ?? (onlyKey === UNGROUPED_PROJECT_KEY ? t(locale, 'filter.ungrouped') : onlyKey)
+      }
+      return t(locale, 'filter.selectedCount', { count: filterSet.size })
+    }, [filterSet, taskState.prefs.projectFilter, projectChoices, locale])
+
+    // 13. Ordered visible session list (for Alt 1–9 keycaps & Sweep lookup)
+    const visibleOrderedEntries = React.useMemo(() => {
+      const entries: Array<{ session: EnrichedSession; section: TaskSectionId }> = []
+      if (searchQuery.trim()) {
+        const byId = new Map<string, EnrichedSession>()
+        for (const s of enrichedSessions) byId.set(s.id, s)
+        for (const hit of searchHits ?? []) {
+          const s = byId.get(hit.sessionId)
+          if (s) {
+            entries.push({ session: s, section: sectionOf(s, effectiveMeta[s.id], taskState.prefs, nowMs) })
+          }
+        }
+        return entries
+      }
+      if (taskState.prefs.viewMode === 'status') {
+        for (const s of partitioned.pinned) entries.push({ session: s, section: 'pinned' })
+        for (const s of partitioned.active) entries.push({ session: s, section: 'active' })
+        if (taskState.prefs.showWorking && !collapseState.sections.working) {
+          for (const s of partitioned.working) entries.push({ session: s, section: 'working' })
+        }
+        if (!collapseState.sections.snoozed) {
+          for (const s of partitioned.snoozed) entries.push({ session: s, section: 'snoozed' })
+        }
+        if (!collapseState.sections.settled) {
+          for (const s of partitioned.settled.slice(0, settledVisibleCount)) {
+            entries.push({ session: s, section: 'settled' })
+          }
+        }
+        return entries
+      }
+      // Mode A
+      const byId = new Map<string, EnrichedSession>()
+      for (const s of enrichedSessions) byId.set(s.id, s)
+      const showArchived = taskState.prefs.showArchivedInWorkspace
+      for (const ws of workspaceSnap.items ?? []) {
+        if (collapseState.workspaces[ws.workspaceId]) continue
+        for (const sid of ws.sessionIds ?? []) {
+          const s = byId.get(sid)
+          if (!s || s.blank) continue
+          if (!showArchived && s.archived) continue
+          entries.push({
+            session: s,
+            section: s.archived ? 'archived' : s.pinned ? 'pinned' : 'active',
+          })
+        }
+      }
+      for (const s of enrichedSessions) {
+        if (s.workspaceId === null && !s.blank && (showArchived || !s.archived)) {
+          entries.push({
+            session: s,
+            section: s.archived ? 'archived' : s.pinned ? 'pinned' : 'active',
+          })
+        }
+      }
+      return entries
+    }, [
+      searchQuery,
+      searchHits,
+      enrichedSessions,
+      effectiveMeta,
+      taskState.prefs,
+      nowMs,
+      partitioned,
+      collapseState,
+      settledVisibleCount,
+      workspaceSnap.items,
+    ])
+
+    const altJumpIndexById = React.useMemo(() => {
+      const map = new Map<string, number>()
+      const limit = Math.min(9, visibleOrderedEntries.length)
+      for (let i = 0; i < limit; i += 1) {
+        map.set(visibleOrderedEntries[i]!.session.id, i + 1)
+      }
+      return map
+    }, [visibleOrderedEntries])
+
+    const visibleEntryById = React.useMemo(() => {
+      const map = new Map<string, { session: EnrichedSession; section: TaskSectionId }>()
+      for (const item of visibleOrderedEntries) {
+        map.set(item.session.id, item)
+      }
+      return map
+    }, [visibleOrderedEntries])
+
+    // 14. Collapse state updaters persisted to localStorage
+    const updateCollapseState = React.useCallback(
+      (updater: (prev: SidebarCollapseState) => SidebarCollapseState) => {
+        shiftGuardRef.current?.markUserAction(Date.now())
+        setCollapseState((prev) => {
+          const next = updater(prev)
+          saveCollapseState(next)
+          return next
+        })
+      },
+      [],
+    )
+
+    // 15. Actions & callbacks
+    const clearHoverCard = React.useCallback(() => {
+      if (hoverTimerRef.current) {
+        clearTimeout(hoverTimerRef.current)
+        hoverTimerRef.current = null
+      }
+      setHoverCard(null)
+    }, [])
+
     const openSession = React.useCallback(
       (sessionId: string) => {
+        shiftGuardRef.current?.markUserAction(Date.now())
+        clearHoverCard()
+        setWokeIds((prev) => {
+          if (!(sessionId in prev)) return prev
+          const copy = { ...prev }
+          delete copy[sessionId]
+          return copy
+        })
         if (uiWorkspaceSvc && typeof uiWorkspaceSvc.openSession === 'function') {
           uiWorkspaceSvc.openSession(sessionId)
         }
       },
-      [uiWorkspaceSvc],
+      [uiWorkspaceSvc, clearHoverCard],
     )
 
     const handleSetViewMode = React.useCallback(
       (mode: ViewMode) => {
         if (taskState.prefs.viewMode === mode) return
+        shiftGuardRef.current?.markUserAction(Date.now())
+        clearHoverCard()
         commitPatch({ prefs: { viewMode: mode } })
       },
-      [taskState.prefs.viewMode, commitPatch],
+      [taskState.prefs.viewMode, commitPatch, clearHoverCard],
     )
+
+    const handleToggleSortDirection = React.useCallback(() => {
+      shiftGuardRef.current?.markUserAction(Date.now())
+      const next: SortDirection = sortDirection === 'desc' ? 'asc' : 'desc'
+      commitPatch({ prefs: { sortDirection: next } })
+    }, [sortDirection, commitPatch])
 
     const handleTogglePin = React.useCallback(
       async (session: EnrichedSession) => {
+        shiftGuardRef.current?.markUserAction(Date.now())
         if (session.pinned) {
           if (uiWorkspaceSvc?.unpinSession) await uiWorkspaceSvc.unpinSession(session.id)
           else if (workspacesSvc?.unpinSession) await workspacesSvc.unpinSession(session.id)
@@ -1121,70 +903,147 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     )
 
     const maybeAutoSelectNext = React.useCallback(
-      (session: EnrichedSession) => {
-        if (!taskState.prefs.autoNext || !session.selected) return
+      (removedSessions: readonly EnrichedSession[]) => {
+        if (!taskState.prefs.autoNext) return
+        const selectedRemoved = removedSessions.find((s) => s.selected)
+        if (!selectedRemoved) return
+        const removedSet = new Set(removedSessions.map((s) => s.id))
         const orderedActiveIds = partitioned.active.map((s) => s.id)
-        const nextId = pickAutoNextSessionId(orderedActiveIds, session.id)
+        const remainingOrdered = orderedActiveIds.filter(
+          (id) => id === selectedRemoved.id || !removedSet.has(id),
+        )
+        const nextId = pickAutoNextSessionId(remainingOrdered, selectedRemoved.id)
         if (nextId) openSession(nextId)
       },
       [taskState.prefs.autoNext, partitioned.active, openSession],
     )
 
-    const handleSettle = React.useCallback(
-      (session: EnrichedSession) => {
-        if (!canSnoozeOrSettle(session).allowed || readOnly) return
-        const prevMeta = effectiveMeta[session.id] ?? null
-        // R6: mark unread as read
-        if (shouldMarkReadOnTransition(session, 'settle')) {
-          setLocallyReadAt((prev) => ({ ...prev, [session.id]: Math.max(Date.now(), session.lastActivityAt) }))
-        }
-        maybeAutoSelectNext(session)
-        commitPatch({
-          sessions: {
-            [session.id]: {
-              snoozedUntil: null,
-              settledAt: new Date().toISOString(),
-            },
-          },
-        })
-        setUndoToast({
-          sessionId: session.id,
-          message: t(locale, 'toast.settled', { title: session.title }),
-          previousMeta: prevMeta,
-          expiresAt: Date.now() + UNDO_TOAST_MS,
-        })
+    const recordUndoBatch = React.useCallback(
+      (action: UndoActionKind, entries: readonly UndoEntrySnapshot[]) => {
+        setUndoBatch((prev) => pushUndoAction(prev, action, entries, Date.now(), UNDO_WINDOW_MS))
       },
-      [readOnly, effectiveMeta, maybeAutoSelectNext, commitPatch, locale],
+      [],
     )
 
-    const handleReopen = React.useCallback(
-      (session: EnrichedSession) => {
-        if (readOnly) return
-        const prevMeta = effectiveMeta[session.id] ?? null
-        commitPatch({
-          sessions: {
-            [session.id]: { snoozedUntil: null, settledAt: null },
-          },
-        })
-        setUndoToast({
-          sessionId: session.id,
-          message: t(locale, 'toast.reopened', { title: session.title }),
-          previousMeta: prevMeta,
-          expiresAt: Date.now() + UNDO_TOAST_MS,
-        })
+    const applyBatchSettle = React.useCallback(
+      (targets: readonly EnrichedSession[]) => {
+        if (readOnly || targets.length === 0) return
+        const eligible = targets.filter((s) => canSnoozeOrSettle(s).allowed && !s.archived)
+        if (eligible.length === 0) return
+        shiftGuardRef.current?.markUserAction(Date.now())
+        clearHoverCard()
+
+        const nowIso = new Date().toISOString()
+        const patchSessions: Record<string, TaskSessionMetaPatch> = {}
+        const undoEntries: UndoEntrySnapshot[] = []
+        const markReadUpdates: Record<string, number> = {}
+
+        for (const s of eligible) {
+          const prevMeta = effectiveMeta[s.id] ?? null
+          if (shouldMarkReadOnTransition(s, 'settle')) {
+            markReadUpdates[s.id] = Math.max(Date.now(), s.lastActivityAt)
+          }
+          patchSessions[s.id] = { snoozedUntil: null, settledAt: nowIso }
+          undoEntries.push({
+            sessionId: s.id,
+            title: s.title,
+            previousMeta: prevMeta,
+            wasPinned: s.pinned,
+          })
+          // If settling a pinned row, unpin so it actually moves to Settled (undo restores pin!)
+          if (s.pinned) {
+            if (uiWorkspaceSvc?.unpinSession) void uiWorkspaceSvc.unpinSession(s.id)
+            else if (workspacesSvc?.unpinSession) void workspacesSvc.unpinSession(s.id)
+          }
+        }
+
+        if (Object.keys(markReadUpdates).length > 0) {
+          setLocallyReadAt((prev) => ({ ...prev, ...markReadUpdates }))
+        }
+        maybeAutoSelectNext(eligible)
+        commitPatch({ sessions: patchSessions })
+        recordUndoBatch('settle', undoEntries)
       },
-      [readOnly, effectiveMeta, commitPatch, locale],
+      [
+        readOnly,
+        effectiveMeta,
+        uiWorkspaceSvc,
+        workspacesSvc,
+        maybeAutoSelectNext,
+        commitPatch,
+        recordUndoBatch,
+        clearHoverCard,
+      ],
+    )
+
+    const applyBatchReopen = React.useCallback(
+      (targets: readonly EnrichedSession[]) => {
+        if (readOnly || targets.length === 0) return
+        shiftGuardRef.current?.markUserAction(Date.now())
+        clearHoverCard()
+
+        const patchSessions: Record<string, TaskSessionMetaPatch> = {}
+        const undoEntries: UndoEntrySnapshot[] = []
+        for (const s of targets) {
+          patchSessions[s.id] = { snoozedUntil: null, settledAt: null }
+          undoEntries.push({
+            sessionId: s.id,
+            title: s.title,
+            previousMeta: effectiveMeta[s.id] ?? null,
+            wasPinned: s.pinned,
+          })
+        }
+        commitPatch({ sessions: patchSessions })
+        recordUndoBatch('reopen', undoEntries)
+      },
+      [readOnly, effectiveMeta, commitPatch, recordUndoBatch, clearHoverCard],
+    )
+
+    const applyBatchWake = React.useCallback(
+      (targets: readonly EnrichedSession[]) => {
+        if (readOnly || targets.length === 0) return
+        shiftGuardRef.current?.markUserAction(Date.now())
+        clearHoverCard()
+
+        const now = Date.now()
+        const patchSessions: Record<string, TaskSessionMetaPatch> = {}
+        const undoEntries: UndoEntrySnapshot[] = []
+        const wokeUpdates: Record<string, number> = {}
+        for (const s of targets) {
+          patchSessions[s.id] = { snoozedUntil: null }
+          wokeUpdates[s.id] = now
+          undoEntries.push({
+            sessionId: s.id,
+            title: s.title,
+            previousMeta: effectiveMeta[s.id] ?? null,
+            wasPinned: s.pinned,
+          })
+        }
+        setWokeIds((prev) => ({ ...prev, ...wokeUpdates }))
+        setSnoozeMenu(null)
+        commitPatch({ sessions: patchSessions })
+        recordUndoBatch('wake', undoEntries)
+      },
+      [readOnly, effectiveMeta, commitPatch, recordUndoBatch, clearHoverCard],
     )
 
     const handleSnoozeUntil = React.useCallback(
       (session: EnrichedSession, targetIsoOrInf: string) => {
         if (!canSnoozeOrSettle(session).allowed || readOnly) return
+        shiftGuardRef.current?.markUserAction(Date.now())
+        clearHoverCard()
         const prevMeta = effectiveMeta[session.id] ?? null
-        // R6: mark unread as read
         if (shouldMarkReadOnTransition(session, 'snooze')) {
-          setLocallyReadAt((prev) => ({ ...prev, [session.id]: Math.max(Date.now(), session.lastActivityAt) }))
+          setLocallyReadAt((prev) => ({
+            ...prev,
+            [session.id]: Math.max(Date.now(), session.lastActivityAt),
+          }))
         }
-        maybeAutoSelectNext(session)
+        if (session.pinned) {
+          if (uiWorkspaceSvc?.unpinSession) void uiWorkspaceSvc.unpinSession(session.id)
+          else if (workspacesSvc?.unpinSession) void workspacesSvc.unpinSession(session.id)
+        }
+        maybeAutoSelectNext([session])
         commitPatch({
           sessions: {
             [session.id]: {
@@ -1194,34 +1053,72 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           },
         })
         setSnoozeMenu(null)
-        setUndoToast({
-          sessionId: session.id,
-          message: t(locale, 'toast.snoozed', { title: session.title }),
-          previousMeta: prevMeta,
-          expiresAt: Date.now() + UNDO_TOAST_MS,
-        })
+        recordUndoBatch('snooze', [
+          {
+            sessionId: session.id,
+            title: session.title,
+            previousMeta: prevMeta,
+            wasPinned: session.pinned,
+          },
+        ])
       },
-      [readOnly, effectiveMeta, maybeAutoSelectNext, commitPatch, locale],
+      [
+        readOnly,
+        effectiveMeta,
+        uiWorkspaceSvc,
+        workspacesSvc,
+        maybeAutoSelectNext,
+        commitPatch,
+        recordUndoBatch,
+        clearHoverCard,
+      ],
     )
 
-    const handleWakeNow = React.useCallback(
-      (session: EnrichedSession) => {
-        if (readOnly) return
-        const prevMeta = effectiveMeta[session.id] ?? null
-        commitPatch({
-          sessions: {
-            [session.id]: { snoozedUntil: null },
-          },
-        })
-        setSnoozeMenu(null)
-        setUndoToast({
-          sessionId: session.id,
-          message: t(locale, 'toast.woken', { title: session.title }),
-          previousMeta: prevMeta,
-          expiresAt: Date.now() + UNDO_TOAST_MS,
-        })
+    const triggerUndo = React.useCallback(() => {
+      const current = undoBatchRef.current
+      if (!current) return
+      shiftGuardRef.current?.markUserAction(Date.now())
+      const plan = buildUndoRestorePlan(current)
+      commitPatch({ sessions: plan.sessionPatches })
+      for (const sid of plan.repinSessionIds) {
+        if (uiWorkspaceSvc?.pinSession) void uiWorkspaceSvc.pinSession(sid)
+        else if (workspacesSvc?.pinSession) void workspacesSvc.pinSession(sid)
+      }
+      setUndoBatch(null)
+    }, [commitPatch, uiWorkspaceSvc, workspacesSvc])
+
+    const commitRenameSession = React.useCallback(
+      async (sessionId: string, rawDraft: string) => {
+        const nextTitle = rawDraft.trim()
+        setRenaming(null)
+        if (!nextTitle) return
+        const existing = enrichedSessions.find((s) => s.id === sessionId)
+        if (!existing || existing.title === nextTitle) return
+
+        setOptimisticTitles((prev) => ({ ...prev, [sessionId]: nextTitle }))
+        try {
+          if (typeof uiWorkspaceSvc?.renameSession === 'function') {
+            await uiWorkspaceSvc.renameSession(sessionId, nextTitle)
+          } else if (typeof sessionsSvc?.rename === 'function') {
+            await sessionsSvc.rename(sessionId, nextTitle)
+          } else if (typeof sessionsSvc?.renameSession === 'function') {
+            await sessionsSvc.renameSession(sessionId, nextTitle)
+          } else if (typeof sessionsSvc?.setTitle === 'function') {
+            await sessionsSvc.setTitle(sessionId, nextTitle)
+          } else if (typeof sessionsSvc?.updateTitle === 'function') {
+            await sessionsSvc.updateTitle(sessionId, nextTitle)
+          } else if (typeof workspacesSvc?.renameSession === 'function') {
+            await workspacesSvc.renameSession(sessionId, nextTitle)
+          }
+        } catch {
+          setOptimisticTitles((prev) => {
+            const copy = { ...prev }
+            delete copy[sessionId]
+            return copy
+          })
+        }
       },
-      [readOnly, effectiveMeta, commitPatch, locale],
+      [enrichedSessions, uiWorkspaceSvc, sessionsSvc, workspacesSvc],
     )
 
     const handleAddWorkspace = React.useCallback(async () => {
@@ -1260,27 +1157,383 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       [workspacesSvc, locale],
     )
 
-    const dotKindOf = (s: EnrichedSession, sec: TaskSectionId): string => {
-      if (s.pendingInteraction) return 'pending'
-      if (s.hasError) return 'error'
-      if (s.completionUnread) return 'unread'
-      if (s.running) return 'running'
-      if (sec === 'snoozed') return 'snoozed'
-      if (sec === 'settled') return 'settled'
-      return 'idle'
-    }
+    // Clear transient wide-mode popovers/hover/alt overlays when collapsing to Rail
+    React.useEffect(() => {
+      if (wide) return
+      if (hoverTimerRef.current) {
+        clearTimeout(hoverTimerRef.current)
+        hoverTimerRef.current = null
+      }
+      if (altTimerRef.current) {
+        clearTimeout(altTimerRef.current)
+        altTimerRef.current = null
+      }
+      setHoverCard(null)
+      setAltJumpVisible(false)
+      setOptionsMenuOpen(false)
+      setFilterMenuOpen(false)
+      setSnoozeMenu(null)
+      setRenaming(null)
+    }, [wide])
 
-    const statusTooltipOf = (s: EnrichedSession): string => {
+    // 16. Action Sweep pointer controller (Drag-to-Settle / Drag-to-Reopen / Drag-to-Wake)
+    const startActionSweep = React.useCallback(
+      (action: SweepActionKind, session: EnrichedSession, e: PointerEvent) => {
+        if (readOnly) return
+        if (e.button !== 0) return
+        e.stopPropagation()
+        e.preventDefault()
+        clearHoverCard()
+        shiftGuardRef.current?.markUserAction(Date.now())
+        suppressNextClickRef.current = true
+        const initial = beginActionSweep(action, session.id)
+        sweepRef.current = initial
+        setSweepState(initial)
+      },
+      [readOnly, clearHoverCard],
+    )
+
+    React.useEffect(() => {
+      if (!sweepState?.active || typeof window === 'undefined' || typeof document === 'undefined') {
+        return
+      }
+      const onPointerMove = (e: PointerEvent) => {
+        const cur = sweepRef.current
+        if (!cur || !cur.active) return
+        const hit = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null
+        const rowEl = hit?.closest?.('[data-row-session-id]') as HTMLElement | null
+        const sid = rowEl?.getAttribute('data-row-session-id')
+        if (!sid) return
+        const entry = visibleEntryById.get(sid)
+        if (!entry) return
+        const eligible = isSessionEligibleForSweep(cur.action, entry.session, entry.section)
+        const next = extendActionSweep(cur, sid, eligible)
+        if (next !== cur) {
+          sweepRef.current = next
+          setSweepState(next)
+        }
+      }
+
+      const finishSweep = (commit: boolean) => {
+        const cur = sweepRef.current
+        sweepRef.current = null
+        setSweepState(null)
+        setTimeout(() => {
+          suppressNextClickRef.current = false
+        }, 40)
+        if (!commit || !cur || cur.visitedIds.length === 0) return
+        const targets: EnrichedSession[] = []
+        for (const sid of cur.visitedIds) {
+          const entry = visibleEntryById.get(sid)
+          if (entry) targets.push(entry.session)
+        }
+        if (cur.action === 'settle') applyBatchSettle(targets)
+        else if (cur.action === 'reopen') applyBatchReopen(targets)
+        else if (cur.action === 'wake') applyBatchWake(targets)
+      }
+
+      const onPointerUp = () => finishSweep(true)
+      const onPointerCancel = () => finishSweep(false)
+
+      window.addEventListener('pointermove', onPointerMove)
+      window.addEventListener('pointerup', onPointerUp)
+      window.addEventListener('pointercancel', onPointerCancel)
+      return () => {
+        window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('pointerup', onPointerUp)
+        window.removeEventListener('pointercancel', onPointerCancel)
+      }
+    }, [sweepState?.active, visibleEntryById, applyBatchSettle, applyBatchReopen, applyBatchWake])
+
+    // 17. Inline Undo expiration timer & composer input typing detector
+    React.useEffect(() => {
+      if (!undoBatch) return
+      const remain = Math.max(0, undoBatch.expiresAt - Date.now())
+      const timer = setTimeout(() => setUndoBatch(null), remain)
+      return () => clearTimeout(timer)
+    }, [undoBatch])
+
+    React.useEffect(() => {
+      if (!undoBatch || typeof document === 'undefined') return
+      const onInput = (e: Event) => {
+        if (isEditableElement(e.target)) {
+          setUndoBatch((prev) => markComposerTyped(prev))
+        }
+      }
+      document.addEventListener('input', onInput, true)
+      return () => document.removeEventListener('input', onInput, true)
+    }, [Boolean(undoBatch)])
+
+    // 18. Global shortcuts: ⌘K search, ⌘Z undo (with composer first-hit hijack), Alt 200ms keycaps & Alt+1..9, Esc
+    React.useEffect(() => {
+      if (typeof window === 'undefined') return
+
+      const clearAltTimer = () => {
+        if (altTimerRef.current) {
+          clearTimeout(altTimerRef.current)
+          altTimerRef.current = null
+        }
+      }
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        const mod = e.metaKey || e.ctrlKey
+
+        // Long-press Alt (200ms) -> reveal 1-9 keycaps
+        if (e.key === 'Alt' && !e.repeat && !e.metaKey && !e.ctrlKey && !e.shiftKey && wide) {
+          clearAltTimer()
+          altTimerRef.current = setTimeout(() => {
+            altTimerRef.current = null
+            setAltJumpVisible(true)
+          }, ALT_KEYCAP_HOLD_MS)
+          return
+        }
+
+        // Alt+1..9 direct jump (works on macOS via e.code Digit1..9 as well as Windows/Linux)
+        if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && wide) {
+          const digit = parseAltDigit(e)
+          if (digit !== null) {
+            const target = visibleOrderedEntries[digit - 1]
+            if (target) {
+              e.preventDefault()
+              clearAltTimer()
+              setAltJumpVisible(false)
+              openSession(target.session.id)
+              return
+            }
+          }
+        }
+
+        // ⌘K / Ctrl+K -> Search
+        if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+          e.preventDefault()
+          clearHoverCard()
+          if (wide) {
+            setSearchOpen(true)
+          } else {
+            setRailSearchOpen(true)
+          }
+          setTimeout(() => searchInputRef.current?.focus(), 20)
+          return
+        }
+
+        // ⌘Z / Ctrl+Z -> Aggregated Undo (hijacks first hit in composer until user types!)
+        if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'z') {
+          const batch = undoBatchRef.current
+          if (shouldHijackUndoShortcut(batch, Date.now(), isEditableElement(e.target))) {
+            e.preventDefault()
+            e.stopPropagation()
+            triggerUndo()
+            return
+          }
+        }
+
+        // Escape -> cancel sweep, inline rename, popovers, search
+        if (e.key === 'Escape') {
+          if (sweepRef.current?.active) {
+            e.preventDefault()
+            sweepRef.current = cancelActionSweep()
+            setSweepState(null)
+            setTimeout(() => {
+              suppressNextClickRef.current = false
+            }, 40)
+            return
+          }
+          if (renaming) {
+            setRenaming(null)
+            return
+          }
+          clearHoverCard()
+          setSnoozeMenu(null)
+          setFilterMenuOpen(false)
+          setOptionsMenuOpen(false)
+          if (railSearchOpen) {
+            setRailSearchOpen(false)
+            setSearchQuery('')
+          } else if (searchOpen && !searchQuery.trim()) {
+            setSearchOpen(false)
+          }
+        }
+      }
+
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.key === 'Alt') {
+          clearAltTimer()
+          setAltJumpVisible(false)
+        }
+      }
+
+      const onBlur = () => {
+        clearAltTimer()
+        setAltJumpVisible(false)
+      }
+
+      window.addEventListener('keydown', onKeyDown, true)
+      window.addEventListener('keyup', onKeyUp, true)
+      window.addEventListener('blur', onBlur)
+      return () => {
+        clearAltTimer()
+        window.removeEventListener('keydown', onKeyDown, true)
+        window.removeEventListener('keyup', onKeyUp, true)
+        window.removeEventListener('blur', onBlur)
+      }
+    }, [
+      wide,
+      visibleOrderedEntries,
+      openSession,
+      triggerUndo,
+      renaming,
+      railSearchOpen,
+      searchOpen,
+      searchQuery,
+      clearHoverCard,
+    ])
+
+    // 19. Dismiss popovers on outside click
+    React.useEffect(() => {
+      if (!snoozeMenu && !filterMenuOpen && !optionsMenuOpen) return
+      if (typeof document === 'undefined') return
+      const onPointerDown = (e: MouseEvent) => {
+        const target = e.target as HTMLElement | null
+        if (target?.closest?.('[data-dsh-ts-popover="true"]')) return
+        setSnoozeMenu(null)
+        setFilterMenuOpen(false)
+        setOptionsMenuOpen(false)
+      }
+      document.addEventListener('mousedown', onPointerDown)
+      return () => document.removeEventListener('mousedown', onPointerDown)
+    }, [snoozeMenu, filterMenuOpen, optionsMenuOpen])
+
+    // 20. Global ⌘K search (150ms debounce, ignores project filter, includes settled & archived)
+    React.useEffect(() => {
+      const q = searchQuery.trim()
+      if (!q) {
+        setSearchHits(null)
+        setSearchLoading(false)
+        return
+      }
+      let cancelled = false
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined
+      setSearchLoading(true)
+      const timer = setTimeout(() => {
+        ;(async () => {
+          try {
+            if (sessionsSvc && typeof sessionsSvc.search === 'function') {
+              const res = await sessionsSvc.search(q, controller?.signal)
+              if (cancelled) return
+              const items = res?.value?.items ?? res?.items ?? []
+              setSearchHits(
+                items.map((it) => ({ sessionId: it.sessionId, snippet: it.snippet ?? '' })),
+              )
+              setSearchLoading(false)
+              return
+            }
+          } catch {
+            if (cancelled) return
+          }
+          const qLow = q.toLowerCase()
+          const localHits = enrichedSessions
+            .filter(
+              (s) =>
+                s.title.toLowerCase().includes(qLow) ||
+                s.workspaceTitle.toLowerCase().includes(qLow),
+            )
+            .map((s) => ({ sessionId: s.id, snippet: s.workspaceTitle }))
+          if (!cancelled) {
+            setSearchHits(localHits)
+            setSearchLoading(false)
+          }
+        })()
+      }, SEARCH_DEBOUNCE_MS)
+
+      return () => {
+        cancelled = true
+        clearTimeout(timer)
+        controller?.abort()
+      }
+    }, [searchQuery, sessionsSvc, enrichedSessions])
+
+    // 21. FLIP 150ms motion + RowShiftGuard measurement + bottom releasePadding
+    const rowOrderSignature = React.useMemo(
+      () => visibleOrderedEntries.map((e) => `${e.section}:${e.session.id}`).join('|'),
+      [visibleOrderedEntries],
+    )
+
+    React.useEffect(() => {
+      if (!wide) return
+      const el = listElRef.current
+      if (!el) return
+
+      // Release padding prevents scrollTop jumping upward when bottom rows leave
+      const prevSH = prevScrollHeightRef.current
+      const curSH = el.scrollHeight
+      if (prevSH > 0 && curSH < prevSH && el.scrollTop > 0) {
+        const nextPad = computeReleasePadding(prevSH, curSH, el.scrollTop, releasePaddingRef.current)
+        if (nextPad !== releasePaddingRef.current) {
+          releasePaddingRef.current = nextPad
+          el.style.paddingBottom = `${12 + nextPad}px`
+        }
+      }
+
+      // Measure row vertical positions for 500ms background shift guard
+      const tops = measureRowTops(el)
+      shiftGuardRef.current?.recordPositions(tops, Date.now())
+
+      // Run lightweight 150ms FLIP animations (and gentle fade across Working)
+      if (prevBoxesRef.current.size > 0) {
+        animateFlipRows(el, prevBoxesRef.current)
+      }
+
+      prevBoxesRef.current = captureRowBoxes(el)
+      prevScrollHeightRef.current = el.scrollHeight
+    }, [wide, rowOrderSignature])
+
+    const bindListRef = React.useCallback(
+      (el: HTMLDivElement | null) => {
+        listElRef.current = el
+        scroller?.bindScrollerRef?.(el)
+      },
+      [scroller],
+    )
+
+    // -------------------------------------------------------------------------
+    // PURE RENDER HELPERS (ZERO HOOKS BELOW THIS LINE!)
+    // -------------------------------------------------------------------------
+
+    const statusTooltipOf = (s: EnrichedSession, isWoke: boolean): string => {
       if (s.pendingInteraction === 'approval') return t(locale, 'status.pendingApproval')
       if (s.pendingInteraction === 'plan-review') return t(locale, 'status.pendingPlan')
       if (s.pendingInteraction === 'question') return t(locale, 'status.pendingQuestion')
       if (s.hasError) return t(locale, 'status.error')
       if (s.completionUnread) return t(locale, 'status.unread')
+      if (isWoke) return t(locale, 'status.shortWoke')
       if (s.running) return t(locale, 'status.running')
       return t(locale, 'status.idle')
     }
 
-    // Shared session row renderer (used by Mode B, Mode A, and Search results)
+    const focusAdjacentRow = (currentEl: HTMLElement, delta: -1 | 1): void => {
+      const container = listElRef.current
+      if (!container) return
+      const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-row-session-id]'))
+      const idx = rows.indexOf(currentEl)
+      if (idx === -1) return
+      const next = rows[idx + delta]
+      if (next) {
+        shiftGuardRef.current?.markUserAction(Date.now())
+        next.focus()
+      }
+    }
+
+    const openSnoozeMenuForElement = (sessionId: string, anchorEl: HTMLElement): void => {
+      clearHoverCard()
+      const rect = anchorEl.getBoundingClientRect()
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 400
+      setCustomDt(defaultCustomDatetimeValue())
+      setSnoozeMenu({
+        sessionId,
+        anchor: { x: Math.min(rect.left, vw - 240), y: rect.bottom + 4 },
+      })
+    }
+
     const renderSessionRow = (
       s: EnrichedSession,
       opts: {
@@ -1299,23 +1552,39 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
             ? t(locale, 'action.blockedError')
             : undefined
       const meta = effectiveMeta[s.id]
-      const dotKind = dotKindOf(s, opts.section)
-      const isIdleForLeadingSlot = !s.archived && !s.blank && dotKind === 'idle'
+      const isWoke = Boolean(wokeIds[s.id]) && opts.section !== 'snoozed' && opts.section !== 'settled'
+      const recede = shouldRecedeRow(s, isWoke)
+      const workingVisual = isWorkingRowVisual(s, opts.section)
+      const trailingStatus = deriveRowTrailingStatus(s, {
+        woke: isWoke,
+        runningSinceMs: enrichedBundle.runningSinceById.get(s.id),
+        nowMs,
+      })
+
       const menuTarget = { kind: 'session', value: { sessionId: s.id, displayTitle: s.title } }
       const triggerProps = contextMenuApi?.getTriggerProps ? contextMenuApi.getTriggerProps(menuTarget) : {}
 
+      const settledMs = parseIsoMs(meta?.settledAt)
       const timeText =
         opts.section === 'snoozed'
           ? formatSnoozeTarget(meta?.snoozedUntil ?? null, locale)
-          : formatRelativeShort(s.lastActivityAt, nowMs, locale)
+          : opts.section === 'settled' && settledMs !== null
+            ? formatRelativeShort(settledMs, nowMs, locale)
+            : formatRelativeShort(s.lastActivityAt, nowMs, locale)
+
+      const rowKey = `session:${s.id}`
+      const isSweepSelected = Boolean(sweepState?.active && sweepState.visitedIds.includes(s.id))
+      const altIndex = altJumpVisible && wide ? altJumpIndexById.get(s.id) : undefined
+      const isRenamingThis = renaming?.sessionId === s.id
 
       const dragProps: Record<string, unknown> = opts.draggableWorkspaceId
         ? {
-            draggable: true,
+            draggable: !isRenamingThis,
             'data-dragging': dragState?.kind === 'session' && dragState.id === s.id ? 'true' : undefined,
             'data-drag-over': dragOverKey === `session:${s.id}` ? 'true' : undefined,
             onDragStart: (e: DragEvent) => {
               e.stopPropagation()
+              shiftGuardRef.current?.markUserAction(Date.now())
               setDragState({ kind: 'session', id: s.id, workspaceId: opts.draggableWorkspaceId! })
             },
             onDragOver: (e: DragEvent) => {
@@ -1347,6 +1616,12 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           }
         : {}
 
+      const trailingLabel = trailingStatus.labelKey ? t(locale, trailingStatus.labelKey) : ''
+      const trailingChipText =
+        trailingStatus.kind === 'running'
+          ? `${trailingLabel} ${formatRunningElapsed(trailingStatus.elapsedMs ?? 0)}`
+          : trailingLabel
+
       return React.createElement(
         'div',
         {
@@ -1355,41 +1630,116 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           role: 'treeitem',
           tabIndex: 0,
           'aria-selected': s.selected ? 'true' : 'false',
-          'data-row-key': `session:${s.id}`,
-          'data-attention': isAttention(s) ? 'true' : undefined,
+          'data-row-key': rowKey,
+          'data-row-session-id': s.id,
+          'data-row-section': opts.section,
+          'data-attention': isAttention(s) || isWoke ? 'true' : undefined,
+          'data-recede': recede ? 'true' : undefined,
+          'data-working': workingVisual ? 'true' : undefined,
           'data-muted': opts.section === 'settled' || opts.section === 'snoozed' || s.archived ? 'true' : undefined,
           'data-menu-open': snoozeMenu?.sessionId === s.id ? 'true' : undefined,
-          title: `${s.title} · ${statusTooltipOf(s)}`,
+          'data-sweep-selected': isSweepSelected ? 'true' : undefined,
+          'data-alt-keycap': altIndex !== undefined ? 'true' : undefined,
           ...triggerProps,
           ...dragProps,
-          onClick: () => openSession(s.id),
+          onMouseEnter: (e: MouseEvent) => {
+            if (!wide || sweepRef.current?.active || snoozeMenu || filterMenuOpen || optionsMenuOpen || isRenamingThis) {
+              return
+            }
+            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+            if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current)
+            hoverTimerRef.current = setTimeout(() => {
+              hoverTimerRef.current = null
+              setHoverCard({
+                sessionId: s.id,
+                anchor: {
+                  left: rect.left,
+                  right: rect.right,
+                  top: rect.top,
+                  bottom: rect.bottom,
+                },
+              })
+            }, HOVER_CARD_DELAY_MS)
+          },
+          onMouseLeave: () => {
+            clearHoverCard()
+          },
+          onClick: () => {
+            if (isRenamingThis || suppressNextClickRef.current) return
+            if (shiftGuardRef.current?.shouldBlockClick(rowKey, Date.now())) {
+              return
+            }
+            openSession(s.id)
+          },
           onKeyDown: (e: KeyboardEvent) => {
+            if (isRenamingThis) return
+            if (e.metaKey || e.ctrlKey || e.altKey) return
+            const el = e.currentTarget as HTMLElement
+            if (e.key === 'ArrowDown') {
+              e.preventDefault()
+              focusAdjacentRow(el, 1)
+              return
+            }
+            if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              focusAdjacentRow(el, -1)
+              return
+            }
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
               openSession(s.id)
+              return
+            }
+            if (e.key === 'F2') {
+              e.preventDefault()
+              clearHoverCard()
+              setRenaming({ sessionId: s.id, draft: s.title })
+              return
+            }
+            if (opts.showStatusActions && !s.archived && !readOnly) {
+              const low = e.key.toLowerCase()
+              if (low === 'e') {
+                e.preventDefault()
+                if (opts.section === 'settled') applyBatchReopen([s])
+                else if (guard.allowed) applyBatchSettle([s])
+                return
+              }
+              if (low === 'h') {
+                e.preventDefault()
+                if (opts.section === 'snoozed') applyBatchWake([s])
+                else if (guard.allowed && opts.section !== 'settled') {
+                  openSnoozeMenuForElement(s.id, el)
+                }
+              }
             }
           },
         },
-        // Leading indicator (6px flat dot or external leading slot when idle)
-        React.createElement(
-          'span',
-          { className: 'dsh-ts-leading', title: statusTooltipOf(s) },
-          isIdleForLeadingSlot
-            ? React.createElement(
-                React.Fragment ?? 'span',
-                null,
-                React.createElement(ExternalRowSlot, {
-                  React,
-                  slots: ctx.slots,
-                  localeSvc: ctx.locale,
-                  parentSlotProps: slotProps,
-                  slotName: 'sidebar.session.row.leading',
-                  sessionId: s.id,
-                }),
-                React.createElement('span', { className: 'dsh-ts-dot', 'data-kind': dotKind }),
-              )
-            : React.createElement('span', { className: 'dsh-ts-dot', 'data-kind': dotKind }),
-        ),
+        // External third-party leading decoration (no cluttered status dots!)
+        React.createElement(ExternalRowSlot, {
+          React,
+          slots: ctx.slots,
+          localeSvc: ctx.locale,
+          parentSlotProps: slotProps,
+          slotName: 'sidebar.session.row.leading',
+          sessionId: s.id,
+        }),
+        // Subtle 11px pin micro-icon ONLY on pinned rows (click to unpin)
+        s.pinned && !s.archived
+          ? React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-ts-pin-micro',
+                title: t(locale, 'action.unpin'),
+                'aria-label': t(locale, 'action.unpin'),
+                onClick: (e: MouseEvent) => {
+                  e.stopPropagation()
+                  void handleTogglePin(s)
+                },
+              },
+              IconSvg(React, 11, ICONS.pin),
+            )
+          : null,
         // Main text & project/snippet line
         React.createElement(
           'div',
@@ -1397,13 +1747,42 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           React.createElement(
             'div',
             { className: 'dsh-ts-row-top' },
-            React.createElement(
-              'span',
-              { className: 'dsh-ts-row-title' },
-              searchQuery.trim() ? renderHighlightedText(React, s.title, searchQuery) : s.title,
-            ),
+            isRenamingThis
+              ? React.createElement('input', {
+                  type: 'text',
+                  className: 'dsh-ts-rename-input',
+                  value: renaming.draft,
+                  placeholder: t(locale, 'action.renamePlaceholder'),
+                  autoFocus: true,
+                  onClick: (e: MouseEvent) => e.stopPropagation(),
+                  onChange: (e: Event) =>
+                    setRenaming({ sessionId: s.id, draft: (e.target as HTMLInputElement).value }),
+                  onBlur: () => void commitRenameSession(s.id, renaming.draft),
+                  onKeyDown: (e: KeyboardEvent) => {
+                    e.stopPropagation()
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      void commitRenameSession(s.id, renaming.draft)
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault()
+                      setRenaming(null)
+                    }
+                  },
+                })
+              : React.createElement(
+                  'span',
+                  {
+                    className: 'dsh-ts-row-title',
+                    onDoubleClick: (e: MouseEvent) => {
+                      e.stopPropagation()
+                      clearHoverCard()
+                      setRenaming({ sessionId: s.id, draft: s.title })
+                    },
+                  },
+                  searchQuery.trim() ? renderHighlightedText(React, s.title, searchQuery) : s.title,
+                ),
           ),
-          (opts.showProjectTag || opts.snippet)
+          opts.showProjectTag || opts.snippet || s.archived
             ? React.createElement(
                 'div',
                 { className: 'dsh-ts-row-meta' },
@@ -1423,81 +1802,105 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
               )
             : null,
         ),
-        // Trailing decorations + timestamp + hover-only action buttons
+        // Right single-slot: Status/Time default + in-place Hover/Focus-visible Action Overlay + Alt 1–9 Keycap
         React.createElement(
           'div',
           { className: 'dsh-ts-row-trailing' },
-          React.createElement(ExternalRowSlot, {
-            React,
-            slots: ctx.slots,
-            localeSvc: ctx.locale,
-            parentSlotProps: slotProps,
-            slotName: 'sidebar.session.row.trailing',
-            sessionId: s.id,
-          }),
           React.createElement(
-            'span',
-            { className: 'dsh-ts-time dsh-ts-row-time-default' },
-            timeText,
+            'div',
+            { className: 'dsh-ts-row-slot-default' },
+            React.createElement(ExternalRowSlot, {
+              React,
+              slots: ctx.slots,
+              localeSvc: ctx.locale,
+              parentSlotProps: slotProps,
+              slotName: 'sidebar.session.row.trailing',
+              sessionId: s.id,
+            }),
+            trailingStatus.kind !== 'time'
+              ? React.createElement(
+                  'span',
+                  {
+                    className: 'dsh-ts-status-chip',
+                    'data-tone': trailingStatus.tone,
+                    'data-status-kind': trailingStatus.kind,
+                  },
+                  renderStatusChipIcon(React, trailingStatus),
+                  React.createElement('span', null, trailingChipText),
+                )
+              : React.createElement('span', { className: 'dsh-ts-time' }, timeText),
           ),
+          // Focused, minimal hover action overlay (title width NEVER shrinks or jitters!)
           React.createElement(
             'div',
             {
-              className: 'dsh-ts-row-actions',
+              className: 'dsh-ts-row-actions-overlay',
               onClick: (e: MouseEvent) => e.stopPropagation(),
             },
-            // Pin / unpin
-            !s.archived
+            // Snoozed row: only Wake + light More
+            opts.showStatusActions && !s.archived && opts.section === 'snoozed'
               ? React.createElement(
                   'button',
                   {
                     type: 'button',
                     className: 'dsh-ts-row-action-btn',
-                    title: t(locale, s.pinned ? 'action.unpin' : 'action.pin'),
-                    'aria-label': t(locale, s.pinned ? 'action.unpin' : 'action.pin'),
-                    onClick: () => void handleTogglePin(s),
-                  },
-                  IconSvg(React, 13, ICONS.pin),
-                )
-              : null,
-            // Snooze button (Mode B)
-            opts.showStatusActions && !s.archived && opts.section !== 'settled'
-              ? React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-ts-row-action-btn',
-                    disabled: !guard.allowed || readOnly,
-                    title: blockedTitle ?? t(locale, 'action.snooze'),
-                    'aria-label': blockedTitle ?? t(locale, 'action.snooze'),
+                    disabled: readOnly,
+                    title: t(locale, 'action.wakeShort'),
+                    'aria-label': t(locale, 'action.wakeNow'),
+                    onPointerDown: (e: PointerEvent) => startActionSweep('wake', s, e),
                     onClick: (e: MouseEvent) => {
-                      const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
-                      setCustomDt(defaultCustomDatetimeValue())
-                      setSnoozeMenu({
-                        sessionId: s.id,
-                        anchor: { x: Math.min(rect.left, (typeof window !== 'undefined' ? window.innerWidth : 400) - 240), y: rect.bottom + 4 },
-                      })
+                      e.stopPropagation()
+                      if (suppressNextClickRef.current) return
+                      applyBatchWake([s])
                     },
                   },
-                  IconSvg(React, 13, ICONS.clock),
+                  IconSvg(React, 13, ICONS.bell),
                 )
               : null,
-            // Settle / Reopen button (Mode B)
-            opts.showStatusActions && !s.archived
-              ? opts.section === 'settled'
-                ? React.createElement(
+            // Settled row: only Reopen + light More
+            opts.showStatusActions && !s.archived && opts.section === 'settled'
+              ? React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ts-row-action-btn',
+                    disabled: readOnly,
+                    title: t(locale, 'action.reopenShort'),
+                    'aria-label': t(locale, 'action.reopen'),
+                    onPointerDown: (e: PointerEvent) => startActionSweep('reopen', s, e),
+                    onClick: (e: MouseEvent) => {
+                      e.stopPropagation()
+                      if (suppressNextClickRef.current) return
+                      applyBatchReopen([s])
+                    },
+                  },
+                  IconSvg(React, 13, ICONS.reopen),
+                )
+              : null,
+            // Regular Active / Pinned / Working rows: only Snooze + Settle + light More
+            opts.showStatusActions &&
+            !s.archived &&
+            opts.section !== 'snoozed' &&
+            opts.section !== 'settled'
+              ? React.createElement(
+                  React.Fragment ?? 'span',
+                  null,
+                  React.createElement(
                     'button',
                     {
                       type: 'button',
                       className: 'dsh-ts-row-action-btn',
-                      disabled: readOnly,
-                      title: t(locale, 'action.reopen'),
-                      'aria-label': t(locale, 'action.reopen'),
-                      onClick: () => handleReopen(s),
+                      disabled: !guard.allowed || readOnly,
+                      title: blockedTitle ?? t(locale, 'action.snooze'),
+                      'aria-label': blockedTitle ?? t(locale, 'action.snooze'),
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation()
+                        openSnoozeMenuForElement(s.id, e.currentTarget as HTMLElement)
+                      },
                     },
-                    IconSvg(React, 13, ICONS.reopen),
-                  )
-                : React.createElement(
+                    IconSvg(React, 13, ICONS.clock),
+                  ),
+                  React.createElement(
                     'button',
                     {
                       type: 'button',
@@ -1505,10 +1908,19 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                       disabled: !guard.allowed || readOnly,
                       title: blockedTitle ?? t(locale, 'action.settle'),
                       'aria-label': blockedTitle ?? t(locale, 'action.settle'),
-                      onClick: () => handleSettle(s),
+                      onPointerDown: (e: PointerEvent) => {
+                        if (!guard.allowed) return
+                        startActionSweep('settle', s, e)
+                      },
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation()
+                        if (suppressNextClickRef.current) return
+                        applyBatchSettle([s])
+                      },
                     },
                     IconSvg(React, 13, ICONS.check),
-                  )
+                  ),
+                )
               : null,
             // Unarchive button for archived rows in Mode A or Search
             s.archived
@@ -1527,16 +1939,19 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                   IconSvg(React, 13, ICONS.reopen),
                 )
               : null,
-            // Native contextMenu.button factory slot
+            // Light ⋯ context menu trigger (Pin / Rename / Archive live here & right-click)
             typeof slotProps.renderFactorySlot === 'function'
               ? slotProps.renderFactorySlot('contextMenu.button', { target: menuTarget })
               : null,
           ),
+          // Long-press Alt 1–9 keycap badge overlaid cleanly in-place
+          altIndex !== undefined
+            ? React.createElement('span', { className: 'dsh-ts-keycap', 'aria-hidden': 'true' }, String(altIndex))
+            : null,
         ),
       )
     }
 
-    // Search results body (used in wide mode and Rail flyout)
     const renderSearchResults = (): unknown => {
       if (searchLoading) {
         return React.createElement('div', { className: 'dsh-ts-empty' }, t(locale, 'search.searching'))
@@ -1560,137 +1975,47 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       })
     }
 
-    // 56px Collapsed Rail view
+    // -------------------------------------------------------------------------
+    // COLLAPSED 56px RAIL RETURN (SAFE: ALL HOOKS ALREADY EXECUTED ABOVE!)
+    // -------------------------------------------------------------------------
     if (!wide) {
-      return React.createElement(
-        'div',
-        { className: 'dsh-ts-rail', 'data-task-sidebar-rail': 'true' },
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-ts-rail-btn',
-            title:
-              attentionCount > 0
-                ? `${t(locale, 'rail.expand')} · ${t(locale, 'rail.attentionCount', { count: attentionCount })}`
-                : t(locale, 'rail.expand'),
-            'aria-label': t(locale, 'rail.expand'),
-            onClick: () => slotProps.expandSidebar?.(),
-          },
-          IconSvg(React, 16, taskState.prefs.viewMode === 'status' ? ICONS.inbox : ICONS.folder),
-          attentionCount > 0
-            ? React.createElement('span', { className: 'dsh-ts-rail-badge' }, attentionCount > 99 ? '99+' : String(attentionCount))
-            : null,
-        ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-ts-rail-btn',
-            title: t(locale, 'rail.search'),
-            'aria-label': t(locale, 'rail.search'),
-            onClick: () => {
-              setRailSearchOpen((v) => !v)
-              setTimeout(() => searchInputRef.current?.focus(), 20)
-            },
-          },
-          IconSvg(React, 16, ICONS.search),
-        ),
-        railSearchOpen
-          ? React.createElement(
-              'div',
-              {
-                className: 'dsh-ts-rail-flyout',
-                'data-dsh-ts-popover': 'true',
-                onBlur: (e: FocusEvent) => {
-                  const nextTarget = e.relatedTarget as Node | null
-                  if (
-                    !(e.currentTarget as HTMLElement).contains(nextTarget) &&
-                    !searchQuery.trim()
-                  ) {
-                    setRailSearchOpen(false)
-                  }
-                },
-              },
-              React.createElement(
-                'div',
-                { className: 'dsh-ts-search-bar', style: { margin: '0 0 6px 0' } },
-                IconSvg(React, 13, ICONS.search),
-                React.createElement('input', {
-                  ref: searchInputRef,
-                  type: 'text',
-                  className: 'dsh-ts-search-input',
-                  value: searchQuery,
-                  placeholder: t(locale, 'search.placeholder'),
-                  onChange: (e: Event) => setSearchQuery((e.target as HTMLInputElement).value),
-                  onKeyDown: (e: KeyboardEvent) => {
-                    if (e.key === 'Escape') {
-                      setRailSearchOpen(false)
-                      setSearchQuery('')
-                    }
-                  },
-                }),
-                searchQuery
-                  ? React.createElement(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'dsh-ts-icon-btn',
-                        onClick: () => setSearchQuery(''),
-                      },
-                      IconSvg(React, 12, ICONS.close),
-                    )
-                  : null,
-              ),
-              React.createElement(
-                'div',
-                { className: 'dsh-ts-list', style: { padding: 0 } },
-                searchQuery.trim()
-                  ? renderSearchResults()
-                  : partitioned.active.slice(0, 8).map((s) =>
-                      renderSessionRow(s, {
-                        section: 'active',
-                        showProjectTag: true,
-                        showStatusActions: true,
-                      }),
-                    ),
-              ),
-            )
-          : null,
-      )
+      return React.createElement(TaskSidebarRail, {
+        locale,
+        viewMode: taskState.prefs.viewMode,
+        attentionCount,
+        railSearchOpen,
+        searchQuery,
+        searchInputRef,
+        activePreview: partitioned.active,
+        onExpandSidebar: slotProps.expandSidebar,
+        onToggleRailSearch: () => {
+          setRailSearchOpen((v) => !v)
+          setTimeout(() => searchInputRef.current?.focus(), 20)
+        },
+        onCloseRailSearch: () => {
+          setRailSearchOpen(false)
+          setSearchQuery('')
+        },
+        onChangeSearchQuery: setSearchQuery,
+        renderSearchResults,
+        renderPreviewRow: (s: EnrichedSession) =>
+          renderSessionRow(s, {
+            section: 'active',
+            showProjectTag: true,
+            showStatusActions: true,
+          }),
+      })
     }
 
-    // Project filter items for Mode B pill
-    const projectChoices = React.useMemo(() => {
-      const items: Array<{ key: string; label: string }> = (workspaceSnap.items ?? []).map((ws) => ({
-        key: ws.workspaceId,
-        label: ws.title,
-      }))
-      const hasUngrouped = enrichedSessions.some((s) => !s.archived && !s.blank && s.workspaceId === null)
-      if (hasUngrouped || filterSet.has(UNGROUPED_PROJECT_KEY)) {
-        items.push({ key: UNGROUPED_PROJECT_KEY, label: t(locale, 'filter.ungrouped') })
-      }
-      return items
-    }, [workspaceSnap.items, enrichedSessions, filterSet, locale])
-
-    const filterLabel = React.useMemo(() => {
-      if (filterSet.size === 0) return t(locale, 'filter.allProjects')
-      if (filterSet.size === 1) {
-        const onlyKey = taskState.prefs.projectFilter[0]
-        const found = projectChoices.find((p) => p.key === onlyKey)
-        return found?.label ?? (onlyKey === UNGROUPED_PROJECT_KEY ? t(locale, 'filter.ungrouped') : onlyKey)
-      }
-      return t(locale, 'filter.selectedCount', { count: filterSet.size })
-    }, [filterSet, taskState.prefs.projectFilter, projectChoices, locale])
-
     const toggleProjectFilterKey = (key: string) => {
+      shiftGuardRef.current?.markUserAction(Date.now())
       const next = new Set(taskState.prefs.projectFilter)
       if (next.has(key)) next.delete(key)
       else next.add(key)
       commitPatch({ prefs: { projectFilter: [...next] } })
     }
 
-    // Mode B sections
+    // Mode B sections (working / snoozed / settled collapsible & persisted; settled 10 + 25)
     const renderModeB = (): unknown => {
       const hasAny =
         partitioned.pinned.length > 0 ||
@@ -1752,7 +2077,10 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                         {
                           type: 'button',
                           className: 'dsh-ts-load-more',
-                          onClick: () => setSettledVisibleCount((n) => n + SETTLED_PAGE_SIZE),
+                          onClick: () => {
+                            shiftGuardRef.current?.markUserAction(Date.now())
+                            setSettledVisibleCount((n) => n + SETTLED_LOAD_MORE_STEP)
+                          },
                         },
                         t(locale, 'action.loadMoreSettled', { remaining }),
                       )
@@ -1766,20 +2094,40 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       pushSection('pinned', 'section.pinned', partitioned.pinned)
       pushSection('active', 'section.active', partitioned.active)
       if (taskState.prefs.showWorking) {
-        pushSection('working', 'section.working', partitioned.working)
+        pushSection('working', 'section.working', partitioned.working, {
+          collapsible: true,
+          collapsed: collapseState.sections.working,
+          onToggle: () =>
+            updateCollapseState((prev) => ({
+              ...prev,
+              sections: { ...prev.sections, working: !prev.sections.working },
+            })),
+        })
       }
-      pushSection('snoozed', 'section.snoozed', partitioned.snoozed)
+      pushSection('snoozed', 'section.snoozed', partitioned.snoozed, {
+        collapsible: true,
+        collapsed: collapseState.sections.snoozed,
+        onToggle: () =>
+          updateCollapseState((prev) => ({
+            ...prev,
+            sections: { ...prev.sections, snoozed: !prev.sections.snoozed },
+          })),
+      })
       pushSection('settled', 'section.settled', partitioned.settled, {
         collapsible: true,
-        collapsed: settledCollapsed,
-        onToggle: () => setSettledCollapsed((v) => !v),
+        collapsed: collapseState.sections.settled,
+        onToggle: () =>
+          updateCollapseState((prev) => ({
+            ...prev,
+            sections: { ...prev.sections, settled: !prev.sections.settled },
+          })),
         paginate: true,
       })
 
       return sections
     }
 
-    // Mode A (Workspace Tree) — zero degradation
+    // Mode A (Workspace Tree) — zero degradation + persisted workspace collapse
     const renderModeA = (): unknown => {
       const wsItems = workspaceSnap.items ?? []
       const showArchived = taskState.prefs.showArchivedInWorkspace
@@ -1796,7 +2144,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
       const groups: unknown[] = []
       for (const ws of wsItems) {
-        const isCollapsed = Boolean(collapsedWorkspaces[ws.workspaceId])
+        const isCollapsed = Boolean(collapseState.workspaces[ws.workspaceId])
         const rows: EnrichedSession[] = []
         for (const sid of ws.sessionIds ?? []) {
           const s = byId.get(sid)
@@ -1827,9 +2175,12 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                 'data-drag-over': dragOverKey === `ws:${ws.workspaceId}` ? 'true' : undefined,
                 ...wsTriggerProps,
                 onClick: () =>
-                  setCollapsedWorkspaces((prev) => ({
+                  updateCollapseState((prev) => ({
                     ...prev,
-                    [ws.workspaceId]: !prev[ws.workspaceId],
+                    workspaces: {
+                      ...prev.workspaces,
+                      [ws.workspaceId]: !prev.workspaces[ws.workspaceId],
+                    },
                   })),
                 onDragStart: () => setDragState({ kind: 'workspace', id: ws.workspaceId }),
                 onDragOver: (e: DragEvent) => {
@@ -1938,7 +2289,6 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       return groups
     }
 
-    // Active snooze target session for popover
     const snoozeTargetSession = snoozeMenu
       ? enrichedSessions.find((s) => s.id === snoozeMenu.sessionId) ?? null
       : null
@@ -1951,14 +2301,39 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       return !q || p.label.toLowerCase().includes(q)
     })
 
+    const hoverSession = hoverCard
+      ? enrichedSessions.find((s) => s.id === hoverCard.sessionId) ?? null
+      : null
+
+    const showSubToolbar =
+      taskState.prefs.viewMode === 'status' && !searchOpen && !searchQuery.trim()
+    const sortTooltip =
+      sortDirection === 'desc' ? t(locale, 'sort.tooltipDesc') : t(locale, 'sort.tooltipAsc')
+    const sortLabel =
+      sortDirection === 'desc' ? t(locale, 'sort.newest') : t(locale, 'sort.oldest')
+
+    const sweepHintText =
+      sweepState?.active && (sweepState.moved || sweepState.visitedIds.length > 1)
+        ? t(
+            locale,
+            sweepState.action === 'settle'
+              ? 'sweep.settleCount'
+              : sweepState.action === 'reopen'
+                ? 'sweep.reopenCount'
+                : 'sweep.wakeCount',
+            { count: sweepState.visitedIds.length },
+          )
+        : null
+
     return React.createElement(
       'div',
       {
         className: 'dsh-ts-root',
         'data-task-sidebar': 'true',
         'data-view-mode': taskState.prefs.viewMode,
+        'data-sort-direction': sortDirection,
       },
-      // Header bar: "工作区" / "Workspaces" + immediately adjacent 2-segment mode toggle
+      // Header bar: "工作区" + immediately adjacent 2-segment mode toggle
       React.createElement(
         'div',
         { className: 'dsh-ts-header', 'data-sidebar-workspace-header': '' },
@@ -2013,6 +2388,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
               title: t(locale, 'header.search'),
               'aria-label': t(locale, 'header.search'),
               onClick: () => {
+                clearHoverCard()
                 setSearchOpen((prev) => {
                   const next = !prev
                   if (next) setTimeout(() => searchInputRef.current?.focus(), 20)
@@ -2031,7 +2407,10 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
               'data-active': optionsMenuOpen ? 'true' : undefined,
               title: t(locale, 'header.options'),
               'aria-label': t(locale, 'header.options'),
-              onClick: () => setOptionsMenuOpen((v) => !v),
+              onClick: () => {
+                clearHoverCard()
+                setOptionsMenuOpen((v) => !v)
+              },
             },
             IconSvg(React, 14, ICONS.sliders),
           ),
@@ -2070,6 +2449,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                     type: 'button',
                     className: 'dsh-ts-icon-btn',
                     title: t(locale, 'search.clear'),
+                    'aria-label': t(locale, 'search.clear'),
                     onClick: () => setSearchQuery(''),
                   },
                   IconSvg(React, 12, ICONS.close),
@@ -2078,33 +2458,57 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           )
         : null,
 
-      // Mode B project filter pill bar (hidden while searching)
-      taskState.prefs.viewMode === 'status' && !searchQuery.trim()
+      // Mode B sub-toolbar: left Project Filter Pill + right Sort Direction button (#1)
+      showSubToolbar
         ? React.createElement(
             'div',
-            { className: 'dsh-ts-toolbar-sub' },
+            { className: 'dsh-ts-toolbar-sub', 'data-task-subtoolbar': 'true' },
+            React.createElement(
+              'div',
+              { className: 'dsh-ts-toolbar-sub-left' },
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ts-filter-pill',
+                  'data-filtered': filterSet.size > 0 ? 'true' : undefined,
+                  onClick: () => {
+                    clearHoverCard()
+                    setFilterMenuOpen((v) => !v)
+                  },
+                },
+                IconSvg(React, 11.5, ICONS.filter),
+                React.createElement('span', { className: 'dsh-ts-filter-pill-text' }, filterLabel),
+              ),
+              filterSet.size > 0
+                ? React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ts-filter-clear',
+                      onClick: () => {
+                        shiftGuardRef.current?.markUserAction(Date.now())
+                        commitPatch({ prefs: { projectFilter: [] } })
+                      },
+                    },
+                    t(locale, 'filter.clearAll'),
+                  )
+                : null,
+            ),
             React.createElement(
               'button',
               {
                 type: 'button',
-                className: 'dsh-ts-filter-pill',
-                'data-filtered': filterSet.size > 0 ? 'true' : undefined,
-                onClick: () => setFilterMenuOpen((v) => !v),
+                className: 'dsh-ts-sort-btn',
+                'data-sort-toggle': 'true',
+                'data-sort-direction': sortDirection,
+                title: sortTooltip,
+                'aria-label': sortTooltip,
+                onClick: handleToggleSortDirection,
               },
-              IconSvg(React, 11.5, ICONS.filter),
-              React.createElement('span', { className: 'dsh-ts-filter-pill-text' }, filterLabel),
+              IconSvg(React, 12, sortDirection === 'desc' ? ICONS.sortDesc : ICONS.sortAsc),
+              React.createElement('span', null, sortLabel),
             ),
-            filterSet.size > 0
-              ? React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-ts-filter-clear',
-                    onClick: () => commitPatch({ prefs: { projectFilter: [] } }),
-                  },
-                  t(locale, 'filter.clearAll'),
-                )
-              : null,
           )
         : null,
 
@@ -2179,14 +2583,30 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           )
         : null,
 
-      // Scrollable list area bound to DSH section scroller
+      // Scrollable list area bound to DSH section scroller + FLIP/ShiftGuard ref
       React.createElement(
         'div',
         {
-          ref: scroller?.bindScrollerRef,
+          ref: bindListRef,
           className: 'dsh-ts-list',
           role: 'tree',
           'data-sidebar-list-area': '',
+          onScroll: () => {
+            clearHoverCard()
+            const el = listElRef.current
+            if (el && el.scrollTop <= 2 && releasePaddingRef.current > 0) {
+              releasePaddingRef.current = 0
+              el.style.paddingBottom = ''
+            }
+          },
+          onMouseLeave: () => {
+            clearHoverCard()
+            const el = listElRef.current
+            if (el && releasePaddingRef.current > 0) {
+              releasePaddingRef.current = 0
+              el.style.paddingBottom = ''
+            }
+          },
         },
         searchQuery.trim()
           ? renderSearchResults()
@@ -2194,6 +2614,51 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
             ? renderModeB()
             : renderModeA(),
       ),
+
+      // Inline Footer Slot: Drag-to-Settle Sweep Hint OR Aggregated 5s Undo Bar (never occludes rows!)
+      sweepHintText
+        ? React.createElement(
+            'div',
+            {
+              className: 'dsh-ts-footer-bar',
+              'data-kind': 'sweep',
+              role: 'status',
+              'aria-live': 'polite',
+            },
+            React.createElement('span', { className: 'dsh-ts-footer-text' }, sweepHintText),
+          )
+        : undoBatch
+          ? React.createElement(
+              'div',
+              {
+                key: `undo-${undoBatch.createdAt}-${undoBatch.entries.length}`,
+                className: 'dsh-ts-footer-bar',
+                'data-kind': 'undo',
+                'data-undo-count': String(undoBatch.entries.length),
+                role: 'status',
+                'aria-live': 'polite',
+              },
+              React.createElement(
+                'span',
+                { className: 'dsh-ts-footer-text' },
+                formatUndoBatchMessage(undoBatch, locale),
+              ),
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ts-footer-undo-btn',
+                  'data-undo-trigger': 'true',
+                  onClick: triggerUndo,
+                },
+                t(locale, 'undo.button'),
+              ),
+              React.createElement('span', {
+                className: 'dsh-ts-footer-progress',
+                'aria-hidden': 'true',
+              }),
+            )
+          : null,
 
       // View options popover
       optionsMenuOpen
@@ -2287,6 +2752,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                           className: 'dsh-ts-filter-only',
                           onClick: (e: MouseEvent) => {
                             e.stopPropagation()
+                            shiftGuardRef.current?.markUserAction(Date.now())
                             commitPatch({ prefs: { projectFilter: [proj.key] } })
                             setFilterMenuOpen(false)
                           },
@@ -2307,6 +2773,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                       type: 'button',
                       className: 'dsh-ts-popover-item',
                       onClick: () => {
+                        shiftGuardRef.current?.markUserAction(Date.now())
                         commitPatch({ prefs: { projectFilter: [] } })
                         setFilterMenuOpen(false)
                       },
@@ -2340,7 +2807,7 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                       type: 'button',
                       className: 'dsh-ts-popover-item',
                       style: { fontWeight: 560 },
-                      onClick: () => handleWakeNow(snoozeTargetSession),
+                      onClick: () => applyBatchWake([snoozeTargetSession]),
                     },
                     t(locale, 'action.wakeNow'),
                   ),
@@ -2396,22 +2863,15 @@ function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           )
         : null,
 
-      // Bottom 5-second Undo Toast (⌘Z)
-      undoToast
-        ? React.createElement(
-            'div',
-            { className: 'dsh-ts-toast', role: 'status', 'aria-live': 'polite' },
-            React.createElement('span', { style: { flex: '1 1 auto' } }, undoToast.message),
-            React.createElement(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-ts-toast-undo',
-                onClick: triggerUndo,
-              },
-              t(locale, 'toast.undo'),
-            ),
-          )
+      // 350ms delayed Hover Detail Card (Portaled to document.body, pure React.createElement)
+      hoverCard && hoverSession && !snoozeMenu && !filterMenuOpen && !optionsMenuOpen && !sweepState?.active && !renaming
+        ? React.createElement(SessionHoverCard, {
+            session: hoverSession,
+            meta: effectiveMeta[hoverSession.id],
+            statusLabel: statusTooltipOf(hoverSession, Boolean(wokeIds[hoverSession.id])),
+            anchor: hoverCard.anchor,
+            locale,
+          })
         : null,
     )
   }

@@ -17,6 +17,7 @@ import {
   type SessionEvalInput,
   type SessionNormalizationResult,
   type SnoozePresetId,
+  type SortDirection,
   type TaskSectionId,
   type TaskSessionMeta,
   type TaskSessionMetaPatch,
@@ -246,11 +247,31 @@ export function activeSortRank(input: SessionEvalInput): 0 | 1 | 2 | 3 {
   return 3
 }
 
-export function sortActiveSessions<T extends SessionEvalInput>(items: readonly T[]): T[] {
+export function sortActiveSessions<T extends SessionEvalInput>(
+  items: readonly T[],
+  sortDirection: SortDirection = 'desc',
+): T[] {
   return [...items].sort((a, b) => {
     const rankDiff = activeSortRank(a) - activeSortRank(b)
     if (rankDiff !== 0) return rankDiff
-    const timeDiff = b.lastActivityAt - a.lastActivityAt
+    const timeDiff =
+      sortDirection === 'asc'
+        ? a.lastActivityAt - b.lastActivityAt
+        : b.lastActivityAt - a.lastActivityAt
+    if (timeDiff !== 0) return timeDiff
+    return a.id.localeCompare(b.id)
+  })
+}
+
+export function sortWorkingSessions<T extends SessionEvalInput>(
+  items: readonly T[],
+  sortDirection: SortDirection = 'desc',
+): T[] {
+  return [...items].sort((a, b) => {
+    const timeDiff =
+      sortDirection === 'asc'
+        ? a.lastActivityAt - b.lastActivityAt
+        : b.lastActivityAt - a.lastActivityAt
     if (timeDiff !== 0) return timeDiff
     return a.id.localeCompare(b.id)
   })
@@ -259,6 +280,7 @@ export function sortActiveSessions<T extends SessionEvalInput>(items: readonly T
 export function sortSnoozedSessions<T extends SessionEvalInput>(
   items: readonly T[],
   metaMap: Readonly<Record<string, TaskSessionMeta>>,
+  sortDirection: SortDirection = 'desc',
 ): T[] {
   return [...items].sort((a, b) => {
     const aUntil = metaMap[a.id]?.snoozedUntil ?? 'inf'
@@ -272,7 +294,10 @@ export function sortSnoozedSessions<T extends SessionEvalInput>(
       const bMs = parseIsoMs(bUntil) ?? Number.MAX_SAFE_INTEGER
       if (aMs !== bMs) return aMs - bMs
     }
-    const timeDiff = b.lastActivityAt - a.lastActivityAt
+    const timeDiff =
+      sortDirection === 'asc'
+        ? a.lastActivityAt - b.lastActivityAt
+        : b.lastActivityAt - a.lastActivityAt
     if (timeDiff !== 0) return timeDiff
     return a.id.localeCompare(b.id)
   })
@@ -281,11 +306,14 @@ export function sortSnoozedSessions<T extends SessionEvalInput>(
 export function sortSettledSessions<T extends SessionEvalInput>(
   items: readonly T[],
   metaMap: Readonly<Record<string, TaskSessionMeta>>,
+  sortDirection: SortDirection = 'desc',
 ): T[] {
   return [...items].sort((a, b) => {
     const aMs = parseIsoMs(metaMap[a.id]?.settledAt) ?? a.lastActivityAt
     const bMs = parseIsoMs(metaMap[b.id]?.settledAt) ?? b.lastActivityAt
-    if (bMs !== aMs) return bMs - aMs
+    if (aMs !== bMs) {
+      return sortDirection === 'asc' ? aMs - bMs : bMs - aMs
+    }
     return a.id.localeCompare(b.id)
   })
 }
@@ -387,6 +415,7 @@ export function validateStatePatch(
       'showWorking',
       'showArchivedInWorkspace',
       'autoNext',
+      'sortDirection',
       'projectFilter',
     ])
     for (const key of Object.keys(p)) {
@@ -399,6 +428,7 @@ export function validateStatePatch(
       showWorking?: boolean
       showArchivedInWorkspace?: boolean
       autoNext?: boolean
+      sortDirection?: SortDirection
       projectFilter?: string[]
     } = {}
     if (p.viewMode !== undefined) {
@@ -424,6 +454,12 @@ export function validateStatePatch(
         return { ok: false, error: 'prefs.autoNext must be a boolean' }
       }
       cleaned.autoNext = p.autoNext
+    }
+    if (p.sortDirection !== undefined) {
+      if (p.sortDirection !== 'desc' && p.sortDirection !== 'asc') {
+        return { ok: false, error: 'prefs.sortDirection must be "desc" or "asc"' }
+      }
+      cleaned.sortDirection = p.sortDirection
     }
     if (p.projectFilter !== undefined) {
       if (!Array.isArray(p.projectFilter)) {
@@ -523,6 +559,7 @@ export function applyStatePatch(
         showArchivedInWorkspace:
           patch.prefs.showArchivedInWorkspace ?? current.prefs.showArchivedInWorkspace,
         autoNext: patch.prefs.autoNext ?? current.prefs.autoNext,
+        sortDirection: patch.prefs.sortDirection ?? current.prefs.sortDirection,
         projectFilter:
           patch.prefs.projectFilter !== undefined
             ? [...patch.prefs.projectFilter]
