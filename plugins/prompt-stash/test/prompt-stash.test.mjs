@@ -370,13 +370,14 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
     assert.equal(matchPromptStashShortcut({ code: 'KeyS', metaKey: true, shiftKey: true, isComposing: true }, true), null)
     assert.equal(matchPromptStashShortcut({ code: 'KeyA', metaKey: true, shiftKey: true }, true), null)
 
-    // 4. Phase guard & ear anchor offset
+    // 4. Phase guard & ear anchor offset (respects collapsed rightbar!)
     assert.equal(canRestoreInPhase('plain'), true)
     assert.equal(canRestoreInPhase('claimed'), true)
     assert.equal(canRestoreInPhase('sending'), false)
     assert.equal(canRestoreInPhase('submitting'), false)
     assert.equal(computeEarRightOffsetPx(null, 1440), 0)
     assert.equal(computeEarRightOffsetPx({ left: 1080, width: 360 }, 1440), 360)
+    assert.equal(computeEarRightOffsetPx({ left: 792, width: 648 }, 1440, true), 0)
 
     // 5. Bilingual zh/en parity & slot registration
     const zhKeys = Object.keys(PROMPT_STASH_MESSAGES.zh).sort()

@@ -285,9 +285,10 @@ export function mergeDraftSnapshots(
 export function computeEarRightOffsetPx(
   rightbarRect: { readonly left: number; readonly width: number } | null | undefined,
   viewportWidth: number,
+  rightbarCollapsed: boolean = false,
 ): number {
-  if (!rightbarRect || !Number.isFinite(viewportWidth) || viewportWidth <= 0) return 0
-  if (rightbarRect.width > 4 && rightbarRect.left < viewportWidth) {
+  if (rightbarCollapsed || !rightbarRect || !Number.isFinite(viewportWidth) || viewportWidth <= 0) return 0
+  if (rightbarRect.width > 0 && rightbarRect.left > 0 && rightbarRect.left < viewportWidth) {
     return Math.max(0, Math.round(viewportWidth - rightbarRect.left))
   }
   return 0
@@ -921,11 +922,27 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
     React.useEffect(() => {
       if (typeof window === 'undefined' || typeof document === 'undefined') return
       const measure = () => {
-        const rightbarEl =
-          document.querySelector<HTMLElement>('[data-sidebar-right-panel]')
-          ?? document.querySelector<HTMLElement>('[data-slot="rightbar"]')
-        const rect = rightbarEl ? rightbarEl.getBoundingClientRect() : null
-        const nextOffset = computeEarRightOffsetPx(rect, window.innerWidth)
+        const collapsed = document.querySelector('[data-rightbar-collapsed]') !== null
+        if (collapsed) {
+          setEarRightPx((prev) => (prev === 0 ? prev : 0))
+          return
+        }
+        const divider = document.querySelector<HTMLElement>('[data-side="rightbar"]')
+        const candidate =
+          divider
+          ?? document.querySelector<HTMLElement>('[data-sidebar-right-open]')
+          ?? document.querySelector<HTMLElement>('[data-sidebar-right-panel]')
+        let rect: { readonly left: number; readonly width: number } | null = null
+        if (candidate) {
+          const style = window.getComputedStyle(candidate)
+          if (style.display !== 'none' && style.visibility !== 'hidden') {
+            const r = candidate.getBoundingClientRect()
+            if (r.height > 0 && (divider !== null || r.width > 4)) {
+              rect = { left: r.left, width: Math.max(r.width, 1) }
+            }
+          }
+        }
+        const nextOffset = computeEarRightOffsetPx(rect, window.innerWidth, false)
         setEarRightPx((prev) => (prev === nextOffset ? prev : nextOffset))
       }
       measure()
