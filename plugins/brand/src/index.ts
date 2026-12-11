@@ -12,7 +12,7 @@ import { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri } from './logo.ts'
 export { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri }
 
 export const name = 'dsh-sora-brand'
-export const BRAND_RELEASE_VERSION = 'v0.2.1'
+export const BRAND_RELEASE_VERSION = 'v0.2.2'
 export const FAVICON_ROUTE_PATH = '/api/dsh-sora/brand/favicon.svg'
 export const MAX_FEEDBACK_LENGTH = 120
 

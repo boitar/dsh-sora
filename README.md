@@ -1,4 +1,4 @@
-# DSH Sora (`v0.2.1`)
+# DSH Sora (`v0.2.2`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
 
