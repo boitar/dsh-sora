@@ -57,6 +57,7 @@ from build_common import (
     patch_official_bundles_web_template,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
+    patch_settings_general_version_label,
     patch_ui_plugin_manager_offline,
     sha256_file,
 )
@@ -1243,6 +1244,13 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-conversation/lib/client.js")
     preview_patch_results = [patch_remove_preview_badge(p) for p in ui_conv_dirs]
 
+    ui_general_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-settings-general") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_general_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-settings-general/lib/client.js")
+    version_label_patch_results = [patch_settings_general_version_label(p) for p in ui_general_dirs]
+
     # 6c. Mandatory security hardening patch for `dsh-annotation`: fail-closed HTTP 503
     # whenever the connection auth service is missing, incomplete, or throws.
     annotation_dirs = [
@@ -1354,6 +1362,7 @@ def build_runtime(
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
         "previewBadgeRemoved": preview_patch_results,
+        "settingsGeneralVersionLabel": version_label_patch_results,
         "dshAnnotationFailClosed": annotation_patch_results,
     }
     size_report["skills"] = skills_info

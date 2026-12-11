@@ -1373,3 +1373,64 @@ def patch_official_bundles_web_template(
             src_patched = True
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_settings_general_version_label(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Clarify the General Settings version row label in
+    `@deepseek-ai/dsh-client-ui-settings-general` (`lib/client.js` and, when
+    present, `src/client/locales.ts`), strictly scoped to the
+    `general.currentVersion` key:
+      - zh: `当前版本：{version}` -> `当前 DSH 版本：{version}`
+      - en: `Current version: {version}` -> `Current DSH version: {version}`
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is absent and
+    RuntimeError if any required key anchor is missing.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected compiled ui-settings-general client bundle missing: {client_js}")
+
+    js_text = client_js.read_text(encoding="utf-8")
+    js_pairs: tuple[tuple[str, str], ...] = (
+        ('"general.currentVersion":`当前版本：{version}`', '"general.currentVersion":`当前 DSH 版本：{version}`'),
+        ('"general.currentVersion":`Current version: {version}`', '"general.currentVersion":`Current DSH version: {version}`'),
+    )
+    js_patched = False
+    if not all(new in js_text for _old, new in js_pairs):
+        for idx, (old, new) in enumerate(js_pairs, 1):
+            if new in js_text:
+                continue
+            if old not in js_text:
+                raise RuntimeError(
+                    f"Failed to patch ui-settings-general lib/client.js ({client_js}) hunk #{idx}: "
+                    "general.currentVersion anchor not found"
+                )
+            js_text = js_text.replace(old, new, 1)
+            js_patched = True
+        if js_patched:
+            client_js.write_text(js_text, encoding="utf-8")
+
+    locales_ts = pkg_dir / "src" / "client" / "locales.ts"
+    src_patched = False
+    if locales_ts.is_file():
+        ts_text = locales_ts.read_text(encoding="utf-8")
+        ts_pairs: tuple[tuple[str, str], ...] = (
+            ("'general.currentVersion': '当前版本：{version}',", "'general.currentVersion': '当前 DSH 版本：{version}',"),
+            ("'general.currentVersion': 'Current version: {version}',", "'general.currentVersion': 'Current DSH version: {version}',"),
+        )
+        if not all(new in ts_text for _old, new in ts_pairs):
+            for idx, (old, new) in enumerate(ts_pairs, 1):
+                if new in ts_text:
+                    continue
+                if old not in ts_text:
+                    raise RuntimeError(
+                        f"Failed to patch ui-settings-general src/client/locales.ts ({locales_ts}) hunk #{idx}: "
+                        "general.currentVersion anchor not found"
+                    )
+                ts_text = ts_text.replace(old, new, 1)
+                src_patched = True
+            if src_patched:
+                locales_ts.write_text(ts_text, encoding="utf-8")
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}

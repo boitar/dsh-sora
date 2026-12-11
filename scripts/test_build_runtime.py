@@ -925,6 +925,42 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 patch_official_bundles_web_template(ob_dir)
 
+    def test_patch_settings_general_version_label_idempotent_and_strict(self) -> None:
+        from build_common import patch_settings_general_version_label
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "@deepseek-ai" / "dsh-client-ui-settings-general"
+            (pkg / "lib").mkdir(parents=True)
+            (pkg / "src" / "client").mkdir(parents=True)
+            (pkg / "lib" / "client.js").write_text(
+                'const zh={"general.currentVersion":`当前版本：{version}`,"other":`当前版本：{version}`};'
+                'const en={"general.currentVersion":`Current version: {version}`,"other":`Current version: {version}`};',
+                encoding="utf-8",
+            )
+            (pkg / "src" / "client" / "locales.ts").write_text(
+                "export const zh = {\n  'general.currentVersion': '当前版本：{version}',\n}\n"
+                "export const en = {\n  'general.currentVersion': 'Current version: {version}',\n}\n",
+                encoding="utf-8",
+            )
+
+            r1 = patch_settings_general_version_label(pkg)
+            self.assertEqual(r1, {"libJsPatched": True, "srcTsPatched": True})
+            js_after = (pkg / "lib" / "client.js").read_text(encoding="utf-8")
+            self.assertIn('"general.currentVersion":`当前 DSH 版本：{version}`', js_after)
+            self.assertIn('"general.currentVersion":`Current DSH version: {version}`', js_after)
+            # Unrelated keys must remain untouched.
+            self.assertIn('"other":`当前版本：{version}`', js_after)
+            self.assertIn('"other":`Current version: {version}`', js_after)
+
+            # Idempotent second call
+            r2 = patch_settings_general_version_label(pkg)
+            self.assertEqual(r2, {"libJsPatched": False, "srcTsPatched": False})
+
+            # Missing anchor must raise RuntimeError
+            (pkg / "lib" / "client.js").write_text("const x = 1;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_settings_general_version_label(pkg)
+
 
 if __name__ == "__main__":
     unittest.main()
