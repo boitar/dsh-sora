@@ -1526,3 +1526,287 @@ def patch_brand_document_title(
         "layoutJsPatched": layout_js_patched,
         "layoutSrcPatched": layout_src_patched,
     }
+
+
+_DSH_ARTIFACT_PROMPT_ANCHOR = (
+    "function registerPromptSection(ctx, service) {\n"
+    '\tconst systemPrompt = ctx.get("systemPrompt");\n'
+    "\tif (systemPrompt === undefined) return;\n"
+    "\t// Order 150 sits in the 100–199 tool-guidance band, after the harness\n"
+    "\t// identity (-100) and the deployment persona (0).\n"
+    '\tsystemPrompt.section({ name: "artifact", order: 150, text: promptSection(service.root) });\n'
+    "}"
+)
+
+_DSH_ARTIFACT_DIVISION_PROMPT = (
+    "## 工件 (Artifact) 与对话内嵌组件 (dsh-ui) 分工规范\n\n"
+    "- **轻量对话内嵌小组件**（单张表格、单个图表、交互选择题、简短流程图或局部状态卡片）：使用 `dsh-ui` 在对话中直接渲染。\n"
+    "- **完整独立交付物**（完整分析报告、可交互 HTML 页面、原型设计、数据看板、幻灯片/PPT，或用户明确要求使用「工件 / Artifact / 报告页面 / PPT」）："
+    '**必须**调用 `artifact` 工具（`command: "write"`，幻灯片设置 `kind: "slides"`）生成独立工件，严禁仅用工作区普通写文件工具代替 Artifact。'
+)
+
+_DSH_ARTIFACT_PROMPT_REPLACEMENT = (
+    "function registerPromptSection(ctx, service) {\n"
+    "\t/* dsh-mygo-artifact-reactive-and-division */\n"
+    "\tconst mountPrompt = (targetCtx) => {\n"
+    '\t\tconst systemPrompt = targetCtx?.systemPrompt ?? (typeof targetCtx?.get === "function" ? targetCtx.get("systemPrompt") : undefined);\n'
+    "\t\tif (systemPrompt === undefined) return;\n"
+    '\t\tsystemPrompt.section({ name: "artifact", order: 150, text: promptSection(service.root) });\n'
+    '\t\tsystemPrompt.section({ name: "artifact-genui-division", order: 9910, text: '
+    + json.dumps(_DSH_ARTIFACT_DIVISION_PROMPT, ensure_ascii=False)
+    + " });\n"
+    "\t};\n"
+    '\tif (typeof ctx?.inject === "function") {\n'
+    '\t\tctx.inject(["systemPrompt"], mountPrompt);\n'
+    "\t} else {\n"
+    "\t\tmountPrompt(ctx);\n"
+    "\t}\n"
+    "}"
+)
+
+_DSH_ARTIFACT_SKILL_ANCHOR = (
+    "function registerSkill(ctx, service) {\n"
+    '\tconst skills = ctx.get("skills");\n'
+    "\tif (skills === undefined) return;\n"
+    "\tskills.register({\n"
+    '\t\tname: "writing-artifacts",\n'
+    "\t\tdescription:\n"
+    '\t\t\t"Author or revise an artifact: a self-contained HTML document rendered for the user in a sandboxed iframe. Use when producing a report, dashboard, diagram, reference page, or small interactive tool with the `artifact` tool — it covers where artifacts are stored, what the sandbox forbids (no network, no storage, no external CSS/JS/fonts), the required document shape, and when an artifact is the wrong answer.",\n'
+    '\t\tsource: "runtime",\n'
+    "\t\tcontent: skillContent(service.root),\n"
+    "\t});\n"
+    "}"
+)
+
+_DSH_ARTIFACT_SKILL_REPLACEMENT = (
+    "function registerSkill(ctx, service) {\n"
+    "\t/* dsh-mygo-artifact-reactive-skill */\n"
+    "\tconst mountSkill = (targetCtx) => {\n"
+    '\t\tconst skills = targetCtx?.skills ?? (typeof targetCtx?.get === "function" ? targetCtx.get("skills") : undefined);\n'
+    "\t\tif (skills === undefined) return;\n"
+    "\t\tskills.register({\n"
+    '\t\t\tname: "writing-artifacts",\n'
+    "\t\t\tdescription:\n"
+    '\t\t\t\t"Author or revise an artifact: a self-contained HTML document rendered for the user in a sandboxed iframe. Use when producing a report, dashboard, diagram, reference page, or small interactive tool with the `artifact` tool — it covers where artifacts are stored, what the sandbox forbids (no network, no storage, no external CSS/JS/fonts), the required document shape, and when an artifact is the wrong answer.",\n'
+    '\t\t\tsource: "runtime",\n'
+    "\t\t\tcontent: skillContent(service.root),\n"
+    "\t\t});\n"
+    "\t};\n"
+    '\tif (typeof ctx?.inject === "function") {\n'
+    '\t\tctx.inject(["skills"], mountSkill);\n'
+    "\t} else {\n"
+    "\t\tmountSkill(ctx);\n"
+    "\t}\n"
+    "}"
+)
+
+_DSH_ARTIFACT_TEXT_FONTS_ANCHOR = 'its typefaces in Google Fonts \\`<link rel="stylesheet">\\`s in the \\`<head>\\`,'
+_DSH_ARTIFACT_TEXT_FONTS_REPLACEMENT = (
+    'its typefaces using a pure offline local system font stack '
+    '(e.g. \\`system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif\\`; '
+    'never include external font CDN \\`<link>\\` tags),'
+)
+
+_DSH_ARTIFACT_CLIENT_ZH_ANCHOR = (
+    '"empty.hint":"\\u8BA9\\u667A\\u80FD\\u4F53\\u5199\\u4E00\\u4EFD\\u62A5\\u544A\\u6216\\u6587\\u6863\\uFF0C'
+    '\\u5B83\\u4EEC\\u4F1A\\u51FA\\u73B0\\u5728\\u8FD9\\u91CC",'
+)
+_DSH_ARTIFACT_CLIENT_ZH_REPLACEMENT = (
+    _DSH_ARTIFACT_CLIENT_ZH_ANCHOR
+    + '"empty.example":"\\u8BD5\\u8BD5\\u8BF4\\uFF1A\\u5E2E\\u6211\\u751F\\u6210\\u4E00\\u4EFD\\u53EF\\u89C6\\u5316'
+    + '\\u5206\\u6790\\u62A5\\u544A\\uFF08\\u7528\\u5DE5\\u4EF6\\u5C55\\u793A\\uFF09",'
+    + '"card.preview":"\\u5728\\u53F3\\u4FA7\\u680F\\u9884\\u89C8",'
+    + '"card.badge.html":"HTML",'
+    + '"card.badge.slides":"\\u5E7B\\u706F\\u7247",'
+    + '"card.badge.artifact":"Artifact",'
+)
+
+_DSH_ARTIFACT_CLIENT_EN_ANCHOR = '"empty.hint":"Ask the agent for a report or document and it will appear here",'
+_DSH_ARTIFACT_CLIENT_EN_REPLACEMENT = (
+    _DSH_ARTIFACT_CLIENT_EN_ANCHOR
+    + '"empty.example":"Try saying: Create a visual analysis report (display as an Artifact)",'
+    + '"card.preview":"Preview in sidebar",'
+    + '"card.badge.html":"HTML",'
+    + '"card.badge.slides":"Slides",'
+    + '"card.badge.artifact":"Artifact",'
+)
+
+_DSH_ARTIFACT_CLIENT_CSS_ANCHOR = (
+    ".dsh-artifact__tool{display:flex;align-items:center;width:100%;box-sizing:border-box;"
+    "min-height:24px;color:var(--dsw-alias-label-secondary)}"
+)
+_DSH_ARTIFACT_CLIENT_CSS_REPLACEMENT = (
+    _DSH_ARTIFACT_CLIENT_CSS_ANCHOR
+    + ".dsh-artifact__card{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;"
+    "box-sizing:border-box;padding:8px 11px;margin:4px 0;border-radius:10px;"
+    "border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));"
+    "background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.05));color:var(--dsw-alias-label-primary)}"
+    ".dsh-artifact__card-main{display:flex;align-items:center;gap:8px;min-width:0;flex:1}"
+    ".dsh-artifact__card-title{font-size:13px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+    ".dsh-artifact__card-badge{flex:none;font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;"
+    "background:var(--dsw-alias-interactive-bg-active,rgba(43,92,230,.14));"
+    "color:var(--dsw-alias-state-business-primary,#2b5ce6)}"
+    ".dsh-artifact__card-btn{flex:none;appearance:none;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.26));"
+    "background:var(--dsw-alias-bg-base,transparent);color:var(--dsw-alias-state-business-primary,#2b5ce6);"
+    "font-size:12px;font-weight:550;padding:4px 10px;border-radius:7px;cursor:pointer;white-space:nowrap}"
+    ".dsh-artifact__card-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(43,92,230,.08))}"
+    ".dsh-artifact__emptyexample{margin-top:8px;font-size:12px;line-height:18px;color:var(--dsw-alias-label-tertiary);"
+    "padding:6px 10px;border-radius:8px;border:1px dashed var(--dsw-alias-border-l2,rgba(128,128,128,.25))}"
+)
+
+_DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR = (
+    'function se(y){let A=typeof y.t=="function"?y.t:f=>f,D=ue(y.block),z=At[D.command],'
+    'T=A("row.openTitle",{name:D.name}),Q=typeof y.revealArtifact=="function",'
+    'le=i.useRef(!D.settled),ve=i.useRef(!1);'
+    'i.useEffect(()=>{le.current&&!ve.current&&D.openable&&D.command==="write"&&'
+    'typeof y.showArtifact=="function"&&(ve.current=!0,y.showArtifact(D.name))},'
+    '[D.openable,D.command,D.name,y.showArtifact]);'
+    'let L=D.openable&&Q?i.createElement("button",{type:"button",className:"dsh-artifact__link",'
+    'title:T,"aria-label":T,onClick:f=>{f.stopPropagation(),y.revealArtifact(D.name)}},D.name):null,'
+    'E=D.state==="preparing"?A("row.preparing"):D.errorSummary??(D.command===""?A("row.unknown"):null);'
+    'return i.createElement("div",{className:"dsh-artifact__tool","data-tool":"artifact","data-state":D.state},'
+    'i.createElement("span",{className:"dsh-artifact__toollead","aria-hidden":!0},'
+    'be.document===null?null:i.createElement(be.document,{size:14})),'
+    'i.createElement("span",{className:"dsh-artifact__tooltitle"},A("row.title")),'
+    'i.createElement("span",{className:"dsh-artifact__toolsep","aria-hidden":!0}),'
+    'z===void 0?null:i.createElement("span",{className:"dsh-artifact__toolcmd"},A(z)),L,'
+    'E===null?null:i.createElement("span",{className:"dsh-artifact__toolnote"},E))}'
+)
+
+_DSH_ARTIFACT_CLIENT_TOOLVIEW_REPLACEMENT = (
+    "function se(y){/* dsh-mygo-artifact-card-and-event */"
+    'let A=typeof y.t=="function"?y.t:f=>f,D=ue(y.block),rawArgs=Ue(y.block),z=At[D.command],'
+    'T=A("row.openTitle",{name:D.name}),Q=typeof y.revealArtifact=="function"||typeof y.showArtifact=="function",'
+    "le=i.useRef(!D.settled),ve=i.useRef(!1),evSent=i.useRef(!1);"
+    'i.useEffect(()=>{le.current&&!ve.current&&D.openable&&D.command==="write"&&'
+    'typeof y.showArtifact=="function"&&(ve.current=!0,y.showArtifact(D.name))},'
+    "[D.openable,D.command,D.name,y.showArtifact]);"
+    'i.useEffect(()=>{if(!evSent.current&&D.settled&&D.state==="ok"&&(D.command==="write"||D.command==="delete")){'
+    'evSent.current=!0;if(typeof window!="undefined"&&typeof window.dispatchEvent=="function"){'
+    'try{window.dispatchEvent(new CustomEvent("dsh-artifact:changed",{detail:{command:D.command,name:D.name}}))}catch{}}}}'
+    ",[D.settled,D.state,D.command,D.name]);"
+    "let openFn=f=>{f.stopPropagation();if(typeof y.revealArtifact==\"function\")y.revealArtifact(D.name);"
+    "else if(typeof y.showArtifact==\"function\")y.showArtifact(D.name)};"
+    'let E=D.state==="preparing"?A("row.preparing"):D.errorSummary??(D.command===""?A("row.unknown"):null);'
+    'if(D.openable&&Q&&(D.command==="write"||D.command==="read")){'
+    'let rawContent=typeof rawArgs.content=="string"?rawArgs.content:"";'
+    'let titleMatch=/<title[^>]*>([^<]{1,120})<\\/title>/i.exec(rawContent);'
+    'let cardTitle=(titleMatch&&titleMatch[1]?titleMatch[1].trim():"")||D.name||A("row.title");'
+    'let badgeKey=rawArgs.kind==="slides"?"card.badge.slides":(D.name.endsWith(".html")?"card.badge.html":"card.badge.artifact");'
+    'return i.createElement("div",{className:"dsh-artifact__card","data-tool":"artifact","data-state":D.state,"data-artifact-card":"true"},'
+    'i.createElement("div",{className:"dsh-artifact__card-main"},'
+    'i.createElement("span",{className:"dsh-artifact__toollead","aria-hidden":!0},'
+    'be.document===null?null:i.createElement(be.document,{size:16})),'
+    'i.createElement("span",{className:"dsh-artifact__card-title",title:cardTitle},cardTitle),'
+    'i.createElement("span",{className:"dsh-artifact__card-badge"},A(badgeKey))),'
+    'i.createElement("button",{type:"button",className:"dsh-artifact__card-btn",title:T,"aria-label":T,onClick:openFn},A("card.preview")))}'
+    'let L=D.openable&&Q?i.createElement("button",{type:"button",className:"dsh-artifact__link",'
+    'title:T,"aria-label":T,onClick:openFn},D.name):null;'
+    'return i.createElement("div",{className:"dsh-artifact__tool","data-tool":"artifact","data-state":D.state},'
+    'i.createElement("span",{className:"dsh-artifact__toollead","aria-hidden":!0},'
+    'be.document===null?null:i.createElement(be.document,{size:14})),'
+    'i.createElement("span",{className:"dsh-artifact__tooltitle"},A("row.title")),'
+    'i.createElement("span",{className:"dsh-artifact__toolsep","aria-hidden":!0}),'
+    'z===void 0?null:i.createElement("span",{className:"dsh-artifact__toolcmd"},A(z)),L,'
+    'E===null?null:i.createElement("span",{className:"dsh-artifact__toolnote"},E))}'
+)
+
+_DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR = "i.useEffect(()=>{Tt()},[Tt]);"
+_DSH_ARTIFACT_CLIENT_LIST_EFFECT_REPLACEMENT = (
+    "i.useEffect(()=>{Tt()},[Tt]);"
+    'i.useEffect(()=>{if(typeof window=="undefined")return;let onCh=()=>{Tt()};'
+    'window.addEventListener("dsh-artifact:changed",onCh);'
+    'return()=>{window.removeEventListener("dsh-artifact:changed",onCh)}},[Tt]);'
+)
+
+_DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR = (
+    'i.createElement("div",{className:"dsh-artifact__emptyhint"},T(Q?"empty.sessionHint":"empty.hint")),'
+)
+_DSH_ARTIFACT_CLIENT_EMPTY_REPLACEMENT = (
+    _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR
+    + 'i.createElement("div",{className:"dsh-artifact__emptyexample"},T("empty.example")),'
+)
+
+
+def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Harden and enhance `dsh-artifact` (`lib/index.js`, `lib/text.js`, `lib/client.js`):
+      1. `lib/index.js`: convert `registerPromptSection` and `registerSkill` to reactive
+         `ctx.inject(['systemPrompt'], ...)` and `ctx.inject(['skills'], ...)` to eliminate
+         startup registration races, and register the high-priority (`order: 9910`) Chinese
+         division-of-labor guidance between `dsh-ui` and `artifact`.
+      2. `lib/text.js`: remove Google Fonts external `<link>` guidance in `slidesGuide()`
+         in favor of pure offline local system font stacks.
+      3. `lib/client.js`: upgrade `tool.call.toolview` (`key: "artifact"`) to a pure
+         `React.createElement` card (zero `dangerouslySetInnerHTML`) with title, format
+         badge, and explicit "Preview in sidebar" button; dispatch `dsh-artifact:changed`
+         on `write`/`delete` settlement and auto-refresh artifact list with `useEffect`
+         cleanup; add bilingual empty-state prompt example hint.
+
+    Idempotent; raises FileNotFoundError if any required file is missing and RuntimeError
+    if any upstream anchor cannot be found.
+    """
+    index_js = pkg_dir / "lib" / "index.js"
+    text_js = pkg_dir / "lib" / "text.js"
+    client_js = pkg_dir / "lib" / "client.js"
+    for req_file in (index_js, text_js, client_js):
+        if not req_file.is_file():
+            raise FileNotFoundError(f"Expected dsh-artifact file missing: {req_file}")
+
+    # 1. Patch lib/index.js
+    idx_raw = index_js.read_text(encoding="utf-8")
+    idx_patched = False
+    if "/* dsh-mygo-artifact-reactive-and-division */" not in idx_raw:
+        norm = idx_raw.replace("\r\n", "\n")
+        if _DSH_ARTIFACT_PROMPT_ANCHOR not in norm:
+            raise RuntimeError(
+                f"Failed to patch dsh-artifact lib/index.js ({index_js}): registerPromptSection anchor not found"
+            )
+        if _DSH_ARTIFACT_SKILL_ANCHOR not in norm:
+            raise RuntimeError(
+                f"Failed to patch dsh-artifact lib/index.js ({index_js}): registerSkill anchor not found"
+            )
+        norm = norm.replace(_DSH_ARTIFACT_PROMPT_ANCHOR, _DSH_ARTIFACT_PROMPT_REPLACEMENT, 1)
+        norm = norm.replace(_DSH_ARTIFACT_SKILL_ANCHOR, _DSH_ARTIFACT_SKILL_REPLACEMENT, 1)
+        index_js.write_text(norm, encoding="utf-8")
+        idx_patched = True
+
+    # 2. Patch lib/text.js (remove Google Fonts external link guidance)
+    txt_raw = text_js.read_text(encoding="utf-8")
+    txt_patched = False
+    if _DSH_ARTIFACT_TEXT_FONTS_REPLACEMENT not in txt_raw:
+        if _DSH_ARTIFACT_TEXT_FONTS_ANCHOR not in txt_raw:
+            raise RuntimeError(
+                f"Failed to patch dsh-artifact lib/text.js ({text_js}): Google Fonts slidesGuide anchor not found"
+            )
+        patched_txt = txt_raw.replace(_DSH_ARTIFACT_TEXT_FONTS_ANCHOR, _DSH_ARTIFACT_TEXT_FONTS_REPLACEMENT, 1)
+        text_js.write_text(patched_txt, encoding="utf-8")
+        txt_patched = True
+
+    # 3. Patch lib/client.js (explicit Artifact card, real-time refresh listener, empty-state example)
+    cli_raw = client_js.read_text(encoding="utf-8")
+    cli_patched = False
+    if "/* dsh-mygo-artifact-card-and-event */" not in cli_raw:
+        replacements: tuple[tuple[str, str, str], ...] = (
+            ("zh-locale", _DSH_ARTIFACT_CLIENT_ZH_ANCHOR, _DSH_ARTIFACT_CLIENT_ZH_REPLACEMENT),
+            ("en-locale", _DSH_ARTIFACT_CLIENT_EN_ANCHOR, _DSH_ARTIFACT_CLIENT_EN_REPLACEMENT),
+            ("card-css", _DSH_ARTIFACT_CLIENT_CSS_ANCHOR, _DSH_ARTIFACT_CLIENT_CSS_REPLACEMENT),
+            ("toolview-card", _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR, _DSH_ARTIFACT_CLIENT_TOOLVIEW_REPLACEMENT),
+            ("list-refresh-effect", _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR, _DSH_ARTIFACT_CLIENT_LIST_EFFECT_REPLACEMENT),
+            ("empty-example", _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR, _DSH_ARTIFACT_CLIENT_EMPTY_REPLACEMENT),
+        )
+        patched_cli = cli_raw
+        for label, old, new in replacements:
+            if old not in patched_cli:
+                raise RuntimeError(
+                    f"Failed to patch dsh-artifact lib/client.js ({client_js}): {label} anchor not found"
+                )
+            patched_cli = patched_cli.replace(old, new, 1)
+        client_js.write_text(patched_cli, encoding="utf-8")
+        cli_patched = True
+
+    return {
+        "indexJsPatched": idx_patched,
+        "textJsPatched": txt_patched,
+        "clientJsPatched": cli_patched,
+    }

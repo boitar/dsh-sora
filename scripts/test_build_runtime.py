@@ -1007,6 +1007,126 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 patch_brand_document_title(nm, brand_name="DSH MyGo")
 
+    def test_patch_dsh_artifact_idempotent_strict_and_runtime_verified(self) -> None:
+        import subprocess
+
+        from build_common import (
+            _DSH_ARTIFACT_CLIENT_CSS_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_EN_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_ZH_ANCHOR,
+            _DSH_ARTIFACT_PROMPT_ANCHOR,
+            _DSH_ARTIFACT_SKILL_ANCHOR,
+            _DSH_ARTIFACT_TEXT_FONTS_ANCHOR,
+            find_host_node24,
+            patch_dsh_artifact,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-artifact"
+            lib = pkg / "lib"
+            lib.mkdir(parents=True)
+
+            index_src = (
+                "function promptSection(root) { return 'root=' + root; }\n"
+                "function skillContent(root) { return '# Skill ' + root; }\n"
+                + _DSH_ARTIFACT_PROMPT_ANCHOR + "\n"
+                + _DSH_ARTIFACT_SKILL_ANCHOR + "\n"
+                + "export { registerPromptSection, registerSkill };\n"
+            )
+            text_src = (
+                "export function slidesGuide() {\n"
+                "  return `Put its name in \\`<title>\\`, "
+                + _DSH_ARTIFACT_TEXT_FONTS_ANCHOR
+                + " and defaults.`;\n"
+                "}\n"
+            )
+            client_src = (
+                "const u={" + _DSH_ARTIFACT_CLIENT_ZH_ANCHOR + "};\n"
+                "const c={" + _DSH_ARTIFACT_CLIENT_EN_ANCHOR + "};\n"
+                "const css=`" + _DSH_ARTIFACT_CLIENT_CSS_ANCHOR + "`;\n"
+                + _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR + "\n"
+                "function listComp(i,Tt,T,Q){"
+                + _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR
+                + "return [" + _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR + "];}\n"
+            )
+
+            (lib / "index.js").write_text(index_src, encoding="utf-8")
+            (lib / "text.js").write_text(text_src, encoding="utf-8")
+            (lib / "client.js").write_text(client_src, encoding="utf-8")
+
+            # 1. First patch succeeds across all 3 files
+            r1 = patch_dsh_artifact(pkg)
+            self.assertEqual(r1, {"indexJsPatched": True, "textJsPatched": True, "clientJsPatched": True})
+
+            patched_index = (lib / "index.js").read_text(encoding="utf-8")
+            self.assertIn('ctx.inject(["systemPrompt"]', patched_index)
+            self.assertIn('ctx.inject(["skills"]', patched_index)
+            self.assertIn("order: 9910", patched_index)
+            self.assertIn("dsh-ui", patched_index)
+
+            patched_text = (lib / "text.js").read_text(encoding="utf-8")
+            self.assertNotIn("Google Fonts", patched_text)
+            self.assertNotIn("fonts.googleapis.com", patched_text)
+            self.assertIn("offline local system font stack", patched_text)
+
+            patched_client = (lib / "client.js").read_text(encoding="utf-8")
+            self.assertNotIn("dangerouslySetInnerHTML", patched_client)
+            self.assertIn("dsh-artifact:changed", patched_client)
+            self.assertIn("dsh-artifact__card", patched_client)
+            self.assertIn("dsh-artifact__emptyexample", patched_client)
+            self.assertIn('window.removeEventListener("dsh-artifact:changed"', patched_client)
+
+            # 2. Idempotent second call
+            r2 = patch_dsh_artifact(pkg)
+            self.assertEqual(r2, {"indexJsPatched": False, "textJsPatched": False, "clientJsPatched": False})
+
+            # 3. Runtime execution on Node 24: syntax valid + reactive ctx.inject fires when services arrive
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(lib / "index.js")], check=True)
+            subprocess.run([str(node), "--check", str(lib / "text.js")], check=True)
+            subprocess.run([str(node), "--check", str(lib / "client.js")], check=True)
+
+            verify_js = (
+                f"import {{ registerPromptSection, registerSkill }} from {json.dumps((lib / 'index.js').as_uri())};"
+                f"import {{ slidesGuide }} from {json.dumps((lib / 'text.js').as_uri())};"
+                "if (slidesGuide().includes('Google Fonts')) process.exit(11);"
+                "const pending = new Map();"
+                "const mockCtx = { inject(deps, cb) { pending.set(deps.join(','), cb); } };"
+                "const sections = []; const skills = [];"
+                "registerPromptSection(mockCtx, { root: '/tmp/art' });"
+                "registerSkill(mockCtx, { root: '/tmp/art' });"
+                "if (!pending.has('systemPrompt') || !pending.has('skills')) process.exit(12);"
+                "pending.get('systemPrompt')({ systemPrompt: { section(s) { sections.push(s); } } });"
+                "pending.get('skills')({ skills: { register(s) { skills.push(s); } } });"
+                "if (sections.length !== 2 || sections[0].order !== 150 || sections[1].order !== 9910) process.exit(13);"
+                "if (skills.length !== 1 || skills[0].name !== 'writing-artifacts') process.exit(14);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # 4. Missing anchors must fail hard (fail-closed)
+            (lib / "index.js").write_text("export const x = 1;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_dsh_artifact(pkg)
+
+            (lib / "index.js").write_text(index_src, encoding="utf-8")
+            (lib / "text.js").write_text("export function slidesGuide() { return 'no-anchor'; }\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_dsh_artifact(pkg)
+
+            (lib / "text.js").write_text(text_src, encoding="utf-8")
+            (lib / "client.js").write_text("const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_dsh_artifact(pkg)
+
+            # 5. Missing required file raises FileNotFoundError
+            (lib / "client.js").unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_dsh_artifact(pkg)
+
 
 if __name__ == "__main__":
     unittest.main()

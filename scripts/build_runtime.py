@@ -54,6 +54,7 @@ from build_common import (
     inspect_binary_arch,
     patch_brand_document_title,
     patch_dsh_annotation_fail_closed,
+    patch_dsh_artifact,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
     patch_remove_preview_badge,
@@ -1308,6 +1309,32 @@ def build_runtime(
         )
         subprocess.run([str(host_node), "--input-type=module", "-e", verify_ann_script], check=True)
 
+    # 6d. Patch `dsh-artifact` (reactive skill/prompt inject + order 9910 genui/artifact
+    # division guidance + offline local font stack + explicit preview card & live refresh).
+    artifact_dirs = [
+        p for p in dsh_nm.rglob("dsh-artifact") if (p / "lib" / "index.js").is_file()
+    ]
+    artifact_patch_results: list[dict[str, bool]] = []
+    if any(p["name"] == "dsh-artifact" for p in community_plugins) and not artifact_dirs:
+        raise RuntimeError("Installed standard runtime is missing dsh-artifact/lib/index.js")
+    for art_dir in artifact_dirs:
+        artifact_patch_results.append(patch_dsh_artifact(art_dir))
+    if artifact_dirs:
+        primary_art = artifact_dirs[0]
+        subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "index.js")], check=True)
+        subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "text.js")], check=True)
+        subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "client.js")], check=True)
+        verify_art_script = (
+            f"import * as textMod from {json.dumps((primary_art / 'lib' / 'text.js').as_uri())};"
+            "import { readFileSync } from 'node:fs';"
+            "const sg = textMod.slidesGuide();"
+            "if (sg.includes('Google Fonts') || sg.includes('fonts.googleapis.com')) process.exit(21);"
+            f"const clientSrc = readFileSync({json.dumps(str(primary_art / 'lib' / 'client.js'))}, 'utf8');"
+            "if (clientSrc.includes('dangerouslySetInnerHTML')) process.exit(22);"
+            "new Function('window', clientSrc);"
+        )
+        subprocess.run([str(host_node), "--input-type=module", "-e", verify_art_script], check=True)
+
     # Verify patched lib/index.js executes cleanly on host Node 24:
     # 1) Schemastery Config accepts set-only, delete-only, and full rules while rejecting invalid whenThinking.
     # 2) applyRequestBodyPatch mutates cloned payload accurately for all valid rule shapes.
@@ -1373,6 +1400,7 @@ def build_runtime(
         "settingsGeneralVersionLabel": version_label_patch_results,
         "brandDocumentTitle": brand_title_patch_results,
         "dshAnnotationFailClosed": annotation_patch_results,
+        "dshArtifactEnhanced": artifact_patch_results,
     }
     size_report["skills"] = skills_info
     size_report["skins"] = skins_info
