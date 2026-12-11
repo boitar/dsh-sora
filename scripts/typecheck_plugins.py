@@ -24,7 +24,7 @@ from pathlib import Path
 
 from build_common import DEFAULT_CACHE_DIR, NPM_REGISTRY, find_host_node24
 
-DEFAULT_PLUGINS = ("session-import", "offline-skins", "brand", "task-sidebar")
+DEFAULT_PLUGINS = ("session-import", "offline-skins", "brand", "task-sidebar", "prompt-stash")
 
 
 def ensure_typecheck_tools(cache_dir: Path, host_node: Path) -> tuple[Path, Path]:

@@ -51,3 +51,6 @@
       config:
         offlineOnly: true
         defaultTheme: dark-default
+    - id: dsh-sora-prompt-stash
+      name: '@dsh-sora/dsh-prompt-stash'
+      config: {}

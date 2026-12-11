@@ -1,0 +1,5 @@
+# Cordis patch snippet for @dsh-sora/dsh-prompt-stash
+- insert:
+    - id: dsh-sora-prompt-stash
+      name: '@dsh-sora/dsh-prompt-stash'
+      config: {}

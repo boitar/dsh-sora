@@ -67,6 +67,11 @@
           "name": "@dsh-sora/dsh-offline-skins",
           "path": "plugins/offline-skins",
           "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-prompt-stash",
+          "path": "plugins/prompt-stash",
+          "license": "MIT"
         }
       ],
       "communityPlugins": []
@@ -95,6 +100,11 @@
         {
           "name": "@dsh-sora/dsh-offline-skins",
           "path": "plugins/offline-skins",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-prompt-stash",
+          "path": "plugins/prompt-stash",
           "license": "MIT"
         }
       ],
