@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, open, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, open, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -18,9 +18,11 @@ import {
   MAX_SKIPPED_FILES,
   MAX_STATE_BODY_BYTES,
   MINIMAL_SHELL_CSS,
+  OfflineSkinsStateStore,
   REMOVED_LEGACY_IMAGE_SKINS,
   STATE_FILENAME,
   apply as applyHost,
+  atomicWriteJsonFile,
   contrastRatio,
   derivePaletteTokens,
   detectImageMagic,
@@ -1194,6 +1196,79 @@ describe('Offline custom background image routes & security gates', () => {
         await new Promise((r) => server.close(r))
       }
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects symlinked $DSH_HOME, symlinked parent dir, symlinked target file, and no-O_NOFOLLOW identity mismatch in OfflineSkinsStateStore / atomicWriteJsonFile with zero outside writes', async () => {
+    const sandbox = await mkdtemp(join(tmpdir(), 'dsh-skins-state-sym-'))
+    const outsideDir = await mkdtemp(join(tmpdir(), 'dsh-skins-outside-'))
+    const sampleState = {
+      version: 2,
+      activeThemeId: 'slate-dark',
+      customPalette: null,
+      background: null,
+      updatedAt: new Date().toISOString(),
+    }
+    try {
+      // 1. $DSH_HOME itself is a symlink -> reject, zero writes to outsideDir
+      const symlinkDshHome = join(sandbox, 'dsh-home-link')
+      await symlink(outsideDir, symlinkDshHome)
+      const store1 = new OfflineSkinsStateStore(symlinkDshHome)
+      await assert.rejects(() => store1.saveState(sampleState), /Symbolic links are not permitted/i)
+      assert.deepEqual(await readdir(outsideDir), [], 'outsideDir must remain completely untouched')
+
+      // 2. Parent directory of $DSH_HOME is a symlink -> reject, zero writes to outsideDir
+      const symlinkParent = join(sandbox, 'parent-link')
+      await symlink(outsideDir, symlinkParent)
+      const nestedDshHome = join(symlinkParent, 'dsh-home')
+      const store2 = new OfflineSkinsStateStore(nestedDshHome)
+      await assert.rejects(() => store2.saveState(sampleState), /Symbolic links are not permitted/i)
+      assert.deepEqual(await readdir(outsideDir), [], 'outsideDir must remain completely untouched when parent is symlink')
+
+      // 3. Target state file itself is a symlink -> reject, outside target file untouched
+      const realDshHome = join(sandbox, 'real-dsh-home')
+      await mkdir(realDshHome, { recursive: true })
+      const outsideTarget = join(outsideDir, 'precious.json')
+      await writeFile(outsideTarget, '{"keep":"original"}\n', 'utf8')
+      await symlink(outsideTarget, join(realDshHome, STATE_FILENAME))
+      const store3 = new OfflineSkinsStateStore(realDshHome)
+      await assert.rejects(() => store3.saveState(sampleState), /Symbolic links are not permitted/i)
+      assert.equal(await readFile(outsideTarget, 'utf8'), '{"keep":"original"}\n', 'symlink target must not be overwritten')
+
+      // 4. Platforms without O_NOFOLLOW (noFollowFlag: 0): handle/path (dev, ino) mismatch aborts with 0 writes and closes handle
+      const cleanDshHome = join(sandbox, 'clean-dsh-home')
+      await mkdir(cleanDshHome, { recursive: true })
+      let writeCalls = 0
+      let closed = false
+      await assert.rejects(
+        () =>
+          atomicWriteJsonFile(join(cleanDshHome, STATE_FILENAME), sampleState, {
+            rootDir: cleanDshHome,
+            deps: {
+              noFollowFlag: 0,
+              open: async () => ({
+                stat: async () => ({ isFile: () => true, dev: 1n, ino: 100n }),
+                writeFile: async () => { writeCalls += 1 },
+                sync: async () => {},
+                close: async () => { closed = true },
+              }),
+              lstat: async (p) => {
+                if (p.endsWith(STATE_FILENAME)) {
+                  const err = new Error('ENOENT')
+                  err.code = 'ENOENT'
+                  throw err
+                }
+                return { isSymbolicLink: () => false, isFile: () => true, dev: 1n, ino: 999n }
+              },
+            },
+          }),
+        /identity changed/i,
+      )
+      assert.equal(writeCalls, 0, 'must perform 0 writes on handle identity mismatch')
+      assert.equal(closed, true, 'must close handle in catch/finally')
+    } finally {
+      await rm(sandbox, { recursive: true, force: true })
+      await rm(outsideDir, { recursive: true, force: true })
     }
   })
 })

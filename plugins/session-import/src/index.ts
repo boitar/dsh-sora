@@ -132,6 +132,17 @@ interface DshProjectionCacheLike {
   ): unknown
 }
 
+export interface LegacyWebRequest {
+  readonly body?: unknown
+  readonly query?: Record<string, string>
+  readonly headers?: IncomingMessage['headers']
+  readonly raw?: IncomingMessage
+  readonly req?: IncomingMessage
+  readonly method?: string
+  readonly url?: string
+  readonly socket?: IncomingMessage['socket']
+}
+
 export interface CordisHostContext {
   readonly sessionPersistence?: DshSessionPersistenceLike
   readonly workspaceRegistry?: DshWorkspaceRegistryLike
@@ -149,7 +160,7 @@ export interface CordisHostContext {
     registerRoute?: (
       method: string,
       path: string,
-      handler: (req: { body?: unknown; query?: Record<string, string> }) => Promise<{ status?: number; body: unknown }>,
+      handler: (req: LegacyWebRequest) => Promise<{ status?: number; body: unknown }>,
     ) => (() => void) | void
   }
   readonly inject?: (deps: readonly string[], callback: (child: CordisHostContext) => void) => unknown
@@ -725,18 +736,109 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
     // Legacy test-harness route hook compatibility (non-Cordis unit tests only;
     // never touch `ctx.web` on a real Cordis context where `web` is an uninjected service).
+    // Strictly reuses the same fail-closed `enforceOwnerAdmission` and bounded body limits.
     if (ctx.web?.registerRoute) {
-      const d1 = ctx.web.registerRoute('POST', API_SCAN_PATH, async (req) => {
-        const body = (req.body && typeof req.body === 'object') ? (req.body as Record<string, unknown>) : {}
-        return { status: 200, body: await handleScan(body, ctx) }
-      })
-      if (typeof d1 === 'function') disposers.push(d1)
+      const parseBoundedLegacyBody = (rawBody: unknown): Record<string, unknown> => {
+        if (rawBody === undefined || rawBody === null) return {}
+        if (typeof rawBody === 'string') {
+          if (Buffer.byteLength(rawBody, 'utf8') > MAX_API_BODY_BYTES) {
+            throw new HttpBodyError(413, 'Request body exceeds maximum allowed size')
+          }
+          if (!rawBody.trim()) return {}
+          try {
+            const parsed = JSON.parse(rawBody)
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : {}
+          } catch (err) {
+            throw new HttpBodyError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`)
+          }
+        }
+        if (Buffer.isBuffer(rawBody) || rawBody instanceof Uint8Array) {
+          if (rawBody.byteLength > MAX_API_BODY_BYTES) {
+            throw new HttpBodyError(413, 'Request body exceeds maximum allowed size')
+          }
+          const text = Buffer.from(rawBody).toString('utf8')
+          if (!text.trim()) return {}
+          try {
+            const parsed = JSON.parse(text)
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              ? (parsed as Record<string, unknown>)
+              : {}
+          } catch (err) {
+            throw new HttpBodyError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`)
+          }
+        }
+        if (typeof rawBody === 'object') {
+          let serialized: string
+          try {
+            serialized = JSON.stringify(rawBody)
+          } catch {
+            throw new HttpBodyError(400, 'Invalid JSON body')
+          }
+          if (Buffer.byteLength(serialized, 'utf8') > MAX_API_BODY_BYTES) {
+            throw new HttpBodyError(413, 'Request body exceeds maximum allowed size')
+          }
+          return !Array.isArray(rawBody) ? (rawBody as Record<string, unknown>) : {}
+        }
+        return {}
+      }
 
-      const d2 = ctx.web.registerRoute('POST', API_IMPORT_PATH, async (req) => {
-        const body = (req.body && typeof req.body === 'object') ? (req.body as Record<string, unknown>) : {}
-        return { status: 200, body: await handleImport(body, ctx) }
-      })
-      if (typeof d2 === 'function') disposers.push(d2)
+      const wrapLegacyRoute = (
+        handler: (body: Record<string, unknown>) => Promise<unknown>,
+        options: { readonly allowBody?: boolean } = { allowBody: true },
+      ) => async (req: LegacyWebRequest): Promise<{ status: number; body: unknown }> => {
+        try {
+          const admissionReq = (req?.raw ?? req?.req ?? req) as unknown as IncomingMessage
+          const authError = enforceOwnerAdmission(resolveConnection(ctx), admissionReq)
+          if (authError) {
+            return { status: authError.status, body: { ok: false, error: authError.error } }
+          }
+          const contentLenHeader = admissionReq?.headers?.['content-length']
+          if (contentLenHeader !== undefined) {
+            const rawLen = Array.isArray(contentLenHeader) ? contentLenHeader[0] : contentLenHeader
+            const parsedLen = Number(rawLen)
+            if (Number.isFinite(parsedLen) && parsedLen > MAX_API_BODY_BYTES) {
+              return {
+                status: 413,
+                body: { ok: false, error: 'Request body exceeds maximum allowed size' },
+              }
+            }
+          }
+          const body = options.allowBody === false ? {} : parseBoundedLegacyBody(req?.body)
+          return { status: 200, body: await handler(body) }
+        } catch (err) {
+          const status = err instanceof HttpBodyError ? err.status : 400
+          return {
+            status,
+            body: {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+            },
+          }
+        }
+      }
+
+      const registerLegacy = (
+        method: string,
+        path: string,
+        handler: (body: Record<string, unknown>) => Promise<unknown>,
+        allowBody = true,
+      ): void => {
+        const off = ctx.web!.registerRoute!(method, path, wrapLegacyRoute(handler, { allowBody }))
+        if (typeof off === 'function') disposers.push(off)
+      }
+
+      registerLegacy('GET', `${API_PREFIX_PATH}/health`, async () => ({ ok: true, plugin: name }), false)
+      registerLegacy('GET', API_SAVED_DIRS_PATH, async () => await handleGetSavedDirs(), false)
+      registerLegacy('POST', API_SAVED_DIRS_PATH, (body) => handleMutateSavedDirs(body))
+      registerLegacy('POST', API_SCAN_PATH, (body) => handleScan(body, ctx))
+      registerLegacy('POST', API_IMPORT_PATH, (body) => handleImport(body, ctx))
+      registerLegacy('POST', API_SKILLS_SCAN_PATH, (body) => handleSkillsScan(body))
+      registerLegacy('POST', API_SKILLS_IMPORT_PATH, (body) => handleSkillsImport(body))
+      registerLegacy('POST', API_MCP_SCAN_PATH, (body) => handleMcpScan(body, ctx))
+      registerLegacy('POST', API_MCP_IMPORT_PATH, (body) => handleMcpImport(body, ctx))
+      registerLegacy('POST', API_MCP_PROBE_PATH, (body) => handleMcpProbe(body, ctx))
     }
   }
 

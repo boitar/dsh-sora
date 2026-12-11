@@ -21,7 +21,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import {
   readBoundedHandle,
   type ReadBoundedSkinFileDeps,
@@ -325,13 +325,89 @@ export async function readBoundedBinaryBody(
   })
 }
 
-function isWithinRealRoot(realRoot: string, realTarget: string): boolean {
+export function isWithinRealRoot(realRoot: string, realTarget: string): boolean {
   const rel = relative(realRoot, realTarget)
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
+async function isAllowedOsRootSymlink(segmentPath: string): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
+  if (segmentPath !== '/var' && segmentPath !== '/tmp' && segmentPath !== '/etc') {
+    return false
+  }
+  try {
+    return (await realpath(segmentPath)) === `/private${segmentPath}`
+  } catch {
+    return false
+  }
+}
+
 /**
- * Verify every directory step (`dshHome`, `dshHome/skins`, `dshHome/skins/backgrounds`)
+ * Verify EVERY directory segment from filesystem root down to `targetDir` via
+ * `lstat()` so neither `targetDir`, `rootBoundary`, nor any parent directory
+ * along the chain can be a symlink (allowing only macOS's immutable OS root
+ * aliases `/var`, `/tmp`, `/etc` -> `/private/*`).
+ *
+ * When `create` is true, creates missing directories step-by-step (`0o700`),
+ * re-verifies each with `lstat()`, and asserts `realpath` containment within
+ * `rootBoundary`.
+ */
+export async function verifyDirectoryChainNoSymlinks(
+  targetDir: string,
+  options: {
+    readonly create: boolean
+    readonly label: string
+    readonly rootBoundary?: string
+  },
+): Promise<{ readonly dir: string; readonly realDir: string; readonly realBoundary: string } | null> {
+  const resolvedDir = resolve(targetDir)
+  const resolvedBoundary = options.rootBoundary ? resolve(options.rootBoundary) : resolvedDir
+  if (!isWithinRealRoot(resolvedBoundary, resolvedDir)) {
+    throw new Error(`${options.label} directory escapes root boundary: ${resolvedDir}`)
+  }
+
+  const parsed = parse(resolvedDir)
+  const rootPrefix = parsed.root
+  const remainder = resolvedDir.slice(rootPrefix.length)
+  const parts = remainder.split(/[\\/]+/).filter(Boolean)
+
+  let cursor = rootPrefix
+  for (const part of parts) {
+    cursor = join(cursor, part)
+    let st: Awaited<ReturnType<typeof lstat>>
+    try {
+      st = await lstat(cursor)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT') {
+        if (!options.create) return null
+        await mkdir(cursor, { mode: 0o700 })
+        st = await lstat(cursor)
+      } else {
+        throw err
+      }
+    }
+    if (st.isSymbolicLink()) {
+      if (await isAllowedOsRootSymlink(cursor)) {
+        continue
+      }
+      throw new Error(`Symbolic links are not permitted in ${options.label} path: ${cursor}`)
+    }
+    if (!st.isDirectory()) {
+      throw new Error(`Expected directory in ${options.label} path: ${cursor}`)
+    }
+  }
+
+  const realBoundary = await realpath(resolvedBoundary)
+  const realDir = await realpath(resolvedDir)
+  if (!isWithinRealRoot(realBoundary, realDir)) {
+    throw new Error(`${options.label} directory escapes root boundary`)
+  }
+  return { dir: resolvedDir, realDir, realBoundary }
+}
+
+/**
+ * Verify every directory step (`$DSH_HOME` + ancestors, `skins`, `skins/backgrounds`)
  * via `lstat()` so no symlink directory exists along the chain. When `create` is
  * true, creates missing directories and re-verifies every segment + realpath containment.
  */
@@ -340,39 +416,14 @@ export async function verifyBackgroundDirChain(
   create: boolean,
 ): Promise<{ readonly bgDir: string; readonly realBgDir: string } | null> {
   const rootHome = resolve(dshHome)
-  const skinsDir = join(rootHome, 'skins')
-  const bgDir = join(skinsDir, 'backgrounds')
-  const segments = [rootHome, skinsDir, bgDir]
-
-  for (const seg of segments) {
-    let st: Awaited<ReturnType<typeof lstat>> | null = null
-    try {
-      st = await lstat(seg)
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code
-      if (code === 'ENOENT') {
-        if (!create) return null
-        await mkdir(seg, { mode: 0o700 })
-        st = await lstat(seg)
-      } else {
-        throw err
-      }
-    }
-    if (st.isSymbolicLink()) {
-      throw new Error(`Symbolic links are not permitted in background path: ${seg}`)
-    }
-    if (!st.isDirectory()) {
-      throw new Error(`Expected directory in background path: ${seg}`)
-    }
-  }
-
-  const realHome = await realpath(rootHome)
-  const realSkins = await realpath(skinsDir)
-  const realBgDir = await realpath(bgDir)
-  if (!isWithinRealRoot(realHome, realSkins) || !isWithinRealRoot(realSkins, realBgDir)) {
-    throw new Error('Background directory escapes skins root')
-  }
-  return { bgDir, realBgDir }
+  const bgDir = join(rootHome, 'skins', 'backgrounds')
+  const verified = await verifyDirectoryChainNoSymlinks(bgDir, {
+    create,
+    label: 'background',
+    rootBoundary: rootHome,
+  })
+  if (!verified) return null
+  return { bgDir: verified.dir, realBgDir: verified.realDir }
 }
 
 /**

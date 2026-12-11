@@ -61,6 +61,21 @@ const SENSITIVE_QUERY_PARAM_RE =
 const SENSITIVE_ARG_FLAG_RE =
   /^--?(?:api[_-]?key|apikey|token|access[_-]?token|secret|password|pass|pwd|auth|bearer|key|k|pat|client[_-]?secret)$/i
 
+const HEADER_ARG_FLAG_RE = /^(?:--?headers?|-H)$/
+
+const SENSITIVE_PATH_SEGMENT_NAME_RE =
+  /^(?:api[_-]?key|apikey|token|access[_-]?token|secret|password|pwd|auth[_-]?token|bearer|pat|credential)$/i
+
+const SAFE_NON_SECRET_PATH_VERB_RE =
+  /^(?:refresh|revoke|verify|validate|exchange|introspect|create|delete|list|status|info|health|login|logout|callback|oauth|mcp|sse|rpc|v\d+)$/i
+
+const INLINE_SECRET_TOKEN_RE =
+  /(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9._-]{6,}|gh[pousr]_[A-Za-z0-9_]{6,}|github_pat_[A-Za-z0-9_]{6,}|glpat-[A-Za-z0-9._-]{6,}|xox[bpar]-[A-Za-z0-9-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*)?)/g
+
+const INLINE_AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+([^\s&;#,/?]+)/gi
+
+const UNSAFE_URL_SECRET_CHARS_RE = /[\s\x00-\x1f\x7f"'<>\\#?]/
+
 const KNOWN_SECRET_VALUE_PREFIXES = [
   'sk-',
   'ghp_',
@@ -107,6 +122,7 @@ export interface DshSettingsServiceLike {
 
 export interface DshCredentialsServiceLike {
   describe?(ref: string): Promise<{ readonly configured?: boolean; readonly writable?: boolean }>
+  setIfAbsent?(ref: string, value: string): Promise<boolean>
   set(ref: string, value: string): Promise<void>
   unset(ref: string): Promise<void>
 }
@@ -271,6 +287,10 @@ function isLikelySecretValue(raw: string): boolean {
   if (TEMPLATE_TOKEN_EXACT_RE.test(val)) return false
   const lower = val.toLowerCase()
   if (KNOWN_SECRET_VALUE_PREFIXES.some((p) => lower.startsWith(p))) return true
+  if (/^eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/.test(val)) return true
+  if (val.length >= 32 && /^[0-9a-f]+$/i.test(val) && /[a-f]/i.test(val) && /[0-9]/.test(val)) {
+    return true
+  }
 
   // High-entropy token heuristic (e.g. 24+ chars without spaces/slashes, mixed char classes)
   if (
@@ -290,6 +310,28 @@ function isLikelySecretValue(raw: string): boolean {
     if (classes >= 3) return true
   }
   return false
+}
+
+function hasInlineSecret(text: string): boolean {
+  INLINE_SECRET_TOKEN_RE.lastIndex = 0
+  if (INLINE_SECRET_TOKEN_RE.test(text)) return true
+  INLINE_AUTH_SCHEME_RE.lastIndex = 0
+  let authMatch: RegExpExecArray | null
+  while ((authMatch = INLINE_AUTH_SCHEME_RE.exec(text)) !== null) {
+    const tok = authMatch[2] ?? ''
+    if (!TEMPLATE_TOKEN_EXACT_RE.test(tok) && !tok.includes('${credential:') && !tok.includes('${env:')) {
+      return true
+    }
+  }
+  return false
+}
+
+function safeDecodeUriComponent(raw: string): { readonly ok: true; readonly value: string } | { readonly ok: false } {
+  try {
+    return { ok: true, value: decodeURIComponent(raw) }
+  } catch {
+    return { ok: false }
+  }
 }
 
 function extractBearerPrefix(val: string): { readonly prefix: string; readonly secret: string } {
@@ -316,6 +358,7 @@ interface SanitizeTracker {
   readonly secretsByRef: Record<string, string>
   readonly missingEnvVars: Set<string>
   readonly unsupportedTemplates: Set<string>
+  readonly unsafeSecretWarnings: string[]
 }
 
 function allocateLocalRef(tracker: SanitizeTracker, fieldKey: string, secretValue: string): string {
@@ -374,9 +417,340 @@ function resolveEnvTemplatesInString(
   return out
 }
 
+function redactUnsafeUrlSecret(where: string, tracker: SanitizeTracker): string {
+  tracker.unsafeSecretWarnings.push(
+    `Server "${tracker.rawName}": URL ${where} contains credential-like content that cannot be safely parameterized; redacted and blocked from import`,
+  )
+  return '[REDACTED]'
+}
+
+function parameterizeUrlSecretValue(
+  rawVal: string,
+  fieldKey: string,
+  where: string,
+  tracker: SanitizeTracker,
+): string {
+  const trimmed = rawVal.trim()
+  if (trimmed.length === 0) return rawVal
+  if (TEMPLATE_TOKEN_EXACT_RE.test(trimmed)) return trimmed
+  if (trimmed.includes('${')) {
+    return redactUnsafeUrlSecret(where, tracker)
+  }
+  const authMatch = /^(Bearer|Basic)\s+([^\s]+)$/i.exec(trimmed)
+  if (authMatch) {
+    const scheme = authMatch[1]!
+    const tok = authMatch[2]!
+    if (UNSAFE_URL_SECRET_CHARS_RE.test(tok)) {
+      return redactUnsafeUrlSecret(where, tracker)
+    }
+    const ref = allocateLocalRef(tracker, fieldKey, tok)
+    return `${scheme}%20\${credential:${ref}}`
+  }
+  if (UNSAFE_URL_SECRET_CHARS_RE.test(trimmed)) {
+    return redactUnsafeUrlSecret(where, tracker)
+  }
+  const ref = allocateLocalRef(tracker, fieldKey, trimmed)
+  return `\${credential:${ref}}`
+}
+
+function sanitizeInlineSecretsInUrlToken(
+  decoded: string,
+  fieldKey: string,
+  where: string,
+  tracker: SanitizeTracker,
+): string {
+  if (decoded.includes('${') && hasInlineSecret(decoded)) {
+    return redactUnsafeUrlSecret(where, tracker)
+  }
+  let unsafeDetected = false
+  let out = decoded.replace(INLINE_AUTH_SCHEME_RE, (full, scheme: string, tok: string) => {
+    if (TEMPLATE_TOKEN_EXACT_RE.test(tok) || tok.includes('${credential:') || tok.includes('${env:')) {
+      return full
+    }
+    if (UNSAFE_URL_SECRET_CHARS_RE.test(tok)) {
+      unsafeDetected = true
+      return '[REDACTED]'
+    }
+    const ref = allocateLocalRef(tracker, fieldKey, tok)
+    return `${scheme}%20\${credential:${ref}}`
+  })
+  out = out.replace(INLINE_SECRET_TOKEN_RE, (tok) => {
+    if (UNSAFE_URL_SECRET_CHARS_RE.test(tok)) {
+      unsafeDetected = true
+      return '[REDACTED]'
+    }
+    const ref = allocateLocalRef(tracker, fieldKey, tok)
+    return `\${credential:${ref}}`
+  })
+  if (unsafeDetected || UNSAFE_URL_SECRET_CHARS_RE.test(out)) {
+    return redactUnsafeUrlSecret(where, tracker)
+  }
+  return out
+}
+
+function sanitizeUrlKeyValuePair(
+  pairRaw: string,
+  refPrefix: string,
+  where: string,
+  tracker: SanitizeTracker,
+  encodeKeyAndSafeVal: boolean,
+): string {
+  const eqIdx = pairRaw.indexOf('=')
+  if (eqIdx < 0) {
+    return sanitizeSingleUrlSegment(pairRaw, refPrefix, where, undefined, tracker, encodeKeyAndSafeVal)
+  }
+  const rawKey = pairRaw.slice(0, eqIdx)
+  const rawVal = pairRaw.slice(eqIdx + 1)
+  const decKey = safeDecodeUriComponent(rawKey)
+  const decVal = safeDecodeUriComponent(rawVal)
+  if (!decKey.ok || !decVal.ok) {
+    const keyLooksSensitive = SENSITIVE_QUERY_PARAM_RE.test(rawKey) || SENSITIVE_KEY_RE.test(rawKey)
+    if (keyLooksSensitive || isLikelySecretValue(rawVal) || hasInlineSecret(rawVal)) {
+      const safeKeyOut = decKey.ok ? (encodeKeyAndSafeVal ? encodeURIComponent(decKey.value) : decKey.value) : '[REDACTED]'
+      return `${safeKeyOut}=${redactUnsafeUrlSecret(where, tracker)}`
+    }
+    return pairRaw
+  }
+  const k = decKey.value
+  const v = decVal.value
+  const keyOut = encodeKeyAndSafeVal ? encodeURIComponent(k) : rawKey
+
+  if (v.length === 0) {
+    return `${keyOut}=`
+  }
+  if (TEMPLATE_TOKEN_EXACT_RE.test(v)) {
+    return `${keyOut}=${v}`
+  }
+
+  const keySensitive = SENSITIVE_QUERY_PARAM_RE.test(k.trim()) || SENSITIVE_KEY_RE.test(k.trim())
+  if (keySensitive || isLikelySecretValue(v)) {
+    const paramVal = parameterizeUrlSecretValue(v, `${refPrefix}_${k.trim() || 'SECRET'}`, where, tracker)
+    return `${keyOut}=${paramVal}`
+  }
+  if (hasInlineSecret(v)) {
+    const subVal = sanitizeInlineSecretsInUrlToken(v, `${refPrefix}_${k.trim() || 'SECRET'}`, where, tracker)
+    return `${keyOut}=${subVal}`
+  }
+  if (v.includes('${credential:')) {
+    return `${keyOut}=${v}`
+  }
+  return `${keyOut}=${encodeKeyAndSafeVal ? encodeURIComponent(v) : rawVal}`
+}
+
+function sanitizeSingleUrlSegment(
+  restoredSeg: string,
+  refHint: string,
+  where: string,
+  prevSegmentName: string | undefined,
+  tracker: SanitizeTracker,
+  preserveEncoding: boolean,
+): string {
+  if (restoredSeg.length === 0) return ''
+  if (TEMPLATE_TOKEN_EXACT_RE.test(restoredSeg)) return restoredSeg
+
+  const dec = safeDecodeUriComponent(restoredSeg)
+  if (!dec.ok) {
+    if (
+      SENSITIVE_KEY_RE.test(restoredSeg)
+      || isLikelySecretValue(restoredSeg)
+      || hasInlineSecret(restoredSeg)
+      || (prevSegmentName !== undefined && SENSITIVE_PATH_SEGMENT_NAME_RE.test(prevSegmentName))
+    ) {
+      return redactUnsafeUrlSecret(where, tracker)
+    }
+    return restoredSeg
+  }
+
+  const segText = dec.value
+
+  // Matrix params (`seg;k=v;...`) or query-like k=v inside a segment
+  if (segText.includes(';') || segText.includes('&') || segText.includes('=')) {
+    const tokens = restoredSeg.split(/([;&])/)
+    const rebuilt: string[] = []
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i]!
+      if (tok === ';' || tok === '&') {
+        rebuilt.push(tok)
+      } else if (tok.includes('=')) {
+        rebuilt.push(sanitizeUrlKeyValuePair(tok, refHint, where, tracker, false))
+      } else {
+        rebuilt.push(sanitizeSingleUrlSegment(tok, refHint, where, undefined, tracker, preserveEncoding))
+      }
+    }
+    return rebuilt.join('')
+  }
+
+  // Colon-delimited `key:value` (e.g. `token:sk-...` or `auth:secret123`)
+  const colonMatch = /^([A-Za-z0-9._-]+):(.+)$/.exec(segText)
+  if (colonMatch) {
+    const k = colonMatch[1]!
+    const v = colonMatch[2]!
+    if (
+      !TEMPLATE_TOKEN_EXACT_RE.test(v)
+      && (SENSITIVE_QUERY_PARAM_RE.test(k) || SENSITIVE_KEY_RE.test(k) || isLikelySecretValue(v) || hasInlineSecret(v))
+    ) {
+      const paramVal = parameterizeUrlSecretValue(v, `${refHint}_${k}`, where, tracker)
+      return `${k}:${paramVal}`
+    }
+  }
+
+  // Whole segment is a likely secret (e.g. `sk-<token>`, `ghp_<token>`, JWT, high-entropy)
+  if (isLikelySecretValue(segText)) {
+    return parameterizeUrlSecretValue(segText, refHint, where, tracker)
+  }
+
+  // Embedded secret token inside a larger segment (e.g. `prefix-sk-<token>`)
+  if (hasInlineSecret(segText)) {
+    return sanitizeInlineSecretsInUrlToken(segText, refHint, where, tracker)
+  }
+
+  // Segment immediately following a sensitive path label (e.g. `/api-key/<secret>`)
+  if (
+    prevSegmentName
+    && SENSITIVE_PATH_SEGMENT_NAME_RE.test(prevSegmentName)
+    && !SAFE_NON_SECRET_PATH_VERB_RE.test(segText)
+  ) {
+    return parameterizeUrlSecretValue(segText, `${refHint}_${prevSegmentName}`, where, tracker)
+  }
+
+  // Suspicious non-standard punctuation around a sensitive keyword (ambiguous/unparameterizable)
+  if (SENSITIVE_KEY_RE.test(segText) && /[^A-Za-z0-9._-]/.test(segText)) {
+    return redactUnsafeUrlSecret(where, tracker)
+  }
+
+  return preserveEncoding ? restoredSeg : segText
+}
+
+function sanitizeUrlPathname(
+  rawPathname: string,
+  restoreTokens: (s: string) => string,
+  refPrefix: string,
+  where: string,
+  tracker: SanitizeTracker,
+): string {
+  const segments = rawPathname.split('/')
+  const out: string[] = []
+  let prevDecodedName: string | undefined
+  for (let i = 0; i < segments.length; i += 1) {
+    const rawSeg = segments[i]!
+    if (rawSeg === '') {
+      out.push('')
+      prevDecodedName = undefined
+      continue
+    }
+    const restored = restoreTokens(rawSeg)
+    const sanitized = sanitizeSingleUrlSegment(
+      restored,
+      `${refPrefix}_${i}`,
+      where,
+      prevDecodedName,
+      tracker,
+      true,
+    )
+    out.push(sanitized)
+    const dec = safeDecodeUriComponent(restored)
+    prevDecodedName = dec.ok ? dec.value : undefined
+  }
+  return out.join('/')
+}
+
+function sanitizeUrlHash(
+  rawHash: string,
+  restoreTokens: (s: string) => string,
+  tracker: SanitizeTracker,
+): string {
+  if (!rawHash) return ''
+  const rawBody = restoreTokens(rawHash.slice(1))
+  if (rawBody.length === 0) return '#'
+  if (TEMPLATE_TOKEN_EXACT_RE.test(rawBody)) return `#${rawBody}`
+
+  const dec = safeDecodeUriComponent(rawBody)
+  if (!dec.ok) {
+    return `#${redactUnsafeUrlSecret('fragment', tracker)}`
+  }
+  const decoded = dec.value
+
+  // Nested `#` or ASCII control chars in fragment are unsafe to parameterize if secret-like
+  if (decoded.includes('#') || /[\x00-\x1f\x7f]/.test(decoded)) {
+    if (
+      SENSITIVE_KEY_RE.test(decoded)
+      || isLikelySecretValue(decoded)
+      || hasInlineSecret(decoded)
+      || decoded.includes('=')
+      || decoded.includes(':')
+    ) {
+      return `#${redactUnsafeUrlSecret('fragment', tracker)}`
+    }
+  }
+
+  // Query-like fragment with `?` (e.g. `#?token=abc` or `#/cb?access_token=xyz&state=1`)
+  const qIdx = rawBody.indexOf('?')
+  if (qIdx >= 0) {
+    const prefixRaw = rawBody.slice(0, qIdx)
+    const queryRaw = rawBody.slice(qIdx + 1)
+    const cleanPrefix = prefixRaw.length > 0
+      ? (prefixRaw.includes('/')
+          ? sanitizeUrlPathname(prefixRaw, (s) => s, 'HASH_PATH', 'fragment', tracker)
+          : sanitizeSingleUrlSegment(prefixRaw, 'HASH', 'fragment', undefined, tracker, true))
+      : ''
+    const cleanQuery = queryRaw.length > 0
+      ? queryRaw
+          .split(/([&;])/)
+          .map((part) => (part === '&' || part === ';' ? part : sanitizeUrlKeyValuePair(part, 'HASH', 'fragment', tracker, false)))
+          .join('')
+      : ''
+    return `#${cleanPrefix}?${cleanQuery}`
+  }
+
+  // Key=value fragment without `?` (e.g. `#access_token=abc&token_type=bearer`)
+  if (decoded.includes('=') || decoded.includes('&') || decoded.includes(';')) {
+    const rebuilt = rawBody
+      .split(/([&;])/)
+      .map((part) => (part === '&' || part === ';' ? part : sanitizeUrlKeyValuePair(part, 'HASH', 'fragment', tracker, false)))
+      .join('')
+    return `#${rebuilt}`
+  }
+
+  // Path-like fragment (e.g. `#/mcp/sk-<token>`)
+  if (decoded.includes('/')) {
+    return `#${sanitizeUrlPathname(rawBody, (s) => s, 'HASH_PATH', 'fragment', tracker)}`
+  }
+
+  // Single fragment token (e.g. `#ghp_secret_token`, `#token:abc`, `#Bearer%20sk-...`)
+  return `#${sanitizeSingleUrlSegment(rawBody, 'HASH', 'fragment', undefined, tracker, true)}`
+}
+
+function redactUnparseableUrlFallback(raw: string, tracker: SanitizeTracker): string {
+  let out = raw
+  // Strip userinfo `://user:pass@`
+  out = out.replace(/:\/\/([^/@\s]+)@/g, '://[REDACTED]@')
+  // Strip sensitive `k=v` pairs
+  out = out.replace(
+    /([A-Za-z0-9._-]+)=([^&#;\s/]+)/g,
+    (full, k: string, v: string) => {
+      if (TEMPLATE_TOKEN_EXACT_RE.test(v)) return full
+      if (SENSITIVE_QUERY_PARAM_RE.test(k) || SENSITIVE_KEY_RE.test(k) || isLikelySecretValue(v) || hasInlineSecret(v)) {
+        return `${k}=[REDACTED]`
+      }
+      return full
+    },
+  )
+  // Strip inline Bearer/Basic tokens and known secret prefixes
+  out = out.replace(INLINE_AUTH_SCHEME_RE, '$1 [REDACTED]')
+  out = out.replace(INLINE_SECRET_TOKEN_RE, '[REDACTED]')
+  // Strip any high-entropy token segments separated by `/` or `#`
+  out = out.replace(/[^/?#&\s]+/g, (seg) => (isLikelySecretValue(seg) ? '[REDACTED]' : seg))
+  if (out !== raw) {
+    tracker.unsafeSecretWarnings.push(
+      `Server "${tracker.rawName}": invalid URL contained credential-like content; redacted and blocked from import`,
+    )
+  }
+  return out
+}
+
 function sanitizeUrlForMcp(rawUrl: string, tracker: SanitizeTracker): string {
   let work = resolveEnvTemplatesInString(rawUrl.trim(), 'URL', tracker)
-  // Extract URL userinfo and sensitive query params without leaking plaintext secrets.
+  // Extract URL userinfo, pathname secrets, sensitive query params, and fragment secrets without leaking plaintext.
   // Temporarily mask existing `${credential:...}` tokens so `new URL(...)` can parse cleanly.
   const tokenMap: string[] = []
   const masked = work.replace(/\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}/g, (tok) => {
@@ -388,7 +762,7 @@ function sanitizeUrlForMcp(rawUrl: string, tracker: SanitizeTracker): string {
   try {
     parsed = new URL(masked)
   } catch {
-    return work
+    return redactUnparseableUrlFallback(work, tracker)
   }
 
   const restoreTokens = (s: string): string =>
@@ -397,9 +771,13 @@ function sanitizeUrlForMcp(rawUrl: string, tracker: SanitizeTracker): string {
   // Rebuild URL cleanly preserving template syntax unencoded.
   let userinfoPart = ''
   if (parsed.username || parsed.password) {
-    const rawUser = decodeURIComponent(restoreTokens(parsed.username))
-    const rawPass = decodeURIComponent(restoreTokens(parsed.password))
-    if (rawPass && !TEMPLATE_TOKEN_EXACT_RE.test(rawPass)) {
+    const decUser = safeDecodeUriComponent(restoreTokens(parsed.username))
+    const decPass = safeDecodeUriComponent(restoreTokens(parsed.password))
+    const rawUser = decUser.ok ? decUser.value : ''
+    const rawPass = decPass.ok ? decPass.value : ''
+    if (!decUser.ok || !decPass.ok) {
+      userinfoPart = `${redactUnsafeUrlSecret('userinfo', tracker)}@`
+    } else if (rawPass && !TEMPLATE_TOKEN_EXACT_RE.test(rawPass)) {
       const passRef = allocateLocalRef(tracker, 'URL_PASS', rawPass)
       if (rawUser && isLikelySecretValue(rawUser)) {
         const userRef = allocateLocalRef(tracker, 'URL_USER', rawUser)
@@ -421,20 +799,67 @@ function sanitizeUrlForMcp(rawUrl: string, tracker: SanitizeTracker): string {
     if (
       restoredVal.length > 0
       && !TEMPLATE_TOKEN_EXACT_RE.test(restoredVal)
-      && (SENSITIVE_QUERY_PARAM_RE.test(k) || isLikelySecretValue(restoredVal))
+      && (SENSITIVE_QUERY_PARAM_RE.test(k) || SENSITIVE_KEY_RE.test(k) || isLikelySecretValue(restoredVal))
     ) {
       const ref = allocateLocalRef(tracker, `Q_${k}`, restoredVal)
       queryParts.push(`${encodeURIComponent(k)}=\${credential:${ref}}`)
+    } else if (restoredVal.length > 0 && !TEMPLATE_TOKEN_EXACT_RE.test(restoredVal) && hasInlineSecret(restoredVal)) {
+      const cleaned = sanitizeInlineSecretsInUrlToken(restoredVal, `Q_${k}`, 'query', tracker)
+      queryParts.push(`${encodeURIComponent(k)}=${cleaned}`)
     } else {
       queryParts.push(`${encodeURIComponent(k)}=${restoredVal.includes('${credential:') ? restoredVal : encodeURIComponent(restoredVal)}`)
     }
   }
 
+  const pathname = sanitizeUrlPathname(parsed.pathname, restoreTokens, 'PATH', 'pathname', tracker)
   const queryStr = queryParts.length > 0 ? `?${queryParts.join('&')}` : ''
-  const hashStr = parsed.hash ? restoreTokens(parsed.hash) : ''
-  const pathname = restoreTokens(parsed.pathname)
+  const hashStr = sanitizeUrlHash(parsed.hash, restoreTokens, tracker)
   work = `${parsed.protocol}//${userinfoPart}${parsed.host}${pathname}${queryStr}${hashStr}`
   return work
+}
+
+function sanitizeInlineSecretsInArgText(text: string, fieldHint: string, tracker: SanitizeTracker): string {
+  let out = text.replace(INLINE_AUTH_SCHEME_RE, (full, scheme: string, tok: string) => {
+    if (TEMPLATE_TOKEN_EXACT_RE.test(tok) || tok.includes('${credential:') || tok.includes('${env:')) {
+      return full
+    }
+    const ref = allocateLocalRef(tracker, fieldHint, tok)
+    return `${scheme} \${credential:${ref}}`
+  })
+  out = out.replace(INLINE_SECRET_TOKEN_RE, (tok) => {
+    const ref = allocateLocalRef(tracker, fieldHint, tok)
+    return `\${credential:${ref}}`
+  })
+  return out
+}
+
+function trySanitizeHeaderArg(
+  expr: string,
+  tracker: SanitizeTracker,
+): { readonly matched: true; readonly sanitized: string } | { readonly matched: false } {
+  const hdrMatch = /^([A-Za-z0-9-]+)\s*:\s*(.+)$/.exec(expr)
+  if (!hdrMatch) return { matched: false }
+  const hdrName = hdrMatch[1]!
+  const hdrVal = hdrMatch[2]!.trim()
+  const sensitiveName = SENSITIVE_KEY_RE.test(hdrName)
+  const sensitiveVal = isLikelySecretValue(hdrVal) || hasInlineSecret(hdrVal)
+  if (!sensitiveName && !sensitiveVal) {
+    return { matched: false }
+  }
+  if (TEMPLATE_TOKEN_EXACT_RE.test(hdrVal)) {
+    return { matched: true, sanitized: `${hdrName}: ${hdrVal}` }
+  }
+  if (!hdrVal.includes('${credential:') && !hdrVal.includes('${env:')) {
+    const { prefix, secret } = extractBearerPrefix(hdrVal)
+    if (secret.length > 0 && !TEMPLATE_TOKEN_EXACT_RE.test(secret)) {
+      const ref = allocateLocalRef(tracker, `ARG_${hdrName}`, secret)
+      return { matched: true, sanitized: `${hdrName}: ${prefix}\${credential:${ref}}` }
+    }
+    return { matched: true, sanitized: `${hdrName}: ${hdrVal}` }
+  }
+  // Partially templated header value that still carries inline plaintext tokens
+  const cleaned = sanitizeInlineSecretsInArgText(hdrVal, `ARG_${hdrName}`, tracker)
+  return { matched: true, sanitized: `${hdrName}: ${cleaned}` }
 }
 
 function sanitizeArgsForMcp(rawArgs: readonly string[], tracker: SanitizeTracker): string[] {
@@ -442,34 +867,87 @@ function sanitizeArgsForMcp(rawArgs: readonly string[], tracker: SanitizeTracker
   for (let i = 0; i < rawArgs.length; i += 1) {
     const arg = resolveEnvTemplatesInString(rawArgs[i]!, `ARG_${i}`, tracker)
 
-    // Case 1: `--flag=value`
+    // Case 1: `--flag=value` / `-H=value`
     const eqIdx = arg.indexOf('=')
     if (eqIdx > 0 && arg.startsWith('-')) {
       const flag = arg.slice(0, eqIdx)
       const val = arg.slice(eqIdx + 1)
-      if (val.length > 0 && !TEMPLATE_TOKEN_EXACT_RE.test(val) && (SENSITIVE_ARG_FLAG_RE.test(flag) || isLikelySecretValue(val))) {
+      const flagKey = flag.replace(/^-+/, '') || `ARG_${i}`
+
+      // 1a. Header expression inside flag value (e.g. `--header=Authorization: Bearer sk-...`, `-H=X-API-Key: ...`)
+      const hdrRes = trySanitizeHeaderArg(val, tracker)
+      if (hdrRes.matched) {
+        out.push(`${flag}=${hdrRes.sanitized}`)
+        continue
+      }
+
+      // 1b. Sensitive flag name or secret-like value
+      if (
+        val.length > 0
+        && !TEMPLATE_TOKEN_EXACT_RE.test(val)
+        && !val.includes('${credential:')
+        && !val.includes('${env:')
+        && (SENSITIVE_ARG_FLAG_RE.test(flag) || isLikelySecretValue(val))
+      ) {
         const { prefix, secret } = extractBearerPrefix(val)
-        const ref = allocateLocalRef(tracker, `ARG_${flag.replace(/^-+/, '')}`, secret)
+        const ref = allocateLocalRef(tracker, `ARG_${flagKey}`, secret)
         out.push(`${flag}=${prefix}\${credential:${ref}}`)
         continue
       }
-    }
 
-    // Case 2: Header arg like `Authorization: Bearer ...` or `X-API-Key: ...`
-    const hdrMatch = /^([A-Za-z0-9-]+)\s*:\s*(.+)$/.exec(arg)
-    if (hdrMatch && (SENSITIVE_KEY_RE.test(hdrMatch[1]!) || isLikelySecretValue(hdrMatch[2]!))) {
-      const hdrName = hdrMatch[1]!
-      const hdrVal = hdrMatch[2]!.trim()
-      if (!TEMPLATE_TOKEN_EXACT_RE.test(hdrVal)) {
-        const { prefix, secret } = extractBearerPrefix(hdrVal)
-        const ref = allocateLocalRef(tracker, `ARG_${hdrName}`, secret)
-        out.push(`${hdrName}: ${prefix}\${credential:${ref}}`)
+      // 1c. URL inside flag value (e.g. `--url=https://mcp.example/mcp/sk-...`)
+      if (/^https?:\/\//i.test(val)) {
+        out.push(`${flag}=${sanitizeUrlForMcp(val, tracker)}`)
         continue
       }
+
+      // 1d. Generic inline secret token scan inside flag value (e.g. `Bearer ...`, `sk-...`, `ghp_...`)
+      if (val.length > 0 && hasInlineSecret(val)) {
+        out.push(`${flag}=${sanitizeInlineSecretsInArgText(val, `ARG_${flagKey}`, tracker)}`)
+        continue
+      }
+
+      out.push(arg)
+      continue
     }
 
-    // Case 3: Previous arg was a sensitive flag (`--token`, `--api-key`, `-k`)
-    if (i > 0 && SENSITIVE_ARG_FLAG_RE.test(rawArgs[i - 1]!) && !arg.startsWith('-') && !TEMPLATE_TOKEN_EXACT_RE.test(arg)) {
+    // Case 2: Previous arg was a header flag (`--header`, `--headers`, `-H`)
+    if (i > 0 && HEADER_ARG_FLAG_RE.test(rawArgs[i - 1]!) && !arg.startsWith('-')) {
+      const hdrRes = trySanitizeHeaderArg(arg, tracker)
+      if (hdrRes.matched) {
+        out.push(hdrRes.sanitized)
+        continue
+      }
+      if (!TEMPLATE_TOKEN_EXACT_RE.test(arg) && isLikelySecretValue(arg)) {
+        const { prefix, secret } = extractBearerPrefix(arg)
+        const ref = allocateLocalRef(tracker, `ARG_HEADER_${i}`, secret)
+        out.push(`${prefix}\${credential:${ref}}`)
+        continue
+      }
+      if (hasInlineSecret(arg)) {
+        out.push(sanitizeInlineSecretsInArgText(arg, `ARG_HEADER_${i}`, tracker))
+        continue
+      }
+      out.push(arg)
+      continue
+    }
+
+    // Case 3: Standalone header arg like `Authorization: Bearer ...` or `X-API-Key: ...`
+    const standaloneHdr = trySanitizeHeaderArg(arg, tracker)
+    if (standaloneHdr.matched) {
+      out.push(standaloneHdr.sanitized)
+      continue
+    }
+
+    // Case 4: Previous arg was a sensitive flag (`--token`, `--api-key`, `-k`)
+    if (
+      i > 0
+      && SENSITIVE_ARG_FLAG_RE.test(rawArgs[i - 1]!)
+      && !arg.startsWith('-')
+      && !TEMPLATE_TOKEN_EXACT_RE.test(arg)
+      && !arg.includes('${credential:')
+      && !arg.includes('${env:')
+    ) {
       const prevFlag = rawArgs[i - 1]!.replace(/^-+/, '')
       const { prefix, secret } = extractBearerPrefix(arg)
       const ref = allocateLocalRef(tracker, `ARG_${prevFlag}`, secret)
@@ -477,11 +955,23 @@ function sanitizeArgsForMcp(rawArgs: readonly string[], tracker: SanitizeTracker
       continue
     }
 
-    // Case 4: Standalone secret-like token prefix or high-entropy value
+    // Case 5: Standalone HTTP(S) URL arg
+    if (/^https?:\/\//i.test(arg)) {
+      out.push(sanitizeUrlForMcp(arg, tracker))
+      continue
+    }
+
+    // Case 6: Standalone secret-like token prefix or high-entropy value
     if (!arg.startsWith('-') && isLikelySecretValue(arg)) {
       const { prefix, secret } = extractBearerPrefix(arg)
       const ref = allocateLocalRef(tracker, `ARG_${i}`, secret)
       out.push(`${prefix}\${credential:${ref}}`)
+      continue
+    }
+
+    // Case 7: Generic inline secret scan inside arbitrary non-flag arg
+    if (hasInlineSecret(arg)) {
+      out.push(sanitizeInlineSecretsInArgText(arg, `ARG_${i}`, tracker))
       continue
     }
 
@@ -1074,6 +1564,7 @@ export class McpImportManager {
         secretsByRef: {},
         missingEnvVars: new Set<string>(),
         unsupportedTemplates: new Set<string>(),
+        unsafeSecretWarnings: [],
       }
 
       let preview: ScannedMcpItem['preview']
@@ -1098,6 +1589,17 @@ export class McpImportManager {
         preview = {
           url,
           headers,
+        }
+      }
+
+      if (tracker.unsafeSecretWarnings.length > 0) {
+        configInvalid = true
+        for (const msg of tracker.unsafeSecretWarnings) {
+          warnings.push({
+            source: raw.source,
+            path: raw.sourceFile,
+            message: msg,
+          })
         }
       }
 
@@ -1182,18 +1684,18 @@ export class McpImportManager {
 
     const dshHome = resolve(options.dshHome)
     return await withPathLock(`mcp-import:${dshHome}`, async () => {
-      const results: McpImportItemResult[] = []
-      let imported = 0
-      let overwritten = 0
-      let renamed = 0
-      let skipped = 0
-      let failed = 0
-
-      // Plan every selected item against current settings + reserved plugin names.
-      const initialSnap = readMcpSettingsSnapshot(settings)
-      const reservedNames = getPluginReservedNames(mcpManager, initialSnap.servers)
+      interface EligibleSelection {
+        readonly index: number
+        readonly sel: McpImportSelection
+        readonly candidate: InternalMcpCandidate
+        readonly effectiveTransport: 'stdio' | 'streamable-http'
+        readonly enabled: boolean
+        readonly conflictAction: McpConflictAction
+        readonly requestedName: string
+      }
 
       interface PlannedServerWrite {
+        readonly index: number
         readonly sel: McpImportSelection
         readonly candidate: InternalMcpCandidate
         readonly finalName: string
@@ -1203,13 +1705,19 @@ export class McpImportManager {
         readonly baseEntry: Record<string, unknown>
       }
 
-      const plannedWrites: PlannedServerWrite[] = []
-      const takenNames = new Set<string>([...Object.keys(initialSnap.servers), ...reservedNames])
+      interface PersistedItemCredentials {
+        readonly refRemap: Map<string, string>
+        readonly createdRefs: string[]
+      }
 
-      for (const sel of options.selections) {
+      const staticResults = new Map<number, McpImportItemResult>()
+      const eligibleSelections: EligibleSelection[] = []
+
+      for (let index = 0; index < options.selections.length; index += 1) {
+        const sel = options.selections[index]!
         const candidate = cached.items.get(sel.itemId)
         if (!candidate) {
-          results.push({
+          staticResults.set(index, {
             itemId: sel.itemId,
             source: 'custom',
             targetName: '',
@@ -1219,12 +1727,11 @@ export class McpImportManager {
             createdCredentials: [],
             error: 'Unknown MCP itemId in scan session',
           })
-          failed += 1
           continue
         }
 
         if (candidate.status === 'blocked') {
-          results.push({
+          staticResults.set(index, {
             itemId: candidate.itemId,
             source: candidate.source,
             targetName: candidate.targetName,
@@ -1234,13 +1741,12 @@ export class McpImportManager {
             createdCredentials: [],
             error: `Blocked: ${candidate.blockedReason ?? 'invalid'}`,
           })
-          failed += 1
           continue
         }
 
         // Legacy SSE policy: must be explicitly opted in as Streamable HTTP
         if (candidate.legacySse && sel.allowLegacySseAsHttp !== true) {
-          results.push({
+          staticResults.set(index, {
             itemId: candidate.itemId,
             source: candidate.source,
             targetName: candidate.targetName,
@@ -1250,7 +1756,6 @@ export class McpImportManager {
             createdCredentials: [],
             error: 'Legacy SSE is not natively supported by DSH; opt in to try Streamable HTTP',
           })
-          skipped += 1
           continue
         }
 
@@ -1269,26 +1774,177 @@ export class McpImportManager {
         const conflictAction: McpConflictAction = sel.conflictAction ?? 'skip'
         const requestedName = sel.targetName ? normalizeMcpServerName(sel.targetName) : candidate.targetName
 
-        let finalName = requestedName
-        let action: 'imported' | 'overwritten' | 'renamed' = 'imported'
+        eligibleSelections.push({
+          index,
+          sel,
+          candidate,
+          effectiveTransport,
+          enabled,
+          conflictAction,
+          requestedName,
+        })
+      }
 
-        const isReserved = reservedNames.has(finalName)
-        const isExisting = Object.hasOwn(initialSnap.servers, finalName) || takenNames.has(finalName)
+      const buildBatchResult = (resultByIndex: ReadonlyMap<number, McpImportItemResult>): McpImportBatchResult => {
+        const ordered: McpImportItemResult[] = []
+        let imported = 0
+        let overwritten = 0
+        let renamed = 0
+        let skipped = 0
+        let failed = 0
+        for (let i = 0; i < options.selections.length; i += 1) {
+          const r = resultByIndex.get(i)
+          if (!r) continue
+          ordered.push(r)
+          if (r.action === 'imported') imported += 1
+          else if (r.action === 'overwritten') overwritten += 1
+          else if (r.action === 'renamed') renamed += 1
+          else if (r.action === 'skipped') skipped += 1
+          else failed += 1
+        }
+        return {
+          results: ordered,
+          summary: { imported, overwritten, renamed, skipped, failed },
+        }
+      }
 
-        if (isReserved) {
-          // Plugin-registered names FORBID overwrite; only rename or skip allowed!
-          if (conflictAction === 'rename') {
-            let altFound: string | undefined
-            for (let n = 1; n <= 99; n += 1) {
-              const suffix = n === 1 ? '-imp' : `-imp-${n}`
-              const alt = `${requestedName.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
-              if (!takenNames.has(alt)) {
-                altFound = alt
-                break
-              }
+      if (eligibleSelections.length === 0) {
+        return buildBatchResult(staticResults)
+      }
+
+      const allocatedInBatch = new Set<string>()
+      const activeCredsByIndex = new Map<number, PersistedItemCredentials>()
+
+      const unsetRefsBestEffort = async (refs: readonly string[]): Promise<void> => {
+        if (!credentials) return
+        for (const ref of refs) {
+          allocatedInBatch.delete(ref)
+          try {
+            await credentials.unset(ref)
+          } catch {
+            // Best-effort rollback for remaining refs
+          }
+        }
+      }
+
+      const rollbackAllCreatedCredentials = async (): Promise<void> => {
+        const allRefs: string[] = []
+        for (const entry of activeCredsByIndex.values()) {
+          allRefs.push(...entry.createdRefs)
+        }
+        activeCredsByIndex.clear()
+        await unsetRefsBestEffort(allRefs)
+      }
+
+      const allocateAndPersistSecret = async (
+        proposedRef: string,
+        secretValue: string,
+        itemState: PersistedItemCredentials,
+      ): Promise<string> => {
+        if (!credentials) {
+          throw new Error('DSH credentials service unavailable; cannot store MCP secrets safely')
+        }
+
+        // Prefer atomic `setIfAbsent` when provided by host credentials service.
+        if (typeof credentials.setIfAbsent === 'function') {
+          for (let suffix = 1; suffix <= 99; suffix += 1) {
+            const candidateRef = suffix === 1 ? proposedRef : `${proposedRef}_${suffix}`
+            if (allocatedInBatch.has(candidateRef)) continue
+            if (!CREDENTIAL_REF_RE.test(candidateRef)) {
+              throw new Error(`Invalid credential reference name: ${candidateRef}`)
             }
-            if (!altFound) {
-              results.push({
+            const created = await credentials.setIfAbsent(candidateRef, secretValue)
+            if (typeof created !== 'boolean') {
+              throw new Error(`Indeterminate credentials.setIfAbsent result for ${candidateRef}; refusing to overwrite`)
+            }
+            if (created) {
+              allocatedInBatch.add(candidateRef)
+              itemState.createdRefs.push(candidateRef)
+              if (candidateRef !== proposedRef) {
+                itemState.refRemap.set(proposedRef, candidateRef)
+              }
+              return candidateRef
+            }
+          }
+          throw new Error(`Could not allocate non-colliding credential reference for ${proposedRef}`)
+        }
+
+        // Fail-closed: strictly require `describe` returning a boolean `configured` flag.
+        if (typeof credentials.describe !== 'function') {
+          throw new Error('DSH credentials.describe is unavailable; refusing to risk overwriting existing credentials')
+        }
+
+        for (let suffix = 1; suffix <= 99; suffix += 1) {
+          const candidateRef = suffix === 1 ? proposedRef : `${proposedRef}_${suffix}`
+          if (allocatedInBatch.has(candidateRef)) continue
+          if (!CREDENTIAL_REF_RE.test(candidateRef)) {
+            throw new Error(`Invalid credential reference name: ${candidateRef}`)
+          }
+          const desc = await credentials.describe(candidateRef)
+          if (!desc || typeof desc !== 'object' || typeof desc.configured !== 'boolean') {
+            throw new Error(`Indeterminate credentials.describe result for ${candidateRef}; refusing to overwrite`)
+          }
+          if (desc.configured === false) {
+            allocatedInBatch.add(candidateRef)
+            await credentials.set(candidateRef, secretValue)
+            itemState.createdRefs.push(candidateRef)
+            if (candidateRef !== proposedRef) {
+              itemState.refRemap.set(proposedRef, candidateRef)
+            }
+            return candidateRef
+          }
+        }
+        throw new Error(`Could not allocate non-colliding credential reference for ${proposedRef}`)
+      }
+
+      const planAgainstSnapshot = (
+        snapServers: Readonly<Record<string, Record<string, unknown>>>,
+        reservedNames: ReadonlySet<string>,
+      ): {
+        readonly plannedWrites: PlannedServerWrite[]
+        readonly nonWriteResults: Map<number, McpImportItemResult>
+      } => {
+        const plannedWrites: PlannedServerWrite[] = []
+        const nonWriteResults = new Map<number, McpImportItemResult>()
+        const takenNames = new Set<string>([...Object.keys(snapServers), ...reservedNames])
+
+        for (const item of eligibleSelections) {
+          const { index, sel, candidate, effectiveTransport, enabled, conflictAction, requestedName } = item
+          let finalName = requestedName
+          let action: 'imported' | 'overwritten' | 'renamed' = 'imported'
+
+          const isReserved = reservedNames.has(finalName)
+          const isExisting = Object.hasOwn(snapServers, finalName) || takenNames.has(finalName)
+
+          if (isReserved) {
+            // Plugin-registered names FORBID overwrite; only rename or skip allowed!
+            if (conflictAction === 'rename') {
+              let altFound: string | undefined
+              for (let n = 1; n <= 99; n += 1) {
+                const suffix = n === 1 ? '-imp' : `-imp-${n}`
+                const alt = `${requestedName.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
+                if (!takenNames.has(alt)) {
+                  altFound = alt
+                  break
+                }
+              }
+              if (!altFound) {
+                nonWriteResults.set(index, {
+                  itemId: candidate.itemId,
+                  source: candidate.source,
+                  targetName: requestedName,
+                  transport: effectiveTransport,
+                  enabled,
+                  action: 'failed',
+                  createdCredentials: [],
+                  error: `Unable to allocate unique name for reserved server ${requestedName}`,
+                })
+                continue
+              }
+              finalName = altFound
+              action = 'renamed'
+            } else if (conflictAction === 'overwrite') {
+              nonWriteResults.set(index, {
                 itemId: candidate.itemId,
                 source: candidate.source,
                 targetName: requestedName,
@@ -1296,206 +1952,172 @@ export class McpImportManager {
                 enabled,
                 action: 'failed',
                 createdCredentials: [],
-                error: `Unable to allocate unique name for reserved server ${requestedName}`,
+                error: `Server "${requestedName}" is reserved by a plugin and cannot be overwritten; use rename instead`,
               })
-              failed += 1
+              continue
+            } else {
+              nonWriteResults.set(index, {
+                itemId: candidate.itemId,
+                source: candidate.source,
+                targetName: requestedName,
+                transport: effectiveTransport,
+                enabled,
+                action: 'skipped',
+                createdCredentials: [],
+              })
               continue
             }
-            finalName = altFound
-            action = 'renamed'
-          } else if (conflictAction === 'overwrite') {
-            results.push({
+          } else if (isExisting) {
+            if (conflictAction === 'skip') {
+              nonWriteResults.set(index, {
+                itemId: candidate.itemId,
+                source: candidate.source,
+                targetName: requestedName,
+                transport: effectiveTransport,
+                enabled,
+                action: 'skipped',
+                createdCredentials: [],
+              })
+              continue
+            }
+            if (conflictAction === 'rename') {
+              let altFound: string | undefined
+              for (let n = 1; n <= 99; n += 1) {
+                const suffix = n === 1 ? '-imp' : `-imp-${n}`
+                const alt = `${requestedName.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
+                if (!takenNames.has(alt)) {
+                  altFound = alt
+                  break
+                }
+              }
+              if (!altFound) {
+                nonWriteResults.set(index, {
+                  itemId: candidate.itemId,
+                  source: candidate.source,
+                  targetName: requestedName,
+                  transport: effectiveTransport,
+                  enabled,
+                  action: 'failed',
+                  createdCredentials: [],
+                  error: `Unable to allocate unique name for ${requestedName}`,
+                })
+                continue
+              }
+              finalName = altFound
+              action = 'renamed'
+            } else {
+              action = 'overwritten'
+            }
+          }
+
+          const baseEntry = buildDshServerEntry(candidate, effectiveTransport, enabled)
+          try {
+            validateDshServerEntry(finalName, baseEntry)
+          } catch (err) {
+            nonWriteResults.set(index, {
               itemId: candidate.itemId,
               source: candidate.source,
-              targetName: requestedName,
+              targetName: finalName,
               transport: effectiveTransport,
               enabled,
               action: 'failed',
               createdCredentials: [],
-              error: `Server "${requestedName}" is reserved by a plugin and cannot be overwritten; use rename instead`,
+              error: err instanceof Error ? err.message : String(err),
             })
-            failed += 1
-            continue
-          } else {
-            results.push({
-              itemId: candidate.itemId,
-              source: candidate.source,
-              targetName: requestedName,
-              transport: effectiveTransport,
-              enabled,
-              action: 'skipped',
-              createdCredentials: [],
-            })
-            skipped += 1
             continue
           }
-        } else if (isExisting) {
-          if (conflictAction === 'skip') {
-            results.push({
-              itemId: candidate.itemId,
-              source: candidate.source,
-              targetName: requestedName,
-              transport: effectiveTransport,
-              enabled,
-              action: 'skipped',
-              createdCredentials: [],
-            })
-            skipped += 1
-            continue
-          }
-          if (conflictAction === 'rename') {
-            let altFound: string | undefined
-            for (let n = 1; n <= 99; n += 1) {
-              const suffix = n === 1 ? '-imp' : `-imp-${n}`
-              const alt = `${requestedName.slice(0, 32 - suffix.length).replace(/-+$/, '')}${suffix}`
-              if (!takenNames.has(alt)) {
-                altFound = alt
-                break
-              }
-            }
-            if (!altFound) {
-              results.push({
-                itemId: candidate.itemId,
-                source: candidate.source,
-                targetName: requestedName,
-                transport: effectiveTransport,
-                enabled,
-                action: 'failed',
-                createdCredentials: [],
-                error: `Unable to allocate unique name for ${requestedName}`,
-              })
-              failed += 1
-              continue
-            }
-            finalName = altFound
-            action = 'renamed'
-          } else {
-            action = 'overwritten'
-          }
-        }
 
-        const baseEntry = buildDshServerEntry(candidate, effectiveTransport, enabled)
-        try {
-          validateDshServerEntry(finalName, baseEntry)
-        } catch (err) {
-          results.push({
-            itemId: candidate.itemId,
-            source: candidate.source,
-            targetName: finalName,
-            transport: effectiveTransport,
+          takenNames.add(finalName)
+          plannedWrites.push({
+            index,
+            sel,
+            candidate,
+            finalName,
+            effectiveTransport,
             enabled,
-            action: 'failed',
-            createdCredentials: [],
-            error: err instanceof Error ? err.message : String(err),
+            action,
+            baseEntry,
           })
-          failed += 1
-          continue
         }
 
-        takenNames.add(finalName)
-        plannedWrites.push({
-          sel,
-          candidate,
-          finalName,
-          effectiveTransport,
-          enabled,
-          action,
-          baseEntry,
-        })
+        return { plannedWrites, nonWriteResults }
       }
 
-      if (plannedWrites.length === 0) {
-        return {
-          results,
-          summary: { imported, overwritten, renamed, skipped, failed },
-        }
-      }
-
-      // Check credential service availability if any planned item needs secrets stored.
-      const needsCredentials = plannedWrites.some((w) => Object.keys(w.candidate.secretsByRef).length > 0)
-      if (needsCredentials && !credentials) {
-        for (const w of plannedWrites) {
-          results.push({
-            itemId: w.candidate.itemId,
-            source: w.candidate.source,
-            targetName: w.finalName,
-            transport: w.effectiveTransport,
-            enabled: w.enabled,
-            action: 'failed',
-            createdCredentials: [],
-            error: 'DSH credentials service unavailable; cannot store MCP secrets safely',
-          })
-          failed += 1
-        }
-        return {
-          results,
-          summary: { imported, overwritten, renamed, skipped, failed },
-        }
-      }
-
-      // Step 1: Allocate non-colliding credential refs & persist credentials, recording `createdRefs` for rollback.
-      const createdRefs: string[] = []
-      const createdByItem = new Map<string, string[]>()
-      const finalEntriesByName = new Map<string, Record<string, unknown>>()
+      let lastPlannedWrites: PlannedServerWrite[] = []
+      let lastNonWriteResults = new Map<number, McpImportItemResult>()
 
       try {
-        const allocatedInBatch = new Set<string>()
-        for (const w of plannedWrites) {
-          const refRemap = new Map<string, string>()
-          const itemCreated: string[] = []
-
-          for (const [proposedRef, secretValue] of Object.entries(w.candidate.secretsByRef)) {
-            let chosenRef = proposedRef
-            if (credentials && typeof credentials.describe === 'function') {
-              let suffix = 1
-              while (true) {
-                const candidateRef = suffix === 1 ? proposedRef : `${proposedRef}_${suffix}`
-                if (!allocatedInBatch.has(candidateRef)) {
-                  const desc = await credentials.describe(candidateRef).catch(() => ({ configured: false }))
-                  if (!desc?.configured) {
-                    chosenRef = candidateRef
-                    break
-                  }
-                }
-                suffix += 1
-                if (suffix > 99) {
-                  throw new Error(`Could not allocate non-colliding credential reference for ${proposedRef}`)
-                }
-              }
-            }
-            if (!CREDENTIAL_REF_RE.test(chosenRef)) {
-              throw new Error(`Invalid credential reference name: ${chosenRef}`)
-            }
-            if (chosenRef !== proposedRef) {
-              refRemap.set(proposedRef, chosenRef)
-            }
-            allocatedInBatch.add(chosenRef)
-            await credentials!.set(chosenRef, secretValue)
-            createdRefs.push(chosenRef)
-            itemCreated.push(chosenRef)
-          }
-
-          const finalEntry = replaceCredentialRefsInEntry(w.baseEntry, refRemap)
-          validateDshServerEntry(w.finalName, finalEntry)
-          finalEntriesByName.set(w.finalName, finalEntry)
-          createdByItem.set(w.candidate.itemId, itemCreated)
-        }
-
-        // Step 2: Persist merged servers into `mcp-manager` settings with up to 2 conflict retries.
         let lastErr: unknown
         let committed = false
+
+        // Plan + persist inside retry loop so every 409 retry re-applies skip/rename/overwrite
+        // against the freshest mcp-manager snapshot and plugin-reserved names without clobbering
+        // concurrently added servers.
         for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
           const snap = readMcpSettingsSnapshot(settings)
           const liveReserved = getPluginReservedNames(mcpManager, snap.servers)
-          for (const name of finalEntriesByName.keys()) {
-            if (liveReserved.has(name)) {
-              throw new Error(`Server "${name}" became reserved by a plugin during import`)
+          const plan = planAgainstSnapshot(snap.servers, liveReserved)
+          lastPlannedWrites = plan.plannedWrites
+          lastNonWriteResults = plan.nonWriteResults
+
+          // Clean up credentials previously created for any item dropped by re-planning on retry.
+          const plannedIndexSet = new Set(plan.plannedWrites.map((w) => w.index))
+          for (const [prevIdx, prevState] of [...activeCredsByIndex.entries()]) {
+            if (!plannedIndexSet.has(prevIdx)) {
+              activeCredsByIndex.delete(prevIdx)
+              await unsetRefsBestEffort(prevState.createdRefs)
             }
           }
+
+          if (plan.plannedWrites.length === 0) {
+            committed = true
+            break
+          }
+
+          const needsCredentials = plan.plannedWrites.some(
+            (w) => Object.keys(w.candidate.secretsByRef).length > 0,
+          )
+          if (needsCredentials && !credentials) {
+            await rollbackAllCreatedCredentials()
+            const mergedResults = new Map<number, McpImportItemResult>([
+              ...staticResults,
+              ...plan.nonWriteResults,
+            ])
+            for (const w of plan.plannedWrites) {
+              mergedResults.set(w.index, {
+                itemId: w.candidate.itemId,
+                source: w.candidate.source,
+                targetName: w.finalName,
+                transport: w.effectiveTransport,
+                enabled: w.enabled,
+                action: 'failed',
+                createdCredentials: [],
+                error: 'DSH credentials service unavailable; cannot store MCP secrets safely',
+              })
+            }
+            return buildBatchResult(mergedResults)
+          }
+
+          const finalEntriesByName = new Map<string, Record<string, unknown>>()
+          for (const w of plan.plannedWrites) {
+            let itemCreds = activeCredsByIndex.get(w.index)
+            if (!itemCreds) {
+              itemCreds = { refRemap: new Map<string, string>(), createdRefs: [] }
+              activeCredsByIndex.set(w.index, itemCreds)
+              for (const [proposedRef, secretValue] of Object.entries(w.candidate.secretsByRef)) {
+                await allocateAndPersistSecret(proposedRef, secretValue, itemCreds)
+              }
+            }
+            const finalEntry = replaceCredentialRefsInEntry(w.baseEntry, itemCreds.refRemap)
+            validateDshServerEntry(w.finalName, finalEntry)
+            finalEntriesByName.set(w.finalName, finalEntry)
+          }
+
           const mergedServers: Record<string, Record<string, unknown>> = { ...snap.servers }
           for (const [name, entry] of finalEntriesByName.entries()) {
             mergedServers[name] = entry
           }
+
           try {
             await settings.update('mcp-manager', { servers: mergedServers }, snap.revision)
             committed = true
@@ -1508,23 +2130,20 @@ export class McpImportManager {
             throw err
           }
         }
+
         if (!committed) {
           throw lastErr ?? new Error('Failed to commit mcp-manager settings')
         }
       } catch (err) {
         // Automatic transactional rollback: delete every credential created in this batch!
-        if (credentials) {
-          for (const ref of createdRefs) {
-            try {
-              await credentials.unset(ref)
-            } catch {
-              // Best-effort rollback for remaining refs
-            }
-          }
-        }
+        await rollbackAllCreatedCredentials()
         const msg = err instanceof Error ? err.message : String(err)
-        for (const w of plannedWrites) {
-          results.push({
+        const mergedResults = new Map<number, McpImportItemResult>([
+          ...staticResults,
+          ...lastNonWriteResults,
+        ])
+        for (const w of lastPlannedWrites) {
+          mergedResults.set(w.index, {
             itemId: w.candidate.itemId,
             source: w.candidate.source,
             targetName: w.finalName,
@@ -1534,33 +2153,42 @@ export class McpImportManager {
             createdCredentials: [],
             error: msg,
           })
-          failed += 1
         }
-        return {
-          results,
-          summary: { imported, overwritten, renamed, skipped, failed },
+        // If failure happened before planning completed (e.g., settings.describe threw), fail all eligible items.
+        if (lastPlannedWrites.length === 0 && lastNonWriteResults.size === 0) {
+          for (const item of eligibleSelections) {
+            mergedResults.set(item.index, {
+              itemId: item.candidate.itemId,
+              source: item.candidate.source,
+              targetName: item.requestedName,
+              transport: item.effectiveTransport,
+              enabled: item.enabled,
+              action: 'failed',
+              createdCredentials: [],
+              error: msg,
+            })
+          }
         }
+        return buildBatchResult(mergedResults)
       }
 
-      for (const w of plannedWrites) {
-        results.push({
+      const finalResults = new Map<number, McpImportItemResult>([
+        ...staticResults,
+        ...lastNonWriteResults,
+      ])
+      for (const w of lastPlannedWrites) {
+        finalResults.set(w.index, {
           itemId: w.candidate.itemId,
           source: w.candidate.source,
           targetName: w.finalName,
           transport: w.effectiveTransport,
           enabled: w.enabled,
           action: w.action,
-          createdCredentials: createdByItem.get(w.candidate.itemId) ?? [],
+          createdCredentials: [...(activeCredsByIndex.get(w.index)?.createdRefs ?? [])],
         })
-        if (w.action === 'imported') imported += 1
-        else if (w.action === 'overwritten') overwritten += 1
-        else renamed += 1
       }
 
-      return {
-        results,
-        summary: { imported, overwritten, renamed, skipped, failed },
-      }
+      return buildBatchResult(finalResults)
     })
   }
 

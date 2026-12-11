@@ -565,6 +565,8 @@ export interface ImportSkillsOptions {
   readonly selections: readonly SkillImportSelection[]
   /** Optional rename override for testing atomic rollback. */
   readonly renameImpl?: (oldPath: string, newPath: string) => Promise<void>
+  /** Optional rollback rename override for testing restore failure handling. */
+  readonly rollbackRenameImpl?: (oldPath: string, newPath: string) => Promise<void>
 }
 
 export class SkillImportManager {
@@ -829,6 +831,7 @@ export class SkillImportManager {
     }
 
     const renameOp = options.renameImpl ?? rename
+    const rollbackRenameOp = options.rollbackRenameImpl ?? rename
     const dshHome = resolve(options.dshHome)
     const skillsRoot = join(dshHome, 'skills')
     const stagingRoot = join(dshHome, '.tmp-skill-import')
@@ -897,6 +900,7 @@ export class SkillImportManager {
       const itemRes = await withPathLock(lockKey, async (): Promise<SkillImportItemResult> => {
         const stageDir = join(stagingRoot, `stage-${randomUUID()}`)
         let backupDir: string | undefined
+        let shouldCleanBackup = false
         try {
           let finalName = requestedName
           let targetDir = join(skillsRoot, finalName)
@@ -977,8 +981,9 @@ export class SkillImportManager {
           }
 
           if (wasOverwritten) {
-            backupDir = join(stagingRoot, `bak-${randomUUID()}`)
-            await renameOp(targetDir, backupDir)
+            const candidateBackupDir = join(stagingRoot, `bak-${randomUUID()}`)
+            await renameOp(targetDir, candidateBackupDir)
+            backupDir = candidateBackupDir
           }
 
           try {
@@ -986,15 +991,25 @@ export class SkillImportManager {
           } catch (publishErr) {
             if (backupDir) {
               try {
-                await rename(backupDir, targetDir)
-              } catch {
-                // Best-effort rollback
+                await rollbackRenameOp(backupDir, targetDir)
+                // Restore succeeded: backupDir has been moved back to targetDir.
+                backupDir = undefined
+              } catch (restoreErr) {
+                // CRITICAL: Restore failed — NEVER delete backupDir in `finally`!
+                // Preserve the sole backup on disk and include its exact path in the error.
+                shouldCleanBackup = false
+                const pubMsg = publishErr instanceof Error ? publishErr.message : String(publishErr)
+                const resMsg = restoreErr instanceof Error ? restoreErr.message : String(restoreErr)
+                throw new Error(
+                  `Failed to publish skill (${pubMsg}) and failed to restore original skill (${resMsg}); original backup preserved at: ${backupDir}`,
+                )
               }
             }
             throw publishErr
           }
 
           if (backupDir) {
+            shouldCleanBackup = true
             await rm(backupDir, { recursive: true, force: true }).catch(() => {})
             backupDir = undefined
           }
@@ -1016,7 +1031,7 @@ export class SkillImportManager {
           }
         } finally {
           await rm(stageDir, { recursive: true, force: true }).catch(() => {})
-          if (backupDir) {
+          if (backupDir && shouldCleanBackup) {
             await rm(backupDir, { recursive: true, force: true }).catch(() => {})
           }
         }

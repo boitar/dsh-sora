@@ -19,10 +19,11 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { chmod, lstat, open, readFile, realpath, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import {
   CUSTOM_BG_FILENAME_RE,
   DEFAULT_BACKGROUND_SETTINGS,
@@ -30,11 +31,13 @@ import {
   cleanupBackgroundFiles,
   detectImageMagic,
   etagMatches,
+  isWithinRealRoot,
   readBoundedBinaryBody,
   readBoundedBinaryFile,
   validateBackgroundSettingsUpdate,
   validatePersistedBackgroundState,
   verifyBackgroundDirChain,
+  verifyDirectoryChainNoSymlinks,
   writeBackgroundImageAtomic,
   type CustomBackgroundState,
 } from './background-store.ts'
@@ -259,21 +262,131 @@ export function enforceSkinsOwnerAdmission(
   return null
 }
 
-async function atomicWriteJsonFile(targetPath: string, payload: unknown): Promise<void> {
-  const dir = dirname(targetPath)
-  await mkdir(dir, { recursive: true })
-  const tmpPath = join(dir, `.${STATE_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
-  let fd: Awaited<ReturnType<typeof open>> | null = null
+export interface AtomicWriteJsonHandleLike {
+  stat(opts: { bigint: true }): Promise<{ isFile(): boolean; dev: bigint; ino: bigint }>
+  writeFile(data: string, encoding: BufferEncoding): Promise<void>
+  sync(): Promise<void>
+  close(): Promise<void>
+}
+
+export interface AtomicWriteJsonDeps {
+  readonly open?: (path: string, flags: number, mode: number) => Promise<AtomicWriteJsonHandleLike>
+  readonly lstat?: (path: string, opts: { bigint: true }) => Promise<{ isSymbolicLink(): boolean; isFile(): boolean; dev: bigint; ino: bigint }>
+  readonly realpath?: (path: string) => Promise<string>
+  readonly chmod?: (path: string, mode: number) => Promise<void>
+  readonly rename?: (oldPath: string, newPath: string) => Promise<void>
+  readonly unlink?: (path: string) => Promise<void>
+  readonly noFollowFlag?: number
+}
+
+/**
+ * Atomically write JSON state with full-chain symlink rejection, `realpath`
+ * containment verification, `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` `0o600`
+ * temp file creation, `bigint (dev, ino)` handle identity verification (including
+ * platforms without `O_NOFOLLOW`), `fsync`, and atomic `rename`.
+ */
+export async function atomicWriteJsonFile(
+  targetPath: string,
+  payload: unknown,
+  options?: { readonly rootDir?: string; readonly deps?: AtomicWriteJsonDeps },
+): Promise<void> {
+  const resolvedTarget = resolve(targetPath)
+  const dir = dirname(resolvedTarget)
+  const fileName = basename(resolvedTarget)
+  if (!fileName || fileName === '.' || fileName === '..') {
+    throw new Error(`Invalid state target filename: ${targetPath}`)
+  }
+
+  const verified = await verifyDirectoryChainNoSymlinks(dir, {
+    create: true,
+    label: 'state',
+    ...(options?.rootDir ? { rootBoundary: options.rootDir } : {}),
+  })
+  if (!verified) {
+    throw new Error(`Unable to verify state directory: ${dir}`)
+  }
+  const { realDir, realBoundary } = verified
+  const safeTargetPath = join(realDir, fileName)
+
+  const deps = options?.deps
+  const openFn = deps?.open ?? ((p: string, flags: number, mode: number) => open(p, flags, mode))
+  const lstatFn = deps?.lstat ?? ((p: string, opts: { bigint: true }) => lstat(p, opts))
+  const realpathFn = deps?.realpath ?? realpath
+  const chmodFn = deps?.chmod ?? chmod
+  const renameFn = deps?.rename ?? rename
+  const unlinkFn = deps?.unlink ?? unlink
+  const defaultNoFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  const noFollowFlag = deps?.noFollowFlag ?? defaultNoFollow
+
+  const assertTargetNotSymlink = async (): Promise<void> => {
+    try {
+      const targetLst = await lstatFn(safeTargetPath, { bigint: true })
+      if (targetLst.isSymbolicLink()) {
+        throw new Error(`Symbolic links are not permitted as state target: ${safeTargetPath}`)
+      }
+      if (!targetLst.isFile()) {
+        throw new Error(`State target is not a regular file: ${safeTargetPath}`)
+      }
+      if (noFollowFlag === 0) {
+        const realTarget = await realpathFn(safeTargetPath)
+        if (!isWithinRealRoot(realBoundary, realTarget)) {
+          throw new Error('State target escapes root boundary')
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+    }
+  }
+
+  await assertTargetNotSymlink()
+
+  const tmpPath = join(realDir, `.${fileName}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`)
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | noFollowFlag
+
+  let fd: AtomicWriteJsonHandleLike | null = null
+  let createdTmpSafely = false
   try {
-    fd = await open(tmpPath, 'wx', 0o600)
+    try {
+      fd = await openFn(tmpPath, flags, 0o600)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+        throw new Error('Symbolic links are not permitted for state temp file')
+      }
+      throw err
+    }
+
+    // Cross-check opened handle identity against lstat(tmpPath) using bigint (dev, ino)
+    // and verify realpath containment (essential on Windows where O_NOFOLLOW is 0).
+    const fhStat = await fd.stat({ bigint: true })
+    const tmpLst = await lstatFn(tmpPath, { bigint: true })
+    if (!fhStat.isFile() || tmpLst.isSymbolicLink() || !tmpLst.isFile()) {
+      throw new Error('State temp file is not a regular non-symlink file')
+    }
+    if (fhStat.dev !== tmpLst.dev || fhStat.ino !== tmpLst.ino) {
+      throw new Error('State temp file identity changed during open')
+    }
+    const postTmpReal = await realpathFn(tmpPath)
+    if (!isWithinRealRoot(realBoundary, postTmpReal)) {
+      throw new Error('State temp file escapes root boundary')
+    }
+    createdTmpSafely = true
+
     await fd.writeFile(`${JSON.stringify(payload, null, 2)}\n`, 'utf8')
     await fd.sync()
     await fd.close()
     fd = null
     if (process.platform !== 'win32') {
-      await chmod(tmpPath, 0o600)
+      await chmodFn(tmpPath, 0o600)
     }
-    await rename(tmpPath, targetPath)
+
+    // Re-verify parent directory containment and target file non-symlink right before rename.
+    const liveParentReal = await realpathFn(dir)
+    if (liveParentReal !== realDir || !isWithinRealRoot(realBoundary, liveParentReal)) {
+      throw new Error('State directory changed or escaped root boundary before rename')
+    }
+    await assertTargetNotSymlink()
+
+    await renameFn(tmpPath, safeTargetPath)
   } catch (err) {
     if (fd) {
       try {
@@ -282,10 +395,12 @@ async function atomicWriteJsonFile(targetPath: string, payload: unknown): Promis
         // ignore
       }
     }
-    try {
-      await unlink(tmpPath)
-    } catch {
-      // ignore
+    if (createdTmpSafely) {
+      try {
+        await unlinkFn(tmpPath)
+      } catch {
+        // ignore
+      }
     }
     throw err
   }
@@ -466,12 +581,14 @@ export function validateAppearanceStateUpdate(
 }
 
 export class OfflineSkinsStateStore {
+  readonly dshHome: string
   readonly filePath: string
   readonly defaultThemeId: string
   private writeQueue: Promise<void> = Promise.resolve()
 
   constructor(dshHome: string, defaultThemeId = DEFAULT_DARK_THEME_ID) {
-    this.filePath = resolve(dshHome, STATE_FILENAME)
+    this.dshHome = resolve(dshHome)
+    this.filePath = resolve(this.dshHome, STATE_FILENAME)
     this.defaultThemeId = resolveMigratedThemeId(defaultThemeId).themeId
   }
 
@@ -487,7 +604,16 @@ export class OfflineSkinsStateStore {
 
   async getState(): Promise<PersistedAppearanceState> {
     try {
-      const raw = await readFile(this.filePath, 'utf8')
+      const verified = await verifyDirectoryChainNoSymlinks(this.dshHome, {
+        create: false,
+        label: 'state',
+        rootBoundary: this.dshHome,
+      })
+      if (!verified) return this.defaultState()
+      const safePath = join(verified.realDir, STATE_FILENAME)
+      const st = await lstat(safePath)
+      if (st.isSymbolicLink() || !st.isFile()) return this.defaultState()
+      const raw = await readFile(safePath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
       const bg =
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
@@ -502,7 +628,7 @@ export class OfflineSkinsStateStore {
         return { ...checked.state, background: bg, updatedAt }
       }
     } catch {
-      // Missing or corrupted file -> default state
+      // Missing, symlinked, or corrupted file -> default state
     }
     return this.defaultState()
   }
@@ -518,13 +644,13 @@ export class OfflineSkinsStateStore {
 
   async saveState(next: PersistedAppearanceState): Promise<PersistedAppearanceState> {
     return this.enqueueWrite(async () => {
-      await atomicWriteJsonFile(this.filePath, next)
+      await atomicWriteJsonFile(this.filePath, next, { rootDir: this.dshHome })
       return next
     })
   }
 
   async writeStateDirect(next: PersistedAppearanceState): Promise<PersistedAppearanceState> {
-    await atomicWriteJsonFile(this.filePath, next)
+    await atomicWriteJsonFile(this.filePath, next, { rootDir: this.dshHome })
     return next
   }
 }

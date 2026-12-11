@@ -7,10 +7,12 @@ import { describe, it } from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 
 import {
+  API_IMPORT_PATH,
   API_MCP_IMPORT_PATH,
   API_MCP_PROBE_PATH,
   API_MCP_SCAN_PATH,
   API_SAVED_DIRS_PATH,
+  API_SCAN_PATH,
   API_SKILLS_IMPORT_PATH,
   API_SKILLS_SCAN_PATH,
   McpImportManager,
@@ -1953,6 +1955,525 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
       }
       await registeredHandler(slowReq, slowRes)
       assert.equal(slowStatus, 408, 'stalled POST body must fail with HTTP 408 timeout')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('redacts MCP URL pathname and fragment secrets (including unparameterizable fallback) with zero plaintext leakage', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // Dynamically constructed dummy secrets (never literal secret patterns in source)
+      const pathTok = ['sk', '1234567890abcdef'].join('-')
+      const hashTok = ['ghp', 'secret_token'].join('_')
+      const pathKvSecret = 'my_path_kv_secret_99'
+      const fragKvSecret = 'my_frag_kv_secret_88'
+      const unsafeRawSecret = 'secret_raw_unparam_77'
+
+      await writeFile(join(homeDir, '.claude.json'), JSON.stringify({
+        mcpServers: {
+          'url-path-hash': {
+            type: 'http',
+            url: `https://mcp.example/mcp/${pathTok}#${hashTok}`,
+          },
+          'url-kv-matrix': {
+            type: 'http',
+            url: `https://mcp.example/v1;api_key=${pathKvSecret}/mcp#access_token=${fragKvSecret}&state=ok`,
+          },
+          'url-unsafe-secret': {
+            type: 'http',
+            url: `https://mcp.example/mcp/token=%ZZ${unsafeRawSecret}#secret(${unsafeRawSecret})`,
+          },
+        },
+      }), 'utf8')
+
+      const mcpMgr = new McpImportManager()
+      const scan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+      const serialized = JSON.stringify(scan)
+
+      // Zero plaintext secrets anywhere in scan payload
+      for (const secret of [pathTok, hashTok, pathKvSecret, fragKvSecret, unsafeRawSecret]) {
+        assert.ok(!serialized.includes(secret), `Scan payload leaked secret: ${secret}`)
+      }
+
+      const pathHashItem = scan.items.find((i) => i.rawName === 'url-path-hash')
+      assert.ok(pathHashItem, 'expected url-path-hash item')
+      assert.equal(pathHashItem.status, 'new')
+      assert.equal(pathHashItem.credentialRefs.length, 2)
+      assert.ok(pathHashItem.preview.url.startsWith('https://mcp.example/mcp/${credential:'))
+      assert.ok(pathHashItem.preview.url.includes('#${credential:'))
+
+      const kvItem = scan.items.find((i) => i.rawName === 'url-kv-matrix')
+      assert.ok(kvItem, 'expected url-kv-matrix item')
+      assert.equal(kvItem.status, 'new')
+      assert.equal(kvItem.credentialRefs.length, 2)
+      assert.ok(kvItem.preview.url.includes('api_key=${credential:'))
+      assert.ok(kvItem.preview.url.includes('access_token=${credential:'))
+      assert.ok(kvItem.preview.url.includes('&state=ok'))
+
+      const unsafeItem = scan.items.find((i) => i.rawName === 'url-unsafe-secret')
+      assert.ok(unsafeItem, 'expected url-unsafe-secret item')
+      assert.equal(unsafeItem.status, 'blocked')
+      assert.equal(unsafeItem.blockedReason, 'invalid_config')
+      assert.ok(unsafeItem.preview.url.includes('[REDACTED]'))
+      assert.ok(scan.warnings.some((w) => w.message.includes('url-unsafe-secret')))
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('redacts MCP --header=..., -H=..., and separate --header args with zero plaintext leakage', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // Dynamically constructed dummy secrets (never literal secret patterns in source)
+      const bearerEqSecret = ['sk', '1234567890abcdef'].join('-')
+      const apiKeyEqSecret = 'custom-api-key-value-99'
+      const cookieEqSecret = 'sess_cookie_secret_88'
+      const customHdrSecret = ['ghp', 'header_token_777777'].join('_')
+      const separateHdrSecret = ['sk', 'separate-arg-1234567890'].join('-')
+      const inlineFlagSecret = ['ghp', 'inline_flag_secret_66'].join('_')
+
+      await writeFile(join(homeDir, '.claude.json'), JSON.stringify({
+        mcpServers: {
+          'header-args-srv': {
+            command: 'npx',
+            args: [
+              '-y',
+              'mcp-remote',
+              `--header=Authorization: Bearer ${bearerEqSecret}`,
+              `-H=X-API-Key: ${apiKeyEqSecret}`,
+              `--header=Cookie: session=${cookieEqSecret}`,
+              `--header=X-Trace: ${customHdrSecret}`,
+              '--header',
+              `Authorization: Bearer ${separateHdrSecret}`,
+              `--extra=token ${inlineFlagSecret} end`,
+              '--header=Accept: application/json',
+            ],
+          },
+        },
+      }), 'utf8')
+
+      const mcpMgr = new McpImportManager()
+      const scan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+      const serialized = JSON.stringify(scan)
+
+      for (const secret of [
+        bearerEqSecret,
+        apiKeyEqSecret,
+        cookieEqSecret,
+        customHdrSecret,
+        separateHdrSecret,
+        inlineFlagSecret,
+      ]) {
+        assert.ok(!serialized.includes(secret), `preview.args leaked secret: ${secret}`)
+      }
+
+      const item = scan.items.find((i) => i.rawName === 'header-args-srv')
+      assert.ok(item)
+      assert.equal(item.status, 'new')
+      assert.equal(item.credentialRefs.length, 6)
+      assert.match(item.preview.args[2], /^--header=Authorization: Bearer \$\{credential:MCP_[A-Z0-9_]+\}$/)
+      assert.match(item.preview.args[3], /^-H=X-API-Key: \$\{credential:MCP_[A-Z0-9_]+\}$/)
+      assert.match(item.preview.args[4], /^--header=Cookie: \$\{credential:MCP_[A-Z0-9_]+\}$/)
+      assert.match(item.preview.args[5], /^--header=X-Trace: \$\{credential:MCP_[A-Z0-9_]+\}$/)
+      assert.equal(item.preview.args[6], '--header')
+      assert.match(item.preview.args[7], /^Authorization: Bearer \$\{credential:MCP_[A-Z0-9_]+\}$/)
+      assert.match(item.preview.args[8], /^--extra=token \$\{credential:MCP_[A-Z0-9_]+\} end$/)
+      assert.equal(item.preview.args[9], '--header=Accept: application/json')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('re-plans conflict actions (skip/rename/reserved) on 409 retry without overwriting concurrently added MCP servers and cleans up dropped creds', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      const alphaSecret = ['sk', 'alpha-secret-123456'].join('-')
+      const betaSecret = ['sk', 'beta-secret-123456'].join('-')
+      await writeFile(join(homeDir, '.claude.json'), JSON.stringify({
+        mcpServers: {
+          alpha: {
+            type: 'http',
+            url: 'https://alpha.imported.example/mcp',
+            headers: { Authorization: `Bearer ${alphaSecret}` },
+          },
+          beta: {
+            type: 'http',
+            url: 'https://beta.imported.example/mcp',
+            headers: { Authorization: `Bearer ${betaSecret}` },
+          },
+        },
+      }), 'utf8')
+
+      // Case A: concurrent writer inserts `alpha` during 409; `alpha` has conflictAction='skip', `beta` imports cleanly
+      {
+        let settingsRevision = 1
+        let settingsServers = {}
+        let injectConflictOnce = true
+        const storedCreds = new Map()
+        const hostServices = {
+          settings: {
+            describe: () => [{ ns: 'mcp-manager', value: { servers: { ...settingsServers } }, revision: settingsRevision }],
+            update: async (_ns, patch, expectedRevision) => {
+              if (injectConflictOnce) {
+                injectConflictOnce = false
+                // Concurrent writer creates `alpha` before our retry!
+                settingsServers = {
+                  ...settingsServers,
+                  alpha: { transport: 'streamable-http', url: 'https://concurrent.example/mcp', headers: {}, enabled: true },
+                }
+                settingsRevision += 1
+                const err = new Error('conflict')
+                err.code = 'SETTINGS_CONFLICT'
+                throw err
+              }
+              assert.equal(expectedRevision, settingsRevision)
+              settingsServers = { ...patch.servers }
+              settingsRevision += 1
+            },
+          },
+          credentials: {
+            describe: async (ref) => ({ configured: storedCreds.has(ref), writable: true }),
+            set: async (ref, val) => { storedCreds.set(ref, val) },
+            unset: async (ref) => { storedCreds.delete(ref) },
+          },
+          mcpManager: { list: () => [] },
+        }
+
+        const mcpMgr = new McpImportManager()
+        const scan = await mcpMgr.scan({ homeDir, dshHome, env: {}, hostServices })
+        const alphaItem = scan.items.find((i) => i.rawName === 'alpha')
+        const betaItem = scan.items.find((i) => i.rawName === 'beta')
+
+        const res = await mcpMgr.importServers({
+          dshHome,
+          scanId: scan.scanId,
+          selections: [
+            { itemId: alphaItem.itemId, conflictAction: 'skip' },
+            { itemId: betaItem.itemId, conflictAction: 'skip' },
+          ],
+          hostServices,
+        })
+        assert.equal(res.summary.skipped, 1)
+        assert.equal(res.summary.imported, 1)
+        assert.equal(res.summary.failed, 0)
+        assert.equal(settingsServers.alpha?.url, 'https://concurrent.example/mcp', '409 retry must NOT overwrite concurrently added server under skip')
+        assert.equal(settingsServers.beta?.url, 'https://beta.imported.example/mcp')
+        assert.equal(storedCreds.size, 1, 'credentials for retry-dropped alpha must be rolled back')
+        assert.equal([...storedCreds.values()][0], betaSecret)
+      }
+
+      // Case B: concurrent writer inserts `alpha` during 409; `alpha` has conflictAction='rename' -> renamed to `alpha-imp`
+      {
+        let settingsRevision = 1
+        let settingsServers = {}
+        let injectConflictOnce = true
+        const storedCreds = new Map()
+        const hostServices = {
+          settings: {
+            describe: () => [{ ns: 'mcp-manager', value: { servers: { ...settingsServers } }, revision: settingsRevision }],
+            update: async (_ns, patch, expectedRevision) => {
+              if (injectConflictOnce) {
+                injectConflictOnce = false
+                settingsServers = {
+                  ...settingsServers,
+                  alpha: { transport: 'streamable-http', url: 'https://concurrent.example/mcp', headers: {}, enabled: true },
+                }
+                settingsRevision += 1
+                const err = new Error('conflict')
+                err.status = 409
+                throw err
+              }
+              assert.equal(expectedRevision, settingsRevision)
+              settingsServers = { ...patch.servers }
+              settingsRevision += 1
+            },
+          },
+          credentials: {
+            describe: async (ref) => ({ configured: storedCreds.has(ref), writable: true }),
+            set: async (ref, val) => { storedCreds.set(ref, val) },
+            unset: async (ref) => { storedCreds.delete(ref) },
+          },
+          mcpManager: { list: () => [] },
+        }
+
+        const mcpMgr = new McpImportManager()
+        const scan = await mcpMgr.scan({ homeDir, dshHome, env: {}, hostServices })
+        const alphaItem = scan.items.find((i) => i.rawName === 'alpha')
+
+        const res = await mcpMgr.importServers({
+          dshHome,
+          scanId: scan.scanId,
+          selections: [{ itemId: alphaItem.itemId, conflictAction: 'rename' }],
+          hostServices,
+        })
+        assert.equal(res.summary.renamed, 1)
+        assert.equal(settingsServers.alpha?.url, 'https://concurrent.example/mcp', 'concurrent alpha must stay intact')
+        assert.equal(settingsServers['alpha-imp']?.url, 'https://alpha.imported.example/mcp', 'retry must rename to alpha-imp')
+        assert.equal(storedCreds.size, 1)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed on missing, throwing, or indeterminate credentials.describe and prefers atomic setIfAbsent', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      const firstSecret = ['sk', 'first-secret-123456'].join('-')
+      const secondSecret = ['sk', 'second-secret-123456'].join('-')
+      await writeFile(join(homeDir, '.claude.json'), JSON.stringify({
+        mcpServers: {
+          first: {
+            type: 'http',
+            url: 'https://first.example/mcp',
+            headers: { Authorization: `Bearer ${firstSecret}` },
+          },
+          second: {
+            type: 'http',
+            url: 'https://second.example/mcp',
+            headers: { Authorization: `Bearer ${secondSecret}` },
+          },
+        },
+      }), 'utf8')
+
+      const mcpMgr = new McpImportManager()
+      const scan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+      const firstItem = scan.items.find((i) => i.rawName === 'first')
+      const secondItem = scan.items.find((i) => i.rawName === 'second')
+      const firstRef = firstItem.credentialRefs[0]
+
+      const makeSettings = () => {
+        let rev = 1
+        let servers = {}
+        return {
+          getServers: () => servers,
+          service: {
+            describe: () => [{ ns: 'mcp-manager', value: { servers: { ...servers } }, revision: rev }],
+            update: async (_ns, patch) => { servers = { ...patch.servers }; rev += 1 },
+          },
+        }
+      }
+
+      // Case 1: credentials.describe is missing -> MUST fail closed and never call set()
+      {
+        const s = makeSettings()
+        const stored = new Map([[firstRef, 'EXISTING_HOST_SECRET']])
+        let setCalls = 0
+        const res = await mcpMgr.importServers({
+          dshHome,
+          scanId: scan.scanId,
+          selections: [{ itemId: firstItem.itemId }],
+          hostServices: {
+            settings: s.service,
+            credentials: {
+              set: async (ref, val) => { setCalls += 1; stored.set(ref, val) },
+              unset: async (ref) => { stored.delete(ref) },
+            },
+          },
+        })
+        assert.equal(res.summary.failed, 1)
+        assert.equal(setCalls, 0, 'must not call credentials.set when describe is missing')
+        assert.equal(stored.get(firstRef), 'EXISTING_HOST_SECRET')
+        assert.equal(Object.keys(s.getServers()).length, 0)
+      }
+
+      // Case 2: credentials.describe throws on second item -> MUST fail closed AND rollback first item's created cred!
+      {
+        const s = makeSettings()
+        const stored = new Map()
+        let descCalls = 0
+        const res = await mcpMgr.importServers({
+          dshHome,
+          scanId: scan.scanId,
+          selections: [{ itemId: firstItem.itemId }, { itemId: secondItem.itemId }],
+          hostServices: {
+            settings: s.service,
+            credentials: {
+              describe: async () => {
+                descCalls += 1
+                if (descCalls === 1) return { configured: false }
+                throw new Error('Keychain locked')
+              },
+              set: async (ref, val) => { stored.set(ref, val) },
+              unset: async (ref) => { stored.delete(ref) },
+            },
+          },
+        })
+        assert.equal(res.summary.failed, 2)
+        assert.equal(stored.size, 0, 'throwing describe must rollback all previously written credentials')
+        assert.equal(Object.keys(s.getServers()).length, 0)
+      }
+
+      // Case 3: credentials.describe returns indeterminate object (no boolean configured) -> MUST fail closed
+      {
+        const s = makeSettings()
+        const stored = new Map([[firstRef, 'EXISTING_HOST_SECRET']])
+        const res = await mcpMgr.importServers({
+          dshHome,
+          scanId: scan.scanId,
+          selections: [{ itemId: firstItem.itemId }],
+          hostServices: {
+            settings: s.service,
+            credentials: {
+              describe: async () => ({}),
+              set: async (ref, val) => { stored.set(ref, val) },
+              unset: async (ref) => { stored.delete(ref) },
+            },
+          },
+        })
+        assert.equal(res.summary.failed, 1)
+        assert.equal(stored.get(firstRef), 'EXISTING_HOST_SECRET')
+      }
+
+      // Case 4: atomic setIfAbsent is preferred over describe and avoids overwriting existing ref
+      {
+        const s = makeSettings()
+        const stored = new Map([[firstRef, 'EXISTING_HOST_SECRET']])
+        let describeCalled = false
+        let setCalled = false
+        const res = await mcpMgr.importServers({
+          dshHome,
+          scanId: scan.scanId,
+          selections: [{ itemId: firstItem.itemId }],
+          hostServices: {
+            settings: s.service,
+            credentials: {
+              describe: async () => { describeCalled = true; return { configured: false } },
+              setIfAbsent: async (ref, val) => {
+                if (stored.has(ref)) return false
+                stored.set(ref, val)
+                return true
+              },
+              set: async (ref, val) => { setCalled = true; stored.set(ref, val) },
+              unset: async (ref) => { stored.delete(ref) },
+            },
+          },
+        })
+        assert.equal(res.summary.imported, 1)
+        assert.equal(describeCalled, false, 'should use atomic setIfAbsent instead of describe')
+        assert.equal(setCalled, false, 'should use atomic setIfAbsent instead of set')
+        assert.equal(stored.get(firstRef), 'EXISTING_HOST_SECRET')
+        assert.equal(stored.get(`${firstRef}_2`), firstSecret)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces fail-closed owner admission (503/401/403) and body size cap (413) on legacy ctx.web.registerRoute paths', async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const mountLegacy = (connection) => {
+        const routes = new Map()
+        apply({
+          ...(connection ? { connection } : {}),
+          web: {
+            registerRoute: (method, path, handler) => {
+              routes.set(`${method} ${path}`, handler)
+              return () => { routes.delete(`${method} ${path}`) }
+            },
+          },
+        }, { dshHome })
+        return routes
+      }
+
+      // 1. Missing connection -> 503 on both /scan and /import
+      const noConnRoutes = mountLegacy(undefined)
+      const scanNoConn = await noConnRoutes.get(`POST ${API_SCAN_PATH}`)({ body: {} })
+      const importNoConn = await noConnRoutes.get(`POST ${API_IMPORT_PATH}`)({ body: {} })
+      assert.equal(scanNoConn.status, 503)
+      assert.equal(importNoConn.status, 503)
+
+      // 2. admit() throws -> 503
+      const throwConnRoutes = mountLegacy({ admit: () => { throw new Error('boom') } })
+      const scanThrow = await throwConnRoutes.get(`POST ${API_SCAN_PATH}`)({ body: {} })
+      assert.equal(scanThrow.status, 503)
+
+      // 3. Unauthenticated (401) -> 401
+      const unauthRoutes = mountLegacy({ admit: () => ({ rejection: 401 }) })
+      const scan401 = await unauthRoutes.get(`POST ${API_SCAN_PATH}`)({ body: {} })
+      const import401 = await unauthRoutes.get(`POST ${API_IMPORT_PATH}`)({ body: {} })
+      assert.equal(scan401.status, 401)
+      assert.equal(import401.status, 401)
+
+      // 4. Non-owner principal -> 403
+      const guestRoutes = mountLegacy({ admit: () => ({ peer: { principal: { kind: 'guest' } } }) })
+      const scan403 = await guestRoutes.get(`POST ${API_SCAN_PATH}`)({ body: {} })
+      const import403 = await guestRoutes.get(`POST ${API_IMPORT_PATH}`)({ body: {} })
+      assert.equal(scan403.status, 403)
+      assert.equal(import403.status, 403)
+
+      // 5. Authenticated owner -> 200 on valid request, 413 on oversized body (> 1 MiB)
+      const ownerRoutes = mountLegacy({ admit: () => ({ peer: { principal: { kind: 'owner' } } }) })
+      const scanOk = await ownerRoutes.get(`POST ${API_SCAN_PATH}`)({ body: { customDir: root } })
+      assert.equal(scanOk.status, 200)
+      assert.equal(scanOk.body.ok, true)
+
+      const oversized = await ownerRoutes.get(`POST ${API_SCAN_PATH}`)({
+        body: { pad: 'x'.repeat(1024 * 1024 + 64) },
+      })
+      assert.equal(oversized.status, 413)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('preserves backupDir intact on disk and reports backup path when skill overwrite publish and restore both fail', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      const claudeSkillDir = join(homeDir, '.claude', 'skills', 'double-fail-skill')
+      await mkdir(claudeSkillDir, { recursive: true })
+      await writeFile(
+        join(claudeSkillDir, 'SKILL.md'),
+        '---\nname: double-fail-skill\ndescription: New version\n---\nNEW BODY\n',
+        'utf8',
+      )
+
+      const existingTarget = join(dshHome, 'skills', 'double-fail-skill')
+      await mkdir(existingTarget, { recursive: true })
+      await writeFile(
+        join(existingTarget, 'SKILL.md'),
+        '---\nname: double-fail-skill\ndescription: Original version\n---\nORIGINAL PRECIOUS DATA\n',
+        'utf8',
+      )
+
+      const mgr = new SkillImportManager()
+      const scan = await mgr.scan({ homeDir, dshHome, env: {} })
+      const item = scan.items.find((i) => i.targetName === 'double-fail-skill')
+      assert.equal(item?.status, 'conflict')
+
+      let capturedBackupDir = ''
+      let renameCalls = 0
+      const res = await mgr.importSkills({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [{ itemId: item.itemId, conflictAction: 'overwrite' }],
+        renameImpl: async (from, to) => {
+          renameCalls += 1
+          if (renameCalls === 1) {
+            capturedBackupDir = to
+            const { rename: realRename } = await import('node:fs/promises')
+            await realRename(from, to)
+            return
+          }
+          throw new Error('Simulated publish failure')
+        },
+        rollbackRenameImpl: async () => {
+          throw new Error('Simulated restore failure')
+        },
+      })
+
+      assert.equal(res.summary.failed, 1)
+      assert.ok(capturedBackupDir, 'expected backupDir to be created before publish')
+      assert.ok(
+        res.results[0].error.includes(capturedBackupDir),
+        `error message must include preserved backup path: ${res.results[0].error}`,
+      )
+
+      // Sole backup MUST still exist intact on disk with original contents!
+      const preservedMd = await readFile(join(capturedBackupDir, 'SKILL.md'), 'utf8')
+      assert.ok(preservedMd.includes('ORIGINAL PRECIOUS DATA'), 'backupDir must be preserved intact when restore fails')
     } finally {
       await rm(root, { recursive: true, force: true })
     }
