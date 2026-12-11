@@ -10,9 +10,12 @@
  * @module @dsh-sora/dsh-session-import
  */
 
+import { randomBytes } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
+import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { SessionImportEngine } from './core/engine.ts'
 import { sanitizeNonSystemFixedDrives } from './core/discovery.ts'
 import {
@@ -30,7 +33,12 @@ import {
   setSavedDirEnabled,
   upsertSavedDir,
 } from './core/saved-dirs.ts'
-import { DEFAULT_MAX_FILE_BYTES } from './core/security.ts'
+import { DEFAULT_MAX_FILE_BYTES, withPathLock } from './core/security.ts'
+import {
+  isValidIsoUtcString,
+  resolveSettledAtIso,
+  type SettleTarget,
+} from './core/settle-policy.ts'
 import {
   SkillImportManager,
   type SkillConflictAction,
@@ -49,6 +57,7 @@ import type {
 
 export * from './core/types.ts'
 export * from './core/security.ts'
+export * from './core/settle-policy.ts'
 export * from './core/parsers.ts'
 export * from './core/saved-dirs.ts'
 export * from './core/discovery.ts'
@@ -300,6 +309,126 @@ export function enforceOwnerAdmission(
     return { status: 403, error: 'Owner privilege required for session import' }
   }
   return null
+}
+
+const TASK_SIDEBAR_STATE_FILENAME = 'task-sidebar-state.json'
+
+async function assertNoSymlinkStatePath(targetFile: string): Promise<void> {
+  const dir = dirname(targetFile)
+  await mkdir(dir, { recursive: true })
+  const dirStat = await lstat(dir)
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new HttpBodyError(400, 'Refusing symlinked DSH state directory')
+  }
+  try {
+    const fileStat = await lstat(targetFile)
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) {
+      throw new HttpBodyError(400, 'Refusing symlinked task-sidebar state file')
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err
+  }
+}
+
+/**
+ * Atomically apply settled targets (with D2 historical `settledAt`) into
+ * `$DSH_HOME/task-sidebar-state.json`, preserving all existing prefs/sessions
+ * and incrementing `revision` so live `TaskSidebarStateStore` picks it up cleanly.
+ */
+export async function persistSettleTargetsToTaskSidebarState(
+  dshHome: string,
+  targets: readonly SettleTarget[],
+): Promise<number> {
+  if (targets.length === 0) return 0
+  const statePath = resolve(dshHome, TASK_SIDEBAR_STATE_FILENAME)
+  return withPathLock(`task-sidebar-state:${statePath}`, async () => {
+    await assertNoSymlinkStatePath(statePath)
+
+    let current: Record<string, unknown> = {
+      version: 1,
+      revision: 0,
+      prefs: {
+        viewMode: 'status',
+        showWorking: true,
+        showArchivedInWorkspace: false,
+        autoNext: false,
+        sortDirection: 'desc',
+        projectFilter: [],
+      },
+      sessions: {},
+    }
+
+    try {
+      const raw = await readFile(statePath, 'utf8')
+      const parsed = JSON.parse(raw) as unknown
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>
+        const rev = typeof obj.revision === 'number' && Number.isInteger(obj.revision) && obj.revision >= 0
+          ? obj.revision
+          : 0
+        const sessions = obj.sessions && typeof obj.sessions === 'object' && !Array.isArray(obj.sessions)
+          ? { ...(obj.sessions as Record<string, unknown>) }
+          : {}
+        current = {
+          ...current,
+          ...obj,
+          version: 1,
+          revision: rev,
+          sessions,
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        // Corrupted file falls back to defaults
+      }
+    }
+
+    const sessions = { ...(current.sessions as Record<string, unknown>) }
+    let applied = 0
+    for (const target of targets) {
+      if (!target.sessionId || target.sessionId === '__proto__' || target.sessionId === 'constructor' || target.sessionId === 'prototype') {
+        continue
+      }
+      const settledAt = isValidIsoUtcString(target.settledAt)
+        ? target.settledAt
+        : new Date().toISOString()
+      sessions[target.sessionId] = { snoozedUntil: null, settledAt }
+      applied += 1
+    }
+    if (applied === 0) return 0
+
+    const nextState = {
+      ...current,
+      version: 1,
+      revision: Number(current.revision ?? 0) + 1,
+      sessions,
+    }
+
+    const tmpPath = join(
+      dirname(statePath),
+      `.${TASK_SIDEBAR_STATE_FILENAME}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
+    )
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+    let handle: Awaited<ReturnType<typeof open>> | null = null
+    try {
+      handle = await open(tmpPath, flags, 0o600)
+      await handle.writeFile(`${JSON.stringify(nextState, null, 2)}\n`, 'utf8')
+      await handle.sync()
+      await handle.close()
+      handle = null
+      if (process.platform !== 'win32') {
+        await chmod(tmpPath, 0o600)
+      }
+      await rename(tmpPath, statePath)
+    } catch (err) {
+      if (handle) {
+        try { await handle.close() } catch { /* ignore */ }
+      }
+      try { await unlink(tmpPath) } catch { /* ignore */ }
+      throw err
+    }
+    return applied
+  })
 }
 
 export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig = {}): () => void {
@@ -640,7 +769,73 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       ...(keys ? { keys } : {}),
       ...(hostPersistence ? { hostPersistence } : {}),
     })
-    return { ok: true, ...result }
+
+    // Resolve optional D2 settle targets passed by caller (either `settleTargets`
+    // array or `settleDecisions` map keyed by dedup key). Backward-compatible:
+    // omitted parameters perform zero server-side settlement writes.
+    const nowMs = Date.now()
+    const importedByKey = new Map(
+      result.results
+        .filter((r) => (r.action === 'imported' || r.action === 'appended') && r.targetSessionId)
+        .map((r) => [r.key, r]),
+    )
+    const importedById = new Map(
+      result.results
+        .filter((r) => (r.action === 'imported' || r.action === 'appended') && r.targetSessionId)
+        .map((r) => [r.targetSessionId, r]),
+    )
+
+    const resolvedTargets = new Map<string, SettleTarget>()
+    if (Array.isArray(body.settleTargets)) {
+      for (const raw of body.settleTargets) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+        const rec = raw as Record<string, unknown>
+        const keyStr = typeof rec.key === 'string' ? rec.key.trim() : ''
+        const sidStr = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : ''
+        const matched = (sidStr ? importedById.get(sidStr) : undefined)
+          ?? (keyStr ? importedByKey.get(keyStr) : undefined)
+        const sessionId = sidStr || matched?.targetSessionId || ''
+        if (!sessionId) continue
+        const settledAt = isValidIsoUtcString(rec.settledAt)
+          ? rec.settledAt
+          : (isValidIsoUtcString(matched?.lastActivityAt)
+              ? matched!.lastActivityAt!
+              : resolveSettledAtIso(null, nowMs))
+        resolvedTargets.set(sessionId, { sessionId, settledAt })
+      }
+    } else if (body.settleDecisions && typeof body.settleDecisions === 'object' && !Array.isArray(body.settleDecisions)) {
+      for (const [key, rawDecision] of Object.entries(body.settleDecisions as Record<string, unknown>)) {
+        const matched = importedByKey.get(key)
+        if (!matched || !matched.targetSessionId) continue
+        const shouldSettle =
+          rawDecision === 'settled'
+          || rawDecision === true
+          || (typeof rawDecision === 'object' && rawDecision !== null && (rawDecision as Record<string, unknown>).settle === true)
+        if (!shouldSettle) continue
+        const explicitIso =
+          typeof rawDecision === 'object' && rawDecision !== null
+            ? (rawDecision as Record<string, unknown>).settledAt
+            : undefined
+        const settledAt = isValidIsoUtcString(explicitIso)
+          ? explicitIso
+          : (isValidIsoUtcString(matched.lastActivityAt)
+              ? matched.lastActivityAt!
+              : resolveSettledAtIso(null, nowMs))
+        resolvedTargets.set(matched.targetSessionId, { sessionId: matched.targetSessionId, settledAt })
+      }
+    }
+
+    const settleTargets = [...resolvedTargets.values()]
+    let settledCount = 0
+    if (settleTargets.length > 0) {
+      settledCount = await persistSettleTargetsToTaskSidebarState(dshHome, settleTargets)
+    }
+
+    return {
+      ok: true,
+      ...result,
+      ...(settleTargets.length > 0 ? { settleTargets, settledCount } : {}),
+    }
   }
 
   const disposers: Array<() => void> = []

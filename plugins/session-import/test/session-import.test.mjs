@@ -26,32 +26,42 @@ import {
   buildV4Events,
   buildV4Header,
   classifyWorkspaceAssignment,
+  computeRelativeAgeParts,
+  computeSettleSelectionSummary,
   copyDirSafely,
   decodeV4Log,
   decompressZstdBounded,
+  DEFAULT_SETTLE_DAYS,
   encodeV4Log,
   enforceOwnerAdmission,
   getEnvCaseInsensitive,
   isCrossPlatformAbsolutePath,
   loadDedupIndex,
   loadSavedDirs,
+  MS_PER_DAY,
   normalizeMcpServerName,
   normalizeSkillFrontmatter,
   normalizeUserPath,
+  parseCustomSettleDays,
   parseJsonc,
   parseTomlMcp,
   persistNewV4Session,
+  persistSettleTargetsToTaskSidebarState,
+  policyFromPreset,
   probeNonSystemFixedDrives,
   readFileBounded,
   readV4SessionFile,
   reconstructHyphenEncodedPath,
   removeSavedDir,
   resolveGitWorktreeMainRepo,
+  resolveSessionSettleDisposition,
+  resolveSettledAtIso,
   sanitizeNonSystemFixedDrives,
   sanitizeSessionDirName,
   sessionArtifactPath,
   setSavedDirEnabled,
   stripJsonc,
+  toggleRowSettleOverride,
   upsertSavedDir,
   walkFilesSafelyWithMeta,
   withPathLock,
@@ -2474,6 +2484,217 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
       // Sole backup MUST still exist intact on disk with original contents!
       const preservedMd = await readFile(join(capturedBackupDir, 'SKILL.md'), 'utf8')
       assert.ok(preservedMd.includes('ORIGINAL PRECIOUS DATA'), 'backupDir must be preserved intact when restore fails')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('#9: enforces 1/3/7/30d thresholds, custom day boundaries, per-row overrides, and D2 historical settledAt', async () => {
+    const now = Date.UTC(2026, 11, 11, 12, 0, 0)
+    assert.equal(DEFAULT_SETTLE_DAYS, 7)
+
+    // Exact threshold boundaries for 1d / 3d / 7d / 30d
+    for (const [preset, days] of [
+      ['1d', 1],
+      ['3d', 3],
+      ['7d', 7],
+      ['30d', 30],
+    ]) {
+      const policy = policyFromPreset(preset)
+      const exactBoundary = resolveSessionSettleDisposition(
+        { key: 'k-exact', updatedAt: now - days * MS_PER_DAY },
+        policy,
+        {},
+        now,
+      )
+      assert.equal(exactBoundary.disposition, 'active', `${preset} exact boundary stays active`)
+      assert.equal(exactBoundary.overridden, false)
+
+      const justPast = resolveSessionSettleDisposition(
+        { key: 'k-past', updatedAt: now - days * MS_PER_DAY - 1 },
+        policy,
+        {},
+        now,
+      )
+      assert.equal(justPast.disposition, 'settled', `${preset} 1ms past threshold auto-settles`)
+    }
+
+    // All-active / all-settled presets
+    const oldItem = { key: 'old-1', updatedAt: now - 60 * MS_PER_DAY }
+    const freshItem = { key: 'fresh-1', updatedAt: now - 1000 }
+    assert.equal(resolveSessionSettleDisposition(oldItem, policyFromPreset('all-active'), {}, now).disposition, 'active')
+    assert.equal(resolveSessionSettleDisposition(freshItem, policyFromPreset('all-settled'), {}, now).disposition, 'settled')
+
+    // Missing timestamps default to settled under recent-days
+    assert.equal(resolveSessionSettleDisposition({ key: 'no-ts' }, policyFromPreset('7d'), {}, now).disposition, 'settled')
+
+    // Per-row override precedence & toggle back clears override cleanly
+    const defaultPolicy = policyFromPreset('7d')
+    let overrides = toggleRowSettleOverride({}, oldItem.key, 'settled', 'settled')
+    assert.equal(overrides[oldItem.key], 'active')
+    const overriddenDecision = resolveSessionSettleDisposition(oldItem, defaultPolicy, overrides, now)
+    assert.equal(overriddenDecision.disposition, 'active')
+    assert.equal(overriddenDecision.overridden, true)
+    // Toggling back to default removes override entry
+    overrides = toggleRowSettleOverride(overrides, oldItem.key, 'settled', 'active')
+    assert.equal(overrides[oldItem.key], undefined)
+
+    // Summary counts ONLY selected & actionable items (ignores imported & unchecked)
+    const items = [
+      { key: 'a', status: 'new', updatedAt: now - 2 * MS_PER_DAY },
+      { key: 'b', status: 'new', updatedAt: now - 20 * MS_PER_DAY },
+      { key: 'c', status: 'appendable', updatedAt: now - 40 * MS_PER_DAY },
+      { key: 'd', status: 'imported', updatedAt: now - 1 * MS_PER_DAY },
+    ]
+    const summary = computeSettleSelectionSummary(
+      items,
+      new Set(['a', 'b', 'd']),
+      defaultPolicy,
+      { b: 'active' },
+      now,
+    )
+    assert.equal(summary.total, 2)
+    assert.equal(summary.activeCount, 2)
+    assert.equal(summary.settledCount, 0)
+    assert.equal(summary.overrideCount, 1)
+
+    // Custom day validation boundaries (1..365 integer only)
+    assert.deepEqual(parseCustomSettleDays('1'), { ok: true, days: 1 })
+    assert.deepEqual(parseCustomSettleDays('365'), { ok: true, days: 365 })
+    assert.deepEqual(parseCustomSettleDays(14), { ok: true, days: 14 })
+    assert.equal(parseCustomSettleDays('0').ok, false)
+    assert.equal(parseCustomSettleDays('-5').ok, false)
+    assert.equal(parseCustomSettleDays('366').ok, false)
+    assert.equal(parseCustomSettleDays('7.5').ok, false)
+    assert.equal(parseCustomSettleDays('abc').ok, false)
+    assert.equal(parseCustomSettleDays('').ok, false)
+
+    // D2: settledAt preserves historical lastActivityAt ISO, falls back to import time when missing
+    const sixtyDaysAgo = now - 60 * MS_PER_DAY
+    assert.equal(resolveSettledAtIso(sixtyDaysAgo, now), new Date(sixtyDaysAgo).toISOString())
+    assert.equal(resolveSettledAtIso(null, now), new Date(now).toISOString())
+    assert.equal(resolveSettledAtIso(undefined, now), new Date(now).toISOString())
+
+    // Relative age helper covers all ranges
+    assert.deepEqual(computeRelativeAgeParts(null, now), { kind: 'unknown' })
+    assert.deepEqual(computeRelativeAgeParts(now - 20_000, now), { kind: 'justNow' })
+    assert.deepEqual(computeRelativeAgeParts(now - 5 * 60_000, now), { kind: 'minutes', value: 5 })
+    assert.deepEqual(computeRelativeAgeParts(now - 3 * 3_600_000, now), { kind: 'hours', value: 3 })
+    assert.deepEqual(computeRelativeAgeParts(now - 12 * MS_PER_DAY, now), { kind: 'days', value: 12 })
+
+    // Client settleImportedSessionsInTaskSidebar preserves per-session historical settledAt & legacy string[]
+    const patchedBodies = []
+    const mockFetch = async (_url, init) => {
+      if (init?.method === 'GET') {
+        return { ok: true, status: 200, json: async () => ({ revision: 3 }) }
+      }
+      patchedBodies.push(JSON.parse(init.body))
+      return { ok: true, status: 200, json: async () => ({ revision: 4 }) }
+    }
+    const oldIso = new Date(sixtyDaysAgo).toISOString()
+    const countTargets = await settleImportedSessionsInTaskSidebar(
+      [{ sessionId: 'sess-old', settledAt: oldIso }],
+      mockFetch,
+    )
+    assert.equal(countTargets, 1)
+    assert.equal(patchedBodies[0].sessions['sess-old'].settledAt, oldIso)
+    assert.equal(patchedBodies[0].sessions['sess-old'].snoozedUntil, null)
+
+    const countLegacy = await settleImportedSessionsInTaskSidebar(['sess-legacy'], mockFetch)
+    assert.equal(countLegacy, 1)
+    assert.ok(typeof patchedBodies[1].sessions['sess-legacy'].settledAt === 'string')
+  })
+
+  it('#9: backend POST /import persists D2 historical settledAt to task-sidebar-state.json while staying backward-compatible', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      const now = Date.now()
+      const oldTs = now - 45 * MS_PER_DAY
+      const freshTs = now - 2 * 3_600_000
+      const oldIso = new Date(oldTs).toISOString()
+
+      const piDir = join(homeDir, '.pi', 'agent', 'sessions', '--Users-dev-proj--')
+      await mkdir(piDir, { recursive: true })
+      await writeFile(
+        join(piDir, 'old.jsonl'),
+        [
+          JSON.stringify({ type: 'session', version: 3, id: 'old-sess', timestamp: oldTs, leafId: 'm1' }),
+          JSON.stringify({ id: 'm1', parentId: null, type: 'message', timestamp: oldTs, message: { role: 'user', content: 'Old session task' } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+      await writeFile(
+        join(piDir, 'fresh.jsonl'),
+        [
+          JSON.stringify({ type: 'session', version: 3, id: 'fresh-sess', timestamp: freshTs, leafId: 'm1' }),
+          JSON.stringify({ id: 'm1', parentId: null, type: 'message', timestamp: freshTs, message: { role: 'user', content: 'Fresh session task' } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+
+      let registeredHandler = null
+      apply({
+        webServer: {
+          register(route) {
+            registeredHandler = route.handler
+            return () => {}
+          },
+        },
+        connection: {
+          admit: () => ({ peer: { principal: { kind: 'owner' } } }),
+        },
+      }, { dshHome, compression: 'none' })
+      assert.ok(registeredHandler)
+
+      const invokePost = async (path, payload) => {
+        const { Readable } = await import('node:stream')
+        const req = Readable.from([Buffer.from(JSON.stringify(payload), 'utf8')])
+        req.method = 'POST'
+        req.url = path
+        req.headers = { 'content-type': 'application/json' }
+        let status = 0
+        let rawBody = ''
+        const res = {
+          writableEnded: false,
+          writeHead(s) { status = s },
+          end(chunk) { rawBody += chunk ?? ''; this.writableEnded = true },
+        }
+        await registeredHandler(req, res)
+        return { status, body: JSON.parse(rawBody) }
+      }
+
+      const scanRes = await invokePost(API_SCAN_PATH, { customDir: piDir })
+      assert.equal(scanRes.status, 200)
+      const oldItem = scanRes.body.items.find((i) => i.sourceSessionId === 'old-sess')
+      const freshItem = scanRes.body.items.find((i) => i.sourceSessionId === 'fresh-sess')
+      assert.ok(oldItem && freshItem)
+
+      // Import both, passing settleTargets ONLY for oldItem (without explicit settledAt -> must auto-use lastActivityAt!)
+      const impRes = await invokePost(API_IMPORT_PATH, {
+        keys: [oldItem.key, freshItem.key],
+        settleTargets: [{ key: oldItem.key }],
+      })
+      assert.equal(impRes.status, 200)
+      assert.equal(impRes.body.summary.imported, 2)
+      assert.equal(impRes.body.settledCount, 1)
+      const oldResult = impRes.body.results.find((r) => r.key === oldItem.key)
+      const freshResult = impRes.body.results.find((r) => r.key === freshItem.key)
+      assert.equal(oldResult.lastActivityAt, oldIso)
+
+      const stateOnDisk = JSON.parse(await readFile(join(dshHome, 'task-sidebar-state.json'), 'utf8'))
+      assert.equal(stateOnDisk.sessions[oldResult.targetSessionId]?.settledAt, oldIso)
+      assert.equal(stateOnDisk.sessions[freshResult.targetSessionId], undefined)
+
+      // Rejects symlinked task-sidebar-state.json
+      const symlinkHome = join(root, 'symlink-home')
+      await mkdir(symlinkHome, { recursive: true })
+      const decoy = join(root, 'decoy.json')
+      await writeFile(decoy, '{}', 'utf8')
+      await symlink(decoy, join(symlinkHome, 'task-sidebar-state.json'))
+      await assert.rejects(
+        () => persistSettleTargetsToTaskSidebarState(symlinkHome, [{ sessionId: 'x', settledAt: oldIso }]),
+        /symlink/i,
+      )
     } finally {
       await rm(root, { recursive: true, force: true })
     }

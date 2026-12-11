@@ -169,6 +169,7 @@ export interface ImportItemResult {
   readonly action: 'imported' | 'appended' | 'skipped' | 'failed'
   readonly addedMessages: number
   readonly totalMessages: number
+  readonly lastActivityAt?: string
   readonly artifactPath?: string
   readonly error?: string
 }

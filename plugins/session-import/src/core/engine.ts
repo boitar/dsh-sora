@@ -28,6 +28,7 @@ import {
   getEnvCaseInsensitive,
   withPathLock,
 } from './security.ts'
+import { resolveActivityMs, resolveSettledAtIso } from './settle-policy.ts'
 import type {
   DiscoveredSession,
   ImportBatchOptions,
@@ -318,6 +319,8 @@ export class SessionImportEngine {
         const index = await loadDedupIndex(options.dshHome)
         const existingTargetIds = await listExistingTargetSessionIds(options.dshHome)
         const cls = classifySession(session, index, existingTargetIds)
+        const activityMs = resolveActivityMs(session)
+        const lastActivityAt = activityMs !== null ? resolveSettledAtIso(activityMs) : undefined
 
         if (cls.status === 'imported') {
           return {
@@ -328,6 +331,7 @@ export class SessionImportEngine {
             action: 'skipped',
             addedMessages: 0,
             totalMessages: session.messages.length,
+            ...(lastActivityAt ? { lastActivityAt } : {}),
           }
         }
 
@@ -364,6 +368,7 @@ export class SessionImportEngine {
               action: 'appended',
               addedMessages: delta.length,
               totalMessages: session.messages.length,
+              ...(lastActivityAt ? { lastActivityAt } : {}),
               ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
             }
           }
@@ -383,6 +388,7 @@ export class SessionImportEngine {
               action: 'skipped',
               addedMessages: 0,
               totalMessages: session.messages.length,
+              ...(lastActivityAt ? { lastActivityAt } : {}),
             }
           }
 
@@ -412,6 +418,7 @@ export class SessionImportEngine {
             action: 'imported',
             addedMessages: session.messages.length,
             totalMessages: session.messages.length,
+            ...(lastActivityAt ? { lastActivityAt } : {}),
             ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
           }
         } catch (err) {
@@ -423,6 +430,7 @@ export class SessionImportEngine {
             action: 'failed',
             addedMessages: 0,
             totalMessages: session.messages.length,
+            ...(lastActivityAt ? { lastActivityAt } : {}),
             error: err instanceof Error ? err.message : String(err),
           }
         }

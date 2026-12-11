@@ -7,7 +7,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { chmod, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
+import { chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import {
   TASK_SIDEBAR_STATE_VERSION,
@@ -167,24 +167,38 @@ export class TaskSidebarStateStore {
   readonly filePath: string
   readonly defaultViewMode: ViewMode
   private cached: TaskSidebarState | null = null
+  private cachedSig: string | null = null
 
   constructor(dshHome: string, defaultViewMode: ViewMode = 'status') {
     this.filePath = resolve(dshHome, STATE_FILENAME)
     this.defaultViewMode = defaultViewMode === 'workspace' ? 'workspace' : 'status'
   }
 
+  private async readFileSig(): Promise<string | null> {
+    try {
+      const st = await stat(this.filePath)
+      return `${st.ino}:${st.size}:${st.mtimeMs}`
+    } catch {
+      return null
+    }
+  }
+
   private async readFromDiskUnlocked(): Promise<TaskSidebarState> {
-    if (this.cached) return this.cached
+    const sig = await this.readFileSig()
+    if (this.cached && sig !== null && sig === this.cachedSig) return this.cached
+    if (this.cached && sig === null && this.cachedSig === null) return this.cached
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
       this.cached = sanitizeLoadedState(parsed, this.defaultViewMode)
+      this.cachedSig = sig
     } catch (err) {
       const code = (err as NodeJS.ErrnoException | null)?.code
       if (code !== 'ENOENT') {
         // Corrupted or unreadable file falls back safely to defaults
       }
       this.cached = createDefaultState(this.defaultViewMode)
+      this.cachedSig = null
     }
     return this.cached
   }
@@ -205,6 +219,7 @@ export class TaskSidebarStateStore {
       }
       await atomicWriteJsonFile(this.filePath, applied.state)
       this.cached = applied.state
+      this.cachedSig = await this.readFileSig()
       return { status: 'ok', state: applied.state }
     })
   }
