@@ -131,9 +131,9 @@ export const OFFLINE_SKINS_MESSAGES = {
     'local.empty': 'No custom JSON color files found in $DSH_HOME/skins/.',
     'local.skippedTitle': 'Skipped Invalid JSON Files',
 
-    'general.contextMeter.title': 'Footer Context Display',
+    'general.contextMeter.title': 'Context meter display',
     'general.contextMeter.description': 'Choose whether the footer context meter displays used or remaining capacity in real time.',
-    'general.contextMeter.used': 'Used (Default)',
+    'general.contextMeter.used': 'Used (default)',
     'general.contextMeter.remaining': 'Remaining',
   },
 } as const

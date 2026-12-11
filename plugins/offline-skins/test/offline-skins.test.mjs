@@ -262,10 +262,11 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
       'html[data-dsh-theme] [data-slot="conversation.hero.brand.mark"]',
       'html[data-dsh-theme] [data-slot^="conversation.input."]',
     ]
-    const chromeIdx = rules.findIndex(
+    const chromeRules = rules.filter(
       (r) => r.selectors.includes('html[data-dsh-theme] body') && hasNone(r.body),
     )
-    assert.ok(chromeIdx >= 0, 'Missing global non-selectable chrome rule block')
+    assert.equal(chromeRules.length, 1, 'Expected exactly one deduplicated global chrome non-selectable rule block')
+    const chromeIdx = rules.indexOf(chromeRules[0])
     for (const sel of globalNoneSelectors) {
       assert.ok(
         rules[chromeIdx].selectors.includes(sel),
@@ -1179,11 +1180,119 @@ test('context meter display mode preference persists, broadcasts live events, sy
 
   // Bilingual General Settings copy exists
   assert.equal(OFFLINE_SKINS_MESSAGES.zh['general.contextMeter.title'], '底栏上下文显示')
-  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.title'], 'Footer Context Display')
+  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.title'], 'Context meter display')
   assert.equal(OFFLINE_SKINS_MESSAGES.zh['general.contextMeter.used'], '已用（默认）')
-  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.used'], 'Used (Default)')
+  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.used'], 'Used (default)')
   assert.equal(OFFLINE_SKINS_MESSAGES.zh['general.contextMeter.remaining'], '剩余')
   assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.remaining'], 'Remaining')
+
+  // Render settings.general.item component and verify live radio toggle interaction
+  const registered = []
+  applyClient({
+    slots: {
+      inject(_name, fn) {
+        fn()
+      },
+      register(spec, comp) {
+        registered.push({ spec, comp })
+      },
+    },
+    locale: {
+      getSnapshot: () => ({ active: 'zh' }),
+      register() {},
+    },
+  })
+  const generalRowEntry = registered.find((r) => r.spec.name === 'settings.general.item')
+  assert.ok(generalRowEntry)
+
+  const rowStorageMap = new Map()
+  const rowListeners = new Map()
+  const rowDispatched = []
+  const prevStorage = globalThis.localStorage
+  const prevWindow = globalThis.window
+  const prevReact = globalThis.__DSH_TEST_REACT__
+  let hookState = null
+  let hasHookState = false
+  const effectCleanups = []
+
+  globalThis.localStorage = {
+    getItem: (k) => rowStorageMap.get(k) ?? null,
+    setItem: (k, v) => rowStorageMap.set(k, String(v)),
+    removeItem: (k) => rowStorageMap.delete(k),
+  }
+  globalThis.window = {
+    addEventListener(type, fn) {
+      if (!rowListeners.has(type)) rowListeners.set(type, new Set())
+      rowListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      rowListeners.get(type)?.delete(fn)
+    },
+    dispatchEvent(ev) {
+      rowDispatched.push(ev)
+      for (const fn of rowListeners.get(ev.type) ?? []) fn(ev)
+      return true
+    },
+  }
+  globalThis.__DSH_TEST_REACT__ = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children }
+    },
+    useState(init) {
+      if (!hasHookState) {
+        hookState = typeof init === 'function' ? init() : init
+        hasHookState = true
+      }
+      return [
+        hookState,
+        (next) => {
+          hookState = typeof next === 'function' ? next(hookState) : next
+        },
+      ]
+    },
+    useEffect(fn) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') effectCleanups.push(cleanup)
+    },
+    useCallback(fn) {
+      return fn
+    },
+  }
+
+  try {
+    const firstRender = generalRowEntry.comp()
+    assert.equal(firstRender.props['data-context-meter-setting'], 'true')
+    const radioGroup = firstRender.children[1]
+    assert.equal(radioGroup.props.role, 'radiogroup')
+    const [usedBtn, remBtn] = radioGroup.children
+    assert.equal(usedBtn.props['aria-checked'], 'true')
+    assert.equal(usedBtn.props['data-active'], 'true')
+    assert.equal(remBtn.props['aria-checked'], 'false')
+
+    // Click "Remaining" option
+    remBtn.props.onClick()
+    assert.equal(rowStorageMap.get(CONTEXT_METER_STORAGE_KEY), 'remaining')
+    assert.equal(rowDispatched.length, 1)
+    assert.equal(rowDispatched[0].type, CONTEXT_METER_EVENT_NAME)
+    assert.equal(rowDispatched[0].detail, 'remaining')
+
+    const secondRender = generalRowEntry.comp()
+    const [usedBtn2, remBtn2] = secondRender.children[1].children
+    assert.equal(usedBtn2.props['aria-checked'], 'false')
+    assert.equal(remBtn2.props['aria-checked'], 'true')
+    assert.equal(remBtn2.props['data-active'], 'true')
+
+    for (const cleanup of effectCleanups) cleanup()
+    assert.equal(rowListeners.get(CONTEXT_METER_EVENT_NAME)?.size ?? 0, 0)
+    assert.equal(rowListeners.get('storage')?.size ?? 0, 0)
+  } finally {
+    if (prevStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = prevStorage
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
+    if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+    else globalThis.__DSH_TEST_REACT__ = prevReact
+  }
 })
 
 describe('Offline custom background image routes & security gates', () => {

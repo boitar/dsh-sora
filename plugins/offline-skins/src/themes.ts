@@ -524,69 +524,6 @@ html[data-dsh-theme] [data-code-block-banner] button {
 }
 
 /* Selection & tabular numerals */
-/* Global desktop-shell non-selectable chrome */
-html[data-dsh-theme],
-html[data-dsh-theme] body,
-html[data-dsh-theme] button,
-html[data-dsh-theme] [role="button"],
-html[data-dsh-theme] [role="tab"],
-html[data-dsh-theme] [role="menuitem"],
-html[data-dsh-theme] [role="menuitemradio"],
-html[data-dsh-theme] header[data-window-drag],
-html[data-dsh-theme] [data-composer-dock],
-html[data-dsh-theme] [data-slot="sidebar.brand"],
-html[data-dsh-theme] [data-slot^="sidebar.brand."],
-html[data-dsh-theme] [data-slot="conversation.hero.brand.mark"],
-html[data-dsh-theme] [data-slot^="conversation.input."] {
-  user-select: none;
-  -webkit-user-select: none;
-}
-
-/* Explicit content selection whitelist */
-html[data-dsh-theme] input,
-html[data-dsh-theme] textarea,
-html[data-dsh-theme] [contenteditable="true"],
-html[data-dsh-theme] [contenteditable=""],
-html[data-dsh-theme] [role="textbox"],
-html[data-dsh-theme] [data-chat-flow],
-html[data-dsh-theme] [data-chat-flow-kind],
-html[data-dsh-theme] [data-text-interaction-surface],
-html[data-dsh-theme] pre,
-html[data-dsh-theme] code,
-html[data-dsh-theme] .md-code-block,
-html[data-dsh-theme] .md-code-block pre.shiki,
-html[data-dsh-theme] .dsh-artifact__source,
-html[data-dsh-theme] .dsh-artifact__stage,
-html[data-dsh-theme] .dsh-artifact__emptyexample,
-html[data-dsh-theme] .dsh-artifact__emptyroot,
-html[data-dsh-theme] .xterm,
-html[data-dsh-theme] .xterm-screen,
-html[data-dsh-theme] .xterm-rows,
-html[data-dsh-theme] .cm-content,
-html[data-dsh-theme] .cm-line,
-html[data-dsh-theme] [data-shortcut-modal="settings"] [role="alert"],
-html[data-dsh-theme] [data-shortcut-modal="settings"] code,
-html[data-dsh-theme] [data-shortcut-modal="settings"] pre,
-html[data-dsh-theme] .dsh-sora-about__meta-val,
-html[data-dsh-theme] [data-copy-version],
-html[data-dsh-theme] [data-selectable="true"] {
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-/* Keep buttons inside selectable chat & code surfaces non-selectable */
-html[data-dsh-theme] [data-chat-flow] button,
-html[data-dsh-theme] [data-chat-flow] [role="button"],
-html[data-dsh-theme] [data-chat-flow-kind] button,
-html[data-dsh-theme] [data-chat-flow-kind] [role="button"],
-html[data-dsh-theme] [data-text-interaction-surface] button,
-html[data-dsh-theme] [data-text-interaction-surface] [role="button"],
-html[data-dsh-theme] .md-code-block button,
-html[data-dsh-theme] .md-code-block [role="button"] {
-  user-select: none;
-  -webkit-user-select: none;
-}
-
 html[data-dsh-theme] ::selection {
   background: color-mix(in srgb, var(--dsh-accent, #2b5ce6) 24%, transparent);
   color: var(--dsh-fg, inherit);
