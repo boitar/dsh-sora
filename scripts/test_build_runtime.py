@@ -872,6 +872,13 @@ async function run() {
             + (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8")
         )
         assert_disjoint_cordis_layers(enforced, bundle)
+        lock_data = json.loads((repo_root / "runtime" / "upstream.lock.json").read_text(encoding="utf-8"))
+        std_plugins = {
+            p["name"]: p["version"]
+            for p in lock_data["profiles"]["standard"].get("communityPlugins", [])
+        }
+        self.assertEqual(std_plugins.get("dsh-context"), "0.93.0")
+        self.assertIn("name: 'dsh-context'", bundle)
 
         # Nested model `- id:` inside llm-pi-ai must NOT be misclassified as a plugin ID.
         sample_llm = (

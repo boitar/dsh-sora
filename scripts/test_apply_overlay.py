@@ -42,9 +42,10 @@ class ApplyOverlayTests(unittest.TestCase):
             self.assertEqual(merged_app["defaultApiKeyEnv"], "ACME_LLM_API_KEY")
 
             merged_plugins = json.loads((out_dir / "plugins.lock.json").read_text(encoding="utf-8"))
-            names = [p["name"] for p in merged_plugins["communityPlugins"]]
-            self.assertIn("dsh-better-sidebar", names)
-            self.assertIn("dsh-basics-panel", names)
+            plugin_versions = {p["name"]: p["version"] for p in merged_plugins["communityPlugins"]}
+            self.assertIn("dsh-better-sidebar", plugin_versions)
+            self.assertIn("dsh-basics-panel", plugin_versions)
+            self.assertEqual(plugin_versions.get("dsh-context"), "0.93.0")
 
             enforced_cordis = (out_dir / "cordis.enforced.yml").read_text(encoding="utf-8")
             bundle_cordis = (out_dir / "cordis.bundle.yml").read_text(encoding="utf-8")

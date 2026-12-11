@@ -43,7 +43,7 @@ All dependencies, bundled skills, and referenced designs are used in strict acco
 - Node.js (`v24.24.0` target runtime) — MIT
 - Optional `standard` build profile community plugins (installed at build time from the public npm registry under their respective licenses):
   - `dsh-basics-panel@0.4.3` (MIT)
-  - `dsh-context@0.92.0` (Apache-2.0)
+  - `dsh-context@0.93.0` (Apache-2.0)
   - `@changfenhuang/dsh-genui@0.18.0` (MIT)
   - `dsh-better-sidebar@0.33.0` (MIT)
   - `@modusensus/dsh-mneme@0.18.1` (MIT) — Long-term memory engine configured in strict offline SQLite + FTS5 + Markdown mirror mode
