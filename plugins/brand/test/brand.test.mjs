@@ -17,8 +17,15 @@ import {
   BRAND_ABOUT_MESSAGES,
   BrandMark,
   BrandName,
+  DATA_DIR_SETTING_ID,
+  DATA_DIR_SETTING_ORDER,
   apply as applyClient,
+  applyDshHome,
+  fetchBridgeConfig,
+  formatByteSize,
   inject,
+  inspectDshHome,
+  pickTargetDirectory,
   readBrandRuntime,
   resolveLocale,
   t,
@@ -294,6 +301,134 @@ describe('@dsh-sora/dsh-brand', () => {
       delete globalThis.__DSH_TEST_REACT__
       if (prevBrand === undefined) delete globalThis.__DSH_SORA_BRAND__
       else globalThis.__DSH_SORA_BRAND__ = prevBrand
+    }
+  })
+
+  it('registers Data Directory settings.general.item at order 80 and bridges inspect/apply cleanly', async () => {
+    assert.equal(DATA_DIR_SETTING_ID, 'dsh-sora-data-dir')
+    assert.equal(DATA_DIR_SETTING_ORDER, 80)
+    assert.equal(formatByteSize(0), '0 B')
+    assert.equal(formatByteSize(1536), '1.5 KB')
+    assert.equal(formatByteSize(5 * 1024 * 1024), '5.0 MB')
+
+    // 1. Bridge client tests (bridge-config, pick-directory, inspect, apply)
+    const seenCalls = []
+    const mockFetch = async (url, init) => {
+      seenCalls.push({ url, method: init?.method, headers: init?.headers, body: init?.body })
+      if (url === '/__dsh_sora/api/bridge-config') {
+        return new Response(JSON.stringify({
+          ok: true,
+          csrfToken: 'csrf-123',
+          dshHome: '/Users/demo/.dsh',
+          dshHomeSource: 'default',
+          defaultDshHome: '/Users/demo/.dsh',
+          canChangeDshHome: true,
+          capabilities: { pickDirectory: true, manageDshHome: true },
+        }), { status: 200 })
+      }
+      if (url === '/__dsh_sora/api/pick-directory') {
+        return new Response(JSON.stringify({ ok: true, canceled: false, path: '/data/new-dsh' }), { status: 200 })
+      }
+      if (url === '/__dsh_sora/api/dsh-home/inspect') {
+        return new Response(JSON.stringify({
+          ok: true,
+          currentDir: '/Users/demo/.dsh',
+          targetDir: '/data/new-dsh',
+          canSwitch: true,
+          canMigrate: true,
+          targetExists: false,
+          targetEmpty: true,
+          targetEntryCount: 0,
+          sourceFileCount: 12,
+          sourceBytes: 4096,
+          freeBytes: 1024 * 1024 * 1024,
+          requiredBytes: 16 * 1024 * 1024 + 4915,
+          hasEnoughSpace: true,
+          writable: true,
+        }), { status: 200 })
+      }
+      if (url === '/__dsh_sora/api/dsh-home/apply') {
+        return new Response(JSON.stringify({ ok: true, accepted: true, targetDir: '/data/new-dsh', mode: 'migrate' }), { status: 202 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const cfg = await fetchBridgeConfig(mockFetch)
+    assert.equal(cfg.available, true)
+    assert.equal(cfg.dshHome, '/Users/demo/.dsh')
+    assert.equal(cfg.dshHomeSource, 'default')
+    assert.equal(cfg.canChangeDshHome, true)
+    assert.equal(cfg.manageDshHome, true)
+
+    const picked = await pickTargetDirectory(cfg.csrfToken, 'Choose', mockFetch)
+    assert.equal(picked.canceled, false)
+    assert.equal(picked.path, '/data/new-dsh')
+
+    const report = await inspectDshHome(cfg.csrfToken, picked.path, mockFetch)
+    assert.equal(report.canMigrate, true)
+    assert.equal(report.canSwitch, true)
+
+    const applied = await applyDshHome(cfg.csrfToken, picked.path, 'migrate', mockFetch)
+    assert.equal(applied.accepted, true)
+    assert.equal(applied.mode, 'migrate')
+
+    // Verify CSRF + Bridge headers were sent on inspect & apply
+    const inspectCall = seenCalls.find((c) => c.url === '/__dsh_sora/api/dsh-home/inspect')
+    assert.equal(inspectCall.headers['X-DSH-Sora-Bridge'], '1')
+    assert.equal(inspectCall.headers['X-DSH-Sora-CSRF'], 'csrf-123')
+    const applyCall = seenCalls.find((c) => c.url === '/__dsh_sora/api/dsh-home/apply')
+    assert.equal(applyCall.headers['X-DSH-Sora-Bridge'], '1')
+    assert.equal(applyCall.headers['X-DSH-Sora-CSRF'], 'csrf-123')
+
+    // 2. Slot registration + component render with bridge state & copyable path
+    const registered = []
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }) },
+      slots: {
+        inject(_slot, fn) {
+          const out = fn()
+          if (out && typeof out[Symbol.iterator] === 'function') {
+            for (const _item of out) {}
+          }
+        },
+        register(spec, component) {
+          registered.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    const states = [cfg, false, false, report, 'migrate', true, null]
+    let stateIdx = 0
+    globalThis.__DSH_TEST_REACT__ = {
+      createElement(type, props, ...children) {
+        return { type, props, children }
+      },
+      useState(init) {
+        const idx = stateIdx++
+        const val = idx < states.length ? states[idx] : (typeof init === 'function' ? init() : init)
+        return [val, () => {}]
+      },
+      useEffect() {},
+    }
+    try {
+      applyClient(ctx)
+      const dataDirEntry = registered.find(
+        (r) => r.spec.name === 'settings.general.item' && r.spec.id === DATA_DIR_SETTING_ID,
+      )
+      assert.ok(dataDirEntry)
+      assert.equal(dataDirEntry.spec.order, 80)
+
+      stateIdx = 0
+      const tree = dataDirEntry.component()
+      assert.equal(tree.props['data-dsh-home-setting'], 'true')
+      const flat = JSON.stringify(tree)
+      assert.ok(flat.includes('/Users/demo/.dsh'))
+      assert.ok(flat.includes('"data-selectable":"true"'))
+      assert.ok(flat.includes('data-dsh-home-overlay'))
+      assert.ok(flat.includes('正在安全停止本地服务并迁移数据'))
+    } finally {
+      delete globalThis.__DSH_TEST_REACT__
     }
   })
 })
