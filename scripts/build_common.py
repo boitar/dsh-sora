@@ -737,6 +737,8 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
         "injectSessionIdHeaders",
         "buildPiOptions",
         "sessionIdHeaders: catalog?.sessionIdHeaders",
+        "modelDefaultReasonings: catalog?.modelDefaultReasonings",
+        "defaultReasoning: z.union(THINKING_LEVELS)",
     )
     if all(marker in text for marker in idempotency_markers):
         return False
@@ -767,19 +769,76 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
             "\tconst requestBodyPatches = /* @__PURE__ */ new Map();\n"
             "\tconst routeRequestBodyPatch = configuredRequestBodyPatch(request.compat);\n"
             "\tconst sessionIdHeaders = /* @__PURE__ */ new Map();\n"
-            "\tconst routeSessionIdHeaders = configuredSessionIdHeaders(request.compat);",
+            "\tconst routeSessionIdHeaders = configuredSessionIdHeaders(request.compat);\n"
+            "\tconst modelDefaultReasonings = /* @__PURE__ */ new Map();\n"
+            "\tconst supportedThinkingLevelsFor = (resolved) => {\n"
+            "\t\tif (!resolved.reasoning) return [\"off\"];\n"
+            "\t\treturn THINKING_LEVELS.filter((level) => {\n"
+            "\t\t\tconst mapped = resolved.thinkingLevelMap?.[level];\n"
+            "\t\t\tif (mapped === null) return false;\n"
+            "\t\t\tif (level === \"xhigh\" || level === \"max\") return mapped !== void 0;\n"
+            "\t\t\treturn true;\n"
+            "\t\t});\n"
+            "\t};",
         ),
         (
-            "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);",
+            "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);\n"
+            "\t\treturn {\n"
+            "\t\t\t...base,\n"
+            "\t\t\tid: entry.id,\n"
+            "\t\t\tname: entry.name ?? base?.name ?? entry.id,\n"
+            "\t\t\tapi,\n"
+            "\t\t\tprovider,\n"
+            "\t\t\tbaseUrl,\n"
+            "\t\t\tinput: declaredInput(entry.input) ?? base?.input ?? [...request.defaultInput],\n"
+            "\t\t\tcost: base?.cost ?? NO_COST,\n"
+            "\t\t\tcontextWindow,\n"
+            "\t\t\tmaxTokens,\n"
+            "\t\t\t...resolveModelReasoning(provider, entry, base),\n"
+            "\t\t\t...resolveModelCompat(provider, entry, request.compat, base, api)\n"
+            "\t\t};",
             "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);\n"
             "\t\tconst effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch;\n"
             "\t\tif (effectiveBodyPatch !== void 0) requestBodyPatches.set(entry.id, effectiveBodyPatch);\n"
             "\t\tconst effectiveSessionIdHeaders = configuredSessionIdHeaders(entry.compat) ?? routeSessionIdHeaders;\n"
-            "\t\tif (effectiveSessionIdHeaders !== void 0) sessionIdHeaders.set(entry.id, effectiveSessionIdHeaders);",
+            "\t\tif (effectiveSessionIdHeaders !== void 0) sessionIdHeaders.set(entry.id, effectiveSessionIdHeaders);\n"
+            "\t\tconst resolvedModel = {\n"
+            "\t\t\t...base,\n"
+            "\t\t\tid: entry.id,\n"
+            "\t\t\tname: entry.name ?? base?.name ?? entry.id,\n"
+            "\t\t\tapi,\n"
+            "\t\t\tprovider,\n"
+            "\t\t\tbaseUrl,\n"
+            "\t\t\tinput: declaredInput(entry.input) ?? base?.input ?? [...request.defaultInput],\n"
+            "\t\t\tcost: base?.cost ?? NO_COST,\n"
+            "\t\t\tcontextWindow,\n"
+            "\t\t\tmaxTokens,\n"
+            "\t\t\t...resolveModelReasoning(provider, entry, base),\n"
+            "\t\t\t...resolveModelCompat(provider, entry, request.compat, base, api)\n"
+            "\t\t};\n"
+            "\t\tconst rawDefaultReasoning = entry.defaultReasoning;\n"
+            "\t\tif (rawDefaultReasoning !== void 0) {\n"
+            "\t\t\tif (typeof rawDefaultReasoning !== \"string\" || !THINKING_LEVELS.includes(rawDefaultReasoning)) {\n"
+            "\t\t\t\tconst msg = `model \"${entry.id}\" defaultReasoning ${JSON.stringify(rawDefaultReasoning)} must be one of ${THINKING_LEVELS.join(\", \")}`;\n"
+            "\t\t\t\tif (validation === \"strict\") invalid(provider, msg);\n"
+            "\t\t\t\tconsole.warn(`[llm-pi-ai] ignoring invalid defaultReasoning for provider \"${provider}\": ${msg}`);\n"
+            "\t\t\t} else {\n"
+            "\t\t\t\tconst supported = supportedThinkingLevelsFor(resolvedModel);\n"
+            "\t\t\t\tif (!resolvedModel.reasoning || !supported.includes(rawDefaultReasoning)) {\n"
+            "\t\t\t\t\tconst detail = resolvedModel.reasoning ? supported.join(\", \") : \"reasoning disabled\";\n"
+            "\t\t\t\t\tconst msg = `model \"${entry.id}\" defaultReasoning \"${rawDefaultReasoning}\" is not supported (${detail})`;\n"
+            "\t\t\t\t\tif (validation === \"strict\") invalid(provider, msg);\n"
+            "\t\t\t\t\tconsole.warn(`[llm-pi-ai] ignoring unsupported defaultReasoning for provider \"${provider}\": ${msg}`);\n"
+            "\t\t\t\t} else {\n"
+            "\t\t\t\t\tmodelDefaultReasonings.set(entry.id, rawDefaultReasoning);\n"
+            "\t\t\t\t}\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\treturn resolvedModel;",
         ),
         (
             "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\tmodelErrors\n\t};",
-            "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\trequestBodyPatches,\n\t\tsessionIdHeaders,\n\t\tmodelErrors\n\t};",
+            "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\trequestBodyPatches,\n\t\tsessionIdHeaders,\n\t\tmodelDefaultReasonings,\n\t\tmodelErrors\n\t};",
         ),
         (
             "\tsupportsStrictTools: z.boolean()\n});",
@@ -797,10 +856,15 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
             "});",
         ),
         (
+            "\treasoningEfforts: z.union([z.const(false), reasoningEfforts]),\n\tcompat: compatProfile",
+            "\treasoningEfforts: z.union([z.const(false), reasoningEfforts]),\n\tdefaultReasoning: z.union(THINKING_LEVELS),\n\tcompat: compatProfile",
+        ),
+        (
             "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),",
             "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),\n"
             "\t\t\trequestBodyPatches: catalog?.requestBodyPatches ?? /* @__PURE__ */ new Map(),\n"
-            "\t\t\tsessionIdHeaders: catalog?.sessionIdHeaders ?? /* @__PURE__ */ new Map(),",
+            "\t\t\tsessionIdHeaders: catalog?.sessionIdHeaders ?? /* @__PURE__ */ new Map(),\n"
+            "\t\t\tmodelDefaultReasonings: catalog?.modelDefaultReasonings ?? /* @__PURE__ */ new Map(),",
         ),
         (
             "function requestHeaders(configured, options, baseURL, prepare) {\n"
@@ -846,15 +910,16 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
             "\t}\n"
             "}\n"
             "function buildPiOptions(request, profile, model, reasoning, apiKey, signal, prepareHeaders) {\n"
+            "\tconst effectiveReasoning = reasoning ?? request.reasoningEffort ?? profile.modelDefaultReasonings?.get(model.id) ?? profile.reasoning;\n"
             "\tconst bodyPatchRules = profile.requestBodyPatches?.get(model.id);\n"
-            "\tconst thinkingEnabled = reasoning !== void 0 && reasoning !== \"off\";\n"
-            "\tconst mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : void 0;\n"
-            "\tconst thinkingEffort = thinkingEnabled ? (typeof mappedEffort === \"string\" && mappedEffort.length > 0 ? mappedEffort : reasoning) : void 0;\n"
-            "\tconst thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== void 0 && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning) ? profile.thinkingBudgets[reasoning] : void 0;\n"
+            "\tconst thinkingEnabled = effectiveReasoning !== void 0 && effectiveReasoning !== \"off\";\n"
+            "\tconst mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[effectiveReasoning] : void 0;\n"
+            "\tconst thinkingEffort = thinkingEnabled ? (typeof mappedEffort === \"string\" && mappedEffort.length > 0 ? mappedEffort : effectiveReasoning) : void 0;\n"
+            "\tconst thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== void 0 && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, effectiveReasoning) ? profile.thinkingBudgets[effectiveReasoning] : void 0;\n"
             "\tconst configuredSessionHeaders = profile.sessionIdHeaders?.get(model.id);\n"
             "\tconst headers = requestHeaders(profile.headers, request, model.baseUrl, prepareHeaders, model.headers, configuredSessionHeaders);\n"
             "\treturn {\n"
-            "\t\t...profileOptions(profile, reasoning, apiKey),\n"
+            "\t\t...profileOptions(profile, effectiveReasoning, apiKey),\n"
             "\t\t...request.temperature === void 0 ? {} : { temperature: request.temperature },\n"
             "\t\t...request.maxTokens === void 0 ? {} : { maxTokens: request.maxTokens },\n"
             "\t\t...request.sessionId === void 0 ? {} : { sessionId: String(request.sessionId) },\n"
@@ -869,6 +934,14 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
             "\t\theaders\n"
             "\t};\n"
             "}",
+        ),
+        (
+            "\t\tconst defaultLevel = describableReasoningLevel(resolvedModel, profile.reasoning);",
+            "\t\tconst defaultLevel = describableReasoningLevel(resolvedModel, profile.modelDefaultReasonings?.get(model) ?? profile.reasoning);",
+        ),
+        (
+            "\t\t\tconst reasoning = resolveReasoningLevel(model, options.reasoningEffort ?? profile.reasoning);",
+            "\t\t\tconst reasoning = resolveReasoningLevel(model, options.reasoningEffort ?? profile.modelDefaultReasonings?.get(model.id) ?? profile.reasoning);",
         ),
         (
             "\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {\n"
@@ -893,7 +966,7 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
     export_line = (
         "export { applyRequestBodyPatch, parseRequestBodyPatchPath, DEFAULT_SESSION_ID_HEADERS, "
         "COMPACTION_HEADER_NAME, validateSessionIdHeaderName, sanitizeSessionIdHeaderValue, "
-        "injectSessionIdHeaders, buildPiOptions, resolveProfiles };"
+        "injectSessionIdHeaders, buildPiOptions, reasoningInfo, resolveProfiles };"
     )
     if export_line not in text:
         text = text.rstrip() + "\n" + export_line + "\n"
@@ -928,10 +1001,11 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
                     "DEFAULT_SESSION_ID_HEADERS",
                     "validateSessionIdHeaderName",
                     "injectSessionIdHeaders",
+                    "modelDefaultReasonings",
                 ),
             ),
-            (src_dir / "config.ts", ("requestBodyPatch", "sessionIdHeaders")),
-            (src_dir / "adapter.ts", ("onPayload", "buildPiOptions", "injectSessionIdHeaders")),
+            (src_dir / "config.ts", ("requestBodyPatch", "sessionIdHeaders", "defaultReasoning", "modelDefaultReasonings")),
+            (src_dir / "adapter.ts", ("onPayload", "buildPiOptions", "injectSessionIdHeaders", "modelDefaultReasonings")),
         )
         missing_sources = [str(src_file) for src_file, _syms in expected_symbols if not src_file.is_file()]
         if missing_sources:
@@ -2068,6 +2142,8 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
     return {"clientJsPatched": True}
 
 
+
+
 _ENTRY_CUSTOM_CSS_ANCHOR = (
     ".T3y5qq_sidebarEntry .T3y5qq_activeMark{opacity:0;pointer-events:none;position:absolute;top:50%;right:9px;transform:translateY(-50%)}"
 )
@@ -2151,6 +2227,8 @@ def patch_entry_customization_visible_pin(pkg_dir: Path) -> dict[str, bool]:
 
     client_js.write_text(patched, encoding="utf-8")
     return {"clientJsPatched": True}
+
+
 
 
 _CONTEXT_METER_ZH_LOCALE_ANCHOR = (
@@ -2330,3 +2408,388 @@ def patch_context_meter_display_mode(pkg_dir: Path) -> dict[str, bool]:
 
     client_js.write_text(patched, encoding="utf-8")
     return {"clientJsPatched": True}
+
+
+
+_SESSION_FORK_JS_ANCHOR = (
+    "\t\t\t\tconst { provider, model } = this.ctx.agentDefaultModel.currentSelection();\n"
+    "\t\t\t\tawait this.ctx.agents.create({\n"
+    "\t\t\t\t\tsessionId: childId,\n"
+    "\t\t\t\t\tseed,\n"
+    "\t\t\t\t\tinheritedEventCount: SessionLogOffset(boundary + 1),\n"
+    "\t\t\t\t\tmeta: {\n"
+    "\t\t\t\t\t\t...source.header.cwd === void 0 ? {} : { cwd: source.header.cwd },\n"
+    "\t\t\t\t\t\tisSeeded: true,\n"
+    "\t\t\t\t\t\t...composition.agentPreset === void 0 ? {} : { agentPreset: composition.agentPreset }\n"
+    "\t\t\t\t\t},\n"
+    "\t\t\t\t\tagentOptions: {\n"
+    "\t\t\t\t\t\tprovider,\n"
+    "\t\t\t\t\t\tmodel\n"
+    "\t\t\t\t\t},\n"
+    "\t\t\t\t\tsetup: composition.setup\n"
+    "\t\t\t\t});"
+)
+
+_SESSION_FORK_JS_REPLACEMENT = (
+    "\t\t\t\t/* dsh-sora-session-fork-reasoning-effort */\n"
+    "\t\t\t\tconst { provider, model, reasoningEffort } = this.ctx.agentDefaultModel.currentSelection();\n"
+    "\t\t\t\tawait this.ctx.agents.create({\n"
+    "\t\t\t\t\tsessionId: childId,\n"
+    "\t\t\t\t\tseed,\n"
+    "\t\t\t\t\tinheritedEventCount: SessionLogOffset(boundary + 1),\n"
+    "\t\t\t\t\tmeta: {\n"
+    "\t\t\t\t\t\t...source.header.cwd === void 0 ? {} : { cwd: source.header.cwd },\n"
+    "\t\t\t\t\t\tisSeeded: true,\n"
+    "\t\t\t\t\t\t...composition.agentPreset === void 0 ? {} : { agentPreset: composition.agentPreset }\n"
+    "\t\t\t\t\t},\n"
+    "\t\t\t\t\tagentOptions: {\n"
+    "\t\t\t\t\t\tprovider,\n"
+    "\t\t\t\t\t\tmodel,\n"
+    "\t\t\t\t\t\t...reasoningEffort === void 0 ? {} : { reasoningEffort }\n"
+    "\t\t\t\t\t},\n"
+    "\t\t\t\t\tsetup: composition.setup\n"
+    "\t\t\t\t});"
+)
+
+_SESSION_FORK_TS_ANCHOR = (
+    "      const { provider, model } = this.ctx.agentDefaultModel.currentSelection()\n"
+    "      await this.ctx.agents.create({\n"
+    "        sessionId: childId,\n"
+    "        seed,\n"
+    "        inheritedEventCount: SessionLogOffset(boundary + 1),\n"
+    "        meta: {\n"
+    "          ...(source.header.cwd === undefined ? {} : { cwd: source.header.cwd }),\n"
+    "          isSeeded: true,\n"
+    "          ...(composition.agentPreset === undefined\n"
+    "            ? {}\n"
+    "            : { agentPreset: composition.agentPreset }),\n"
+    "        },\n"
+    "        agentOptions: { provider, model },\n"
+    "        setup: composition.setup,\n"
+    "      })"
+)
+
+_SESSION_FORK_TS_REPLACEMENT = (
+    "      /* dsh-sora-session-fork-reasoning-effort */\n"
+    "      const { provider, model, reasoningEffort } = this.ctx.agentDefaultModel.currentSelection()\n"
+    "      await this.ctx.agents.create({\n"
+    "        sessionId: childId,\n"
+    "        seed,\n"
+    "        inheritedEventCount: SessionLogOffset(boundary + 1),\n"
+    "        meta: {\n"
+    "          ...(source.header.cwd === undefined ? {} : { cwd: source.header.cwd }),\n"
+    "          isSeeded: true,\n"
+    "          ...(composition.agentPreset === undefined\n"
+    "            ? {}\n"
+    "            : { agentPreset: composition.agentPreset }),\n"
+    "        },\n"
+    "        agentOptions: {\n"
+    "          provider,\n"
+    "          model,\n"
+    "          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),\n"
+    "        },\n"
+    "        setup: composition.setup,\n"
+    "      })"
+)
+
+
+def patch_session_fork_reasoning_effort(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-api-session-controller` (`lib/index.js` and `src/commands.ts`
+    when present) so `SessionCommands.fork()` preserves `reasoningEffort` from
+    `this.ctx.agentDefaultModel.currentSelection()`.
+
+    Idempotent; raises FileNotFoundError if `lib/index.js` is missing and
+    RuntimeError if an expected anchor is absent.
+    """
+    index_js = pkg_dir / "lib" / "index.js"
+    if not index_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-api-session-controller runtime bundle missing: {index_js}"
+        )
+
+    raw_js = index_js.read_text(encoding="utf-8")
+    js_patched = False
+    if "/* dsh-sora-session-fork-reasoning-effort */" not in raw_js:
+        if _SESSION_FORK_JS_ANCHOR not in raw_js:
+            raise RuntimeError(
+                f"Failed to patch dsh-api-session-controller lib/index.js ({index_js}): "
+                "fork currentSelection anchor not found"
+            )
+        index_js.write_text(
+            raw_js.replace(_SESSION_FORK_JS_ANCHOR, _SESSION_FORK_JS_REPLACEMENT, 1),
+            encoding="utf-8",
+        )
+        js_patched = True
+
+    src_patched = False
+    commands_ts = pkg_dir / "src" / "commands.ts"
+    if commands_ts.is_file():
+        raw_ts = commands_ts.read_text(encoding="utf-8")
+        if "/* dsh-sora-session-fork-reasoning-effort */" not in raw_ts:
+            if _SESSION_FORK_TS_ANCHOR not in raw_ts:
+                raise RuntimeError(
+                    f"Failed to patch dsh-api-session-controller src/commands.ts ({commands_ts}): "
+                    "fork currentSelection anchor not found"
+                )
+            commands_ts.write_text(
+                raw_ts.replace(_SESSION_FORK_TS_ANCHOR, _SESSION_FORK_TS_REPLACEMENT, 1),
+                encoding="utf-8",
+            )
+            src_patched = True
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+_SETTINGS_MODELS_EN_LOCALE_ANCHOR = "modelReasoningAdd:`Add level`,modelReasoningRemove:`Delete level`,"
+_SETTINGS_MODELS_EN_LOCALE_REPLACEMENT = (
+    "modelReasoningAdd:`Add level`,modelReasoningRemove:`Delete level`,"
+    "modelDefaultReasoning:`Default reasoning effort`,"
+    "modelDefaultReasoningAuto:`Follow default`,"
+    "defaultSessionModelTitle:`Default model & reasoning effort`,"
+    "defaultSessionModelDesc:`Default model and reasoning effort used for new or forked sessions.`,"
+    "defaultSessionModelProvider:`Default model`,"
+    "defaultSessionModelEffort:`Default reasoning effort`,"
+    "defaultSessionModelFollow:`Follow model default`,"
+    "defaultSessionModelSave:`Save default`,"
+    "defaultSessionModelSaved:`Saved`,"
+    "defaultSessionModelEmpty:`No available models`,"
+)
+
+_SETTINGS_MODELS_ZH_LOCALE_ANCHOR = "modelReasoningAdd:`添加档位`,modelReasoningRemove:`删除档位`,"
+_SETTINGS_MODELS_ZH_LOCALE_REPLACEMENT = (
+    "modelReasoningAdd:`添加档位`,modelReasoningRemove:`删除档位`,"
+    "modelDefaultReasoning:`默认思考等级`,"
+    "modelDefaultReasoningAuto:`跟随默认`,"
+    "defaultSessionModelTitle:`新建会话默认模型与思考等级`,"
+    "defaultSessionModelDesc:`新建或分叉会话时自动使用的默认模型和默认思考等级。`,"
+    "defaultSessionModelProvider:`默认模型`,"
+    "defaultSessionModelEffort:`默认思考等级`,"
+    "defaultSessionModelFollow:`跟随模型默认`,"
+    "defaultSessionModelSave:`保存默认设置`,"
+    "defaultSessionModelSaved:`已保存`,"
+    "defaultSessionModelEmpty:`暂无可用模型`,"
+)
+
+_SETTINGS_MODELS_WITH_EFFORTS_ANCHOR = (
+    "function withEfforts(model,entries){const next={...model};"
+    "if(entries===void 0){Reflect.deleteProperty(next,`reasoningEfforts`);return next}"
+    "next[`reasoningEfforts`]=Object.fromEntries(entries);return next}"
+)
+
+_SETTINGS_MODELS_WITH_EFFORTS_REPLACEMENT = (
+    "function withEfforts(model,entries){const next={...model};"
+    "if(entries===void 0){Reflect.deleteProperty(next,`reasoningEfforts`);Reflect.deleteProperty(next,`defaultReasoning`);return next}"
+    "next[`reasoningEfforts`]=Object.fromEntries(entries);"
+    "if(typeof next[`defaultReasoning`]===`string`&&!entries.some(([level])=>level===next[`defaultReasoning`])){"
+    "Reflect.deleteProperty(next,`defaultReasoning`)}"
+    "return next}"
+    "function withDefaultReasoning(model,value){const next={...model};"
+    "if(typeof value!==`string`||value.length===0){Reflect.deleteProperty(next,`defaultReasoning`);return next}"
+    "next[`defaultReasoning`]=value;return next}"
+)
+
+_SETTINGS_MODELS_EFFORTS_END_ANCHOR = (
+    "onClick:()=>{addLevel(entries)},children:["
+    "(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconPlusOutlineRegular,{size:14}),"
+    "t(`modelReasoningAdd`)]})]})]})}"
+)
+
+_SETTINGS_MODELS_EFFORTS_END_REPLACEMENT = (
+    "onClick:()=>{addLevel(entries)},children:["
+    "(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconPlusOutlineRegular,{size:14}),"
+    "t(`modelReasoningAdd`)]}),"
+    "(()=>{const cur=typeof model[`defaultReasoning`]===`string`?model[`defaultReasoning`]:``;"
+    "const baseOpts=used.length>0?used:levels;"
+    "const opts=cur&&!baseOpts.includes(cur)?[cur,...baseOpts]:baseOpts;"
+    "return(0,react_jsx_runtime.jsxs)(`label`,{className:ModelsSection_module_css_default[`modelField`],"
+    "style:{marginTop:`8px`},children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ModelsSection_module_css_default[`modelFieldLabel`],"
+    "children:t(`modelDefaultReasoning`)}),"
+    "(0,react_jsx_runtime.jsxs)(`select`,{className:`${ModelsSection_module_css_default[`input`]} ${ModelsSection_module_css_default[`selectInput`]}`,"
+    "\"data-testid\":`model-default-reasoning-select`,value:cur,"
+    "\"aria-label\":`${t(`modelDefaultReasoning`)} ${String(position)}`,disabled,"
+    "onChange:event=>{onChange(withDefaultReasoning(model,event.target.value))},"
+    "children:[(0,react_jsx_runtime.jsx)(`option`,{value:``,children:t(`modelDefaultReasoningAuto`)},`__auto__`),"
+    "...opts.map(opt=>(0,react_jsx_runtime.jsx)(`option`,{value:opt,children:opt},opt))]})]})})()"
+    "]})]})}"
+)
+
+_SETTINGS_MODELS_STORE_CTOR_ANCHOR = (
+    "constructor(ctx,schema,describeFace){this.ctx=ctx;this.schema=schema;this.describeFace=describeFace}"
+)
+
+_SETTINGS_MODELS_STORE_CTOR_REPLACEMENT = (
+    "constructor(ctx,schema,describeFace){this.ctx=ctx;this.schema=schema;this.describeFace=describeFace}"
+    "loadModelCatalog(){return this.ctx.remote.session.modelCatalog()}"
+)
+
+_SETTINGS_MODELS_SECTION_ANCHOR = "function ModelsSection(props){"
+
+_SETTINGS_MODELS_DEFAULT_CARD_JS = (
+    "/* dsh-sora-settings-models-default-reasoning */\n"
+    "function DefaultSessionModelCard({controller,state,operations,t}){"
+    "const[catalog,setCatalog]=(0,react.useState)(void 0);"
+    "const[selectedKey,setSelectedKey]=(0,react.useState)(``);"
+    "const[effort,setEffort]=(0,react.useState)(``);"
+    "const[dirty,setDirty]=(0,react.useState)(false);"
+    "const[saving,setSaving]=(0,react.useState)(false);"
+    "const[saved,setSaved]=(0,react.useState)(false);"
+    "const[error,setError]=(0,react.useState)(null);"
+    "const agentNs=state.namespaces.get(`agent-default-model`);"
+    "const nsVal=agentNs&&typeof agentNs.value===`object`&&agentNs.value!==null?agentNs.value:void 0;"
+    "const nsRev=agentNs?.revision;"
+    "(0,react.useEffect)(()=>{let cancelled=false;"
+    "if(typeof controller.loadModelCatalog!==`function`)return;"
+    "void controller.loadModelCatalog().then(res=>{if(!cancelled&&res&&res.ok)setCatalog(res.value)}).catch(()=>{});"
+    "return()=>{cancelled=true}},[controller,state.rows,nsRev]);"
+    "const groups=catalog?.groups??[];"
+    "const storedProvider=typeof nsVal?.provider===`string`?nsVal.provider:(catalog?.default?.provider??``);"
+    "const storedModel=typeof nsVal?.model===`string`?nsVal.model:(catalog?.default?.model??``);"
+    "const storedEffort=typeof nsVal?.reasoningEffort===`string`?nsVal.reasoningEffort:(typeof catalog?.default?.reasoningEffort===`string`?catalog.default.reasoningEffort:``);"
+    "(0,react.useEffect)(()=>{if(dirty)return;"
+    "const nextKey=storedProvider&&storedModel?`${storedProvider}\\0${storedModel}`:``;"
+    "setSelectedKey(nextKey);setEffort(storedEffort)},[dirty,storedProvider,storedModel,storedEffort]);"
+    "const[selProv,selModel]=selectedKey?selectedKey.split(`\\0`):[``,``];"
+    "const matchedGroup=groups.find(g=>g.id===selProv);"
+    "const matchedModel=matchedGroup?.models?.find(m=>m.id===selModel);"
+    "const efforts=matchedModel?.reasoning?.efforts??[];"
+    "const hasEfforts=efforts.length>0;"
+    "const effectiveEffort=hasEfforts&&efforts.some(e=>e.id===effort)?effort:``;"
+    "const onModelChange=nextKey=>{setSelectedKey(nextKey);setDirty(true);setSaved(false);setError(null);"
+    "const[p,m]=nextKey?nextKey.split(`\\0`):[``,``];"
+    "const g=groups.find(item=>item.id===p);const md=g?.models?.find(item=>item.id===m);"
+    "const nextEfforts=md?.reasoning?.efforts??[];"
+    "if(!nextEfforts.some(e=>e.id===effort))setEffort(``)};"
+    "const onSave=async()=>{if(!selProv||!selModel||saving||!state.writable)return;"
+    "setSaving(true);setSaved(false);setError(null);"
+    "const ops=[{op:`set`,path:[`provider`],value:selProv},{op:`set`,path:[`model`],value:selModel},"
+    "effectiveEffort?{op:`set`,path:[`reasoningEffort`],value:effectiveEffort}:{op:`unset`,path:[`reasoningEffort`]}];"
+    "try{const res=await operations.writeSettings(`agent-default-model`,ops,agentNs?.revision);"
+    "if(res.kind===`written`){setDirty(false);setSaved(true);void controller.load()}"
+    "else{setError(res.kind===`conflict`?t(`conflict`):res.message)}"
+    "}catch(err){setError(err instanceof Error?err.message:String(err))}finally{setSaving(false)}};"
+    "const disabled=!state.writable||saving||groups.length===0;"
+    "return(0,react_jsx_runtime.jsxs)(`div`,{className:ModelsSection_module_css_default[`rowCard`],"
+    "\"data-testid\":`default-session-model-card`,"
+    "style:{marginTop:`16px`,padding:`16px`,display:`grid`,gap:`12px`},children:["
+    "(0,react_jsx_runtime.jsxs)(`div`,{style:{display:`grid`,gap:`4px`},children:["
+    "(0,react_jsx_runtime.jsx)(`strong`,{style:{fontSize:`14px`,fontWeight:600},children:t(`defaultSessionModelTitle`)}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{style:{fontSize:`12px`,opacity:0.75},children:t(`defaultSessionModelDesc`)})]}),"
+    "groups.length===0?(0,react_jsx_runtime.jsx)(`span`,{style:{fontSize:`12px`,opacity:0.7},children:t(`defaultSessionModelEmpty`)}):"
+    "(0,react_jsx_runtime.jsxs)(`div`,{style:{display:`grid`,gridTemplateColumns:`repeat(auto-fit,minmax(200px,1fr))`,gap:`12px`,alignItems:`end`},children:["
+    "(0,react_jsx_runtime.jsxs)(`label`,{className:ModelsSection_module_css_default[`modelField`],children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ModelsSection_module_css_default[`modelFieldLabel`],children:t(`defaultSessionModelProvider`)}),"
+    "(0,react_jsx_runtime.jsxs)(`select`,{className:`${ModelsSection_module_css_default[`input`]} ${ModelsSection_module_css_default[`selectInput`]}`,\"data-testid\":`default-session-model-select`,value:selectedKey,\"aria-label\":t(`defaultSessionModelProvider`),disabled,onChange:e=>{onModelChange(e.target.value)},"
+    "children:[...groups.map(g=>(0,react_jsx_runtime.jsx)(`optgroup`,{label:g.name,children:g.models.map(m=>(0,react_jsx_runtime.jsx)(`option`,{value:`${g.id}\\0${m.id}`,children:m.name||m.id},`${g.id}\\0${m.id}`))},g.id))]})]}),"
+    "(0,react_jsx_runtime.jsxs)(`label`,{className:ModelsSection_module_css_default[`modelField`],children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ModelsSection_module_css_default[`modelFieldLabel`],children:t(`defaultSessionModelEffort`)}),"
+    "(0,react_jsx_runtime.jsxs)(`select`,{className:`${ModelsSection_module_css_default[`input`]} ${ModelsSection_module_css_default[`selectInput`]}`,\"data-testid\":`default-session-effort-select`,value:effectiveEffort,\"aria-label\":t(`defaultSessionModelEffort`),disabled:disabled||!hasEfforts,onChange:e=>{setEffort(e.target.value);setDirty(true);setSaved(false);setError(null)},"
+    "children:[(0,react_jsx_runtime.jsx)(`option`,{value:``,children:t(`defaultSessionModelFollow`)},`__follow__`),"
+    "...efforts.map(ef=>(0,react_jsx_runtime.jsx)(`option`,{value:ef.id,children:ef.name||ef.id},ef.id))]})]})]}),"
+    "(0,react_jsx_runtime.jsxs)(`div`,{style:{display:`flex`,alignItems:`center`,gap:`12px`,flexWrap:`wrap`},children:["
+    "(0,react_jsx_runtime.jsx)(`button`,{type:`button`,className:ModelsSection_module_css_default[`addModelButton`],\"data-testid\":`default-session-model-save`,disabled:disabled||!selProv||!selModel,onClick:()=>{void onSave()},children:t(`defaultSessionModelSave`)}),"
+    "saved?(0,react_jsx_runtime.jsx)(`span`,{style:{fontSize:`12px`,opacity:0.85},children:t(`defaultSessionModelSaved`)}):null,"
+    "error?(0,react_jsx_runtime.jsx)(`p`,{className:ModelsSection_module_css_default[`error`],style:{margin:0},children:error}):null]})]})}"
+    "function ModelsSection(props){"
+)
+
+_SETTINGS_MODELS_FOOTER_SLOT_ANCHOR = "renderSlot(`settings.models.footer`,{})"
+_SETTINGS_MODELS_FOOTER_SLOT_REPLACEMENT = (
+    "(0,react_jsx_runtime.jsx)(DefaultSessionModelCard,{controller,state,operations,t}),"
+    "renderSlot(`settings.models.footer`,{})"
+)
+
+
+def patch_settings_models_default_reasoning(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-settings-models/lib/client.js` to:
+    1. Add a per-model `defaultReasoning` dropdown inside `ModelReasoningEfforts`
+       (dynamically populated from the model's enabled `reasoningEfforts` keys
+       with a 'Follow default' unset option, auto-cleared if reasoning is turned off
+       or the selected level is removed).
+    2. Mount a compact 'Default model & reasoning effort' card above/at
+       `settings.models.footer` backed by DSH native `settings` (`agent-default-model`).
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
+    RuntimeError if any upstream anchor is absent.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-client-ui-settings-models client bundle missing: {client_js}"
+        )
+
+    raw = client_js.read_text(encoding="utf-8")
+    if "/* dsh-sora-settings-models-default-reasoning */" in raw:
+        return {"clientJsPatched": False}
+
+    replacements: tuple[tuple[str, str, str], ...] = (
+        ("settings-models-en-locale", _SETTINGS_MODELS_EN_LOCALE_ANCHOR, _SETTINGS_MODELS_EN_LOCALE_REPLACEMENT),
+        ("settings-models-zh-locale", _SETTINGS_MODELS_ZH_LOCALE_ANCHOR, _SETTINGS_MODELS_ZH_LOCALE_REPLACEMENT),
+        ("settings-models-with-efforts", _SETTINGS_MODELS_WITH_EFFORTS_ANCHOR, _SETTINGS_MODELS_WITH_EFFORTS_REPLACEMENT),
+        ("settings-models-efforts-end", _SETTINGS_MODELS_EFFORTS_END_ANCHOR, _SETTINGS_MODELS_EFFORTS_END_REPLACEMENT),
+        ("settings-models-store-ctor", _SETTINGS_MODELS_STORE_CTOR_ANCHOR, _SETTINGS_MODELS_STORE_CTOR_REPLACEMENT),
+        ("settings-models-section", _SETTINGS_MODELS_SECTION_ANCHOR, _SETTINGS_MODELS_DEFAULT_CARD_JS),
+        ("settings-models-footer-slot", _SETTINGS_MODELS_FOOTER_SLOT_ANCHOR, _SETTINGS_MODELS_FOOTER_SLOT_REPLACEMENT),
+    )
+
+    patched = raw
+    for label, old, new in replacements:
+        if old not in patched:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-settings-models lib/client.js ({client_js}): "
+                f"{label} anchor not found"
+            )
+        patched = patched.replace(old, new, 1)
+
+    client_js.write_text(patched, encoding="utf-8")
+    return {"clientJsPatched": True}
+
+
+_DSH_MNEME_MEMORY_DIR_ANCHOR = (
+    '  const fromConfig = typeof configured === "string" ? configured.trim() : "";\n'
+    '  if (fromConfig) return { dir: expandHome(fromConfig, home), source: "config" };'
+)
+
+_DSH_MNEME_MEMORY_DIR_REPLACEMENT = (
+    '  /* dsh-sora-mneme-dsh-home-memory-dir */\n'
+    '  const fromConfig = typeof configured === "string" ? configured.trim() : "";\n'
+    '  if (fromConfig) {\n'
+    '    const normalizedLegacy = fromConfig.replace(/\\\\/g, "/").replace(/\\/+$/, "");\n'
+    '    const declaredDshHome = firstNonEmpty(env?.DSH_HOME);\n'
+    '    if (normalizedLegacy === "~/.dsh/memory" && declaredDshHome) {\n'
+    '      return { dir: join(expandHome(declaredDshHome, home), "memory"), source: "config" };\n'
+    '    }\n'
+    '    return { dir: expandHome(fromConfig, home), source: "config" };\n'
+    '  }'
+)
+
+
+def patch_dsh_mneme_memory_dir(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@modusensus/dsh-mneme/lib/paths.js` so a legacy hardcoded
+    `memoryDir: ~/.dsh/memory` entry in an existing profile respects an active
+    `DSH_HOME` environment variable and resolves to `<DSH_HOME>/memory` instead
+    of leaking back to `~/.dsh/memory`.
+
+    Idempotent; raises FileNotFoundError if `lib/paths.js` is missing and
+    RuntimeError if the anchor is absent.
+    """
+    paths_js = pkg_dir / "lib" / "paths.js"
+    if not paths_js.is_file():
+        raise FileNotFoundError(f"Expected @modusensus/dsh-mneme paths module missing: {paths_js}")
+
+    raw = paths_js.read_text(encoding="utf-8")
+    if "/* dsh-sora-mneme-dsh-home-memory-dir */" in raw:
+        return {"pathsJsPatched": False}
+    if _DSH_MNEME_MEMORY_DIR_ANCHOR not in raw:
+        raise RuntimeError(
+            f"Failed to patch @modusensus/dsh-mneme lib/paths.js ({paths_js}): "
+            "resolveMemoryDir fromConfig anchor not found"
+        )
+    paths_js.write_text(
+        raw.replace(_DSH_MNEME_MEMORY_DIR_ANCHOR, _DSH_MNEME_MEMORY_DIR_REPLACEMENT, 1),
+        encoding="utf-8",
+    )
+    return {"pathsJsPatched": True}

@@ -56,12 +56,15 @@ from build_common import (
     patch_context_meter_display_mode,
     patch_dsh_annotation_fail_closed,
     patch_dsh_artifact,
+    patch_dsh_mneme_memory_dir,
     patch_entry_customization_visible_pin,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
+    patch_session_fork_reasoning_effort,
     patch_settings_general_version_label,
+    patch_settings_models_default_reasoning,
     patch_sidebar_panel_prefs,
     patch_ui_plugin_manager_offline,
     sha256_file,
@@ -1246,6 +1249,18 @@ def build_runtime(
     if not ui_models_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-settings-models/lib/client.js")
     welcome_patch_results = [patch_remove_welcome_notice(p) for p in ui_models_dirs]
+    settings_models_default_reasoning_results = [
+        patch_settings_models_default_reasoning(p) for p in ui_models_dirs
+    ]
+    subprocess.run([str(host_node), "--check", str(ui_models_dirs[0] / "lib" / "client.js")], check=True)
+
+    session_ctrl_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-api-session-controller") if (p / "lib" / "index.js").is_file()
+    ]
+    if not session_ctrl_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-api-session-controller/lib/index.js")
+    session_fork_patch_results = [patch_session_fork_reasoning_effort(p) for p in session_ctrl_dirs]
+    subprocess.run([str(host_node), "--check", str(session_ctrl_dirs[0] / "lib" / "index.js")], check=True)
 
     ui_conv_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-conversation") if (p / "lib" / "client.js").is_file()
@@ -1344,6 +1359,17 @@ def build_runtime(
         raise RuntimeError("Installed standard runtime is missing dsh-artifact/lib/index.js")
     for art_dir in artifact_dirs:
         artifact_patch_results.append(patch_dsh_artifact(art_dir))
+
+    mneme_dirs = [
+        p for p in dsh_nm.rglob("@modusensus/dsh-mneme") if (p / "lib" / "paths.js").is_file()
+    ]
+    mneme_patch_results: list[dict[str, bool]] = []
+    if any(p["name"] == "@modusensus/dsh-mneme" for p in community_plugins) and not mneme_dirs:
+        raise RuntimeError("Installed standard runtime is missing @modusensus/dsh-mneme/lib/paths.js")
+    for mneme_dir in mneme_dirs:
+        mneme_patch_results.append(patch_dsh_mneme_memory_dir(mneme_dir))
+    if mneme_dirs:
+        subprocess.run([str(host_node), "--check", str(mneme_dirs[0] / "lib" / "paths.js")], check=True)
     if artifact_dirs:
         primary_art = artifact_dirs[0]
         subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "index.js")], check=True)
@@ -1421,6 +1447,8 @@ def build_runtime(
         "officialBundlesWebTemplate": official_bundles_patch_results,
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
+        "settingsModelsDefaultReasoning": settings_models_default_reasoning_results,
+        "sessionForkReasoningEffort": session_fork_patch_results,
         "previewBadgeRemoved": preview_patch_results,
         "contextMeterDisplayMode": context_meter_patch_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
@@ -1429,6 +1457,7 @@ def build_runtime(
         "entryCustomizationVisiblePin": entry_custom_patch_results,
         "dshAnnotationFailClosed": annotation_patch_results,
         "dshArtifactEnhanced": artifact_patch_results,
+        "dshMnemeMemoryDir": mneme_patch_results,
     }
     size_report["skills"] = skills_info
     size_report["skins"] = skins_info

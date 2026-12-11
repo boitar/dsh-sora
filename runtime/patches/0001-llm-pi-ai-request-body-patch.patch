@@ -1,5 +1,5 @@
 diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts
-index f3f9ac0..c391064 100644
+index f3f9ac0..a9c69c6 100644
 --- a/packages/llm/llm-pi-ai/src/adapter.ts
 +++ b/packages/llm/llm-pi-ai/src/adapter.ts
 @@ -35,6 +35,7 @@ import type {
@@ -18,6 +18,15 @@ index f3f9ac0..c391064 100644
  import type { ResolvedPiAiProviderProfile } from './config.ts'
  import { requestImageTarget, toPiContext } from './context.ts'
  import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
+@@ -218,7 +220,7 @@ function resolveReasoningLevel(
+  * @param defaultLevel - the profile's configured effort, already validated.
+  * @returns the `reasoning` field, or an empty object when none can be offered.
+  */
+-function reasoningInfo(
++export function reasoningInfo(
+   model: Model<Api>,
+   defaultLevel: ModelThinkingLevel | undefined,
+ ): Pick<LlmResolvedModelInfo, 'reasoning'> | Record<string, never> {
 @@ -251,6 +253,8 @@ function requestHeaders(
    options: GenerateOptions<string>,
    baseURL: string,
@@ -42,29 +51,33 @@ index f3f9ac0..c391064 100644
    } catch (error) {
      throw new LlmError(
        `pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`,
-@@ -274,6 +284,54 @@ function requestHeaders(
+@@ -274,6 +284,58 @@ function requestHeaders(
    }
  }
 
 +/** Assemble per-request pi-ai stream options, including `onPayload` body patches and session-affinity HTTP headers. */
 +export function buildPiOptions(
-+  request: Pick<GenerateOptions, 'temperature' | 'maxTokens' | 'sessionId' | 'purpose' | 'provider' | 'model'>,
-+  profile: Pick<ResolvedPiAiProviderProfile, 'headers' | 'thinkingBudgets' | 'cacheRetention' | 'transport' | 'timeoutMs' | 'websocketConnectTimeoutMs' | 'requestBodyPatches' | 'sessionIdHeaders'>,
++  request: Pick<GenerateOptions, 'temperature' | 'maxTokens' | 'sessionId' | 'purpose' | 'provider' | 'model' | 'reasoningEffort'>,
++  profile: Pick<ResolvedPiAiProviderProfile, 'headers' | 'thinkingBudgets' | 'cacheRetention' | 'transport' | 'timeoutMs' | 'websocketConnectTimeoutMs' | 'requestBodyPatches' | 'sessionIdHeaders' | 'modelDefaultReasonings' | 'reasoning'>,
 +  model: Pick<Model<Api>, 'id' | 'baseUrl' | 'headers' | 'thinkingLevelMap'>,
 +  reasoning: ModelThinkingLevel | undefined,
 +  apiKey: string | undefined,
 +  signal: AbortSignal | undefined,
 +  prepareHeaders?: PiAiAdapterOptions['prepareHeaders'],
 +): SimpleStreamOptions {
++  const effectiveReasoning = reasoning
++    ?? (request.reasoningEffort as ModelThinkingLevel | undefined)
++    ?? profile.modelDefaultReasonings?.get(model.id)
++    ?? profile.reasoning
 +  const bodyPatchRules = profile.requestBodyPatches?.get(model.id)
-+  const thinkingEnabled = reasoning !== undefined && reasoning !== 'off'
-+  const mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : undefined
++  const thinkingEnabled = effectiveReasoning !== undefined && effectiveReasoning !== 'off'
++  const mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[effectiveReasoning] : undefined
 +  const thinkingEffort = thinkingEnabled
-+    ? (typeof mappedEffort === 'string' && mappedEffort.length > 0 ? mappedEffort : reasoning)
++    ? (typeof mappedEffort === 'string' && mappedEffort.length > 0 ? mappedEffort : effectiveReasoning)
 +    : undefined
 +  const thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== undefined
-+    && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning)
-+    ? profile.thinkingBudgets[reasoning as keyof ThinkingBudgets]
++    && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, effectiveReasoning)
++    ? profile.thinkingBudgets[effectiveReasoning as keyof ThinkingBudgets]
 +    : undefined
 +  const configuredSessionHeaders = profile.sessionIdHeaders?.get(model.id)
 +  const headers = requestHeaders(
@@ -76,7 +89,7 @@ index f3f9ac0..c391064 100644
 +    configuredSessionHeaders,
 +  )
 +  return {
-+    ...profileOptions(profile as ResolvedPiAiProviderProfile, reasoning, apiKey),
++    ...profileOptions(profile as ResolvedPiAiProviderProfile, effectiveReasoning, apiKey),
 +    ...request.temperature === undefined ? {} : { temperature: request.temperature },
 +    ...request.maxTokens === undefined ? {} : { maxTokens: request.maxTokens },
 +    ...request.sessionId === undefined ? {} : { sessionId: String(request.sessionId) },
@@ -97,7 +110,28 @@ index f3f9ac0..c391064 100644
  /**
   * pi-ai-backed multi-provider adapter. Each operation reads the current
   * profiles, so a configuration change reaches the next request without a
-@@ -472,14 +530,11 @@ export class PiAiAdapter extends LlmAdapter {
+@@ -376,7 +438,10 @@ export class PiAiAdapter extends LlmAdapter {
+   private modelInfo(snapshot: PiAiSnapshot, provider: string, model: string): LlmResolvedModelInfo {
+     const profile = this.profileOf(snapshot, provider)
+     const resolvedModel = this.modelOf(snapshot, provider, model)
+-    const defaultLevel = describableReasoningLevel(resolvedModel, profile.reasoning)
++    const defaultLevel = describableReasoningLevel(
++      resolvedModel,
++      profile.modelDefaultReasonings?.get(model) ?? profile.reasoning,
++    )
+     // Only a cap the deployment configured is a request default; the
+     // catalog's `maxTokens` sizes the model and stops there.
+     const configuredMaxTokens = profile.configuredMaxTokens.get(model)
+@@ -430,7 +495,7 @@ export class PiAiAdapter extends LlmAdapter {
+       : options
+     const reasoning = resolveReasoningLevel(
+       model,
+-      options.reasoningEffort ?? profile.reasoning,
++      options.reasoningEffort ?? profile.modelDefaultReasonings?.get(model.id) ?? profile.reasoning,
+     )
+     const apiKey = await this.config.resolveApiKey(options.provider, profile)
+
+@@ -472,14 +537,11 @@ export class PiAiAdapter extends LlmAdapter {
        const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
          this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
        })
@@ -118,13 +152,13 @@ index f3f9ac0..c391064 100644
        let exhausted = false
        try {
 diff --git a/packages/llm/llm-pi-ai/src/catalog.ts b/packages/llm/llm-pi-ai/src/catalog.ts
-index b210309..8cb5952 100644
+index b210309..cf4863f 100644
 --- a/packages/llm/llm-pi-ai/src/catalog.ts
 +++ b/packages/llm/llm-pi-ai/src/catalog.ts
 @@ -163,6 +163,329 @@ const CHAT_TEMPLATE_VAR_GATE: Record<PiAiChatTemplateVar, true> = {
  /** The request-state placeholders a profile may name. */
  export const CHAT_TEMPLATE_VARS = Object.keys(CHAT_TEMPLATE_VAR_GATE) as readonly PiAiChatTemplateVar[]
- 
+
 +/** Thinking-state selectors admitted by {@link PiAiRequestBodyPatchRule.whenThinking}. */
 +export type PiAiRequestBodyPatchWhenThinking = 'always' | 'on' | 'off'
 +
@@ -449,7 +483,7 @@ index b210309..8cb5952 100644
 +}
 +
  let providerIndex: Map<string, Provider> | undefined
- 
+
  /**
 @@ -458,8 +781,25 @@ export interface PiAiCompatProfile {
    allowEmptySignature?: boolean
@@ -467,7 +501,7 @@ index b210309..8cb5952 100644
 +   */
 +  sessionIdHeaders?: string[]
  }
- 
+
 +/** Adapter-owned compat extension fields applied outside pi-ai's upstream compat schema. */
 +type AdapterExtensionCompatField = 'requestBodyPatch' | 'sessionIdHeaders'
 +
@@ -476,14 +510,14 @@ index b210309..8cb5952 100644
 +
  /** Compile-time constraint that `T` is `never`. */
  type AssertNever<T extends never> = T
- 
+
 @@ -467,14 +807,14 @@ type AssertNever<T extends never> = T
   * Proof that every documented field is one a gate offers. A field the profile
   * declares past the gates fails compilation with its own name in the error.
   */
 -export type EveryProfileFieldIsOffered = AssertNever<Exclude<keyof PiAiCompatProfile, OfferedCompatField>>
 +export type EveryProfileFieldIsOffered = AssertNever<Exclude<keyof UpstreamPiAiCompatProfile, OfferedCompatField>>
- 
+
  /**
   * Proof that every offered field is documented. A gate entry flipped to
   * `offer` without a profile field fails compilation with its own name in the
@@ -491,7 +525,7 @@ index b210309..8cb5952 100644
   */
 -export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatField, keyof PiAiCompatProfile>>
 +export type EveryOfferedFieldIsDocumented = AssertNever<Exclude<OfferedCompatField, keyof UpstreamPiAiCompatProfile>>
- 
+
  /** Compile-time constraint that `T` is `true`. */
  type AssertTrue<T extends true> = T
 @@ -492,8 +832,8 @@ type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & Anthropi
@@ -504,7 +538,7 @@ index b210309..8cb5952 100644
 +    ? Partial<Pick<UpstreamCompat, OfferedCompatField>> extends UpstreamPiAiCompatProfile ? true : false
      : false
  >
- 
+
 @@ -513,12 +853,26 @@ export type EveryProfileFieldMatchesUpstream = AssertTrue<
   */
  function configuredCompatEntries(compat: PiAiCompatProfile | undefined): readonly (readonly [string, unknown])[] {
@@ -515,7 +549,7 @@ index b210309..8cb5952 100644
      return empty ? [] : [[field, value] as const]
    })
  }
- 
+
 +/** Return the non-empty `requestBodyPatch` rules on a compat block, if any. */
 +function configuredRequestBodyPatch(compat: PiAiCompatProfile | undefined): readonly PiAiRequestBodyPatchRule[] | undefined {
 +  const rules = compat?.requestBodyPatch
@@ -553,7 +587,19 @@ index b210309..8cb5952 100644
      // The name is judged before the value, so a withheld or misspelled key
      // written bare is refused for being that name rather than for being empty:
      // the other order sends someone to supply a value the key would be refused
-@@ -844,6 +1212,10 @@ export interface RouteCatalog {
+@@ -635,6 +1003,11 @@ export interface PiAiModelProfile {
+    * declares the offered levels and their wire spellings.
+    */
+   reasoningEfforts?: false | PiAiReasoningEfforts
++  /**
++   * Per-model default reasoning effort, taking precedence over the provider
++   * route's `reasoning` when a request does not specify an explicit effort.
++   */
++  defaultReasoning?: ModelThinkingLevel
+   /** pi-ai wire-compatibility switches for this model, winning over the route's per field; one its protocol does not declare is refused. */
+   compat?: PiAiCompatProfile
+ }
+@@ -844,6 +1217,12 @@ export interface RouteCatalog {
     * picked, so only an explicit configuration lands here.
     */
    configuredMaxTokens: ReadonlyMap<string, number>
@@ -561,10 +607,12 @@ index b210309..8cb5952 100644
 +  requestBodyPatches: ReadonlyMap<string, readonly PiAiRequestBodyPatchRule[]>
 +  /** Effective session-id HTTP header names, by model id (absent => defaults, empty => disabled). */
 +  sessionIdHeaders: ReadonlyMap<string, readonly string[]>
++  /** Effective per-model default reasoning effort, by model id. */
++  modelDefaultReasonings: ReadonlyMap<string, ModelThinkingLevel>
  }
- 
+
  /**
-@@ -909,6 +1281,10 @@ export function resolveRouteModels(
+@@ -909,6 +1288,20 @@ export function resolveRouteModels(
    assertOfferedCompatFields(provider, 'route', request.compat)
    const seen = new Set<string>()
    const configuredMaxTokens = new Map<string, number>()
@@ -572,29 +620,67 @@ index b210309..8cb5952 100644
 +  const routeRequestBodyPatch = configuredRequestBodyPatch(request.compat)
 +  const sessionIdHeaders = new Map<string, readonly string[]>()
 +  const routeSessionIdHeaders = configuredSessionIdHeaders(request.compat)
++  const modelDefaultReasonings = new Map<string, ModelThinkingLevel>()
++  const supportedThinkingLevelsFor = (resolved: Model<Api>): readonly ModelThinkingLevel[] => {
++    if (!resolved.reasoning) return ['off']
++    return THINKING_LEVELS.filter((level) => {
++      const mapped = resolved.thinkingLevelMap?.[level]
++      if (mapped === null) return false
++      if (level === 'xhigh' || level === 'max') return mapped !== undefined
++      return true
++    })
++  }
    const resolveEntry = (entry: PiAiModelProfile): Model<Api> => {
      assertOfferedCompatFields(provider, `model "${entry.id}"`, entry.compat)
      if (entry.id.length === 0) invalid(provider, 'has a model with an empty id')
-@@ -939,6 +1315,10 @@ export function resolveRouteModels(
+@@ -939,7 +1332,11 @@ export function resolveRouteModels(
      // Only a value the profile named is a deployment choice; the catalog's is
      // the model's capability and stays out of request defaults.
      if (entry.maxTokens !== undefined) configuredMaxTokens.set(entry.id, entry.maxTokens)
+-    return {
 +    const effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch
 +    if (effectiveBodyPatch !== undefined) requestBodyPatches.set(entry.id, effectiveBodyPatch)
 +    const effectiveSessionIdHeaders = configuredSessionIdHeaders(entry.compat) ?? routeSessionIdHeaders
 +    if (effectiveSessionIdHeaders !== undefined) sessionIdHeaders.set(entry.id, effectiveSessionIdHeaders)
-     return {
++    const resolvedModel: Model<Api> = {
        // The installed entry lays the floor, and the fields below override it.
        // Enumerating instead would silently drop every `Model` field this
-@@ -983,5 +1363,5 @@ export function resolveRouteModels(
+       // package does not model — reasoning-level spellings, compatibility
+@@ -958,6 +1355,25 @@ export function resolveRouteModels(
+       ...resolveModelReasoning(provider, entry, base),
+       ...resolveModelCompat(provider, entry, request.compat, base, api),
+     }
++    const rawDefaultReasoning = entry.defaultReasoning as unknown
++    if (rawDefaultReasoning !== undefined) {
++      if (typeof rawDefaultReasoning !== 'string' || !(THINKING_LEVELS as readonly string[]).includes(rawDefaultReasoning)) {
++        const msg = `model "${entry.id}" defaultReasoning ${JSON.stringify(rawDefaultReasoning)} must be one of ${THINKING_LEVELS.join(', ')}`
++        if (validation === 'strict') invalid(provider, msg)
++        console.warn(`[llm-pi-ai] ignoring invalid defaultReasoning for provider "${provider}": ${msg}`)
++      } else {
++        const supported = supportedThinkingLevelsFor(resolvedModel)
++        if (!resolvedModel.reasoning || !supported.includes(rawDefaultReasoning as ModelThinkingLevel)) {
++          const detail = resolvedModel.reasoning ? supported.join(', ') : 'reasoning disabled'
++          const msg = `model "${entry.id}" defaultReasoning "${rawDefaultReasoning}" is not supported (${detail})`
++          if (validation === 'strict') invalid(provider, msg)
++          console.warn(`[llm-pi-ai] ignoring unsupported defaultReasoning for provider "${provider}": ${msg}`)
++        } else {
++          modelDefaultReasonings.set(entry.id, rawDefaultReasoning as ModelThinkingLevel)
++        }
++      }
++    }
++    return resolvedModel
+   }
+   const models: Model<Api>[] = []
+   for (const entry of entries) {
+@@ -983,5 +1399,5 @@ export function resolveRouteModels(
      invalid(provider, `sets compat "${field}", but no model on the route speaks a protocol that takes it;`
        + ` it exists on ${takers.join(', ')}`)
    }
 -  return { models: serviceableModels, configuredMaxTokens, modelErrors }
-+  return { models: serviceableModels, configuredMaxTokens, requestBodyPatches, sessionIdHeaders, modelErrors }
++  return { models: serviceableModels, configuredMaxTokens, requestBodyPatches, sessionIdHeaders, modelDefaultReasonings, modelErrors }
  }
 diff --git a/packages/llm/llm-pi-ai/src/config.ts b/packages/llm/llm-pi-ai/src/config.ts
-index 9de6c44..c7d0133 100644
+index 9de6c44..1070365 100644
 --- a/packages/llm/llm-pi-ai/src/config.ts
 +++ b/packages/llm/llm-pi-ai/src/config.ts
 @@ -28,6 +28,7 @@ import {
@@ -620,8 +706,8 @@ index 9de6c44..c7d0133 100644
 +  PiAiRequestBodyPatchRule,
    PiAiThinkingFormat,
  } from './catalog.ts'
- 
-@@ -245,6 +248,10 @@ export interface ResolvedPiAiProviderProfile
+
+@@ -245,6 +248,12 @@ export interface ResolvedPiAiProviderProfile
     * own, so a catalog capability must not appear here.
     */
    configuredMaxTokens: ReadonlyMap<string, number>
@@ -629,13 +715,15 @@ index 9de6c44..c7d0133 100644
 +  requestBodyPatches: ReadonlyMap<string, readonly PiAiRequestBodyPatchRule[]>
 +  /** Effective session-id HTTP header names, by model id (absent => defaults, empty => disabled). */
 +  sessionIdHeaders: ReadonlyMap<string, readonly string[]>
++  /** Effective per-model default reasoning effort, by model id. */
++  modelDefaultReasonings: ReadonlyMap<string, ModelThinkingLevel>
  }
- 
+
  /** Plugin configuration: the provider routes this instance owns. */
-@@ -284,6 +291,12 @@ const chatTemplateKwarg: z<ChatTemplateKwargValue> = z.union([
+@@ -284,6 +293,12 @@ const chatTemplateKwarg: z<ChatTemplateKwargValue> = z.union([
    }),
  ])
- 
+
 +const requestBodyPatchRule: z<PiAiRequestBodyPatchRule> = z.object({
 +  whenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING),
 +  set: z.dict(chatTemplateKwarg),
@@ -645,7 +733,7 @@ index 9de6c44..c7d0133 100644
  const compatProfile: z<PiAiCompatProfile> = z.object({
    supportsStore: z.boolean(),
    supportsDeveloperRole: z.boolean(),
-@@ -311,6 +324,9 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
+@@ -311,6 +326,9 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
    forceAdaptiveThinking: z.boolean(),
    allowEmptySignature: z.boolean(),
    supportsStrictTools: z.boolean(),
@@ -653,14 +741,24 @@ index 9de6c44..c7d0133 100644
 +  // Wrap in z.union so schemastery leaves omitted sessionIdHeaders as undefined instead of materializing [].
 +  sessionIdHeaders: z.union([z.array(z.string())]),
  })
- 
+
  /**
-@@ -542,6 +558,8 @@ export function resolveProfiles(
+@@ -341,6 +359,8 @@ const modelFields = {
+   // `{}`, and absent must stay distinguishable — it means "inherit the
+   // installed catalog's capability", while `false` disables reasoning.
+   reasoningEfforts: z.union([z.const(false), reasoningEfforts]),
++  // Per-model default reasoning effort; z.union leaves omitted values undefined in schemastery.
++  defaultReasoning: z.union(THINKING_LEVELS),
+   compat: compatProfile,
+ }
+
+@@ -542,6 +562,9 @@ export function resolveProfiles(
        ...rest.headers === undefined ? {} : { headers: { ...rest.headers } },
        ...rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } },
        configuredMaxTokens: catalog?.configuredMaxTokens ?? new Map(),
 +      requestBodyPatches: catalog?.requestBodyPatches ?? new Map(),
 +      sessionIdHeaders: catalog?.sessionIdHeaders ?? new Map(),
++      modelDefaultReasonings: catalog?.modelDefaultReasonings ?? new Map(),
        modelErrors: catalog?.modelErrors ?? new Map(),
        ...piProvider === undefined ? {} : { piProvider },
        ...catalogError === undefined ? {} : { catalogError },

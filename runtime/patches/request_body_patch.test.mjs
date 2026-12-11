@@ -651,4 +651,224 @@ describe('live HTTP wire-level integration with patched dsh-llm-pi-ai + @earendi
       sandbox.cleanup()
     }
   })
+
+  it('supports per-model defaultReasoning priority chain, validation, and wire dispatch', async () => {
+    const sandbox = preparePatchedLivePiAiSandbox()
+    let server
+    const captured = []
+    try {
+      server = http.createServer((req, res) => {
+        let raw = ''
+        req.on('data', (chunk) => { raw += chunk })
+        req.on('end', () => {
+          let parsedBody = null
+          try { parsedBody = JSON.parse(raw) } catch {}
+          captured.push({ url: req.url, headers: { ...req.headers }, body: parsedBody })
+          res.writeHead(200, {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache',
+            connection: 'close',
+          })
+          res.end([
+            'data: {"id":"chatcmpl-dr","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}\n\n',
+            'data: {"id":"chatcmpl-dr","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n',
+            'data: [DONE]\n\n',
+          ].join(''))
+        })
+      })
+      await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+      const { port } = server.address()
+      const baseURL = `http://127.0.0.1:${port}/v1`
+
+      const mod = await import(sandbox.moduleUrl)
+
+      // 1. Schemastery Config preserves omitted defaultReasoning as undefined and accepts valid levels.
+      const parsedCfg = mod.Config({
+        providers: {
+          'reasoning-gw': {
+            api: 'openai-completions',
+            baseURL,
+            reasoning: 'high',
+            compat: {
+              supportsDeveloperRole: false,
+              maxTokensField: 'max_tokens',
+              thinkingFormat: 'chat-template',
+              chatTemplateKwargs: {
+                enable_thinking: { $var: 'thinking.enabled' },
+                reasoning_effort: { $var: 'thinking.effort', omitWhenOff: true },
+              },
+            },
+            models: [
+              {
+                id: 'model-with-default',
+                contextWindow: 32768,
+                maxTokens: 4096,
+                reasoningEfforts: { off: null, low: 'low', high: 'high' },
+                defaultReasoning: 'low',
+              },
+              {
+                id: 'model-fallback-provider',
+                contextWindow: 32768,
+                maxTokens: 4096,
+                reasoningEfforts: { off: null, low: 'low', high: 'high' },
+              },
+              {
+                id: 'model-non-reasoning',
+                contextWindow: 32768,
+                maxTokens: 4096,
+                reasoningEfforts: false,
+              },
+            ],
+          },
+        },
+      })
+      const parsedProviders = parsedCfg.providers.get()
+      assert.equal(parsedProviders['reasoning-gw'].models[0].defaultReasoning, 'low')
+      assert.equal(parsedProviders['reasoning-gw'].models[1].defaultReasoning, undefined, 'omitted defaultReasoning must stay undefined')
+
+      const resolvedProfiles = mod.resolveProfiles(parsedProviders, 'strict')
+      const profile = resolvedProfiles.get('reasoning-gw')
+      assert.equal(profile.modelDefaultReasonings.get('model-with-default'), 'low')
+      assert.equal(profile.modelDefaultReasonings.has('model-fallback-provider'), false)
+
+      // 2. Strict validation rejects unsupported defaultReasoning or defaultReasoning on non-reasoning models.
+      assert.throws(() => mod.resolveProfiles({
+        'bad-default-gw': {
+          api: 'openai-completions',
+          baseURL,
+          models: [
+            {
+              id: 'm-limited',
+              contextWindow: 32768,
+              maxTokens: 4096,
+              reasoningEfforts: { off: null, low: 'low' },
+              defaultReasoning: 'xhigh',
+            },
+          ],
+        },
+      }, 'strict'), /defaultReasoning "xhigh" is not supported/)
+
+      assert.throws(() => mod.resolveProfiles({
+        'bad-non-reasoning-gw': {
+          api: 'openai-completions',
+          baseURL,
+          models: [
+            {
+              id: 'm-off',
+              contextWindow: 32768,
+              maxTokens: 4096,
+              reasoningEfforts: false,
+              defaultReasoning: 'low',
+            },
+          ],
+        },
+      }, 'strict'), /reasoning disabled/)
+
+      // Deferred validation safely ignores unsupported defaultReasoning instead of silently dispatching it.
+      const deferredProfiles = mod.resolveProfiles({
+        'deferred-gw': {
+          api: 'openai-completions',
+          baseURL,
+          models: [
+            {
+              id: 'm-limited',
+              contextWindow: 32768,
+              maxTokens: 4096,
+              reasoningEfforts: { off: null, low: 'low' },
+              defaultReasoning: 'xhigh',
+            },
+          ],
+        },
+      }, 'deferred')
+      assert.equal(deferredProfiles.get('deferred-gw').modelDefaultReasonings.has('m-limited'), false)
+
+      // 3. Adapter.resolveModel exposes model defaultReasoning over provider default, falling back to provider default.
+      const adapter = new mod.PiAiAdapter({
+        profiles: () => resolvedProfiles,
+        resolveApiKey: async () => 'test-key-local',
+        auth: {
+          credentials: {
+            get: async () => undefined,
+            set: async () => {},
+            delete: async () => {},
+            list: async () => [],
+          },
+          authContext: { env: {}, fetch: globalThis.fetch },
+        },
+      })
+
+      const infoWithDefault = await adapter.resolveModel('reasoning-gw', 'model-with-default')
+      assert.equal(infoWithDefault.reasoning?.defaultEffort, 'low')
+
+      const infoFallback = await adapter.resolveModel('reasoning-gw', 'model-fallback-provider')
+      assert.equal(infoFallback.reasoning?.defaultEffort, 'high')
+
+      const infoNonReasoning = await adapter.resolveModel('reasoning-gw', 'model-non-reasoning')
+      assert.equal(infoNonReasoning.reasoning, undefined)
+
+      // 4. buildPiOptions priority chain: explicit > modelDefaultReasoning > provider.reasoning.
+      const piOptsModelDefault = mod.buildPiOptions(
+        { provider: 'reasoning-gw', model: 'model-with-default' },
+        profile,
+        { id: 'model-with-default', baseUrl: baseURL },
+        undefined,
+        'test-key-local',
+        undefined,
+        undefined,
+      )
+      assert.equal(piOptsModelDefault.reasoning, 'low')
+
+      const piOptsExplicit = mod.buildPiOptions(
+        { provider: 'reasoning-gw', model: 'model-with-default', reasoningEffort: 'high' },
+        profile,
+        { id: 'model-with-default', baseUrl: baseURL },
+        undefined,
+        'test-key-local',
+        undefined,
+        undefined,
+      )
+      assert.equal(piOptsExplicit.reasoning, 'high')
+
+      const piOptsFallback = mod.buildPiOptions(
+        { provider: 'reasoning-gw', model: 'model-fallback-provider' },
+        profile,
+        { id: 'model-fallback-provider', baseUrl: baseURL },
+        undefined,
+        'test-key-local',
+        undefined,
+        undefined,
+      )
+      assert.equal(piOptsFallback.reasoning, 'high')
+
+      // 5. Wire-level HTTP stream verifies model default, explicit override (including 'off'), and provider fallback.
+      async function runStream(model, reasoningEffort) {
+        for await (const _chunk of adapter.stream({
+          provider: 'reasoning-gw',
+          model,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        })) {}
+      }
+
+      await runStream('model-with-default', undefined)
+      await runStream('model-with-default', 'high')
+      await runStream('model-with-default', 'off')
+      await runStream('model-fallback-provider', undefined)
+
+      assert.equal(captured.length, 4)
+      assert.equal(captured[0].body?.chat_template_kwargs?.enable_thinking, true)
+      assert.equal(captured[0].body?.chat_template_kwargs?.reasoning_effort, 'low')
+      assert.equal(captured[1].body?.chat_template_kwargs?.enable_thinking, true)
+      assert.equal(captured[1].body?.chat_template_kwargs?.reasoning_effort, 'high')
+      assert.equal(captured[2].body?.chat_template_kwargs?.enable_thinking, false)
+      assert.equal('reasoning_effort' in (captured[2].body?.chat_template_kwargs ?? {}), false)
+      assert.equal(captured[3].body?.chat_template_kwargs?.enable_thinking, true)
+      assert.equal(captured[3].body?.chat_template_kwargs?.reasoning_effort, 'high')
+    } finally {
+      if (server) {
+        await new Promise((resolveClose) => server.close(resolveClose))
+      }
+      sandbox.cleanup()
+    }
+  })
 })

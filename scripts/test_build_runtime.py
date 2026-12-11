@@ -284,7 +284,20 @@ function resolveRouteModels(request) {
 \tconst configuredMaxTokens = /* @__PURE__ */ new Map();
 \tconst resolveEntry = (entry) => {
 \t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);
-\t\treturn entry;
+\t\treturn {
+\t\t\t...base,
+\t\t\tid: entry.id,
+\t\t\tname: entry.name ?? base?.name ?? entry.id,
+\t\t\tapi,
+\t\t\tprovider,
+\t\t\tbaseUrl,
+\t\t\tinput: declaredInput(entry.input) ?? base?.input ?? [...request.defaultInput],
+\t\t\tcost: base?.cost ?? NO_COST,
+\t\t\tcontextWindow,
+\t\t\tmaxTokens,
+\t\t\t...resolveModelReasoning(provider, entry, base),
+\t\t\t...resolveModelCompat(provider, entry, request.compat, base, api)
+\t\t};
 \t};
 \treturn {
 \t\tmodels: serviceableModels,
@@ -295,6 +308,10 @@ function resolveRouteModels(request) {
 const compatProfile = z.object({
 \tsupportsStrictTools: z.boolean()
 });
+const modelFields = {
+\treasoningEfforts: z.union([z.const(false), reasoningEfforts]),
+\tcompat: compatProfile
+};
 function resolveProfiles() {
 \treturn {
 \t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),
@@ -318,7 +335,11 @@ function requestHeaders(configured, options, baseURL, prepare) {
 \t\tthrow new LlmError(`pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`, "REQUEST_HEADERS", { cause: error });
 \t}
 }
+function modelInfo() {
+\t\tconst defaultLevel = describableReasoningLevel(resolvedModel, profile.reasoning);
+}
 async function run() {
+\t\t\tconst reasoning = resolveReasoningLevel(model, options.reasoningEffort ?? profile.reasoning);
 \t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
 \t\t\t\t\t...profileOptions(profile, reasoning, apiKey),
 \t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },
@@ -380,7 +401,20 @@ function resolveRouteModels(request) {
 \tconst configuredMaxTokens = /* @__PURE__ */ new Map();
 \tconst resolveEntry = (entry) => {
 \t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);
-\t\treturn entry;
+\t\treturn {
+\t\t\t...base,
+\t\t\tid: entry.id,
+\t\t\tname: entry.name ?? base?.name ?? entry.id,
+\t\t\tapi,
+\t\t\tprovider,
+\t\t\tbaseUrl,
+\t\t\tinput: declaredInput(entry.input) ?? base?.input ?? [...request.defaultInput],
+\t\t\tcost: base?.cost ?? NO_COST,
+\t\t\tcontextWindow,
+\t\t\tmaxTokens,
+\t\t\t...resolveModelReasoning(provider, entry, base),
+\t\t\t...resolveModelCompat(provider, entry, request.compat, base, api)
+\t\t};
 \t};
 \treturn {
 \t\tmodels: serviceableModels,
@@ -391,6 +425,10 @@ function resolveRouteModels(request) {
 const compatProfile = z.object({
 \tsupportsStrictTools: z.boolean()
 });
+const modelFields = {
+\treasoningEfforts: z.union([z.const(false), reasoningEfforts]),
+\tcompat: compatProfile
+};
 function resolveProfiles() {
 \treturn {
 \t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),
@@ -414,7 +452,11 @@ function requestHeaders(configured, options, baseURL, prepare) {
 \t\tthrow new LlmError(`pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`, "REQUEST_HEADERS", { cause: error });
 \t}
 }
+function modelInfo() {
+\t\tconst defaultLevel = describableReasoningLevel(resolvedModel, profile.reasoning);
+}
 async function run() {
+\t\t\tconst reasoning = resolveReasoningLevel(model, options.reasoningEffort ?? profile.reasoning);
 \t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
 \t\t\t\t\t...profileOptions(profile, reasoning, apiKey),
 \t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },
@@ -450,11 +492,20 @@ async function run() {
             (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
             (pkg_dir / "src" / "catalog.ts").write_text(
                 "export const DEFAULT_SESSION_ID_HEADERS = []; export function applyRequestBodyPatch() {} "
-                "export function validateSessionIdHeaderName() {} export function injectSessionIdHeaders() {}\n",
+                "export function validateSessionIdHeaderName() {} export function injectSessionIdHeaders() {} "
+                "export const modelDefaultReasonings = new Map();\n",
                 encoding="utf-8",
             )
-            (pkg_dir / "src" / "config.ts").write_text("export const requestBodyPatch = []; export const sessionIdHeaders = [];\n", encoding="utf-8")
-            (pkg_dir / "src" / "adapter.ts").write_text("export const onPayload = () => {}; export function buildPiOptions() { return injectSessionIdHeaders({}); }\n", encoding="utf-8")
+            (pkg_dir / "src" / "config.ts").write_text(
+                "export const requestBodyPatch = []; export const sessionIdHeaders = []; "
+                "export const defaultReasoning = 'low'; export const modelDefaultReasonings = new Map();\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "src" / "adapter.ts").write_text(
+                "export const onPayload = () => {}; export function buildPiOptions() { return injectSessionIdHeaders({}); } "
+                "export const modelDefaultReasonings = new Map();\n",
+                encoding="utf-8",
+            )
             self.assertEqual(patch_llm_pi_ai_package(pkg_dir, patch_file), {"libJsPatched": True, "srcTsPatched": False})
             self.assertEqual(patch_llm_pi_ai_package(pkg_dir, patch_file), {"libJsPatched": False, "srcTsPatched": False})
 
@@ -1413,6 +1464,206 @@ async function run() {
             client_js.unlink()
             with self.assertRaises(FileNotFoundError):
                 patch_context_meter_display_mode(pkg)
+
+    def test_patch_session_fork_reasoning_effort(self) -> None:
+        import subprocess
+        from build_common import (
+            _SESSION_FORK_JS_ANCHOR,
+            _SESSION_FORK_TS_ANCHOR,
+            find_host_node24,
+            patch_session_fork_reasoning_effort,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "@deepseek-ai" / "dsh-api-session-controller"
+            (pkg / "lib").mkdir(parents=True)
+            (pkg / "src").mkdir(parents=True)
+            index_js = pkg / "lib" / "index.js"
+            commands_ts = pkg / "src" / "commands.ts"
+
+            index_js.write_text(
+                "const SessionLogOffset = n => n;\n"
+                "export class FakeSessionCommands {\n"
+                "\tconstructor(ctx) { this.ctx = ctx; }\n"
+                "\tasync fork(source, boundary, childId, seed, composition) {\n"
+                "\t\ttry {\n"
+                "\t\t\ttry {\n"
+                + _SESSION_FORK_JS_ANCHOR
+                + "\n\t\t\t} catch (error) { throw error; }\n"
+                "\t\t} catch (e) { throw e; }\n"
+                "\t}\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            commands_ts.write_text(
+                "export class Commands {\n  async fork() {\n    try {\n"
+                + _SESSION_FORK_TS_ANCHOR
+                + "\n    } catch (error) { throw error }\n  }\n}\n",
+                encoding="utf-8",
+            )
+
+            # 1. First patch succeeds on both lib/index.js and src/commands.ts
+            r1 = patch_session_fork_reasoning_effort(pkg)
+            self.assertEqual(r1, {"libJsPatched": True, "srcTsPatched": True})
+            self.assertIn("reasoningEffort", index_js.read_text(encoding="utf-8"))
+            self.assertIn("reasoningEffort", commands_ts.read_text(encoding="utf-8"))
+
+            # 2. Idempotent second call
+            r2 = patch_session_fork_reasoning_effort(pkg)
+            self.assertEqual(r2, {"libJsPatched": False, "srcTsPatched": False})
+
+            # 3. Node 24 syntax + behavioral check (with and without reasoningEffort)
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(index_js)], check=True)
+            verify_js = (
+                f"import {{ FakeSessionCommands }} from {json.dumps(index_js.as_uri())};"
+                "const calls = [];"
+                "let sel = { provider: 'p1', model: 'm1', reasoningEffort: 'low' };"
+                "const cmd = new FakeSessionCommands({"
+                "  agentDefaultModel: { currentSelection: () => sel },"
+                "  agents: { create: async (opts) => { calls.push(opts); } },"
+                "});"
+                "await cmd.fork({ header: { cwd: '/tmp' } }, 2, 'child-1', [], {});"
+                "if (calls[0].agentOptions.reasoningEffort !== 'low') process.exit(61);"
+                "sel = { provider: 'p1', model: 'm1' };"
+                "await cmd.fork({ header: {} }, 2, 'child-2', [], {});"
+                "if ('reasoningEffort' in calls[1].agentOptions) process.exit(62);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # 4. Missing anchor hard-aborts
+            index_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_session_fork_reasoning_effort(pkg)
+
+            # 5. Missing lib/index.js raises FileNotFoundError
+            index_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_session_fork_reasoning_effort(pkg)
+
+    def test_patch_settings_models_default_reasoning(self) -> None:
+        import subprocess
+        from build_common import (
+            _SETTINGS_MODELS_EFFORTS_END_ANCHOR,
+            _SETTINGS_MODELS_EN_LOCALE_ANCHOR,
+            _SETTINGS_MODELS_FOOTER_SLOT_ANCHOR,
+            _SETTINGS_MODELS_SECTION_ANCHOR,
+            _SETTINGS_MODELS_STORE_CTOR_ANCHOR,
+            _SETTINGS_MODELS_WITH_EFFORTS_ANCHOR,
+            _SETTINGS_MODELS_ZH_LOCALE_ANCHOR,
+            find_host_node24,
+            patch_settings_models_default_reasoning,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "@deepseek-ai" / "dsh-client-ui-settings-models"
+            (pkg / "lib").mkdir(parents=True)
+            client_js = pkg / "lib" / "client.js"
+
+            stub = (
+                "const react = { useState: v => [v, () => {}], useEffect: () => {} };\n"
+                "const react_jsx_runtime = {\n"
+                "  jsx: (type, props, key) => ({ type, props, key }),\n"
+                "  jsxs: (type, props, key) => ({ type, props, key }),\n"
+                "  Fragment: 'Fragment',\n"
+                "};\n"
+                "const _deepseek_ai_dsh_client_ui_primitives = { IconPlusOutlineRegular: 'IconPlus' };\n"
+                "const ModelsSection_module_css_default = new Proxy({}, { get: (_t, k) => String(k) });\n"
+                f"export const en = {{{_SETTINGS_MODELS_EN_LOCALE_ANCHOR}x:1}};\n"
+                f"export const zh = {{{_SETTINGS_MODELS_ZH_LOCALE_ANCHOR}x:1}};\n"
+                + _SETTINGS_MODELS_WITH_EFFORTS_ANCHOR
+                + "\nexport { withEfforts, withDefaultReasoning };\n"
+                "export function ModelReasoningEfforts(props) {\n"
+                "  const { model, levels, position, disabled, t, onChange } = props;\n"
+                "  const entries = model.reasoningEfforts ? Object.entries(model.reasoningEfforts) : void 0;\n"
+                "  const used = entries?.map(([level]) => level) ?? [];\n"
+                "  const addLevel = () => {};\n"
+                "  return (0,react_jsx_runtime.jsxs)('div', { children: [entries === void 0 ? null : (0,react_jsx_runtime.jsxs)(react_jsx_runtime.Fragment, { children: [(0,react_jsx_runtime.jsxs)('button', {"
+                + _SETTINGS_MODELS_EFFORTS_END_ANCHOR
+                + "\nexport class ModelsSettingsStore {\n  "
+                + _SETTINGS_MODELS_STORE_CTOR_ANCHOR
+                + "\n}\n"
+                + _SETTINGS_MODELS_SECTION_ANCHOR
+                + "\n  const { controller, state, operations, t, renderSlot } = props;\n"
+                "  return (0,react_jsx_runtime.jsxs)('div', { children: ["
+                + _SETTINGS_MODELS_FOOTER_SLOT_ANCHOR
+                + "] });\n}\n"
+                "export { ModelsSection, DefaultSessionModelCard };\n"
+            )
+            client_js.write_text(stub, encoding="utf-8")
+
+            # 1. First patch succeeds
+            r1 = patch_settings_models_default_reasoning(pkg)
+            self.assertEqual(r1, {"clientJsPatched": True})
+
+            # 2. Idempotent second call
+            r2 = patch_settings_models_default_reasoning(pkg)
+            self.assertEqual(r2, {"clientJsPatched": False})
+
+            # 3. Node 24 syntax + behavioral check
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(client_js)], check=True)
+            verify_js = (
+                f"import {{ en, zh, withEfforts, withDefaultReasoning, ModelsSettingsStore }} from {json.dumps(client_js.as_uri())};"
+                "if (zh.modelDefaultReasoning !== '默认思考等级') process.exit(71);"
+                "if (en.defaultSessionModelTitle !== 'Default model & reasoning effort') process.exit(72);"
+                "const m1 = withDefaultReasoning({ id: 'q', reasoningEfforts: { off: null, low: 'low' } }, 'low');"
+                "if (m1.defaultReasoning !== 'low') process.exit(73);"
+                "const m2 = withDefaultReasoning(m1, '');"
+                "if ('defaultReasoning' in m2) process.exit(74);"
+                # Turning reasoning off clears defaultReasoning
+                "const m3 = withEfforts(m1, void 0);"
+                "if ('defaultReasoning' in m3 || 'reasoningEfforts' in m3) process.exit(75);"
+                # Removing selected default level from reasoningEfforts clears defaultReasoning
+                "const m4 = withEfforts(m1, [['off', null], ['high', 'high']]);"
+                "if ('defaultReasoning' in m4) process.exit(76);"
+                # Keeping selected default level preserves defaultReasoning
+                "const m5 = withEfforts(m1, [['off', null], ['low', 'low'], ['high', 'high']]);"
+                "if (m5.defaultReasoning !== 'low') process.exit(77);"
+                # ModelsSettingsStore.loadModelCatalog delegates to remote.session.modelCatalog
+                "const store = new ModelsSettingsStore({ remote: { session: { modelCatalog: () => Promise.resolve({ ok: true }) } } }, null, null);"
+                "const cat = await store.loadModelCatalog();"
+                "if (!cat.ok) process.exit(78);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # 4. Missing anchor hard-aborts
+            client_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_settings_models_default_reasoning(pkg)
+
+            # 5. Missing file raises FileNotFoundError
+            client_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_settings_models_default_reasoning(pkg)
+
+    def test_patch_dsh_mneme_memory_dir(self) -> None:
+        from build_common import _DSH_MNEME_MEMORY_DIR_ANCHOR, patch_dsh_mneme_memory_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "@modusensus" / "dsh-mneme"
+            (pkg / "lib").mkdir(parents=True)
+            paths_js = pkg / "lib" / "paths.js"
+            paths_js.write_text(
+                'export function resolveMemoryDir(configured, opts = {}) {\n'
+                '  const { env = process.env, home = "" } = opts;\n'
+                + _DSH_MNEME_MEMORY_DIR_ANCHOR
+                + '\n  return { dir: "", source: "default" };\n}\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(patch_dsh_mneme_memory_dir(pkg), {"pathsJsPatched": True})
+            self.assertEqual(patch_dsh_mneme_memory_dir(pkg), {"pathsJsPatched": False})
+            self.assertIn("dsh-sora-mneme-dsh-home-memory-dir", paths_js.read_text(encoding="utf-8"))
+
+            paths_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_dsh_mneme_memory_dir(pkg)
+
+            paths_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_dsh_mneme_memory_dir(pkg)
 
 
 if __name__ == "__main__":
