@@ -10,7 +10,15 @@
 
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { isValidSqliteFile, walkFilesSafely } from '../core/security.ts'
+import {
+  dedupExistingRealDirs,
+  dedupExistingRealFiles,
+} from '../core/discovery.ts'
+import {
+  getEnvCaseInsensitive,
+  isValidSqliteFile,
+  walkFilesSafelyWithMeta,
+} from '../core/security.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -50,19 +58,74 @@ function safeJsonParse(raw: unknown): Record<string, unknown> {
   return {}
 }
 
+async function resolveOpenCodeRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.customDir) {
+    return await dedupExistingRealDirs([ctx.customDir])
+  }
+  const directFiles: string[] = []
+  const dirCandidates: string[] = []
+
+  const envDb = getEnvCaseInsensitive(ctx.env, 'OPENCODE_DB')
+  if (envDb) directFiles.push(envDb)
+
+  const envData = getEnvCaseInsensitive(ctx.env, 'OPENCODE_DATA')
+  if (envData) directFiles.push(join(envData, 'opencode.db'))
+  const envDataDir = getEnvCaseInsensitive(ctx.env, 'OPENCODE_DATA_DIR')
+  if (envDataDir) directFiles.push(join(envDataDir, 'opencode.db'))
+
+  const xdgData = getEnvCaseInsensitive(ctx.env, 'XDG_DATA_HOME')
+  if (xdgData) directFiles.push(join(xdgData, 'opencode', 'opencode.db'))
+
+  directFiles.push(join(ctx.homeDir, '.local', 'share', 'opencode', 'opencode.db'))
+
+  const localAppData = getEnvCaseInsensitive(ctx.env, 'LOCALAPPDATA')
+  if (localAppData) directFiles.push(join(localAppData, 'opencode', 'opencode.db'))
+  const appData = getEnvCaseInsensitive(ctx.env, 'APPDATA')
+  if (appData) directFiles.push(join(appData, 'opencode', 'opencode.db'))
+
+  for (const extra of ctx.extraRootsBySource?.opencode ?? []) {
+    if (extra.toLowerCase().endsWith('.db')) directFiles.push(extra)
+    else dirCandidates.push(extra)
+  }
+  if (ctx.sharedExtraRoots) dirCandidates.push(...ctx.sharedExtraRoots)
+
+  const existingFiles = await dedupExistingRealFiles(directFiles)
+  const existingDirs = await dedupExistingRealDirs(dirCandidates)
+  return [...existingFiles, ...existingDirs]
+}
+
 async function resolveOpenCodeDbs(ctx: ProviderScanContext): Promise<string[]> {
   if (ctx.customDir) {
-    return walkFilesSafely(ctx.customDir, (_full, name) => name === 'opencode.db' || name.endsWith('.db'))
+    const walked = await walkFilesSafelyWithMeta(
+      ctx.customDir,
+      (_full, name) => name === 'opencode.db' || name.endsWith('.db'),
+      {
+        ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+        ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+      },
+    )
+    if (walked.truncated) ctx.onTruncated?.()
+    return await dedupExistingRealFiles(walked.files)
   }
-  const candidates: string[] = []
-  if (ctx.env.OPENCODE_DATA?.trim()) {
-    candidates.push(join(ctx.env.OPENCODE_DATA.trim(), 'opencode.db'))
+  const roots = await resolveOpenCodeRoots(ctx)
+  const files: string[] = []
+  for (const r of roots) {
+    if (r.toLowerCase().endsWith('.db')) {
+      files.push(r)
+    } else {
+      const walked = await walkFilesSafelyWithMeta(
+        r,
+        (_full, name) => name === 'opencode.db' || name.endsWith('.db'),
+        {
+          ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+          ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+        },
+      )
+      if (walked.truncated) ctx.onTruncated?.()
+      files.push(...walked.files)
+    }
   }
-  candidates.push(join(ctx.homeDir, '.local', 'share', 'opencode', 'opencode.db'))
-  if (ctx.env.LOCALAPPDATA?.trim()) {
-    candidates.push(join(ctx.env.LOCALAPPDATA.trim(), 'opencode', 'opencode.db'))
-  }
-  return [...new Set(candidates)]
+  return await dedupExistingRealFiles(files)
 }
 
 function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSession[] {
@@ -281,6 +344,8 @@ function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSes
 
 export const opencodeProvider: SessionProvider = {
   id: 'opencode',
+
+  resolveRoots: resolveOpenCodeRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
     const candidates = await resolveOpenCodeDbs(ctx)

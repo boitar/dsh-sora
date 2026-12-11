@@ -88,11 +88,21 @@ export interface ScanWarning {
   readonly message: string
 }
 
+export type ScanDiscoveryLayer = 'L1' | 'L2' | 'L3' | 'L4' | 'default' | 'custom'
+
+export interface ScanDiscoveredRoot {
+  readonly source: ImportSourceId | 'all'
+  readonly path: string
+  readonly layer: ScanDiscoveryLayer
+}
+
 export interface ScanResult {
   readonly items: readonly ScannedSessionItem[]
   readonly warnings: readonly ScanWarning[]
   readonly countsBySource: Readonly<Record<ImportSourceId, number>>
   readonly countsByStatus: Readonly<Record<ImportStatus, number>>
+  readonly discoveredRoots?: readonly ScanDiscoveredRoot[]
+  readonly truncated?: boolean
 }
 
 export interface ProviderScanContext {
@@ -103,10 +113,17 @@ export interface ProviderScanContext {
   readonly customDir?: string
   readonly maxFileBytes: number
   readonly warnings: ScanWarning[]
+  readonly extraRootsBySource?: Readonly<Partial<Record<ImportSourceId, readonly string[]>>>
+  readonly sharedExtraRoots?: readonly string[]
+  readonly onDiscoveredRoot?: (info: ScanDiscoveredRoot) => void
+  readonly onTruncated?: () => void
+  readonly walkMaxFiles?: number
+  readonly walkDeadlineMs?: number
 }
 
 export interface SessionProvider {
   readonly id: ImportSourceId
+  resolveRoots?(ctx: ProviderScanContext): Promise<string[]>
   scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]>
 }
 

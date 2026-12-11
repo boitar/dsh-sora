@@ -8,7 +8,15 @@
  */
 
 import { basename, dirname, join } from 'node:path'
-import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import {
+  dedupExistingRealDirs,
+  readJsonSessionDirPointer,
+} from '../core/discovery.ts'
+import {
+  getEnvCaseInsensitive,
+  readFileBounded,
+  walkFilesSafelyWithMeta,
+} from '../core/security.ts'
 import { isCrossPlatformAbsolutePath, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
@@ -233,69 +241,108 @@ export function parsePiMessages(chain: readonly Record<string, unknown>[]): Norm
   return messages
 }
 
+async function resolvePiRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.customDir) {
+    return await dedupExistingRealDirs([ctx.customDir])
+  }
+  const candidates: string[] = []
+  const envSessionDir = getEnvCaseInsensitive(ctx.env, 'PI_CODING_AGENT_SESSION_DIR')
+  if (envSessionDir) candidates.push(envSessionDir)
+
+  const envAgentDir = getEnvCaseInsensitive(ctx.env, 'PI_CODING_AGENT_DIR')
+  if (envAgentDir) {
+    candidates.push(join(envAgentDir, 'sessions'))
+    const fromEnvSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), ctx.homeDir)
+    if (fromEnvSettings) candidates.push(fromEnvSettings)
+  }
+
+  const defaultAgentDir = join(ctx.homeDir, '.pi', 'agent')
+  const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), ctx.homeDir)
+  if (fromDefaultSettings) candidates.push(fromDefaultSettings)
+  candidates.push(join(defaultAgentDir, 'sessions'))
+
+  if (ctx.extraRootsBySource?.pi) candidates.push(...ctx.extraRootsBySource.pi)
+  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
+
+  return await dedupExistingRealDirs(candidates)
+}
+
 export const piProvider: SessionProvider = {
   id: 'pi',
 
+  resolveRoots: resolvePiRoots,
+
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const rootDir = ctx.customDir
-      ?? (ctx.env.PI_CODING_AGENT_SESSION_DIR?.trim()
-        || join(ctx.homeDir, '.pi', 'agent', 'sessions'))
-
-    const files = await walkFilesSafely(rootDir, (_full, name) => name.endsWith('.jsonl'))
+    const roots = await resolvePiRoots(ctx)
     const sessions: DiscoveredSession[] = []
+    const seenFiles = new Set<string>()
 
-    for (const filePath of files) {
-      try {
-        const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
-        const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
-        if (badLines > 0) {
+    for (const rootDir of roots) {
+      const walked = await walkFilesSafelyWithMeta(
+        rootDir,
+        (_full, name) => name.endsWith('.jsonl'),
+        {
+          ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+          ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+        },
+      )
+      if (walked.truncated) ctx.onTruncated?.()
+
+      for (const filePath of walked.files) {
+        if (seenFiles.has(filePath)) continue
+        seenFiles.add(filePath)
+        try {
+          const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
+          const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
+          if (badLines > 0) {
+            ctx.warnings.push({
+              source: 'pi',
+              path: filePath,
+              message: `Skipped ${badLines} malformed JSONL line(s)`,
+            })
+          }
+          if (records.length === 0) continue
+
+          // Require at least a Pi session header or tree-shaped entries so non-Pi JSONL in custom dirs isn't misclassified.
+          const hasPiMarkers = records.some((r) =>
+            r.type === 'session'
+            || (r.type === 'message' && typeof r.message === 'object')
+            || typeof r.parentId === 'string'
+            || r.parentId === null,
+          )
+          if (!hasPiMarkers) continue
+
+          const { header, chain } = tracePiMainChain(records)
+          const messages = parsePiMessages(chain)
+          if (messages.length === 0) continue
+
+          const parentFolder = basename(dirname(filePath))
+          const cwd = extractCwdFromPiRecords(header, records) ?? decodePiDirName(parentFolder)
+          const sourceSessionId = (typeof header?.id === 'string' && header.id.length > 0)
+            ? header.id
+            : basename(filePath, '.jsonl')
+          const createdAt = normalizeTimestamp(header?.timestamp ?? header?.createdAt, messages[0]!.timestamp)
+          const updatedAt = messages[messages.length - 1]!.timestamp
+          const title = deriveTitle(header?.title ?? header?.name, messages, sourceSessionId)
+
+          sessions.push({
+            source: 'pi',
+            sourceSessionId,
+            title,
+            ...(cwd ? { cwd } : {}),
+            createdAt,
+            updatedAt,
+            sourcePaths: [filePath],
+            messages,
+            metadata: { formatVersion: header?.version ?? 1 },
+          })
+        } catch (err) {
           ctx.warnings.push({
             source: 'pi',
             path: filePath,
-            message: `Skipped ${badLines} malformed JSONL line(s)`,
+            message: err instanceof Error ? err.message : String(err),
           })
         }
-        if (records.length === 0) continue
-
-        // Require at least a Pi session header or tree-shaped entries so non-Pi JSONL in custom dirs isn't misclassified.
-        const hasPiMarkers = records.some((r) =>
-          r.type === 'session'
-          || (r.type === 'message' && typeof r.message === 'object')
-          || typeof r.parentId === 'string'
-          || r.parentId === null,
-        )
-        if (!hasPiMarkers) continue
-
-        const { header, chain } = tracePiMainChain(records)
-        const messages = parsePiMessages(chain)
-        if (messages.length === 0) continue
-
-        const parentFolder = basename(dirname(filePath))
-        const cwd = extractCwdFromPiRecords(header, records) ?? decodePiDirName(parentFolder)
-        const sourceSessionId = (typeof header?.id === 'string' && header.id.length > 0)
-          ? header.id
-          : basename(filePath, '.jsonl')
-        const createdAt = normalizeTimestamp(header?.timestamp ?? header?.createdAt, messages[0]!.timestamp)
-        const updatedAt = messages[messages.length - 1]!.timestamp
-        const title = deriveTitle(header?.title ?? header?.name, messages, sourceSessionId)
-
-        sessions.push({
-          source: 'pi',
-          sourceSessionId,
-          title,
-          ...(cwd ? { cwd } : {}),
-          createdAt,
-          updatedAt,
-          sourcePaths: [filePath],
-          messages,
-          metadata: { formatVersion: header?.version ?? 1 },
-        })
-      } catch (err) {
-        ctx.warnings.push({
-          source: 'pi',
-          path: filePath,
-          message: err instanceof Error ? err.message : String(err),
-        })
       }
     }
 

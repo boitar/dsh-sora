@@ -8,7 +8,15 @@
  */
 
 import { basename, dirname, join } from 'node:path'
-import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import {
+  dedupExistingRealDirs,
+  readClaudeJsonProjectHints,
+} from '../core/discovery.ts'
+import {
+  getEnvCaseInsensitive,
+  readFileBounded,
+  walkFilesSafelyWithMeta,
+} from '../core/security.ts'
 import { isCrossPlatformAbsolutePath, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
@@ -48,12 +56,13 @@ function parseClaudeRecords(
   records: readonly Record<string, unknown>[],
   filePath: string,
 ): ParsedClaudeFile[] {
-  const bySession = new Map<string, {
+  interface ClaudeSessionBucket {
     explicitCwd?: string
     title?: string
     messages: NormalizedMessage[]
     toolNames: Map<string, string>
-  }>()
+  }
+  const bySession = new Map<string, ClaudeSessionBucket>()
 
   const fallbackSessionId = basename(filePath, '.jsonl')
   let cachedFolderCwd: string | undefined | null = null
@@ -69,7 +78,7 @@ function parseClaudeRecords(
     const recType = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
     if (recType === 'summary') {
       const sid = typeof rec.sessionId === 'string' && rec.sessionId.length > 0 ? rec.sessionId : fallbackSessionId
-      const bucket = bySession.get(sid) ?? { messages: [], toolNames: new Map() }
+      const bucket: ClaudeSessionBucket = bySession.get(sid) ?? { messages: [], toolNames: new Map() }
       if (typeof rec.summary === 'string' && rec.summary.trim().length > 0) {
         bucket.title = rec.summary.trim()
       }
@@ -233,16 +242,35 @@ export function deduplicateByFirstMessageWindow(
   return kept.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
+async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.customDir) {
+    return await dedupExistingRealDirs([ctx.customDir])
+  }
+  const candidates: string[] = []
+  const envConfigDir = getEnvCaseInsensitive(ctx.env, 'CLAUDE_CONFIG_DIR')
+  if (envConfigDir) candidates.push(join(envConfigDir, 'projects'))
+
+  const xdgConfig = getEnvCaseInsensitive(ctx.env, 'XDG_CONFIG_HOME')
+  if (xdgConfig) candidates.push(join(xdgConfig, 'claude', 'projects'))
+
+  candidates.push(join(ctx.homeDir, '.claude', 'projects'))
+
+  const claudeHints = await readClaudeJsonProjectHints(join(ctx.homeDir, '.claude.json'), ctx.homeDir)
+  candidates.push(...claudeHints)
+
+  if (ctx.extraRootsBySource?.['claude-code']) candidates.push(...ctx.extraRootsBySource['claude-code'])
+  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
+
+  return await dedupExistingRealDirs(candidates)
+}
+
 export const claudeCodeProvider: SessionProvider = {
   id: 'claude-code',
 
-  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const rootDir = ctx.customDir
-      ?? (ctx.env.CLAUDE_CONFIG_DIR?.trim()
-        ? join(ctx.env.CLAUDE_CONFIG_DIR.trim(), 'projects')
-        : join(ctx.homeDir, '.claude', 'projects'))
+  resolveRoots: resolveClaudeRoots,
 
-    const files = await walkFilesSafely(rootDir, (_full, name) => name.endsWith('.jsonl'))
+  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
+    const roots = await resolveClaudeRoots(ctx)
 
     // Group chunks across multiple files that share the same explicit sessionId.
     const mergedById = new Map<string, {
@@ -251,49 +279,64 @@ export const claudeCodeProvider: SessionProvider = {
       sourcePaths: Set<string>
       messages: NormalizedMessage[]
     }>()
+    const seenFiles = new Set<string>()
 
-    for (const filePath of files) {
-      try {
-        const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
-        const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
-        if (badLines > 0) {
+    for (const rootDir of roots) {
+      const walked = await walkFilesSafelyWithMeta(
+        rootDir,
+        (_full, name) => name.endsWith('.jsonl'),
+        {
+          ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+          ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+        },
+      )
+      if (walked.truncated) ctx.onTruncated?.()
+
+      for (const filePath of walked.files) {
+        if (seenFiles.has(filePath)) continue
+        seenFiles.add(filePath)
+        try {
+          const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
+          const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
+          if (badLines > 0) {
+            ctx.warnings.push({
+              source: 'claude-code',
+              path: filePath,
+              message: `Skipped ${badLines} malformed JSONL line(s)`,
+            })
+          }
+          if (records.length === 0) continue
+
+          // Require Claude Code markers (`sessionId` or `type: 'user'|'assistant'` with `message`).
+          const hasClaudeMarkers = records.some((r) =>
+            typeof r.sessionId === 'string'
+            || ((r.type === 'user' || r.type === 'assistant') && typeof r.message === 'object'),
+          )
+          if (!hasClaudeMarkers) continue
+
+          for (const parsed of parseClaudeRecords(records, filePath)) {
+            const existing = mergedById.get(parsed.sessionId)
+            if (!existing) {
+              mergedById.set(parsed.sessionId, {
+                cwd: parsed.cwd,
+                title: parsed.title,
+                sourcePaths: new Set([parsed.filePath]),
+                messages: [...parsed.messages],
+              })
+            } else {
+              existing.sourcePaths.add(parsed.filePath)
+              if (!existing.cwd && parsed.cwd) existing.cwd = parsed.cwd
+              if (!existing.title && parsed.title) existing.title = parsed.title
+              existing.messages.push(...parsed.messages)
+            }
+          }
+        } catch (err) {
           ctx.warnings.push({
             source: 'claude-code',
             path: filePath,
-            message: `Skipped ${badLines} malformed JSONL line(s)`,
+            message: err instanceof Error ? err.message : String(err),
           })
         }
-        if (records.length === 0) continue
-
-        // Require Claude Code markers (`sessionId` or `type: 'user'|'assistant'` with `message`).
-        const hasClaudeMarkers = records.some((r) =>
-          typeof r.sessionId === 'string'
-          || ((r.type === 'user' || r.type === 'assistant') && typeof r.message === 'object'),
-        )
-        if (!hasClaudeMarkers) continue
-
-        for (const parsed of parseClaudeRecords(records, filePath)) {
-          const existing = mergedById.get(parsed.sessionId)
-          if (!existing) {
-            mergedById.set(parsed.sessionId, {
-              cwd: parsed.cwd,
-              title: parsed.title,
-              sourcePaths: new Set([parsed.filePath]),
-              messages: [...parsed.messages],
-            })
-          } else {
-            existing.sourcePaths.add(parsed.filePath)
-            if (!existing.cwd && parsed.cwd) existing.cwd = parsed.cwd
-            if (!existing.title && parsed.title) existing.title = parsed.title
-            existing.messages.push(...parsed.messages)
-          }
-        }
-      } catch (err) {
-        ctx.warnings.push({
-          source: 'claude-code',
-          path: filePath,
-          message: err instanceof Error ? err.message : String(err),
-        })
       }
     }
 

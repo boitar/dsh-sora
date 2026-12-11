@@ -17,8 +17,82 @@ import { zstdDecompressSync } from 'node:zlib'
 
 export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024 // 64 MiB
 export const DEFAULT_MAX_JSONL_RECORDS = 200_000
+export const DEFAULT_WALK_MAX_FILES = 5_000
+export const DEFAULT_WALK_DEADLINE_MS = 8_000
+export const DEFAULT_WALK_BLACKLIST_DIRS: ReadonlySet<string> = new Set([
+  'node_modules',
+  '.git',
+  '$recycle.bin',
+  'system volume information',
+  'windows',
+  'program files',
+  'program files (x86)',
+  'programdata',
+  'recovery',
+  'perflogs',
+  '$windows.~bt',
+  '$windows.~ws',
+  '.spotlight-v100',
+  '.trashes',
+  '.fseventsd',
+])
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0', 'ascii')
 const BOUNDED_READ_CHUNK_BYTES = 64 * 1024
+
+/**
+ * Case-insensitive environment variable lookup compatible with both Windows
+ * `process.env` and plain JS objects passed by unit tests.
+ */
+export function getEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  name: string,
+): string | undefined {
+  if (!env || !name) return undefined
+  if (Object.hasOwn(env, name)) {
+    const direct = env[name]
+    if (typeof direct === 'string' && direct.trim().length > 0) {
+      return direct.trim()
+    }
+  }
+  const targetLower = name.toLowerCase()
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === targetLower) {
+      const val = env[key]
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim()
+      }
+    }
+  }
+  return undefined
+}
+
+/**
+ * Validate and normalize a user-supplied filesystem path.
+ * Strictly rejects:
+ * - empty strings or NUL bytes
+ * - Win32 device namespace paths (`\\?\...`, `\\.\...`, `//?/...`, `//./...`)
+ * - UNC network share paths (`\\server\share`, `//server/share`)
+ * - bare or drive-relative Windows drive prefixes (`D:`, `D:foo` — requires `D:\` or `D:/`)
+ */
+export function normalizeUserPath(rawPath: string): string {
+  if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
+    throw new SecurityError('INVALID_PATH', 'Path must be a non-empty string without NUL bytes')
+  }
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0) {
+    throw new SecurityError('INVALID_PATH', 'Path must not be empty')
+  }
+  if (/^(?:\\\\|\/\/)[?.](?:\\|\/|$)/.test(trimmed)) {
+    throw new SecurityError('UNSAFE_PATH', `Refusing Win32 device path: ${trimmed}`)
+  }
+  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+    throw new SecurityError('UNSAFE_PATH', `Refusing UNC network path: ${trimmed}`)
+  }
+  if (/^[A-Za-z]:(?![\\/])/.test(trimmed)) {
+    throw new SecurityError('UNSAFE_PATH', `Windows drive path must include root separator (e.g. D:\\): ${trimmed}`)
+  }
+  return trimmed
+}
 
 const activePathLocks = new Map<string, Promise<unknown>>()
 const heldPathLocks = new AsyncLocalStorage<ReadonlySet<string>>()
@@ -223,12 +297,18 @@ export async function assertSafeSubpath(rootDir: string, candidatePath: string):
   return realCandidate
 }
 
-/** Validate a user-supplied custom scan root (no NUL bytes, must be an existing directory). */
+/** Validate a user-supplied custom scan root (no NUL/UNC/device/bare-drive paths, must be an existing directory). */
 export async function assertSafeScanRoot(dirPath: string): Promise<string> {
-  if (typeof dirPath !== 'string' || dirPath.trim().length === 0 || dirPath.includes('\0')) {
-    throw new SecurityError('INVALID_SCAN_ROOT', 'Scan directory path is invalid')
+  let cleaned: string
+  try {
+    cleaned = normalizeUserPath(dirPath)
+  } catch (err) {
+    if (err instanceof SecurityError && err.code === 'UNSAFE_PATH') {
+      throw err
+    }
+    throw new SecurityError('INVALID_SCAN_ROOT', err instanceof Error ? err.message : 'Scan directory path is invalid')
   }
-  const normalized = resolve(dirPath.trim())
+  const normalized = resolve(cleaned)
   const st = await stat(normalized)
   if (!st.isDirectory()) {
     throw new SecurityError('NOT_A_DIRECTORY', `Scan path is not a directory: ${normalized}`)
@@ -299,7 +379,7 @@ export async function readFileBounded(
   }
 
   try {
-    const st = await fh.stat()
+    const st = await fh.stat({ bigint: true })
     if (!st.isFile()) {
       throw new SecurityError('NOT_A_FILE', `Expected regular file: ${safePath}`)
     }
@@ -312,7 +392,7 @@ export async function readFileBounded(
       }
     }
 
-    const postLst = await lstat(safePath)
+    const postLst = await lstat(safePath, { bigint: true })
     if (postLst.isSymbolicLink()) {
       throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
     }
@@ -320,10 +400,10 @@ export async function readFileBounded(
       throw new SecurityError('SYMLINK_ESCAPE', `File identity changed during open: ${safePath}`)
     }
 
-    if (st.size > maxBytes) {
+    if (st.size > BigInt(maxBytes)) {
       throw new SecurityError(
         'FILE_TOO_LARGE',
-        `File exceeds safety size limit (${st.size} > ${maxBytes} bytes): ${safePath}`,
+        `File exceeds safety size limit (${st.size.toString()} > ${maxBytes} bytes): ${safePath}`,
       )
     }
 
@@ -379,24 +459,64 @@ export async function isValidSqliteFile(
   }
 }
 
-/** Recursively walk files under rootDir without ever following symlinks out of rootDir. */
-export async function walkFilesSafely(
+export interface WalkFilesOptions {
+  readonly maxDepth?: number
+  readonly maxFiles?: number
+  readonly deadlineMs?: number
+  readonly blacklistDirs?: ReadonlySet<string>
+}
+
+export interface WalkFilesResult {
+  readonly files: string[]
+  readonly truncated: boolean
+}
+
+function isBlacklistedDirectory(
+  dirName: string,
+  fullPath: string,
+  blacklist: ReadonlySet<string>,
+): boolean {
+  const lowerName = dirName.toLowerCase()
+  if (blacklist.has(lowerName)) return true
+  const normalizedFwd = fullPath.replace(/\\/g, '/').toLowerCase()
+  if (normalizedFwd.endsWith('/appdata/local/temp')) return true
+  return false
+}
+
+/**
+ * Recursively walk files under `rootDir` without ever following symlinks,
+ * skipping known OS/dependency noise directories and enforcing hard file-count
+ * and wall-clock budgets so scanning broad roots cannot hang.
+ */
+export async function walkFilesSafelyWithMeta(
   rootDir: string,
   predicate: (fullPath: string, name: string) => boolean,
-  maxDepth: number = 8,
-): Promise<string[]> {
+  options: WalkFilesOptions = {},
+): Promise<WalkFilesResult> {
   let realRoot: string
   try {
     realRoot = await assertSafeScanRoot(rootDir)
   } catch {
-    return []
+    return { files: [], truncated: false }
   }
+
+  const maxDepth = options.maxDepth ?? 8
+  const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_WALK_MAX_FILES)
+  const deadlineMs = Math.max(1, options.deadlineMs ?? DEFAULT_WALK_DEADLINE_MS)
+  const blacklist = options.blacklistDirs ?? DEFAULT_WALK_BLACKLIST_DIRS
+  const deadline = Date.now() + deadlineMs
 
   const results: string[] = []
   const visitedDirs = new Set<string>()
+  let truncated = false
+  let inspectedEntries = 0
 
   async function visit(dir: string, depth: number): Promise<void> {
-    if (depth > maxDepth) return
+    if (truncated || depth > maxDepth) return
+    if (Date.now() >= deadline || results.length >= maxFiles) {
+      truncated = true
+      return
+    }
     if (visitedDirs.has(dir)) return
     visitedDirs.add(dir)
 
@@ -408,6 +528,15 @@ export async function walkFilesSafely(
     }
 
     for (const entry of entries) {
+      inspectedEntries += 1
+      if ((inspectedEntries & 31) === 0 && Date.now() >= deadline) {
+        truncated = true
+        return
+      }
+      if (results.length >= maxFiles) {
+        truncated = true
+        return
+      }
       if (entry.name.includes('\0')) continue
       const fullPath = join(dir, entry.name)
       let lst
@@ -421,13 +550,31 @@ export async function walkFilesSafely(
         continue
       }
       if (lst.isDirectory()) {
+        if (isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
+          continue
+        }
         await visit(fullPath, depth + 1)
+        if (truncated) return
       } else if (lst.isFile() && predicate(fullPath, entry.name)) {
         results.push(fullPath)
+        if (results.length >= maxFiles) {
+          truncated = true
+          return
+        }
       }
     }
   }
 
   await visit(realRoot, 0)
-  return results.sort()
+  return { files: results.sort(), truncated }
+}
+
+/** Recursively walk files under rootDir without ever following symlinks out of rootDir. */
+export async function walkFilesSafely(
+  rootDir: string,
+  predicate: (fullPath: string, name: string) => boolean,
+  maxDepth: number = 8,
+): Promise<string[]> {
+  const res = await walkFilesSafelyWithMeta(rootDir, predicate, { maxDepth })
+  return res.files
 }

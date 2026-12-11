@@ -7,8 +7,15 @@
  * @module @dsh-mygo/dsh-session-import/providers/dsh
  */
 
-import { basename, dirname, join } from 'node:path'
-import { decompressZstdBounded, readFileBounded, walkFilesSafely } from '../core/security.ts'
+import { realpath } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
+import { dedupExistingRealDirs } from '../core/discovery.ts'
+import {
+  decompressZstdBounded,
+  readFileBounded,
+  walkFilesSafelyWithMeta,
+} from '../core/security.ts'
+import { normalizePathForCompare } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -138,49 +145,93 @@ function parseDshLogRecords(
   }
 }
 
+async function canonicalComparePath(p: string): Promise<string> {
+  try {
+    return normalizePathForCompare(await realpath(resolve(p)))
+  } catch {
+    return normalizePathForCompare(resolve(p))
+  }
+}
+
+async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.customDir) {
+    return await dedupExistingRealDirs([ctx.customDir])
+  }
+  const candidates: string[] = [join(ctx.dshHome, 'sessions')]
+
+  // When ctx.dshHome differs from ~/.dsh (e.g. custom data dir or portable profile),
+  // automatically include ~/.dsh/sessions as a read-only historical candidate source.
+  const defaultDshHome = join(ctx.homeDir, '.dsh')
+  const [curNorm, defNorm] = await Promise.all([
+    canonicalComparePath(ctx.dshHome),
+    canonicalComparePath(defaultDshHome),
+  ])
+  if (curNorm !== defNorm) {
+    candidates.push(join(defaultDshHome, 'sessions'))
+  }
+
+  if (ctx.extraRootsBySource?.dsh) candidates.push(...ctx.extraRootsBySource.dsh)
+  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
+
+  return await dedupExistingRealDirs(candidates)
+}
+
 export const dshProvider: SessionProvider = {
   id: 'dsh',
 
+  resolveRoots: resolveDshRoots,
+
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const rootDir = ctx.customDir ?? join(ctx.dshHome, 'sessions')
-    const files = await walkFilesSafely(
-      rootDir,
-      (_full, name) => name.endsWith('.jsonl') || name.endsWith('.jsonl.zstd'),
-    )
+    const roots = await resolveDshRoots(ctx)
 
     // Prefer newest generation (e.g. session.v4.jsonl.zstd) when multiple generations coexist for the same sessionId.
     const bySessionId = new Map<string, { version: number; session: DiscoveredSession }>()
+    const seenFiles = new Set<string>()
 
-    for (const filePath of files) {
-      try {
-        const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
-        const plain = (filePath.endsWith('.zstd') || isZstdBuffer(raw))
-          ? decompressZstdBounded(raw, ctx.maxFileBytes)
-          : raw
-        const { records, badLines } = parseJsonlRecords(plain.toString('utf8'))
-        if (badLines > 0) {
+    for (const rootDir of roots) {
+      const walked = await walkFilesSafelyWithMeta(
+        rootDir,
+        (_full, name) => name.endsWith('.jsonl') || name.endsWith('.jsonl.zstd'),
+        {
+          ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+          ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+        },
+      )
+      if (walked.truncated) ctx.onTruncated?.()
+
+      for (const filePath of walked.files) {
+        if (seenFiles.has(filePath)) continue
+        seenFiles.add(filePath)
+        try {
+          const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
+          const plain = (filePath.endsWith('.zstd') || isZstdBuffer(raw))
+            ? decompressZstdBounded(raw, ctx.maxFileBytes)
+            : raw
+          const { records, badLines } = parseJsonlRecords(plain.toString('utf8'))
+          if (badLines > 0) {
+            ctx.warnings.push({
+              source: 'dsh',
+              path: filePath,
+              message: `Skipped ${badLines} malformed JSONL line(s)`,
+            })
+          }
+          const session = parseDshLogRecords(records, filePath)
+          if (!session) continue
+
+          const ver = typeof session.metadata?.sourceFormatVersion === 'number'
+            ? session.metadata.sourceFormatVersion
+            : 0
+          const prev = bySessionId.get(session.sourceSessionId)
+          if (!prev || ver >= prev.version) {
+            bySessionId.set(session.sourceSessionId, { version: ver, session })
+          }
+        } catch (err) {
           ctx.warnings.push({
             source: 'dsh',
             path: filePath,
-            message: `Skipped ${badLines} malformed JSONL line(s)`,
+            message: err instanceof Error ? err.message : String(err),
           })
         }
-        const session = parseDshLogRecords(records, filePath)
-        if (!session) continue
-
-        const ver = typeof session.metadata?.sourceFormatVersion === 'number'
-          ? session.metadata.sourceFormatVersion
-          : 0
-        const prev = bySessionId.get(session.sourceSessionId)
-        if (!prev || ver >= prev.version) {
-          bySessionId.set(session.sourceSessionId, { version: ver, session })
-        }
-      } catch (err) {
-        ctx.warnings.push({
-          source: 'dsh',
-          path: filePath,
-          message: err instanceof Error ? err.message : String(err),
-        })
       }
     }
 

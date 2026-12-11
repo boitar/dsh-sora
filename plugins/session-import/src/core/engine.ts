@@ -17,7 +17,17 @@ import {
   updateDedupIndexLocked,
   upsertDedupEntry,
 } from './dedup.ts'
-import { assertSafeScanRoot, DEFAULT_MAX_FILE_BYTES, withPathLock } from './security.ts'
+import {
+  partitionSavedDirs,
+  probeNonSystemFixedDrives,
+} from './discovery.ts'
+import { loadSavedDirs } from './saved-dirs.ts'
+import {
+  assertSafeScanRoot,
+  DEFAULT_MAX_FILE_BYTES,
+  getEnvCaseInsensitive,
+  withPathLock,
+} from './security.ts'
 import type {
   DiscoveredSession,
   ImportBatchOptions,
@@ -26,6 +36,7 @@ import type {
   ImportSourceId,
   ImportStatus,
   ProviderScanContext,
+  ScanDiscoveredRoot,
   ScannedSessionItem,
   ScanResult,
   ScanWarning,
@@ -33,6 +44,7 @@ import type {
 } from './types.ts'
 import {
   classifyWorkspaceAssignment,
+  normalizePathForCompare,
   type ExistingWorkspaceInfo,
 } from './workspace-match.ts'
 import {
@@ -48,7 +60,11 @@ export interface EngineScanOptions {
   readonly platform?: NodeJS.Platform
   readonly sources?: readonly ImportSourceId[]
   readonly customDir?: string
+  readonly fixedDrives?: readonly string[]
+  readonly driveRootMapper?: (driveRoot: string) => string | undefined
   readonly maxFileBytes?: number
+  readonly walkMaxFiles?: number
+  readonly walkDeadlineMs?: number
   readonly existingWorkspaces?: readonly ExistingWorkspaceInfo[]
 }
 
@@ -64,7 +80,7 @@ export class SessionImportEngine {
   async scan(options: EngineScanOptions = {}): Promise<ScanResult> {
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? env.DSH_HOME ?? join(homeDir, '.dsh')
+    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
     const platform = options.platform ?? process.platform
     const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
 
@@ -78,6 +94,48 @@ export class SessionImportEngine {
       : new Set<ImportSourceId>(ALL_SOURCES)
 
     const warnings: ScanWarning[] = []
+    const discoveredRoots: ScanDiscoveredRoot[] = []
+    const seenDiscoveredRoots = new Set<string>()
+    const recordDiscoveredRoot = (info: ScanDiscoveredRoot): void => {
+      const k = `${info.source}:${normalizePathForCompare(info.path)}`
+      if (seenDiscoveredRoots.has(k)) return
+      seenDiscoveredRoots.add(k)
+      discoveredRoots.push(info)
+    }
+
+    let truncated = false
+    const extraRootsBySource: Partial<Record<ImportSourceId, string[]>> = {}
+    let sharedExtraRoots: string[] = []
+
+    if (safeCustomDir) {
+      recordDiscoveredRoot({ source: 'all', path: safeCustomDir, layer: 'custom' })
+    } else {
+      // L3: Persisted saved directories (enabled -> scan roots; disabled -> L4 suppression blocklist)
+      const savedFile = await loadSavedDirs(dshHome)
+      const { enabledPaths, disabledKeys } = partitionSavedDirs(savedFile.dirs)
+      sharedExtraRoots = enabledPaths
+      for (const p of enabledPaths) {
+        recordDiscoveredRoot({ source: 'all', path: p, layer: 'L3' })
+      }
+
+      // L4: O(1) fixed-anchor probing on validated non-system Windows fixed drives
+      const l4Hits = await probeNonSystemFixedDrives({
+        fixedDrives: options.fixedDrives,
+        homeDir,
+        env,
+        disabledPathKeys: disabledKeys,
+        ...(options.driveRootMapper ? { driveRootMapper: options.driveRootMapper } : {}),
+      })
+      for (const hit of l4Hits) {
+        recordDiscoveredRoot(hit)
+        if (hit.source !== 'all') {
+          const list = extraRootsBySource[hit.source] ?? []
+          list.push(hit.path)
+          extraRootsBySource[hit.source] = list
+        }
+      }
+    }
+
     const ctx: ProviderScanContext = {
       homeDir,
       dshHome,
@@ -86,12 +144,30 @@ export class SessionImportEngine {
       ...(safeCustomDir ? { customDir: safeCustomDir } : {}),
       maxFileBytes,
       warnings,
+      extraRootsBySource,
+      sharedExtraRoots,
+      onDiscoveredRoot: recordDiscoveredRoot,
+      onTruncated: () => {
+        truncated = true
+      },
+      ...(options.walkMaxFiles !== undefined ? { walkMaxFiles: options.walkMaxFiles } : {}),
+      ...(options.walkDeadlineMs !== undefined ? { walkDeadlineMs: options.walkDeadlineMs } : {}),
     }
 
     const activeProviders = this.providers.filter((p) => enabledSources.has(p.id))
     const discoveredLists = await Promise.all(
       activeProviders.map(async (provider) => {
         try {
+          if (typeof provider.resolveRoots === 'function') {
+            const roots = await provider.resolveRoots(ctx)
+            for (const r of roots) {
+              recordDiscoveredRoot({
+                source: provider.id,
+                path: r,
+                layer: safeCustomDir ? 'custom' : 'default',
+              })
+            }
+          }
           return await provider.scan(ctx)
         } catch (err) {
           warnings.push({
@@ -199,7 +275,14 @@ export class SessionImportEngine {
     }
 
     items.sort((a, b) => b.updatedAt - a.updatedAt)
-    return { items, warnings, countsBySource, countsByStatus }
+    return {
+      items,
+      warnings,
+      countsBySource,
+      countsByStatus,
+      discoveredRoots,
+      truncated,
+    }
   }
 
   /**

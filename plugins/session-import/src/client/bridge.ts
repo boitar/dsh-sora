@@ -16,7 +16,9 @@ export const CSRF_HEADER_NAME = 'X-DSH-MyGo-CSRF'
 
 export interface BridgeProbeResult {
   readonly available: boolean
+  readonly pickDirectory: boolean
   readonly csrfToken?: string
+  readonly fixedDrives: readonly string[]
 }
 
 export interface PickDirectoryOutcome {
@@ -32,6 +34,8 @@ export class DesktopShellBridge {
   private readonly fetchImpl: FetchLike
   private cachedToken?: string
   private cachedAvailable?: boolean
+  private cachedPickDirectory?: boolean
+  private cachedFixedDrives: readonly string[] = []
 
   constructor(fetchImpl: FetchLike = globalThis.fetch.bind(globalThis)) {
     this.fetchImpl = fetchImpl
@@ -41,7 +45,9 @@ export class DesktopShellBridge {
     if (!forceRefresh && this.cachedAvailable !== undefined) {
       return {
         available: this.cachedAvailable,
+        pickDirectory: Boolean(this.cachedPickDirectory),
         ...(this.cachedToken ? { csrfToken: this.cachedToken } : {}),
+        fixedDrives: [...this.cachedFixedDrives],
       }
     }
 
@@ -55,31 +61,49 @@ export class DesktopShellBridge {
       })
       if (!resp.ok) {
         this.cachedAvailable = false
+        this.cachedPickDirectory = false
         this.cachedToken = undefined
-        return { available: false }
+        this.cachedFixedDrives = []
+        return { available: false, pickDirectory: false, fixedDrives: [] }
       }
       const data = await resp.json() as {
         ok?: boolean
         csrfToken?: string
         capabilities?: { pickDirectory?: boolean }
+        fixedDrives?: unknown
       }
-      const available = Boolean(data?.ok && data?.csrfToken && data?.capabilities?.pickDirectory)
+      const hasToken = typeof data?.csrfToken === 'string' && data.csrfToken.length > 0
+      const available = Boolean(data?.ok && hasToken)
+      const pickDirectory = Boolean(available && data?.capabilities?.pickDirectory)
+      const fixedDrives = available && Array.isArray(data?.fixedDrives)
+        ? [...new Set(
+            data.fixedDrives
+              .filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+              .map((d) => d.trim()),
+          )]
+        : []
       this.cachedAvailable = available
+      this.cachedPickDirectory = pickDirectory
       this.cachedToken = available ? data.csrfToken : undefined
+      this.cachedFixedDrives = fixedDrives
       return {
         available,
+        pickDirectory,
         ...(this.cachedToken ? { csrfToken: this.cachedToken } : {}),
+        fixedDrives: [...fixedDrives],
       }
     } catch {
       this.cachedAvailable = false
+      this.cachedPickDirectory = false
       this.cachedToken = undefined
-      return { available: false }
+      this.cachedFixedDrives = []
+      return { available: false, pickDirectory: false, fixedDrives: [] }
     }
   }
 
   async pickDirectory(title: string): Promise<PickDirectoryOutcome> {
     const probed = await this.probe()
-    if (!probed.available || !probed.csrfToken) {
+    if (!probed.available || !probed.pickDirectory || !probed.csrfToken) {
       return { supported: false, canceled: false }
     }
 
@@ -94,7 +118,7 @@ export class DesktopShellBridge {
         body: JSON.stringify({ title }),
       })
       if (resp.status === 404 || resp.status === 501) {
-        this.cachedAvailable = false
+        this.cachedPickDirectory = false
         return { supported: false, canceled: false }
       }
       const data = await resp.json() as {
@@ -110,10 +134,11 @@ export class DesktopShellBridge {
           error: data?.error ?? `HTTP ${resp.status}`,
         }
       }
+      const selectedPath = typeof data.path === 'string' ? data.path.trim() : ''
       return {
         supported: true,
-        canceled: Boolean(data.canceled || !data.path),
-        ...(data.path ? { path: data.path } : {}),
+        canceled: Boolean(data.canceled || !selectedPath),
+        ...(selectedPath ? { path: selectedPath } : {}),
       }
     } catch (err) {
       return {

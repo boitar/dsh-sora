@@ -14,7 +14,28 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { SessionImportEngine } from './core/engine.ts'
+import { sanitizeNonSystemFixedDrives } from './core/discovery.ts'
+import {
+  McpImportManager,
+  type DshCredentialsServiceLike,
+  type DshMcpManagerLike,
+  type DshSettingsServiceLike,
+  type McpConflictAction,
+  type McpHostServices,
+  type McpImportSelection,
+} from './core/mcp-import.ts'
+import {
+  loadSavedDirs,
+  removeSavedDir,
+  setSavedDirEnabled,
+  upsertSavedDir,
+} from './core/saved-dirs.ts'
 import { DEFAULT_MAX_FILE_BYTES } from './core/security.ts'
+import {
+  SkillImportManager,
+  type SkillConflictAction,
+  type SkillImportSelection,
+} from './core/skills-import.ts'
 import {
   classifyWorkspaceAssignment,
   type ExistingWorkspaceInfo,
@@ -28,8 +49,23 @@ import type {
 
 export * from './core/types.ts'
 export * from './core/security.ts'
+export * from './core/parsers.ts'
+export * from './core/saved-dirs.ts'
+export * from './core/discovery.ts'
+export * from './core/skills-import.ts'
+export * from './core/mcp-import.ts'
 export * from './core/dedup.ts'
-export * from './core/workspace-match.ts'
+export {
+  classifyWorkspaceAssignment,
+  extractProjectBasename,
+  isCrossPlatformAbsolutePath,
+  isWindowsAbsolutePath,
+  normalizePathForCompare,
+  reconstructHyphenEncodedPath,
+  resolveGitWorktreeMainRepo,
+  type ExistingWorkspaceInfo,
+  type WorkspaceAssignment,
+} from './core/workspace-match.ts'
 export * from './core/v4-writer.ts'
 export * from './core/engine.ts'
 export * from './providers/index.ts'
@@ -40,6 +76,7 @@ export interface SessionImportPluginConfig {
   readonly compression?: 'zstd' | 'none'
   readonly maxFileBytes?: number
   readonly dshHome?: string
+  readonly bodyReadTimeoutMs?: number
 }
 
 interface HostWebServer {
@@ -99,6 +136,9 @@ export interface CordisHostContext {
   readonly sessionPersistence?: DshSessionPersistenceLike
   readonly workspaceRegistry?: DshWorkspaceRegistryLike
   readonly projectionCache?: DshProjectionCacheLike
+  readonly settings?: DshSettingsServiceLike
+  readonly credentials?: DshCredentialsServiceLike
+  readonly mcpManager?: DshMcpManagerLike
   readonly sessions?: {
     attachSession?: (sessionId: string, metadata?: Readonly<Record<string, unknown>>) => Promise<void>
   }
@@ -120,47 +160,101 @@ export interface CordisHostContext {
 export const API_PREFIX_PATH = '/api/dsh-mygo/session-import'
 export const API_SCAN_PATH = `${API_PREFIX_PATH}/scan`
 export const API_IMPORT_PATH = `${API_PREFIX_PATH}/import`
+export const API_SAVED_DIRS_PATH = `${API_PREFIX_PATH}/saved-dirs`
+export const API_SKILLS_SCAN_PATH = `${API_PREFIX_PATH}/skills/scan`
+export const API_SKILLS_IMPORT_PATH = `${API_PREFIX_PATH}/skills/import`
+export const API_MCP_SCAN_PATH = `${API_PREFIX_PATH}/mcp/scan`
+export const API_MCP_IMPORT_PATH = `${API_PREFIX_PATH}/mcp/import`
+export const API_MCP_PROBE_PATH = `${API_PREFIX_PATH}/mcp/probe`
 
 const MAX_API_BODY_BYTES = 1024 * 1024 // 1 MiB for key lists / scan requests
+const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
+
+class HttpBodyError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'HttpBodyError'
+    this.status = status
+  }
+}
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  if (res.writableEnded) return
   const body = JSON.stringify(payload)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
   })
   res.end(body)
 }
 
-function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
+function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number,
+  timeoutMs: number = DEFAULT_BODY_READ_TIMEOUT_MS,
+): Promise<Record<string, unknown>> {
+  return new Promise((resolvePromise, rejectPromise) => {
     const chunks: Buffer[] = []
     let total = 0
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      rejectPromise(new HttpBodyError(408, 'Request body read timed out'))
+      try {
+        req.destroy()
+      } catch {
+        // ignore
+      }
+    }, Math.max(1, timeoutMs))
+
+    const cleanup = (): void => {
+      clearTimeout(timer)
+    }
+
     req.on('data', (chunk: Buffer | string) => {
+      if (settled) return
       const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       total += buf.length
       if (total > maxBytes) {
-        reject(new Error('Request body exceeds maximum allowed size'))
-        req.destroy()
+        settled = true
+        cleanup()
+        rejectPromise(new HttpBodyError(413, 'Request body exceeds maximum allowed size'))
+        try {
+          req.destroy()
+        } catch {
+          // ignore
+        }
         return
       }
       chunks.push(buf)
     })
     req.on('end', () => {
+      if (settled) return
+      settled = true
+      cleanup()
       if (chunks.length === 0) {
-        resolve({})
+        resolvePromise({})
         return
       }
       try {
         const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-        resolve(parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        resolvePromise(parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
           : {})
       } catch (err) {
-        reject(new Error(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`))
+        rejectPromise(new HttpBodyError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`))
       }
     })
-    req.on('error', reject)
+    req.on('error', (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      rejectPromise(err)
+    })
   })
 }
 
@@ -175,7 +269,12 @@ export function enforceOwnerAdmission(
   if (!conn || typeof conn.admit !== 'function') {
     return { status: 503, error: 'Authentication service unavailable' }
   }
-  const admission = conn.admit(req)
+  let admission: ReturnType<NonNullable<HostConnection['admit']>>
+  try {
+    admission = conn.admit(req)
+  } catch {
+    return { status: 503, error: 'Authentication service unavailable' }
+  }
   if (!admission || typeof admission !== 'object') {
     return { status: 403, error: 'Forbidden' }
   }
@@ -185,7 +284,7 @@ export function enforceOwnerAdmission(
       error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
     }
   }
-  const kind = admission.peer?.principal?.kind
+  const kind = 'peer' in admission ? admission.peer?.principal?.kind : undefined
   if (kind !== 'owner') {
     return { status: 403, error: 'Owner privilege required for session import' }
   }
@@ -194,9 +293,12 @@ export function enforceOwnerAdmission(
 
 export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig = {}): () => void {
   const engine = new SessionImportEngine()
+  const skillManager = new SkillImportManager()
+  const mcpImportManager = new McpImportManager()
   const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
   const compression = config.compression ?? 'zstd'
   const maxFileBytes = config.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+  const bodyReadTimeoutMs = config.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
 
   const isCordisContext = typeof ctx.inject === 'function'
 
@@ -362,6 +464,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
       : undefined
+    const fixedDrives = sanitizeNonSystemFixedDrives(body.fixedDrives, process.env)
     const wsReg = sourceCtx ? safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry') : undefined
     const existingWorkspaces: ExistingWorkspaceInfo[] =
       wsReg && typeof wsReg.list === 'function'
@@ -377,8 +480,142 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       existingWorkspaces,
       ...(sources ? { sources } : {}),
       ...(customDir ? { customDir } : {}),
+      ...(fixedDrives.length > 0 ? { fixedDrives } : {}),
     })
     return { ok: true, ...result }
+  }
+
+  const handleGetSavedDirs = async () => {
+    const data = await loadSavedDirs(dshHome)
+    return { ok: true, dirs: data.dirs }
+  }
+
+  const resolveMcpHostServices = (sourceCtx?: CordisHostContext): McpHostServices => {
+    const target = sourceCtx ?? ctx
+    return {
+      settings: safeGetService<DshSettingsServiceLike>(target, 'settings'),
+      credentials: safeGetService<DshCredentialsServiceLike>(target, 'credentials'),
+      mcpManager: safeGetService<DshMcpManagerLike>(target, 'mcpManager'),
+    }
+  }
+
+  const handleSkillsScan = async (body: Record<string, unknown>) => {
+    const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
+      ? body.customDir.trim()
+      : undefined
+    const res = await skillManager.scan({
+      dshHome,
+      ...(customDir ? { customDir } : {}),
+    })
+    return { ok: true, ...res }
+  }
+
+  const handleSkillsImport = async (body: Record<string, unknown>) => {
+    const scanId = typeof body.scanId === 'string' ? body.scanId.trim() : ''
+    if (!scanId) throw new HttpBodyError(400, 'Missing scanId')
+    const rawSelections = Array.isArray(body.selections) ? body.selections : []
+    const selections: SkillImportSelection[] = []
+    for (const raw of rawSelections) {
+      if (!raw || typeof raw !== 'object') continue
+      const rec = raw as Record<string, unknown>
+      if (typeof rec.itemId !== 'string' || !rec.itemId.trim()) continue
+      const conflictAction = (rec.conflictAction === 'skip' || rec.conflictAction === 'overwrite' || rec.conflictAction === 'rename')
+        ? (rec.conflictAction as SkillConflictAction)
+        : undefined
+      const targetName = typeof rec.targetName === 'string' && rec.targetName.trim().length > 0
+        ? rec.targetName.trim()
+        : undefined
+      selections.push({
+        itemId: rec.itemId.trim(),
+        ...(conflictAction ? { conflictAction } : {}),
+        ...(targetName ? { targetName } : {}),
+      })
+    }
+    const res = await skillManager.importSkills({ dshHome, scanId, selections })
+    return { ok: true, ...res }
+  }
+
+  const handleMcpScan = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext) => {
+    const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
+      ? body.customDir.trim()
+      : undefined
+    const res = await mcpImportManager.scan({
+      dshHome,
+      hostServices: resolveMcpHostServices(sourceCtx),
+      ...(customDir ? { customDir } : {}),
+    })
+    return { ok: true, ...res }
+  }
+
+  const handleMcpImport = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext) => {
+    const scanId = typeof body.scanId === 'string' ? body.scanId.trim() : ''
+    if (!scanId) throw new HttpBodyError(400, 'Missing scanId')
+    const rawSelections = Array.isArray(body.selections) ? body.selections : []
+    const selections: McpImportSelection[] = []
+    for (const raw of rawSelections) {
+      if (!raw || typeof raw !== 'object') continue
+      const rec = raw as Record<string, unknown>
+      if (typeof rec.itemId !== 'string' || !rec.itemId.trim()) continue
+      const conflictAction = (rec.conflictAction === 'skip' || rec.conflictAction === 'overwrite' || rec.conflictAction === 'rename')
+        ? (rec.conflictAction as McpConflictAction)
+        : undefined
+      const targetName = typeof rec.targetName === 'string' && rec.targetName.trim().length > 0
+        ? rec.targetName.trim()
+        : undefined
+      const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : undefined
+      const allowLegacySseAsHttp = rec.allowLegacySseAsHttp === true
+      selections.push({
+        itemId: rec.itemId.trim(),
+        ...(conflictAction ? { conflictAction } : {}),
+        ...(targetName ? { targetName } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(allowLegacySseAsHttp ? { allowLegacySseAsHttp: true } : {}),
+      })
+    }
+    const res = await mcpImportManager.importServers({
+      dshHome,
+      scanId,
+      selections,
+      hostServices: resolveMcpHostServices(sourceCtx),
+    })
+    return { ok: true, ...res }
+  }
+
+  const handleMcpProbe = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext) => {
+    const serverName = typeof body.serverName === 'string' ? body.serverName.trim() : ''
+    if (!serverName) throw new HttpBodyError(400, 'Missing serverName')
+    const enableOnSuccess = body.enableOnSuccess === true
+    return await mcpImportManager.probeServer({
+      dshHome,
+      serverName,
+      enableOnSuccess,
+      hostServices: resolveMcpHostServices(sourceCtx),
+    })
+  }
+
+  const handleMutateSavedDirs = async (body: Record<string, unknown>) => {
+    const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'add'
+    const rawPath = typeof body.path === 'string' ? body.path : ''
+    const label = typeof body.label === 'string' ? body.label : undefined
+    if (action === 'remove' || action === 'delete') {
+      const updated = await removeSavedDir(dshHome, rawPath)
+      return { ok: true, dirs: updated.dirs }
+    }
+    if (action === 'toggle' || action === 'set-enabled') {
+      const enabled = body.enabled !== false
+      const updated = await setSavedDirEnabled(dshHome, rawPath, enabled, label)
+      return { ok: true, dirs: updated.dirs }
+    }
+    if (action === 'add' || action === 'upsert') {
+      const enabled = body.enabled !== false
+      const updated = await upsertSavedDir(dshHome, {
+        path: rawPath,
+        enabled,
+        ...(label ? { label } : {}),
+      })
+      return { ok: true, dirs: updated.dirs }
+    }
+    throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
   }
 
   const handleImport = async (body: Record<string, unknown>, sourceCtx: CordisHostContext) => {
@@ -418,11 +655,15 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 200, { ok: true, plugin: name })
             return
           }
+          if (req.method === 'GET' && pathname === API_SAVED_DIRS_PATH) {
+            sendJson(res, 200, await handleGetSavedDirs())
+            return
+          }
           if (req.method !== 'POST') {
             sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
             return
           }
-          const body = await readJsonBody(req, MAX_API_BODY_BYTES)
+          const body = await readJsonBody(req, MAX_API_BODY_BYTES, bodyReadTimeoutMs)
           if (pathname === API_SCAN_PATH) {
             sendJson(res, 200, await handleScan(body, wsCtx))
             return
@@ -431,9 +672,34 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 200, await handleImport(body, wsCtx))
             return
           }
+          if (pathname === API_SAVED_DIRS_PATH) {
+            sendJson(res, 200, await handleMutateSavedDirs(body))
+            return
+          }
+          if (pathname === API_SKILLS_SCAN_PATH) {
+            sendJson(res, 200, await handleSkillsScan(body))
+            return
+          }
+          if (pathname === API_SKILLS_IMPORT_PATH) {
+            sendJson(res, 200, await handleSkillsImport(body))
+            return
+          }
+          if (pathname === API_MCP_SCAN_PATH) {
+            sendJson(res, 200, await handleMcpScan(body, wsCtx))
+            return
+          }
+          if (pathname === API_MCP_IMPORT_PATH) {
+            sendJson(res, 200, await handleMcpImport(body, wsCtx))
+            return
+          }
+          if (pathname === API_MCP_PROBE_PATH) {
+            sendJson(res, 200, await handleMcpProbe(body, wsCtx))
+            return
+          }
           sendJson(res, 404, { ok: false, error: `Unknown session-import endpoint: ${pathname}` })
         } catch (err) {
-          sendJson(res, 400, {
+          const status = err instanceof HttpBodyError ? err.status : 400
+          sendJson(res, status, {
             ok: false,
             error: err instanceof Error ? err.message : String(err),
           })

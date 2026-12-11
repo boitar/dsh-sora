@@ -19,7 +19,23 @@ import type {
   ScannedSessionItem,
   ScanResult,
 } from '../core/types.ts'
-import { DesktopShellBridge } from './bridge.ts'
+import type { SavedDirEntry } from '../core/saved-dirs.ts'
+import type {
+  ScannedSkillItem,
+  SkillConflictAction,
+  SkillImportBatchResult,
+  SkillScanResult,
+  SkillSourceId,
+} from '../core/skills-import.ts'
+import type {
+  McpConflictAction,
+  McpImportBatchResult,
+  McpScanResult,
+  McpSourceId,
+  ProbeMcpResult,
+  ScannedMcpItem,
+} from '../core/mcp-import.ts'
+import { DesktopShellBridge, type PickDirectoryOutcome } from './bridge.ts'
 import {
   resolveLocale,
   SESSION_IMPORT_MESSAGES,
@@ -46,9 +62,133 @@ export const TASK_SIDEBAR_STATE_URL = './api/dsh-mygo/task-sidebar/state'
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
+  Component?: new (props: Record<string, unknown>) => {
+    props: Record<string, unknown>
+    state: Record<string, unknown>
+    setState(next: Record<string, unknown> | ((prev: Record<string, unknown>) => Record<string, unknown>)): void
+    render(): unknown
+  }
   useState<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
+}
+
+export function safeTrim(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+export interface PickDirectoryDecision {
+  readonly kind: 'unsupported' | 'error' | 'canceled' | 'selected'
+  readonly path?: string
+  readonly error?: string
+}
+
+/**
+ * Pure 4-state reducer for `DesktopShellBridge.pickDirectory()` outcomes.
+ * Guarantees non-string or object values can NEVER leak into `customDir`.
+ */
+export function evaluatePickDirectoryOutcome(outcome: PickDirectoryOutcome | null | undefined): PickDirectoryDecision {
+  if (!outcome || !outcome.supported) {
+    return { kind: 'unsupported' }
+  }
+  if (typeof outcome.error === 'string' && outcome.error.trim().length > 0) {
+    return { kind: 'error', error: outcome.error.trim() }
+  }
+  const pickedPath = safeTrim(outcome.path)
+  if (outcome.canceled || pickedPath.length === 0) {
+    return { kind: 'canceled' }
+  }
+  return { kind: 'selected', path: pickedPath }
+}
+
+const errorBoundaryClassCache = new WeakMap<object, unknown>()
+
+/**
+ * Create (and cache per React runtime instance) a local React ErrorBoundary so
+ * an unexpected render exception in the import panel NEVER blanks the entire
+ * DSH settings slot.
+ */
+export function getImportSectionErrorBoundary(React: ReactLike): unknown {
+  const cached = errorBoundaryClassCache.get(React as unknown as object)
+  if (cached) return cached
+  if (typeof React.Component !== 'function') {
+    const Passthrough = (props: { readonly children?: unknown }) => props.children ?? null
+    errorBoundaryClassCache.set(React as unknown as object, Passthrough)
+    return Passthrough
+  }
+  const BaseComponent = React.Component
+  class ImportSectionErrorBoundary extends BaseComponent {
+    constructor(props: Record<string, unknown>) {
+      super(props)
+      this.state = { hasError: false, errorMessage: '', resetKey: 0 }
+    }
+
+    static getDerivedStateFromError(error: unknown): Record<string, unknown> {
+      const msg = error instanceof Error ? error.message : String(error ?? 'Unknown error')
+      return { hasError: true, errorMessage: msg }
+    }
+
+    componentDidCatch(_error: unknown): void {
+      // Isolated locally; never bubble to DSH slot boundary.
+    }
+
+    render(): unknown {
+      const st = this.state as { hasError?: boolean; errorMessage?: string; resetKey?: number }
+      const locale = (this.props.locale as SupportedLocale | undefined) ?? 'zh'
+      if (st?.hasError) {
+        return React.createElement(
+          'div',
+          {
+            className: 'dsh-si-wrap',
+            'data-session-import-error-boundary': 'true',
+            role: 'alert',
+          },
+          React.createElement(
+            'div',
+            { className: 'dsh-si-banner dsh-si-banner-err' },
+            React.createElement(
+              'div',
+              { style: { fontWeight: 600, marginBottom: '4px' } },
+              t(locale, 'errors.boundaryTitle'),
+            ),
+            React.createElement(
+              'div',
+              { style: { marginBottom: '6px' } },
+              t(locale, 'errors.boundaryHint'),
+            ),
+            st.errorMessage
+              ? React.createElement(
+                  'div',
+                  { style: { fontFamily: 'monospace', fontSize: '11.5px', opacity: 0.9, marginBottom: '8px' } },
+                  st.errorMessage,
+                )
+              : null,
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-si-btn',
+                onClick: () =>
+                  this.setState((prev) => ({
+                    hasError: false,
+                    errorMessage: '',
+                    resetKey: Number((prev as { resetKey?: number })?.resetKey ?? 0) + 1,
+                  })),
+              },
+              t(locale, 'actions.resetPanel'),
+            ),
+          ),
+        )
+      }
+      const renderChild = this.props.renderChild
+      if (typeof renderChild === 'function') {
+        return (renderChild as (resetKey: number) => unknown)(Number(st?.resetKey ?? 0))
+      }
+      return this.props.children ?? null
+    }
+  }
+  errorBoundaryClassCache.set(React as unknown as object, ImportSectionErrorBoundary)
+  return ImportSectionErrorBoundary
 }
 
 function getReact(): ReactLike {
@@ -373,6 +513,69 @@ const UI_CSS = `
   font-size: 12px;
   cursor: pointer;
 }
+.dsh-si-main-tabs {
+  display: flex;
+  gap: 6px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
+  padding-bottom: 8px;
+}
+.dsh-si-main-tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.dsh-si-main-tab[data-active="true"] {
+  background: var(--dsw-alias-interactive-bg-active, rgba(128,128,128,0.16));
+  color: var(--dsw-alias-label-primary, inherit);
+  border-color: var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
+  font-weight: 600;
+}
+.dsh-si-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.dsh-si-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+}
+.dsh-si-chip button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.dsh-si-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-si-select {
+  height: 24px;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.26));
+  background: var(--dsw-alias-bg-base, transparent);
+  color: inherit;
+  font-size: 11.5px;
+}
 `
 
 function ensureUiStyles(doc: Document | undefined): void {
@@ -455,11 +658,18 @@ function projectGroupKeyOf(item: ScannedSessionItem): string {
   return `missing:${ws.projectLabel ?? ws.originalCwd ?? '__missing'}`
 }
 
+function mcpSourceLabelKey(source: McpSourceId | SkillSourceId): SessionImportLocaleKey {
+  return `mcp.source.${source}` as SessionImportLocaleKey
+}
+
 function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: DesktopShellBridge) {
   return function SessionImportInteractivePanel(): unknown {
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
 
+    const [activeTab, setActiveTab] = React.useState<'sessions' | 'skills' | 'mcp'>('sessions')
+
+    // Session tab state
     const [scanResult, setScanResult] = React.useState<ScanResult | null>(null)
     const [scanning, setScanning] = React.useState(false)
     const [importing, setImporting] = React.useState(false)
@@ -468,20 +678,78 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const [selectedKeys, setSelectedKeys] = React.useState<readonly string[]>([])
     const [settleAfterImport, setSettleAfterImport] = React.useState(true)
     const [customDir, setCustomDir] = React.useState('')
+    const [savedDirs, setSavedDirs] = React.useState<readonly SavedDirEntry[]>([])
     const [canPickDirectory, setCanPickDirectory] = React.useState(false)
+    const [fixedDrives, setFixedDrives] = React.useState<readonly string[]>([])
     const [bridgeNotice, setBridgeNotice] = React.useState(false)
     const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
     const [importResult, setImportResult] = React.useState<ImportBatchResult | null>(null)
     const [settledCount, setSettledCount] = React.useState(0)
+
+    // Skills tab state
+    const [skillScanResult, setSkillScanResult] = React.useState<SkillScanResult | null>(null)
+    const [skillScanning, setSkillScanning] = React.useState(false)
+    const [skillImporting, setSkillImporting] = React.useState(false)
+    const [selectedSkillIds, setSelectedSkillIds] = React.useState<readonly string[]>([])
+    const [skillConflictActions, setSkillConflictActions] = React.useState<Readonly<Record<string, SkillConflictAction>>>({})
+    const [skillImportResult, setSkillImportResult] = React.useState<SkillImportBatchResult | null>(null)
+
+    // MCP tab state
+    const [mcpScanResult, setMcpScanResult] = React.useState<McpScanResult | null>(null)
+    const [mcpScanning, setMcpScanning] = React.useState(false)
+    const [mcpImporting, setMcpImporting] = React.useState(false)
+    const [selectedMcpIds, setSelectedMcpIds] = React.useState<readonly string[]>([])
+    const [mcpConflictActions, setMcpConflictActions] = React.useState<Readonly<Record<string, McpConflictAction>>>({})
+    const [mcpLegacySseOptIn, setMcpLegacySseOptIn] = React.useState<Readonly<Record<string, boolean>>>({})
+    const [mcpImportResult, setMcpImportResult] = React.useState<McpImportBatchResult | null>(null)
+    const [probingServer, setProbingServer] = React.useState<string | null>(null)
+    const [probeBanner, setProbeBanner] = React.useState<string | null>(null)
+
+    const refreshSavedDirs = async () => {
+      try {
+        const resp = await fetch('./api/dsh-mygo/session-import/saved-dirs', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+        })
+        if (!resp.ok) return
+        const data = (await resp.json()) as { ok?: boolean; dirs?: SavedDirEntry[] }
+        if (data?.ok && Array.isArray(data.dirs)) {
+          setSavedDirs(data.dirs)
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    const mutateSavedDir = async (action: 'add' | 'remove' | 'toggle', path: string, enabled?: boolean) => {
+      try {
+        const resp = await fetch('./api/dsh-mygo/session-import/saved-dirs', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ action, path, ...(enabled !== undefined ? { enabled } : {}) }),
+        })
+        if (!resp.ok) return
+        const data = (await resp.json()) as { ok?: boolean; dirs?: SavedDirEntry[] }
+        if (data?.ok && Array.isArray(data.dirs)) {
+          setSavedDirs(data.dirs)
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
 
     React.useEffect(() => {
       ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
       let cancelled = false
       void bridge.probe().then((caps) => {
         if (!cancelled) {
-          setCanPickDirectory(Boolean(caps.pickDirectory))
+          setCanPickDirectory(Boolean(caps.available && caps.pickDirectory))
+          setFixedDrives(Array.isArray(caps.fixedDrives) ? caps.fixedDrives : [])
         }
       })
+      void refreshSavedDirs()
       return () => {
         cancelled = true
       }
@@ -491,12 +759,15 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setScanning(true)
       setErrorMsg(null)
       try {
-        const dirToUse = overrideCustomDir !== undefined ? overrideCustomDir.trim() : ''
+        const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
+        const payload: Record<string, unknown> = {}
+        if (dirToUse) payload.customDir = dirToUse
+        if (fixedDrives.length > 0) payload.fixedDrives = fixedDrives
         const resp = await fetch('./api/dsh-mygo/session-import/scan', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(dirToUse ? { customDir: dirToUse } : {}),
+          body: JSON.stringify(payload),
         })
         const data = (await resp.json()) as ScanResult & { ok?: boolean; error?: string }
         if (!resp.ok || data.ok === false) {
@@ -515,15 +786,171 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const handlePickDir = async () => {
       setErrorMsg(null)
       try {
-        const picked = await bridge.pickDirectory(t(locale, 'customDir.dialogTitle'))
-        if (picked) {
-          setCustomDir(picked)
-          setBridgeNotice(false)
-        } else if (!canPickDirectory) {
+        const outcome = await bridge.pickDirectory(t(locale, 'customDir.dialogTitle'))
+        const decision = evaluatePickDirectoryOutcome(outcome)
+        if (decision.kind === 'unsupported') {
           setBridgeNotice(true)
+          return
         }
+        if (decision.kind === 'error') {
+          setErrorMsg(t(locale, 'errors.pickFailed', { reason: decision.error ?? 'Unknown error' }))
+          return
+        }
+        if (decision.kind === 'canceled' || !decision.path) {
+          return
+        }
+        setBridgeNotice(false)
+        setCustomDir(decision.path)
+        await mutateSavedDir('add', decision.path, true)
+        await runScan(decision.path)
       } catch (err) {
         setErrorMsg(t(locale, 'errors.pickFailed', { reason: err instanceof Error ? err.message : String(err) }))
+      }
+    }
+
+    const runSkillsScan = async (overrideCustomDir?: string) => {
+      setSkillScanning(true)
+      setErrorMsg(null)
+      try {
+        const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
+        const resp = await fetch('./api/dsh-mygo/session-import/skills/scan', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(dirToUse ? { customDir: dirToUse } : {}),
+        })
+        const data = (await resp.json()) as SkillScanResult & { ok?: boolean; error?: string }
+        if (!resp.ok || data.ok === false) {
+          throw new Error(data.error ?? `HTTP ${resp.status}`)
+        }
+        setSkillScanResult(data)
+        setSelectedSkillIds(data.items.filter((it) => it.status === 'new').map((it) => it.itemId))
+        const defaults: Record<string, SkillConflictAction> = {}
+        for (const it of data.items) {
+          if (it.status === 'conflict') defaults[it.itemId] = 'skip'
+        }
+        setSkillConflictActions(defaults)
+      } catch (err) {
+        setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setSkillScanning(false)
+      }
+    }
+
+    const handleSkillsImport = async () => {
+      if (!skillScanResult || selectedSkillIds.length === 0) return
+      setSkillImporting(true)
+      setErrorMsg(null)
+      try {
+        const selections = selectedSkillIds.map((itemId) => ({
+          itemId,
+          conflictAction: skillConflictActions[itemId] ?? 'skip',
+        }))
+        const resp = await fetch('./api/dsh-mygo/session-import/skills/import', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ scanId: skillScanResult.scanId, selections }),
+        })
+        const data = (await resp.json()) as SkillImportBatchResult & { ok?: boolean; error?: string }
+        if (!resp.ok || data.ok === false) {
+          throw new Error(data.error ?? `HTTP ${resp.status}`)
+        }
+        setSkillImportResult(data)
+        await runSkillsScan(safeTrim(customDir) || undefined)
+      } catch (err) {
+        setErrorMsg(t(locale, 'errors.importFailed', { reason: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setSkillImporting(false)
+      }
+    }
+
+    const runMcpScan = async (overrideCustomDir?: string) => {
+      setMcpScanning(true)
+      setErrorMsg(null)
+      setProbeBanner(null)
+      try {
+        const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
+        const resp = await fetch('./api/dsh-mygo/session-import/mcp/scan', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(dirToUse ? { customDir: dirToUse } : {}),
+        })
+        const data = (await resp.json()) as McpScanResult & { ok?: boolean; error?: string }
+        if (!resp.ok || data.ok === false) {
+          throw new Error(data.error ?? `HTTP ${resp.status}`)
+        }
+        setMcpScanResult(data)
+        setSelectedMcpIds(data.items.filter((it) => it.defaultSelected).map((it) => it.itemId))
+        const actions: Record<string, McpConflictAction> = {}
+        for (const it of data.items) {
+          if (it.status === 'conflict') actions[it.itemId] = 'skip'
+          if (it.status === 'reserved') actions[it.itemId] = 'rename'
+        }
+        setMcpConflictActions(actions)
+        setMcpLegacySseOptIn({})
+      } catch (err) {
+        setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setMcpScanning(false)
+      }
+    }
+
+    const handleMcpImport = async () => {
+      if (!mcpScanResult || selectedMcpIds.length === 0) return
+      setMcpImporting(true)
+      setErrorMsg(null)
+      setProbeBanner(null)
+      try {
+        const byId = new Map(mcpScanResult.items.map((it) => [it.itemId, it]))
+        const selections = selectedMcpIds.map((itemId) => {
+          const item = byId.get(itemId)
+          return {
+            itemId,
+            conflictAction: mcpConflictActions[itemId] ?? (item?.status === 'reserved' ? 'rename' : 'skip'),
+            ...(item?.legacySse ? { allowLegacySseAsHttp: Boolean(mcpLegacySseOptIn[itemId]) } : {}),
+          }
+        })
+        const resp = await fetch('./api/dsh-mygo/session-import/mcp/import', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ scanId: mcpScanResult.scanId, selections }),
+        })
+        const data = (await resp.json()) as McpImportBatchResult & { ok?: boolean; error?: string }
+        if (!resp.ok || data.ok === false) {
+          throw new Error(data.error ?? `HTTP ${resp.status}`)
+        }
+        setMcpImportResult(data)
+        await runMcpScan(safeTrim(customDir) || undefined)
+      } catch (err) {
+        setErrorMsg(t(locale, 'errors.importFailed', { reason: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setMcpImporting(false)
+      }
+    }
+
+    const handleMcpProbeAndEnable = async (serverName: string) => {
+      setProbingServer(serverName)
+      setProbeBanner(null)
+      setErrorMsg(null)
+      try {
+        const resp = await fetch('./api/dsh-mygo/session-import/mcp/probe', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ serverName, enableOnSuccess: true }),
+        })
+        const data = (await resp.json()) as ProbeMcpResult
+        if (!resp.ok || !data.ok) {
+          throw new Error(data.error ?? `HTTP ${resp.status}`)
+        }
+        setProbeBanner(t(locale, 'mcp.probeOkEnabled', { name: serverName }))
+      } catch (err) {
+        setErrorMsg(t(locale, 'mcp.probeFailed', { reason: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setProbingServer(null)
       }
     }
 
@@ -564,7 +991,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           typeof workspacesSvc?.refresh === 'function' ? workspacesSvc.refresh() : Promise.resolve(),
         ])
 
-        await runScan(customDir || undefined)
+        await runScan(safeTrim(customDir) || undefined)
       } catch (err) {
         setErrorMsg(t(locale, 'errors.importFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
@@ -698,238 +1125,74 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       )
     }
 
-    return React.createElement(
-      'div',
-      { className: 'dsh-si-wrap', 'data-session-import-settings': 'true' },
-      React.createElement(
-        'div',
-        null,
-        React.createElement('h3', { className: 'dsh-si-title' }, t(locale, 'panel.title')),
-        React.createElement('p', { className: 'dsh-si-sub' }, t(locale, 'panel.subtitle')),
-      ),
+    const renderSkillsTab = () => {
+      const items = skillScanResult?.items ?? []
+      const selectedSetSkills = new Set(selectedSkillIds)
+      const toggleSkillId = (id: string) => {
+        setSelectedSkillIds((prev) => (prev.includes(id) ? prev.filter((k) => k !== id) : [...prev, id]))
+      }
+      const newCount = items.filter((i) => i.status === 'new').length
+      const conflictCount = items.filter((i) => i.status === 'conflict').length
+      const nativeCount = items.filter((i) => i.status === 'already_loaded').length
+      const invalidCount = items.filter((i) => i.status === 'invalid').length
 
-      // Primary actions
-      React.createElement(
+      return React.createElement(
         'div',
-        { className: 'dsh-si-toolbar' },
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-si-btn dsh-si-btn-primary',
-            disabled: scanning,
-            onClick: () => void runScan(''),
-          },
-          scanning ? t(locale, 'actions.scanning') : t(locale, 'actions.scanAll'),
-        ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-si-btn',
-            disabled: visibleItems.length === 0,
-            onClick: () =>
-              setSelectedKeys(
-                visibleItems.filter((it) => it.status !== 'imported').map((it) => it.key),
-              ),
-          },
-          t(locale, 'actions.selectActionable'),
-        ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-si-btn',
-            disabled: selectedKeys.length === 0,
-            onClick: () => setSelectedKeys([]),
-          },
-          t(locale, 'actions.clearSelection'),
-        ),
-      ),
-
-      // Custom directory picker
-      React.createElement(
-        'div',
-        { className: 'dsh-si-custom-row' },
-        React.createElement('input', {
-          type: 'text',
-          className: 'dsh-si-input',
-          value: customDir,
-          placeholder: t(locale, 'customDir.placeholder'),
-          'aria-label': t(locale, 'customDir.label'),
-          onChange: (e: Event) => setCustomDir((e.target as HTMLInputElement).value),
-        }),
-        React.createElement(
-          'button',
-          { type: 'button', className: 'dsh-si-btn', onClick: () => void handlePickDir() },
-          t(locale, 'actions.pickDirectory'),
-        ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-si-btn',
-            disabled: scanning || !customDir.trim(),
-            onClick: () => void runScan(customDir),
-          },
-          t(locale, 'actions.scanCustomDir'),
-        ),
-      ),
-      bridgeNotice
-        ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'customDir.fallbackNotice'))
-        : null,
-
-      // Error / scan / import banners
-      errorMsg
-        ? React.createElement('div', { className: 'dsh-si-banner dsh-si-banner-err', role: 'alert' }, errorMsg)
-        : null,
-      scanResult
-        ? React.createElement(
-            'div',
-            { className: 'dsh-si-banner' },
-            t(locale, 'stats.summary', {
-              total: scanResult.items.length,
-              newCount: scanResult.countsByStatus.new,
-              appendableCount: scanResult.countsByStatus.appendable,
-              importedCount: scanResult.countsByStatus.imported,
-            }),
-          )
-        : null,
-      importResult
-        ? React.createElement(
-            'div',
-            { className: 'dsh-si-banner' },
-            React.createElement(
-              'div',
-              null,
-              t(locale, 'result.summary', {
-                imported: importResult.summary.imported,
-                appended: importResult.summary.appended,
-                skipped: importResult.summary.skipped,
-                failed: importResult.summary.failed,
-              }),
-            ),
-            React.createElement(
-              'div',
-              { style: { marginTop: '3px', color: 'var(--dsw-alias-label-secondary)' } },
-              settledCount > 0
-                ? t(locale, 'result.settledHint', { count: settledCount })
-                : t(locale, 'result.refreshedHint'),
-            ),
-          )
-        : null,
-
-      // Source filter tabs + Grouped/Flat view switcher
-      React.createElement(
-        'div',
-        { className: 'dsh-si-tabs' },
+        { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, 'data-import-tab-panel': 'skills' },
         React.createElement(
           'div',
-          { className: 'dsh-si-pill-row' },
-          ...SOURCE_OPTIONS.map((src) => {
-            const count =
-              src === 'all'
-                ? allItems.length
-                : (scanResult?.countsBySource?.[src] ?? 0)
-            return React.createElement(
-              'button',
-              {
-                key: src,
-                type: 'button',
-                className: 'dsh-si-pill',
-                'data-active': sourceFilter === src ? 'true' : undefined,
-                onClick: () => setSourceFilter(src),
-              },
-              `${t(locale, sourceLabelKey(src))} (${count})`,
-            )
-          }),
-        ),
-        React.createElement(
-          'div',
-          { className: 'dsh-si-seg' },
+          { className: 'dsh-si-toolbar' },
           React.createElement(
             'button',
             {
               type: 'button',
-              'data-active': viewMode === 'grouped' ? 'true' : undefined,
-              onClick: () => setViewMode('grouped'),
+              className: 'dsh-si-btn dsh-si-btn-primary',
+              disabled: skillScanning,
+              onClick: () => void runSkillsScan(''),
             },
-            t(locale, 'actions.viewGrouped'),
+            skillScanning ? t(locale, 'actions.scanning') : t(locale, 'skills.scanAll'),
           ),
           React.createElement(
             'button',
             {
               type: 'button',
-              'data-active': viewMode === 'flat' ? 'true' : undefined,
-              onClick: () => setViewMode('flat'),
+              className: 'dsh-si-btn',
+              disabled: skillImporting || selectedSkillIds.length === 0,
+              onClick: () => void handleSkillsImport(),
             },
-            t(locale, 'actions.viewFlat'),
+            skillImporting
+              ? t(locale, 'actions.importing')
+              : t(locale, 'skills.importSelected', { count: selectedSkillIds.length }),
           ),
         ),
-      ),
-
-      // Sessions table (grouped with tri-state checkbox OR flat)
-      visibleItems.length === 0
-        ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'table.empty'))
-        : viewMode === 'grouped'
+        skillScanResult
           ? React.createElement(
               'div',
-              null,
-              ...groupedItems.map(([gKey, group]) => {
-                const actionableKeys = group.items
-                  .filter((it) => it.status !== 'imported')
-                  .map((it) => it.key)
-                const selectedInGroup = actionableKeys.filter((k) => selectedSet.has(k)).length
-                const allChecked = actionableKeys.length > 0 && selectedInGroup === actionableKeys.length
-                const indeterminate = selectedInGroup > 0 && selectedInGroup < actionableKeys.length
-                return React.createElement(
-                  'div',
-                  { key: gKey, className: 'dsh-si-group-box' },
-                  React.createElement(
-                    'div',
-                    { className: 'dsh-si-group-head' },
-                    React.createElement(
-                      'label',
-                      { className: 'dsh-si-check-label' },
-                      React.createElement('input', {
-                        type: 'checkbox',
-                        checked: allChecked,
-                        disabled: actionableKeys.length === 0,
-                        ref: (el: HTMLInputElement | null) => {
-                          if (el) el.indeterminate = indeterminate
-                        },
-                        onChange: () => toggleGroupKeys(actionableKeys, !allChecked),
-                      }),
-                      React.createElement('span', null, group.label),
-                    ),
-                    React.createElement(
-                      'span',
-                      { style: { fontVariantNumeric: 'tabular-nums', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary)' } },
-                      `${selectedInGroup}/${group.items.length}`,
-                    ),
-                  ),
-                  React.createElement(
-                    'table',
-                    { className: 'dsh-si-table' },
-                    React.createElement(
-                      'thead',
-                      null,
-                      React.createElement(
-                        'tr',
-                        null,
-                        React.createElement('th', null, t(locale, 'table.select')),
-                        React.createElement('th', null, t(locale, 'table.source')),
-                        React.createElement('th', null, t(locale, 'table.project')),
-                        React.createElement('th', null, t(locale, 'table.title')),
-                        React.createElement('th', null, t(locale, 'table.messages')),
-                        React.createElement('th', null, t(locale, 'table.status')),
-                      ),
-                    ),
-                    React.createElement('tbody', null, ...group.items.map(renderRow)),
-                  ),
-                )
+              { className: 'dsh-si-banner' },
+              t(locale, 'skills.summary', {
+                total: items.length,
+                newCount,
+                conflictCount,
+                nativeCount,
+                invalidCount,
               }),
             )
+          : null,
+        skillImportResult
+          ? React.createElement(
+              'div',
+              { className: 'dsh-si-banner' },
+              t(locale, 'skills.resultSummary', {
+                imported: skillImportResult.summary.imported,
+                overwritten: skillImportResult.summary.overwritten,
+                renamed: skillImportResult.summary.renamed,
+                skipped: skillImportResult.summary.skipped,
+                failed: skillImportResult.summary.failed,
+              }),
+            )
+          : null,
+        items.length === 0
+          ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'skills.empty'))
           : React.createElement(
               'div',
               { className: 'dsh-si-group-box' },
@@ -943,81 +1206,791 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                     'tr',
                     null,
                     React.createElement('th', null, t(locale, 'table.select')),
-                    React.createElement('th', null, t(locale, 'table.source')),
-                    React.createElement('th', null, t(locale, 'table.project')),
-                    React.createElement('th', null, t(locale, 'table.title')),
-                    React.createElement('th', null, t(locale, 'table.messages')),
-                    React.createElement('th', null, t(locale, 'table.status')),
+                    React.createElement('th', null, t(locale, 'skills.table.name')),
+                    React.createElement('th', null, t(locale, 'skills.table.source')),
+                    React.createElement('th', null, t(locale, 'skills.table.desc')),
+                    React.createElement('th', null, t(locale, 'skills.table.status')),
                   ),
                 ),
-                React.createElement('tbody', null, ...visibleItems.map(renderRow)),
-              ),
-            ),
-
-      // Warnings disclosure
-      scanResult && scanResult.warnings.length > 0
-        ? React.createElement(
-            'details',
-            { className: 'dsh-si-banner' },
-            React.createElement(
-              'summary',
-              { style: { cursor: 'pointer', fontWeight: 550 } },
-              t(locale, 'warnings.heading', { count: scanResult.warnings.length }),
-            ),
-            React.createElement(
-              'ul',
-              { style: { margin: '6px 0 0 0', paddingLeft: '16px' } },
-              ...scanResult.warnings.map((w, idx) =>
                 React.createElement(
-                  'li',
-                  { key: `${w.source}-${idx}` },
-                  `[${w.source}] ${w.path ? `${w.path}: ` : ''}${w.message}`,
+                  'tbody',
+                  null,
+                  ...items.map((item: ScannedSkillItem) => {
+                    const selectable = item.status === 'new' || item.status === 'conflict'
+                    const checked = selectedSetSkills.has(item.itemId)
+                    const statusKey = `skills.status.${item.status}` as SessionImportLocaleKey
+                    return React.createElement(
+                      'tr',
+                      { key: item.itemId, className: !selectable ? 'dsh-si-row-imported' : undefined },
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('input', {
+                          type: 'checkbox',
+                          checked,
+                          disabled: !selectable,
+                          onChange: () => toggleSkillId(item.itemId),
+                        }),
+                      ),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('div', { style: { fontWeight: 550 } }, item.targetName),
+                        React.createElement('div', { className: 'dsh-si-code' }, item.sourceDir),
+                      ),
+                      React.createElement('td', null, t(locale, mcpSourceLabelKey(item.source))),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('div', null, item.description || item.invalidReason || ''),
+                        item.migratedKeys.length > 0
+                          ? React.createElement(
+                              'div',
+                              { className: 'dsh-si-code', style: { marginTop: '3px' } },
+                              t(locale, 'skills.migratedHint', { keys: item.migratedKeys.join(', ') }),
+                            )
+                          : null,
+                      ),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement(
+                          'div',
+                          { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                          React.createElement(
+                            'span',
+                            {
+                              className: 'dsh-si-badge',
+                              'data-tone':
+                                item.status === 'new'
+                                  ? 'matched'
+                                  : item.status === 'conflict'
+                                    ? 'missing'
+                                    : item.status === 'already_loaded'
+                                      ? 'create'
+                                      : 'nocwd',
+                            },
+                            t(locale, statusKey),
+                          ),
+                          item.status === 'conflict'
+                            ? React.createElement(
+                                'select',
+                                {
+                                  className: 'dsh-si-select',
+                                  value: skillConflictActions[item.itemId] ?? 'skip',
+                                  onChange: (e: Event) => {
+                                    const nextVal = (e.target as HTMLSelectElement).value as SkillConflictAction
+                                    setSkillConflictActions((prev) => ({ ...prev, [item.itemId]: nextVal }))
+                                  },
+                                },
+                                React.createElement('option', { value: 'skip' }, t(locale, 'skills.conflict.skip')),
+                                React.createElement('option', { value: 'overwrite' }, t(locale, 'skills.conflict.overwrite')),
+                                React.createElement('option', { value: 'rename' }, t(locale, 'skills.conflict.rename')),
+                              )
+                            : null,
+                        ),
+                      ),
+                    )
+                  }),
                 ),
               ),
             ),
-          )
-        : null,
+      )
+    }
 
-      // Sticky bottom summary & import action bar
-      React.createElement(
+    const renderMcpTab = () => {
+      const items = mcpScanResult?.items ?? []
+      const selectedSetMcp = new Set(selectedMcpIds)
+      const toggleMcpId = (id: string) => {
+        setSelectedMcpIds((prev) => (prev.includes(id) ? prev.filter((k) => k !== id) : [...prev, id]))
+      }
+      const readyCount = items.filter((i) => i.status === 'new' && !i.legacySse).length
+      const conflictCount = items.filter((i) => i.status === 'conflict' || i.status === 'reserved').length
+      const blockedCount = items.filter((i) => i.status === 'blocked').length
+
+      return React.createElement(
         'div',
-        { className: 'dsh-si-sticky-bar' },
+        { style: { display: 'flex', flexDirection: 'column', gap: '12px' }, 'data-import-tab-panel': 'mcp' },
         React.createElement(
           'div',
-          { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+          { className: 'dsh-si-toolbar' },
           React.createElement(
-            'span',
-            { style: { fontSize: '12px', fontWeight: 550 } },
-            t(locale, 'sticky.selectionSummary', {
-              count: selectedStats.total,
-              newCount: selectedStats.newCount,
-              appendableCount: selectedStats.appendableCount,
-            }),
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-si-btn dsh-si-btn-primary',
+              disabled: mcpScanning,
+              onClick: () => void runMcpScan(''),
+            },
+            mcpScanning ? t(locale, 'actions.scanning') : t(locale, 'mcp.scanAll'),
           ),
           React.createElement(
-            'label',
-            { className: 'dsh-si-check-label' },
-            React.createElement('input', {
-              type: 'checkbox',
-              checked: settleAfterImport,
-              onChange: (e: Event) => setSettleAfterImport((e.target as HTMLInputElement).checked),
-            }),
-            React.createElement('span', null, t(locale, 'actions.settleAfterImport')),
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-si-btn',
+              disabled: mcpImporting || selectedMcpIds.length === 0,
+              onClick: () => void handleMcpImport(),
+            },
+            mcpImporting
+              ? t(locale, 'actions.importing')
+              : t(locale, 'mcp.importSelected', { count: selectedMcpIds.length }),
           ),
+        ),
+        React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'mcp.stdioNotice')),
+        probeBanner
+          ? React.createElement('div', { className: 'dsh-si-banner' }, probeBanner)
+          : null,
+        mcpScanResult
+          ? React.createElement(
+              'div',
+              { className: 'dsh-si-banner' },
+              t(locale, 'mcp.summary', {
+                total: items.length,
+                readyCount,
+                conflictCount,
+                blockedCount,
+              }),
+            )
+          : null,
+        mcpImportResult
+          ? React.createElement(
+              'div',
+              { className: 'dsh-si-banner' },
+              React.createElement(
+                'div',
+                null,
+                t(locale, 'mcp.resultSummary', {
+                  imported: mcpImportResult.summary.imported,
+                  overwritten: mcpImportResult.summary.overwritten,
+                  renamed: mcpImportResult.summary.renamed,
+                  skipped: mcpImportResult.summary.skipped,
+                  failed: mcpImportResult.summary.failed,
+                }),
+              ),
+              React.createElement(
+                'div',
+                { className: 'dsh-si-chip-row', style: { marginTop: '6px' } },
+                ...mcpImportResult.results
+                  .filter((r) => r.action === 'imported' || r.action === 'overwritten' || r.action === 'renamed')
+                  .map((r) =>
+                    React.createElement(
+                      'button',
+                      {
+                        key: `${r.itemId}-${r.targetName}`,
+                        type: 'button',
+                        className: 'dsh-si-btn',
+                        disabled: probingServer === r.targetName,
+                        onClick: () => void handleMcpProbeAndEnable(r.targetName),
+                      },
+                      probingServer === r.targetName
+                        ? t(locale, 'mcp.probing')
+                        : `${t(locale, 'mcp.probeAndEnable')}: ${r.targetName}`,
+                    ),
+                  ),
+              ),
+            )
+          : null,
+        items.length === 0
+          ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'mcp.empty'))
+          : React.createElement(
+              'div',
+              { className: 'dsh-si-group-box' },
+              React.createElement(
+                'table',
+                { className: 'dsh-si-table' },
+                React.createElement(
+                  'thead',
+                  null,
+                  React.createElement(
+                    'tr',
+                    null,
+                    React.createElement('th', null, t(locale, 'table.select')),
+                    React.createElement('th', null, t(locale, 'mcp.table.name')),
+                    React.createElement('th', null, t(locale, 'mcp.table.source')),
+                    React.createElement('th', null, t(locale, 'mcp.table.preview')),
+                    React.createElement('th', null, t(locale, 'mcp.table.status')),
+                  ),
+                ),
+                React.createElement(
+                  'tbody',
+                  null,
+                  ...items.map((item: ScannedMcpItem) => {
+                    const selectable = item.status !== 'blocked' && (!item.legacySse || Boolean(mcpLegacySseOptIn[item.itemId]))
+                    const checked = selectedSetMcp.has(item.itemId)
+                    const statusKey = `mcp.status.${item.status}` as SessionImportLocaleKey
+                    const previewLine = item.transport === 'stdio'
+                      ? [item.preview.command ?? '', ...(item.preview.args ?? [])].filter(Boolean).join(' ')
+                      : (item.preview.url ?? '')
+                    return React.createElement(
+                      'tr',
+                      { key: item.itemId, className: item.status === 'blocked' ? 'dsh-si-row-imported' : undefined },
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('input', {
+                          type: 'checkbox',
+                          checked,
+                          disabled: !selectable,
+                          onChange: () => toggleMcpId(item.itemId),
+                        }),
+                      ),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('div', { style: { fontWeight: 550 } }, item.targetName),
+                        React.createElement('div', { className: 'dsh-si-code' }, item.sourceFile),
+                      ),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('div', null, t(locale, mcpSourceLabelKey(item.source))),
+                        React.createElement(
+                          'span',
+                          { className: 'dsh-si-badge', 'data-tone': item.legacySse ? 'missing' : 'create' },
+                          item.transport,
+                        ),
+                      ),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement('div', { className: 'dsh-si-code' }, previewLine),
+                        item.credentialRefs.length > 0
+                          ? React.createElement(
+                              'div',
+                              { className: 'dsh-si-code', style: { marginTop: '3px' } },
+                              t(locale, 'mcp.credRefs', { refs: item.credentialRefs.join(', ') }),
+                            )
+                          : null,
+                        item.missingEnvVars.length > 0
+                          ? React.createElement(
+                              'div',
+                              { style: { color: '#d97706', fontSize: '11px', marginTop: '3px' } },
+                              t(locale, 'mcp.missingEnv', { vars: item.missingEnvVars.join(', ') }),
+                            )
+                          : null,
+                        item.unsupportedTemplates.length > 0
+                          ? React.createElement(
+                              'div',
+                              { style: { color: '#d97706', fontSize: '11px', marginTop: '3px' } },
+                              t(locale, 'mcp.unsupportedTpl', { tokens: item.unsupportedTemplates.join(', ') }),
+                            )
+                          : null,
+                      ),
+                      React.createElement(
+                        'td',
+                        null,
+                        React.createElement(
+                          'div',
+                          { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                          React.createElement(
+                            'span',
+                            {
+                              className: 'dsh-si-badge',
+                              'data-tone':
+                                item.status === 'new'
+                                  ? 'matched'
+                                  : item.status === 'blocked'
+                                    ? 'nocwd'
+                                    : 'missing',
+                            },
+                            t(locale, statusKey),
+                          ),
+                          item.legacySse
+                            ? React.createElement(
+                                'div',
+                                { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+                                React.createElement(
+                                  'span',
+                                  { className: 'dsh-si-badge', 'data-tone': 'missing' },
+                                  t(locale, 'mcp.legacySseBadge'),
+                                ),
+                                React.createElement(
+                                  'label',
+                                  { className: 'dsh-si-check-label', style: { fontSize: '11px' } },
+                                  React.createElement('input', {
+                                    type: 'checkbox',
+                                    checked: Boolean(mcpLegacySseOptIn[item.itemId]),
+                                    onChange: (e: Event) => {
+                                      const on = (e.target as HTMLInputElement).checked
+                                      setMcpLegacySseOptIn((prev) => ({ ...prev, [item.itemId]: on }))
+                                      if (!on) {
+                                        setSelectedMcpIds((prev) => prev.filter((k) => k !== item.itemId))
+                                      }
+                                    },
+                                  }),
+                                  React.createElement('span', null, t(locale, 'mcp.legacySseOptIn')),
+                                ),
+                              )
+                            : null,
+                          item.status === 'conflict' || item.status === 'reserved'
+                            ? React.createElement(
+                                'select',
+                                {
+                                  className: 'dsh-si-select',
+                                  value: mcpConflictActions[item.itemId] ?? (item.status === 'reserved' ? 'rename' : 'skip'),
+                                  onChange: (e: Event) => {
+                                    const nextVal = (e.target as HTMLSelectElement).value as McpConflictAction
+                                    setMcpConflictActions((prev) => ({ ...prev, [item.itemId]: nextVal }))
+                                  },
+                                },
+                                React.createElement('option', { value: 'skip' }, t(locale, 'skills.conflict.skip')),
+                                item.status === 'conflict'
+                                  ? React.createElement('option', { value: 'overwrite' }, t(locale, 'skills.conflict.overwrite'))
+                                  : null,
+                                React.createElement('option', { value: 'rename' }, t(locale, 'skills.conflict.rename')),
+                              )
+                            : null,
+                        ),
+                      ),
+                    )
+                  }),
+                ),
+              ),
+            ),
+      )
+    }
+
+    return React.createElement(
+      'div',
+      { className: 'dsh-si-wrap', 'data-session-import-settings': 'true' },
+      React.createElement(
+        'div',
+        null,
+        React.createElement('h3', { className: 'dsh-si-title' }, t(locale, 'panel.title')),
+        React.createElement('p', { className: 'dsh-si-sub' }, t(locale, 'panel.subtitle')),
+      ),
+
+      // 3-Tab Switcher: Sessions / Skills / MCP
+      React.createElement(
+        'div',
+        { className: 'dsh-si-main-tabs', role: 'tablist' },
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            role: 'tab',
+            className: 'dsh-si-main-tab',
+            'data-active': activeTab === 'sessions' ? 'true' : undefined,
+            onClick: () => setActiveTab('sessions'),
+          },
+          t(locale, 'tabs.sessions'),
         ),
         React.createElement(
           'button',
           {
             type: 'button',
-            className: 'dsh-si-btn dsh-si-btn-primary',
-            disabled: importing || selectedStats.total === 0,
-            onClick: () => void handleImport(),
+            role: 'tab',
+            className: 'dsh-si-main-tab',
+            'data-active': activeTab === 'skills' ? 'true' : undefined,
+            onClick: () => setActiveTab('skills'),
           },
-          importing
-            ? t(locale, 'actions.importing')
-            : t(locale, 'actions.importSelected', { count: selectedStats.total }),
+          t(locale, 'tabs.skills'),
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            role: 'tab',
+            className: 'dsh-si-main-tab',
+            'data-active': activeTab === 'mcp' ? 'true' : undefined,
+            onClick: () => setActiveTab('mcp'),
+          },
+          t(locale, 'tabs.mcp'),
         ),
       ),
+
+      errorMsg
+        ? React.createElement('div', { className: 'dsh-si-banner dsh-si-banner-err', role: 'alert' }, errorMsg)
+        : null,
+
+      activeTab === 'skills'
+        ? renderSkillsTab()
+        : activeTab === 'mcp'
+          ? renderMcpTab()
+          : React.createElement(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '14px' }, 'data-import-tab-panel': 'sessions' },
+              // Primary actions
+              React.createElement(
+                'div',
+                { className: 'dsh-si-toolbar' },
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-si-btn dsh-si-btn-primary',
+                    disabled: scanning,
+                    onClick: () => void runScan(''),
+                  },
+                  scanning ? t(locale, 'actions.scanning') : t(locale, 'actions.scanAll'),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-si-btn',
+                    disabled: visibleItems.length === 0,
+                    onClick: () =>
+                      setSelectedKeys(
+                        visibleItems.filter((it) => it.status !== 'imported').map((it) => it.key),
+                      ),
+                  },
+                  t(locale, 'actions.selectActionable'),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-si-btn',
+                    disabled: selectedKeys.length === 0,
+                    onClick: () => setSelectedKeys([]),
+                  },
+                  t(locale, 'actions.clearSelection'),
+                ),
+              ),
+
+              // Custom directory picker
+              React.createElement(
+                'div',
+                {
+                  className: 'dsh-si-custom-row',
+                  'data-can-pick-directory': canPickDirectory ? 'true' : 'false',
+                },
+                React.createElement('input', {
+                  type: 'text',
+                  className: 'dsh-si-input',
+                  value: customDir,
+                  placeholder: t(locale, 'customDir.placeholder'),
+                  'aria-label': t(locale, 'customDir.label'),
+                  onChange: (e: Event) => setCustomDir((e.target as HTMLInputElement).value),
+                }),
+                React.createElement(
+                  'button',
+                  { type: 'button', className: 'dsh-si-btn', onClick: () => void handlePickDir() },
+                  t(locale, 'actions.pickDirectory'),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-si-btn',
+                    disabled: scanning || !safeTrim(customDir),
+                    onClick: () => void runScan(safeTrim(customDir)),
+                  },
+                  t(locale, 'actions.scanCustomDir'),
+                ),
+              ),
+              bridgeNotice
+                ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'customDir.fallbackNotice'))
+                : null,
+
+              // Saved directories chips
+              savedDirs.length > 0
+                ? React.createElement(
+                    'div',
+                    { className: 'dsh-si-banner' },
+                    React.createElement(
+                      'div',
+                      { style: { fontWeight: 550, marginBottom: '6px' } },
+                      t(locale, 'savedDirs.heading', { count: savedDirs.length }),
+                    ),
+                    React.createElement(
+                      'div',
+                      { className: 'dsh-si-chip-row' },
+                      ...savedDirs.map((dir) =>
+                        React.createElement(
+                          'span',
+                          { key: dir.path, className: 'dsh-si-chip', style: { opacity: dir.enabled ? 1 : 0.55 } },
+                          React.createElement('span', { className: 'dsh-si-code' }, dir.label ? `${dir.label}: ${dir.path}` : dir.path),
+                          React.createElement(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => void mutateSavedDir('toggle', dir.path, !dir.enabled),
+                            },
+                            dir.enabled ? t(locale, 'savedDirs.disable') : t(locale, 'savedDirs.enable'),
+                          ),
+                          React.createElement(
+                            'button',
+                            {
+                              type: 'button',
+                              onClick: () => void mutateSavedDir('remove', dir.path),
+                            },
+                            t(locale, 'savedDirs.remove'),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+
+              // Scan / truncated / discovered / import banners
+              scanResult?.truncated
+                ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'warnings.truncated'))
+                : null,
+              scanResult && scanResult.discoveredRoots && scanResult.discoveredRoots.some((r) => r.layer === 'L4' || r.layer === 'L3')
+                ? React.createElement(
+                    'div',
+                    { className: 'dsh-si-banner' },
+                    React.createElement(
+                      'div',
+                      { style: { fontWeight: 550, marginBottom: '4px' } },
+                      t(locale, 'savedDirs.discoveredHeading', {
+                        count: scanResult.discoveredRoots.filter((r) => r.layer === 'L4' || r.layer === 'L3').length,
+                      }),
+                    ),
+                    React.createElement(
+                      'div',
+                      { className: 'dsh-si-chip-row' },
+                      ...scanResult.discoveredRoots
+                        .filter((r) => r.layer === 'L4' || r.layer === 'L3')
+                        .map((r) =>
+                          React.createElement(
+                            'span',
+                            { key: `${r.source}:${r.path}`, className: 'dsh-si-chip' },
+                            React.createElement('span', { className: 'dsh-si-code' }, `[${r.layer}] ${r.path}`),
+                          ),
+                        ),
+                    ),
+                  )
+                : null,
+              scanResult
+                ? React.createElement(
+                    'div',
+                    { className: 'dsh-si-banner' },
+                    t(locale, 'stats.summary', {
+                      total: scanResult.items.length,
+                      newCount: scanResult.countsByStatus.new,
+                      appendableCount: scanResult.countsByStatus.appendable,
+                      importedCount: scanResult.countsByStatus.imported,
+                    }),
+                  )
+                : null,
+              importResult
+                ? React.createElement(
+                    'div',
+                    { className: 'dsh-si-banner' },
+                    React.createElement(
+                      'div',
+                      null,
+                      t(locale, 'result.summary', {
+                        imported: importResult.summary.imported,
+                        appended: importResult.summary.appended,
+                        skipped: importResult.summary.skipped,
+                        failed: importResult.summary.failed,
+                      }),
+                    ),
+                    React.createElement(
+                      'div',
+                      { style: { marginTop: '3px', color: 'var(--dsw-alias-label-secondary)' } },
+                      settledCount > 0
+                        ? t(locale, 'result.settledHint', { count: settledCount })
+                        : t(locale, 'result.refreshedHint'),
+                    ),
+                  )
+                : null,
+
+              // Source filter tabs + Grouped/Flat view switcher
+              React.createElement(
+                'div',
+                { className: 'dsh-si-tabs' },
+                React.createElement(
+                  'div',
+                  { className: 'dsh-si-pill-row' },
+                  ...SOURCE_OPTIONS.map((src) => {
+                    const count =
+                      src === 'all'
+                        ? allItems.length
+                        : (scanResult?.countsBySource?.[src] ?? 0)
+                    return React.createElement(
+                      'button',
+                      {
+                        key: src,
+                        type: 'button',
+                        className: 'dsh-si-pill',
+                        'data-active': sourceFilter === src ? 'true' : undefined,
+                        onClick: () => setSourceFilter(src),
+                      },
+                      `${t(locale, sourceLabelKey(src))} (${count})`,
+                    )
+                  }),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'dsh-si-seg' },
+                  React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-active': viewMode === 'grouped' ? 'true' : undefined,
+                      onClick: () => setViewMode('grouped'),
+                    },
+                    t(locale, 'actions.viewGrouped'),
+                  ),
+                  React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      'data-active': viewMode === 'flat' ? 'true' : undefined,
+                      onClick: () => setViewMode('flat'),
+                    },
+                    t(locale, 'actions.viewFlat'),
+                  ),
+                ),
+              ),
+
+              // Sessions table (grouped with tri-state checkbox OR flat)
+              visibleItems.length === 0
+                ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'table.empty'))
+                : viewMode === 'grouped'
+                  ? React.createElement(
+                      'div',
+                      null,
+                      ...groupedItems.map(([gKey, group]) => {
+                        const actionableKeys = group.items
+                          .filter((it) => it.status !== 'imported')
+                          .map((it) => it.key)
+                        const selectedInGroup = actionableKeys.filter((k) => selectedSet.has(k)).length
+                        const allChecked = actionableKeys.length > 0 && selectedInGroup === actionableKeys.length
+                        const indeterminate = selectedInGroup > 0 && selectedInGroup < actionableKeys.length
+                        return React.createElement(
+                          'div',
+                          { key: gKey, className: 'dsh-si-group-box' },
+                          React.createElement(
+                            'div',
+                            { className: 'dsh-si-group-head' },
+                            React.createElement(
+                              'label',
+                              { className: 'dsh-si-check-label' },
+                              React.createElement('input', {
+                                type: 'checkbox',
+                                checked: allChecked,
+                                disabled: actionableKeys.length === 0,
+                                ref: (el: HTMLInputElement | null) => {
+                                  if (el) el.indeterminate = indeterminate
+                                },
+                                onChange: () => toggleGroupKeys(actionableKeys, !allChecked),
+                              }),
+                              React.createElement('span', null, group.label),
+                            ),
+                            React.createElement(
+                              'span',
+                              { style: { fontVariantNumeric: 'tabular-nums', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary)' } },
+                              `${selectedInGroup}/${group.items.length}`,
+                            ),
+                          ),
+                          React.createElement(
+                            'table',
+                            { className: 'dsh-si-table' },
+                            React.createElement(
+                              'thead',
+                              null,
+                              React.createElement(
+                                'tr',
+                                null,
+                                React.createElement('th', null, t(locale, 'table.select')),
+                                React.createElement('th', null, t(locale, 'table.source')),
+                                React.createElement('th', null, t(locale, 'table.project')),
+                                React.createElement('th', null, t(locale, 'table.title')),
+                                React.createElement('th', null, t(locale, 'table.messages')),
+                                React.createElement('th', null, t(locale, 'table.status')),
+                              ),
+                            ),
+                            React.createElement('tbody', null, ...group.items.map(renderRow)),
+                          ),
+                        )
+                      }),
+                    )
+                  : React.createElement(
+                      'div',
+                      { className: 'dsh-si-group-box' },
+                      React.createElement(
+                        'table',
+                        { className: 'dsh-si-table' },
+                        React.createElement(
+                          'thead',
+                          null,
+                          React.createElement(
+                            'tr',
+                            null,
+                            React.createElement('th', null, t(locale, 'table.select')),
+                            React.createElement('th', null, t(locale, 'table.source')),
+                            React.createElement('th', null, t(locale, 'table.project')),
+                            React.createElement('th', null, t(locale, 'table.title')),
+                            React.createElement('th', null, t(locale, 'table.messages')),
+                            React.createElement('th', null, t(locale, 'table.status')),
+                          ),
+                        ),
+                        React.createElement('tbody', null, ...visibleItems.map(renderRow)),
+                      ),
+                    ),
+
+              // Warnings disclosure
+              scanResult && scanResult.warnings.length > 0
+                ? React.createElement(
+                    'details',
+                    { className: 'dsh-si-banner' },
+                    React.createElement(
+                      'summary',
+                      { style: { cursor: 'pointer', fontWeight: 550 } },
+                      t(locale, 'warnings.heading', { count: scanResult.warnings.length }),
+                    ),
+                    React.createElement(
+                      'ul',
+                      { style: { margin: '6px 0 0 0', paddingLeft: '16px' } },
+                      ...scanResult.warnings.map((w, idx) =>
+                        React.createElement(
+                          'li',
+                          { key: `${w.source}-${idx}` },
+                          `[${w.source}] ${w.path ? `${w.path}: ` : ''}${w.message}`,
+                        ),
+                      ),
+                    ),
+                  )
+                : null,
+
+              // Sticky bottom summary & import action bar
+              React.createElement(
+                'div',
+                { className: 'dsh-si-sticky-bar' },
+                React.createElement(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: '4px' } },
+                  React.createElement(
+                    'span',
+                    { style: { fontSize: '12px', fontWeight: 550 } },
+                    t(locale, 'sticky.selectionSummary', {
+                      count: selectedStats.total,
+                      newCount: selectedStats.newCount,
+                      appendableCount: selectedStats.appendableCount,
+                    }),
+                  ),
+                  React.createElement(
+                    'label',
+                    { className: 'dsh-si-check-label' },
+                    React.createElement('input', {
+                      type: 'checkbox',
+                      checked: settleAfterImport,
+                      onChange: (e: Event) => setSettleAfterImport((e.target as HTMLInputElement).checked),
+                    }),
+                    React.createElement('span', null, t(locale, 'actions.settleAfterImport')),
+                  ),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-si-btn dsh-si-btn-primary',
+                    disabled: importing || selectedStats.total === 0,
+                    onClick: () => void handleImport(),
+                  },
+                  importing
+                    ? t(locale, 'actions.importing')
+                    : t(locale, 'actions.importSelected', { count: selectedStats.total }),
+                ),
+              ),
+            ),
     )
   }
 }
@@ -1050,12 +2023,22 @@ export function apply(ctx: ClientPluginContext): void {
     registerLocales()
   }
 
-  if (!ctx.slots) return
-  const Panel = createSessionImportSettingsSection(ctx, bridge)
+  const slots = ctx.slots
+  if (!slots) return
+  const InnerPanel = createSessionImportSettingsSection(ctx, bridge)
+  const Panel = function SessionImportSafeSettingsSection(): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+    const Boundary = getImportSectionErrorBoundary(React)
+    return React.createElement(Boundary, {
+      locale,
+      renderChild: (resetKey: number) => React.createElement(InnerPanel, { key: resetKey }),
+    })
+  }
 
   // Only settings.section + settings.section.icon (NO sidebar.footer.action)
-  ctx.slots.inject('settings.section', () =>
-    ctx.slots.register(
+  slots.inject('settings.section', () =>
+    slots.register(
       {
         name: 'settings.section',
         id: SETTINGS_PANEL_ID,
@@ -1066,8 +2049,8 @@ export function apply(ctx: ClientPluginContext): void {
     ),
   )
 
-  ctx.slots.inject('settings.section.icon', () =>
-    ctx.slots.register(
+  slots.inject('settings.section.icon', () =>
+    slots.register(
       {
         name: 'settings.section.icon',
         id: SETTINGS_PANEL_ID,

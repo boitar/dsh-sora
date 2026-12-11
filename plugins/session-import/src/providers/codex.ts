@@ -8,7 +8,15 @@
  */
 
 import { basename, join } from 'node:path'
-import { readFileBounded, walkFilesSafely } from '../core/security.ts'
+import {
+  dedupExistingRealDirs,
+  readCodexConfigDirHints,
+} from '../core/discovery.ts'
+import {
+  getEnvCaseInsensitive,
+  readFileBounded,
+  walkFilesSafelyWithMeta,
+} from '../core/security.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -178,40 +186,74 @@ export function resolveGenealogyRoot(
   return currentId
 }
 
+async function resolveCodexRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.customDir) {
+    return await dedupExistingRealDirs([ctx.customDir])
+  }
+  const candidates: string[] = []
+  const envCodexHome = getEnvCaseInsensitive(ctx.env, 'CODEX_HOME')
+  if (envCodexHome) {
+    candidates.push(join(envCodexHome, 'sessions'))
+    candidates.push(join(envCodexHome, 'archived_sessions'))
+    const envHints = await readCodexConfigDirHints(join(envCodexHome, 'config.toml'), ctx.homeDir)
+    candidates.push(...envHints)
+  }
+
+  const defaultCodexHome = join(ctx.homeDir, '.codex')
+  candidates.push(join(defaultCodexHome, 'sessions'))
+  candidates.push(join(defaultCodexHome, 'archived_sessions'))
+  const defaultHints = await readCodexConfigDirHints(join(defaultCodexHome, 'config.toml'), ctx.homeDir)
+  candidates.push(...defaultHints)
+
+  if (ctx.extraRootsBySource?.codex) candidates.push(...ctx.extraRootsBySource.codex)
+  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
+
+  return await dedupExistingRealDirs(candidates)
+}
+
 export const codexProvider: SessionProvider = {
   id: 'codex',
 
-  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const rootDir = ctx.customDir
-      ?? (ctx.env.CODEX_HOME?.trim()
-        ? join(ctx.env.CODEX_HOME.trim(), 'sessions')
-        : join(ctx.homeDir, '.codex', 'sessions'))
+  resolveRoots: resolveCodexRoots,
 
-    const files = await walkFilesSafely(
-      rootDir,
-      (_full, name) => name.startsWith('rollout-') && name.endsWith('.jsonl'),
-    )
+  async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
+    const roots = await resolveCodexRoots(ctx)
 
     const rollouts: CodexRollout[] = []
-    for (const filePath of files) {
-      try {
-        const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
-        const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
-        if (badLines > 0) {
+    const seenFiles = new Set<string>()
+    for (const rootDir of roots) {
+      const walked = await walkFilesSafelyWithMeta(
+        rootDir,
+        (_full, name) => name.startsWith('rollout-') && name.endsWith('.jsonl'),
+        {
+          ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+          ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+        },
+      )
+      if (walked.truncated) ctx.onTruncated?.()
+
+      for (const filePath of walked.files) {
+        if (seenFiles.has(filePath)) continue
+        seenFiles.add(filePath)
+        try {
+          const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)
+          const { records, badLines } = parseJsonlRecords(raw.toString('utf8'))
+          if (badLines > 0) {
+            ctx.warnings.push({
+              source: 'codex',
+              path: filePath,
+              message: `Skipped ${badLines} malformed JSONL line(s)`,
+            })
+          }
+          const parsed = parseCodexRollout(records, filePath)
+          if (parsed) rollouts.push(parsed)
+        } catch (err) {
           ctx.warnings.push({
             source: 'codex',
             path: filePath,
-            message: `Skipped ${badLines} malformed JSONL line(s)`,
+            message: err instanceof Error ? err.message : String(err),
           })
         }
-        const parsed = parseCodexRollout(records, filePath)
-        if (parsed) rollouts.push(parsed)
-      } catch (err) {
-        ctx.warnings.push({
-          source: 'codex',
-          path: filePath,
-          message: err instanceof Error ? err.message : String(err),
-        })
       }
     }
 

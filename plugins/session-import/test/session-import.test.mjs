@@ -7,31 +7,60 @@ import { describe, it } from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 
 import {
+  API_MCP_IMPORT_PATH,
+  API_MCP_PROBE_PATH,
+  API_MCP_SCAN_PATH,
+  API_SAVED_DIRS_PATH,
+  API_SKILLS_IMPORT_PATH,
+  API_SKILLS_SCAN_PATH,
+  McpImportManager,
   SessionImportEngine,
+  SkillImportManager,
   appendV4SessionMessages,
   apply,
+  assertMcpTemplateSyntax,
   assertSafeSubpath,
+  buildMcpCredentialRef,
   buildV4Events,
   buildV4Header,
   classifyWorkspaceAssignment,
+  copyDirSafely,
   decodeV4Log,
   decompressZstdBounded,
   encodeV4Log,
+  enforceOwnerAdmission,
+  getEnvCaseInsensitive,
   isCrossPlatformAbsolutePath,
   loadDedupIndex,
+  loadSavedDirs,
+  normalizeMcpServerName,
+  normalizeSkillFrontmatter,
+  normalizeUserPath,
+  parseJsonc,
+  parseTomlMcp,
   persistNewV4Session,
+  probeNonSystemFixedDrives,
   readFileBounded,
   readV4SessionFile,
   reconstructHyphenEncodedPath,
+  removeSavedDir,
   resolveGitWorktreeMainRepo,
+  sanitizeNonSystemFixedDrives,
   sanitizeSessionDirName,
   sessionArtifactPath,
+  setSavedDirEnabled,
+  stripJsonc,
+  upsertSavedDir,
+  walkFilesSafelyWithMeta,
   withPathLock,
 } from '../src/index.ts'
 import { DesktopShellBridge } from '../src/client/bridge.ts'
 import {
   SETTINGS_PANEL_ID,
   apply as applyClient,
+  evaluatePickDirectoryOutcome,
+  getImportSectionErrorBoundary,
+  safeTrim,
   settleImportedSessionsInTaskSidebar,
 } from '../src/client/index.ts'
 import { SESSION_IMPORT_MESSAGES, resolveLocale, t } from '../src/client/locales.ts'
@@ -1202,6 +1231,728 @@ describe('@dsh-mygo/dsh-session-import', () => {
         () => readFileBounded(sparseFile, 64 * 1024, homeDir),
         { code: 'FILE_TOO_LARGE' },
       )
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('fixes P0 directory picker contract: 4-state outcome, probe fixedDrives, safeTrim, and local ErrorBoundary', async () => {
+    // 1. DesktopShellBridge.probe returns { available, pickDirectory, csrfToken, fixedDrives }
+    const bridge = new DesktopShellBridge(async (url, init) => {
+      if (url === '/__dsh_mygo/api/bridge-config') {
+        assert.equal(init?.method, 'GET')
+        return new Response(JSON.stringify({
+          ok: true,
+          csrfToken: 'tok-xyz',
+          capabilities: { pickDirectory: true },
+          fixedDrives: ['C:\\', 'D:\\', 'D:\\', ''],
+        }), { status: 200 })
+      }
+      if (url === '/__dsh_mygo/api/pick-directory') {
+        return new Response(JSON.stringify({ ok: true, canceled: false, path: '  /tmp/my-dir  ' }), { status: 200 })
+      }
+      return new Response('not found', { status: 404 })
+    })
+
+    const caps = await bridge.probe()
+    assert.equal(caps.available, true)
+    assert.equal(caps.pickDirectory, true)
+    assert.equal(caps.csrfToken, 'tok-xyz')
+    assert.deepEqual(caps.fixedDrives, ['C:\\', 'D:\\'])
+
+    const picked = await bridge.pickDirectory('Pick')
+    assert.deepEqual(picked, { supported: true, canceled: false, path: '/tmp/my-dir' })
+
+    // 2. 4-state reducer guarantees PickDirectoryOutcome never leaks object into customDir
+    assert.deepEqual(evaluatePickDirectoryOutcome({ supported: false, canceled: false }), { kind: 'unsupported' })
+    assert.deepEqual(evaluatePickDirectoryOutcome({ supported: true, canceled: false, error: 'Dialog failed' }), { kind: 'error', error: 'Dialog failed' })
+    assert.deepEqual(evaluatePickDirectoryOutcome({ supported: true, canceled: true }), { kind: 'canceled' })
+    assert.deepEqual(evaluatePickDirectoryOutcome({ supported: true, canceled: false, path: '   ' }), { kind: 'canceled' })
+    assert.deepEqual(evaluatePickDirectoryOutcome({ supported: true, canceled: false, path: ' /data/sessions ' }), { kind: 'selected', path: '/data/sessions' })
+    assert.equal(safeTrim({ supported: true }), '')
+    assert.equal(safeTrim('  /ok  '), '/ok')
+
+    // 3. ImportSectionErrorBoundary catches render errors locally and resets cleanly
+    class FakeComponent {
+      constructor(props) {
+        this.props = props
+        this.state = {}
+      }
+      setState(next) {
+        const patch = typeof next === 'function' ? next(this.state) : next
+        this.state = { ...this.state, ...patch }
+      }
+      render() { return null }
+    }
+    const fakeReact = {
+      Component: FakeComponent,
+      createElement: (type, props, ...children) => ({ type, props, children }),
+      useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useMemo: (f) => f(),
+    }
+    const BoundaryCtor = getImportSectionErrorBoundary(fakeReact)
+    const inst = new BoundaryCtor({ locale: 'zh', renderChild: (k) => ({ okChild: k }) })
+    assert.deepEqual(inst.render(), { okChild: 0 })
+
+    // Simulate uncaught render error
+    inst.setState(BoundaryCtor.getDerivedStateFromError(new Error('Simulated white-screen crash')))
+    const errTree = inst.render()
+    assert.equal(errTree.props['data-session-import-error-boundary'], 'true')
+    const resetBtn = errTree.children[0].children.find((c) => c && c.type === 'button')
+    assert.ok(resetBtn?.props?.onClick, 'ErrorBoundary must render Reset Panel button')
+    resetBtn.props.onClick()
+    assert.deepEqual(inst.render(), { okChild: 1 }, 'Reset button must clear error state and remount child')
+  })
+
+  it('hardens normalizeUserPath (UNC/device/bare-drive), getEnvCaseInsensitive, and walkFilesSafelyWithMeta budgets', async () => {
+    assert.throws(() => normalizeUserPath('\\\\server\\share\\dir'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('//server/share/dir'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('\\\\?\\C:\\Users\\alice'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('\\\\.\\PhysicalDrive0'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('D:'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('D:relative\\path'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('bad\0path'), { code: 'INVALID_PATH' })
+    assert.equal(normalizeUserPath('  D:\\sessions  '), 'D:\\sessions')
+    assert.equal(normalizeUserPath('/tmp/sessions'), '/tmp/sessions')
+
+    assert.equal(getEnvCaseInsensitive({ codex_home: ' /custom/codex ' }, 'CODEX_HOME'), '/custom/codex')
+    assert.equal(getEnvCaseInsensitive({ Path: 'C:\\bin' }, 'PATH'), 'C:\\bin')
+    assert.equal(getEnvCaseInsensitive({}, 'MISSING'), undefined)
+
+    const { root, homeDir } = await makeTempSandbox()
+    try {
+      await mkdir(join(homeDir, 'node_modules', 'pkg'), { recursive: true })
+      await mkdir(join(homeDir, '.git', 'objects'), { recursive: true })
+      await mkdir(join(homeDir, '$RECYCLE.BIN'), { recursive: true })
+      await mkdir(join(homeDir, 'AppData', 'Local', 'Temp'), { recursive: true })
+      await mkdir(join(homeDir, 'valid'), { recursive: true })
+
+      await writeFile(join(homeDir, 'node_modules', 'pkg', 'a.jsonl'), '{}', 'utf8')
+      await writeFile(join(homeDir, '.git', 'objects', 'b.jsonl'), '{}', 'utf8')
+      await writeFile(join(homeDir, '$RECYCLE.BIN', 'c.jsonl'), '{}', 'utf8')
+      await writeFile(join(homeDir, 'AppData', 'Local', 'Temp', 'd.jsonl'), '{}', 'utf8')
+      for (let i = 0; i < 8; i += 1) {
+        await writeFile(join(homeDir, 'valid', `s-${i}.jsonl`), '{}', 'utf8')
+      }
+
+      const fullWalk = await walkFilesSafelyWithMeta(homeDir, (_f, n) => n.endsWith('.jsonl'))
+      assert.equal(fullWalk.truncated, false)
+      assert.equal(fullWalk.files.length, 8, 'blacklisted directories must be skipped completely')
+
+      const cappedWalk = await walkFilesSafelyWithMeta(homeDir, (_f, n) => n.endsWith('.jsonl'), { maxFiles: 3 })
+      assert.equal(cappedWalk.truncated, true)
+      assert.equal(cappedWalk.files.length, 3, 'maxFiles budget must cap files and set truncated=true')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('supports 4-layer discovery (L1 env, L2 config pointers, L3 saved-dirs lock/blocklist, L4 O(1) non-C drive probe)', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // L1 + L2: Pi env agent dir + settings.json#sessionDir + default ~/.pi/agent/sessions union
+      const piEnvAgent = join(root, 'pi-env-agent')
+      const piSettingsTarget = join(root, 'pi-settings-sessions')
+      const piDefaultSessions = join(homeDir, '.pi', 'agent', 'sessions', '--Users-alice-p1--')
+      await mkdir(join(piEnvAgent, 'sessions'), { recursive: true })
+      await mkdir(piSettingsTarget, { recursive: true })
+      await mkdir(piDefaultSessions, { recursive: true })
+      await writeFile(join(piEnvAgent, 'settings.json'), JSON.stringify({ sessionDir: piSettingsTarget }), 'utf8')
+      const mkPi = (id, msg) => [
+        JSON.stringify({ type: 'session', version: 3, id, timestamp: 1735100000000 }),
+        JSON.stringify({ id: 'u1', parentId: null, type: 'message', timestamp: 1735100001000, message: { role: 'user', content: msg } }),
+      ].join('\n') + '\n'
+      await writeFile(join(piEnvAgent, 'sessions', 'env.jsonl'), mkPi('pi-env', 'From PI_CODING_AGENT_DIR'), 'utf8')
+      await writeFile(join(piSettingsTarget, 'cfg.jsonl'), mkPi('pi-cfg', 'From settings.json'), 'utf8')
+      await writeFile(join(piDefaultSessions, 'def.jsonl'), mkPi('pi-def', 'From default pi dir'), 'utf8')
+
+      // L1 + L2: Codex CODEX_HOME union ~/.codex + archived_sessions + config.toml custom dir
+      const codexCustomHome = join(root, 'codex-custom')
+      const codexFromToml = join(root, 'codex-toml-sessions')
+      await mkdir(join(codexCustomHome, 'archived_sessions'), { recursive: true })
+      await mkdir(join(homeDir, '.codex', 'sessions'), { recursive: true })
+      await mkdir(codexFromToml, { recursive: true })
+      await writeFile(join(codexCustomHome, 'config.toml'), `sessions_dir = '${codexFromToml}'\n`, 'utf8')
+      const mkCodex = (id, msg) => [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735100010000, payload: { id, cwd: '/work/cx' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735100011000, payload: { type: 'user_message', message: msg } }),
+      ].join('\n') + '\n'
+      await writeFile(join(codexCustomHome, 'archived_sessions', 'rollout-arch.jsonl'), mkCodex('cx-arch', 'Archived rollout'), 'utf8')
+      await writeFile(join(homeDir, '.codex', 'sessions', 'rollout-def.jsonl'), mkCodex('cx-def', 'Default codex rollout'), 'utf8')
+      await writeFile(join(codexFromToml, 'rollout-toml.jsonl'), mkCodex('cx-toml', 'Config toml rollout'), 'utf8')
+
+      // L1 + L2: DSH auto-includes ~/.dsh/sessions when dshHome !== ~/.dsh
+      const legacyDshDir = join(homeDir, '.dsh', 'sessions', 'legacy-dsh-1')
+      await mkdir(legacyDshDir, { recursive: true })
+      const fakeDsh = {
+        source: 'dsh',
+        sourceSessionId: 'legacy-dsh-1',
+        title: 'Legacy ~/.dsh Session',
+        createdAt: 1735100020000,
+        updatedAt: 1735100021000,
+        sourcePaths: [],
+        messages: [{ role: 'user', content: 'Hello from ~/.dsh', timestamp: 1735100020000 }],
+      }
+      await writeFile(
+        join(legacyDshDir, 'session.v4.jsonl.zstd'),
+        encodeV4Log(buildV4Header('legacy-dsh-1', fakeDsh), buildV4Events(fakeDsh.messages).events, 'zstd'),
+      )
+
+      // L3: saved-dirs concurrent upsert + symlink rejection + remove
+      const savedDir1 = join(root, 'saved-custom-1')
+      await mkdir(savedDir1, { recursive: true })
+      await Promise.all([
+        upsertSavedDir(dshHome, { path: savedDir1, label: 'Work Backup' }),
+        upsertSavedDir(dshHome, { path: savedDir1, label: 'Work Backup' }),
+      ])
+      const loadedSaved = await loadSavedDirs(dshHome)
+      assert.equal(loadedSaved.dirs.length, 1, 'saved-dirs must deduplicate canonical paths')
+      const savedReal = await realpath(savedDir1)
+      assert.equal(loadedSaved.dirs[0].path, savedReal)
+
+      // L4: sanitizeNonSystemFixedDrives rejects arbitrary paths & skips C:\
+      assert.deepEqual(
+        sanitizeNonSystemFixedDrives(['C:\\', 'd:\\', 'D:\\', 'E:\\evil\\path', '\\\\unc\\share', 'F:'], { SystemDrive: 'C:' }),
+        ['D:\\'],
+      )
+
+      // L4: O(1) fixed-anchor probe on simulated D:\ drive + symlink escape rejection + L3 enabled:false suppression
+      const fakeDriveD = join(root, 'drive-d')
+      const dClaudeProjects = join(fakeDriveD, '.claude', 'projects', '-D-work-app')
+      const dSymlinkEscape = join(fakeDriveD, '.codex')
+      const outsideTarget = join(root, 'outside-codex')
+      await mkdir(dClaudeProjects, { recursive: true })
+      await mkdir(join(outsideTarget, 'sessions'), { recursive: true })
+      await symlink(outsideTarget, dSymlinkEscape)
+      await writeFile(
+        join(dClaudeProjects, 'd-cc-1.jsonl'),
+        JSON.stringify({ type: 'user', sessionId: 'd-cc-1', timestamp: 1735100030000, message: { role: 'user', content: 'Session on D drive' } }) + '\n',
+        'utf8',
+      )
+
+      const engine = new SessionImportEngine()
+      const scanRes = await engine.scan({
+        homeDir,
+        dshHome,
+        env: { pi_coding_agent_dir: piEnvAgent, codex_home: codexCustomHome },
+        fixedDrives: ['C:\\', 'D:\\'],
+        driveRootMapper: (d) => (d === 'D:\\' ? fakeDriveD : undefined),
+      })
+
+      assert.equal(scanRes.countsBySource.pi, 3, 'Pi must union env + settings.json + default dir')
+      assert.equal(scanRes.countsBySource.codex, 3, 'Codex must union CODEX_HOME/archived_sessions + ~/.codex/sessions + config.toml')
+      assert.equal(scanRes.countsBySource.dsh, 1, 'DSH must auto-include ~/.dsh/sessions when dshHome differs')
+      assert.equal(scanRes.countsBySource['claude-code'], 1, 'L4 must discover D:\\.claude\\projects')
+      assert.ok(scanRes.discoveredRoots?.some((r) => r.layer === 'L4' && r.source === 'claude-code'))
+      assert.ok(!scanRes.discoveredRoots?.some((r) => r.layer === 'L4' && r.source === 'codex'), 'L4 must reject symlinked D:\\.codex')
+
+      // Disable the L4-discovered D:\.claude\projects via L3 saved-dirs (`enabled: false`) -> must suppress on next scan!
+      const dClaudeReal = await realpath(join(fakeDriveD, '.claude', 'projects'))
+      await setSavedDirEnabled(dshHome, dClaudeReal, false)
+      const suppressedL4 = await probeNonSystemFixedDrives({
+        fixedDrives: ['D:\\'],
+        homeDir,
+        env: {},
+        disabledPathKeys: new Set([dClaudeReal.replace(/\\/g, '/')]),
+        driveRootMapper: (d) => (d === 'D:\\' ? fakeDriveD : undefined),
+      })
+      assert.equal(suppressedL4.length, 0, 'enabled:false saved dir must suppress L4 auto-discovery')
+
+      const scanAfterDisable = await engine.scan({
+        homeDir,
+        dshHome,
+        env: {},
+        sources: ['claude-code'],
+        fixedDrives: ['D:\\'],
+        driveRootMapper: (d) => (d === 'D:\\' ? fakeDriveD : undefined),
+      })
+      assert.equal(scanAfterDisable.countsBySource['claude-code'], 0, 'disabled L4 root must not be silently re-scanned')
+
+      await removeSavedDir(dshHome, savedDir1)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('parses JSONC (preserving URLs) and TOML MCP configs (quoted names, inline tables, Windows literal paths)', () => {
+    const jsoncRaw = `\uFEFF{
+      // Leading comment
+      "mcp": {
+        "docs": {
+          "type": "remote",
+          "url": "https://api.example.com/v1//mcp/*keep*/", // trailing comment
+          "headers": {
+            "X-Note": "a, b /* not comment */",
+          },
+        },
+      },
+    }`
+    const parsedJsonc = parseJsonc(jsoncRaw)
+    assert.equal(parsedJsonc.mcp.docs.url, 'https://api.example.com/v1//mcp/*keep*/')
+    assert.equal(parsedJsonc.mcp.docs.headers['X-Note'], 'a, b /* not comment */')
+    assert.ok(!stripJsonc(jsoncRaw).includes('// trailing comment'))
+
+    const tomlRaw = `
+# Global comment
+[mcp_servers."my.dotted.server"]
+command = 'C:\\Program Files\\MyTool\\bin\\mcp.exe' # literal Windows path
+args = [
+  "--mode=prod",
+  "value#with#hash",
+]
+enabled = true
+
+[mcp_servers."my.dotted.server".env]
+API_ENDPOINT = "https://mcp.example.com/#frag"
+
+[mcp_servers.remote_srv]
+url = "https://remote.example.com/mcp"
+bearer_token_env_var = "REMOTE_TOKEN"
+http_headers = { "X-Client" = "codex", "X-Tag" = 'a#b' }
+env_http_headers = { "X-Env-Auth" = "EXTRA_HDR_TOKEN" }
+`
+    const toml = parseTomlMcp(tomlRaw)
+    const dotted = toml.mcp_servers['my.dotted.server']
+    assert.equal(dotted.command, 'C:\\Program Files\\MyTool\\bin\\mcp.exe')
+    assert.deepEqual(dotted.args, ['--mode=prod', 'value#with#hash'])
+    assert.equal(dotted.env.API_ENDPOINT, 'https://mcp.example.com/#frag')
+    const remote = toml.mcp_servers.remote_srv
+    assert.equal(remote.bearer_token_env_var, 'REMOTE_TOKEN')
+    assert.deepEqual(remote.http_headers, { 'X-Client': 'codex', 'X-Tag': 'a#b' })
+    assert.deepEqual(remote.env_http_headers, { 'X-Env-Auth': 'EXTRA_HDR_TOKEN' })
+  })
+
+  it('scans & imports Skills safely: symlink/size/reserved-name guards, BOM+CRLF frontmatter migration, ~/.agents dedup, and rollback', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // 1. Frontmatter normalization unit test (BOM + CRLF + legacy camelCase migration + untouched body)
+      const bodyPayload = '# Heading\r\n\r\nKeep `---` and code blocks byte-for-byte!\r\n'
+      const rawMd = `\uFEFF---\r\nname: My_Cool Skill!\r\ndescription: Does useful work\r\ndisableModelInvocation: true\r\nuserInvocable: false\r\ncustom-tag: keep-me\r\n---\r\n${bodyPayload}`
+      const norm = normalizeSkillFrontmatter(rawMd, 'fallback')
+      assert.equal(norm.ok, true)
+      assert.equal(norm.targetName, 'my-cool-skill')
+      assert.deepEqual(norm.migratedKeys, ['disableModelInvocation', 'userInvocable'])
+      assert.ok(norm.normalizedContent.includes('disable-model-invocation: true'))
+      assert.ok(norm.normalizedContent.includes('user-invocable: false'))
+      assert.ok(norm.normalizedContent.includes('custom-tag: keep-me'))
+      assert.ok(!norm.normalizedContent.includes('disableModelInvocation'))
+      assert.ok(norm.normalizedContent.endsWith(bodyPayload), 'Markdown body must stay byte-for-byte untouched')
+
+      // Missing description -> invalid (never fabricated)
+      const missingDesc = normalizeSkillFrontmatter('---\nname: no-desc\n---\nHello\n', 'no-desc')
+      assert.equal(missingDesc.ok, false)
+      assert.equal(missingDesc.invalidReason, 'missing_description')
+
+      // 2. copyDirSafely refuses symlinks, Windows reserved device names, and oversized files
+      const badSymlinkSkill = join(root, 'bad-symlink-skill')
+      await mkdir(badSymlinkSkill, { recursive: true })
+      await writeFile(join(badSymlinkSkill, 'SKILL.md'), '---\nname: bad\ndescription: bad\n---\n', 'utf8')
+      await symlink(join(root, 'missing-or-outside'), join(badSymlinkSkill, 'link.txt'))
+      await assert.rejects(
+        () => copyDirSafely(badSymlinkSkill, join(root, 'out-1')),
+        { code: 'SYMLINK_ESCAPE' },
+      )
+
+      const reservedNameSkill = join(root, 'reserved-name-skill')
+      await mkdir(reservedNameSkill, { recursive: true })
+      await writeFile(join(reservedNameSkill, 'NUL.txt'), 'nope', 'utf8')
+      await assert.rejects(
+        () => copyDirSafely(reservedNameSkill, join(root, 'out-2')),
+        { code: 'UNSAFE_FILENAME' },
+      )
+
+      const bigFileSkill = join(root, 'big-file-skill')
+      await mkdir(bigFileSkill, { recursive: true })
+      await writeFile(join(bigFileSkill, 'blob.bin'), Buffer.alloc(2 * 1024 * 1024 + 10))
+      await assert.rejects(
+        () => copyDirSafely(bigFileSkill, join(root, 'out-3')),
+        { code: 'FILE_TOO_LARGE' },
+      )
+
+      // 3. End-to-end SkillImportManager scan + ~/.agents/skills already_loaded + conflict overwrite rollback + rename
+      const nativeSkillDir = join(homeDir, '.agents', 'skills', 'native-shared')
+      await mkdir(nativeSkillDir, { recursive: true })
+      await writeFile(join(nativeSkillDir, 'SKILL.md'), '---\nname: native-shared\ndescription: Already loaded by DSH\n---\nNative body\n', 'utf8')
+
+      const claudeSkillDir = join(homeDir, '.claude', 'skills', 'CamelSkill')
+      await mkdir(join(claudeSkillDir, 'scripts'), { recursive: true })
+      await writeFile(
+        join(claudeSkillDir, 'SKILL.md'),
+        '---\nname: CamelSkill\ndescription: Imported from Claude\nmodelInvocable: false\n---\n# Guide\n',
+        'utf8',
+      )
+      await writeFile(join(claudeSkillDir, 'scripts', 'helper.txt'), 'ok', 'utf8')
+
+      // Existing skill in $DSH_HOME/skills/camel-skill to test conflict overwrite rollback & rename
+      const existingTarget = join(dshHome, 'skills', 'camel-skill')
+      await mkdir(existingTarget, { recursive: true })
+      await writeFile(join(existingTarget, 'SKILL.md'), '---\nname: camel-skill\ndescription: Original version\n---\nORIGINAL\n', 'utf8')
+
+      const mgr = new SkillImportManager()
+      const scan = await mgr.scan({ homeDir, dshHome, env: {} })
+      const nativeItem = scan.items.find((i) => i.targetName === 'native-shared')
+      const claudeItem = scan.items.find((i) => i.targetName === 'camel-skill')
+      assert.equal(nativeItem?.status, 'already_loaded')
+      assert.equal(claudeItem?.status, 'conflict')
+      assert.deepEqual(claudeItem?.migratedKeys, ['modelInvocable'])
+
+      // Overwrite with simulated publish failure -> must rollback original skill intact!
+      let renameCalls = 0
+      const failRes = await mgr.importSkills({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [{ itemId: claudeItem.itemId, conflictAction: 'overwrite' }],
+        renameImpl: async (from, to) => {
+          renameCalls += 1
+          if (renameCalls === 1) {
+            const { rename: realRename } = await import('node:fs/promises')
+            await realRename(from, to)
+            return
+          }
+          throw new Error('Simulated cross-fs publish error')
+        },
+      })
+      assert.equal(failRes.summary.failed, 1)
+      const afterRollback = await readFile(join(existingTarget, 'SKILL.md'), 'utf8')
+      assert.ok(afterRollback.includes('ORIGINAL'), 'overwrite failure must restore original target skill from backup')
+
+      // Rename import succeeds & normalizes frontmatter cleanly without leaving staging inside $DSH_HOME/skills/
+      const renameRes = await mgr.importSkills({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [{ itemId: claudeItem.itemId, conflictAction: 'rename' }],
+      })
+      assert.equal(renameRes.summary.renamed, 1)
+      const renamedMd = await readFile(join(dshHome, 'skills', 'camel-skill-imported', 'SKILL.md'), 'utf8')
+      assert.ok(renamedMd.includes('name: camel-skill-imported'))
+      assert.ok(renamedMd.includes('disable-model-invocation: true'))
+      assert.ok(!renamedMd.includes('modelInvocable'))
+      const skillsEntries = await readdir(join(dshHome, 'skills'))
+      assert.ok(!skillsEntries.some((n) => n.startsWith('.tmp')), 'staging dir must never live inside $DSH_HOME/skills/')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('scans & imports MCP across 7 sources with zero-plaintext redaction, collision guard, stdio/sse policies, 409 retry & rollback', async () => {
+    const { root, homeDir, dshHome } = await makeTempSandbox()
+    try {
+      // Dynamically constructed dummy secrets (never literal secret patterns in source)
+      const secretEnv = ['sk', 'envSecretToken987654321'].join('-')
+      const secretHdr = ['ghp', 'HeaderSecretToken12345678'].join('_')
+      const secretArg = ['sk', 'argSecretToken555555555'].join('-')
+      const secretUrlPass = 'UrlPassSecret999!'
+      const secretQuery = 'QueryApiSecret888888'
+      const hostBearerVal = 'HostEnvBearerSecret777777'
+
+      // 1. Claude Code (~/.claude.json with top-level + projects.*.mcpServers + stdio + legacy SSE)
+      await writeFile(join(homeDir, '.claude.json'), JSON.stringify({
+        mcpServers: {
+          'foo-bar': {
+            command: 'npx',
+            args: ['-y', '@example/mcp-tool', `--api-key=${secretArg}`, '--token', secretArg],
+            env: { API_KEY: secretEnv, MODE: 'prod' },
+          },
+          'legacy-sse-srv': {
+            type: 'sse',
+            url: `https://user:${secretUrlPass}@sse.example.com/events?api_key=${secretQuery}`,
+            headers: { Authorization: `Bearer ${secretHdr}` },
+          },
+        },
+        projects: {
+          '/work/demo': {
+            mcpServers: {
+              foo_bar: {
+                command: 'node',
+                args: ['server.js'],
+                env: { API_KEY: secretEnv },
+              },
+            },
+          },
+        },
+      }), 'utf8')
+
+      // 2. Codex (~/.codex/config.toml with bearer_token_env_var & missing env var)
+      await mkdir(join(homeDir, '.codex'), { recursive: true })
+      await writeFile(join(homeDir, '.codex', 'config.toml'), `
+[mcp_servers.codex_http]
+url = "https://codex.example.com/mcp"
+bearer_token_env_var = "CODEX_MCP_BEARER"
+
+[mcp_servers.codex_missing]
+url = "https://missing.example.com/mcp"
+bearer_token_env_var = "MISSING_VAR_XYZ"
+`, 'utf8')
+
+      // 3. OpenCode (JSONC with type: local, command: string[], environment, unsupported ${workspaceFolder})
+      await mkdir(join(homeDir, '.config', 'opencode'), { recursive: true })
+      await writeFile(join(homeDir, '.config', 'opencode', 'opencode.jsonc'), `{
+        // OpenCode MCP config
+        "mcp": {
+          "oc-local": {
+            "type": "local",
+            "command": ["uvx", "mcp-server-sqlite", "--db", "/tmp/a.db"],
+            "environment": { "TOKEN": "\${env:CODEX_MCP_BEARER}" },
+          },
+          "oc-bad-tpl": {
+            "type": "local",
+            "command": ["node", "\${workspaceFolder}/srv.js"],
+          },
+        },
+      }`, 'utf8')
+
+      // 4. Antigravity (serverUrl) & Pi (disabledServers)
+      await mkdir(join(homeDir, '.gemini', 'antigravity'), { recursive: true })
+      await writeFile(join(homeDir, '.gemini', 'antigravity', 'mcp_config.json'), JSON.stringify({
+        mcpServers: {
+          'ag-remote': { serverUrl: 'https://ag.example.com/mcp' },
+        },
+      }), 'utf8')
+      await mkdir(join(homeDir, '.pi', 'agent'), { recursive: true })
+      await writeFile(join(homeDir, '.pi', 'agent', 'mcp.json'), JSON.stringify({
+        mcpServers: { 'pi-disabled': { command: 'echo', args: ['hi'] } },
+        disabledServers: ['pi-disabled'],
+      }), 'utf8')
+
+      // Mock DSH host services: settings (with revision), credentials (with pre-existing collision), mcpManager (with plugin-reserved name + probe)
+      const storedCreds = new Map()
+      const preExistingRef = buildMcpCredentialRef('claude-code', 'foo-bar', 'API_KEY')
+      storedCreds.set(preExistingRef, 'PRE_EXISTING_UNRELATED_SECRET')
+
+      // Collision protection check: foo-bar vs foo_bar have DIFFERENT hashes
+      assert.notEqual(
+        buildMcpCredentialRef('claude-code', 'foo-bar', 'API_KEY'),
+        buildMcpCredentialRef('claude-code', 'foo_bar', 'API_KEY'),
+      )
+      assert.equal(normalizeMcpServerName('My Invalid.Name!!!'), 'My-Invalid-Name')
+      assert.throws(() => assertMcpTemplateSyntax('${workspaceFolder}/x', 'servers.a.cwd'))
+
+      let settingsRevision = 1
+      let settingsServers = {}
+      let conflictFailCount = 0
+      let hardFailUpdate = false
+
+      const hostServices = {
+        settings: {
+          describe: () => [{ ns: 'mcp-manager', value: { servers: { ...settingsServers } }, revision: settingsRevision }],
+          update: async (_ns, patch, expectedRevision) => {
+            if (hardFailUpdate) {
+              throw new Error('Disk full while saving settings')
+            }
+            if (conflictFailCount > 0) {
+              conflictFailCount -= 1
+              settingsRevision += 1
+              const err = new Error('conflict')
+              err.code = 'SETTINGS_CONFLICT'
+              throw err
+            }
+            assert.equal(expectedRevision, settingsRevision)
+            settingsServers = { ...settingsServers, ...(patch.servers ?? {}) }
+            settingsRevision += 1
+          },
+        },
+        credentials: {
+          describe: async (ref) => ({ configured: storedCreds.has(ref), writable: true }),
+          set: async (ref, val) => { storedCreds.set(ref, val) },
+          unset: async (ref) => { storedCreds.delete(ref) },
+        },
+        mcpManager: {
+          list: () => [{ name: 'ag-remote', configured: false }],
+          probe: async (name) => ({ ok: true, serverName: name, tools: ['ping'] }),
+        },
+      }
+
+      const mcpMgr = new McpImportManager()
+      const scan = await mcpMgr.scan({
+        homeDir,
+        dshHome,
+        env: { CODEX_MCP_BEARER: hostBearerVal },
+        hostServices,
+      })
+
+      // ZERO-PLAINTEXT REDACTION ASSERTION across entire serialized scan payload!
+      const serializedScan = JSON.stringify(scan)
+      for (const secret of [secretEnv, secretHdr, secretArg, secretUrlPass, secretQuery, hostBearerVal]) {
+        assert.ok(!serializedScan.includes(secret), `Scan payload leaked plaintext secret!`)
+      }
+
+      const stdioItem = scan.items.find((i) => i.rawName === 'foo-bar')
+      const sseItem = scan.items.find((i) => i.rawName === 'legacy-sse-srv')
+      const codexOk = scan.items.find((i) => i.rawName === 'codex_http')
+      const codexMissing = scan.items.find((i) => i.rawName === 'codex_missing')
+      const ocBadTpl = scan.items.find((i) => i.rawName === 'oc-bad-tpl')
+      const agReserved = scan.items.find((i) => i.rawName === 'ag-remote')
+
+      assert.equal(stdioItem.defaultEnabled, false, 'stdio MCP must default to enabled: false')
+      assert.equal(sseItem.legacySse, true)
+      assert.equal(sseItem.defaultSelected, false, 'legacy SSE must be unchecked by default')
+      assert.equal(codexOk.status, 'new')
+      assert.equal(codexMissing.status, 'blocked')
+      assert.equal(codexMissing.blockedReason, 'missing_env_var')
+      assert.equal(ocBadTpl.status, 'blocked')
+      assert.equal(ocBadTpl.blockedReason, 'unsupported_template')
+      assert.equal(agReserved.status, 'reserved', 'plugin-registered server name must be flagged reserved')
+
+      // Policy: plugin-reserved name refuses overwrite
+      const reservedFail = await mcpMgr.importServers({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [{ itemId: agReserved.itemId, conflictAction: 'overwrite' }],
+        hostServices,
+      })
+      assert.equal(reservedFail.summary.failed, 1)
+
+      // Policy: legacy SSE skipped without opt-in
+      const sseSkip = await mcpMgr.importServers({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [{ itemId: sseItem.itemId }],
+        hostServices,
+      })
+      assert.equal(sseSkip.summary.skipped, 1)
+
+      // Transactional rollback test: when settings.update fails, ALL newly created credentials are unset,
+      // while pre-existing unrelated credential stays untouched!
+      hardFailUpdate = true
+      const rollbackRes = await mcpMgr.importServers({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [{ itemId: stdioItem.itemId }],
+        hostServices,
+      })
+      assert.equal(rollbackRes.summary.failed, 1)
+      assert.equal(storedCreds.size, 1, 'failed settings write must rollback all newly created credentials')
+      assert.equal(storedCreds.get(preExistingRef), 'PRE_EXISTING_UNRELATED_SECRET')
+      hardFailUpdate = false
+
+      // 409 conflict retry test (1 conflict then succeeds) + stdio disabled + SSE opt-in + reserved rename + no overwrite of existing cred!
+      conflictFailCount = 1
+      const okImport = await mcpMgr.importServers({
+        dshHome,
+        scanId: scan.scanId,
+        selections: [
+          { itemId: stdioItem.itemId },
+          { itemId: sseItem.itemId, allowLegacySseAsHttp: true },
+          { itemId: codexOk.itemId },
+          { itemId: agReserved.itemId, conflictAction: 'rename' },
+        ],
+        hostServices,
+      })
+      assert.equal(okImport.summary.imported, 3)
+      assert.equal(okImport.summary.renamed, 1)
+      assert.equal(okImport.summary.failed, 0)
+
+      // Pre-existing unrelated credential MUST NOT be overwritten; stdio server allocated `_2`
+      assert.equal(storedCreds.get(preExistingRef), 'PRE_EXISTING_UNRELATED_SECRET')
+      assert.equal(storedCreds.get(`${preExistingRef}_2`), secretEnv)
+      assert.equal(settingsServers['foo-bar']?.enabled, false, 'imported stdio MCP must be disabled by default')
+      assert.equal(settingsServers['legacy-sse-srv']?.transport, 'streamable-http')
+      assert.equal(settingsServers['legacy-sse-srv']?.enabled, false)
+      assert.ok(settingsServers['ag-remote-imp'], 'reserved plugin server must be renamed cleanly')
+
+      // Probe & enable imported stdio MCP server
+      const probeRes = await mcpMgr.probeServer({
+        dshHome,
+        serverName: 'foo-bar',
+        enableOnSuccess: true,
+        hostServices,
+      })
+      assert.equal(probeRes.ok, true)
+      assert.equal(probeRes.enabled, true)
+      assert.equal(settingsServers['foo-bar']?.enabled, true)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes fail-closed owner-authenticated saved-dirs, skills, and MCP Host HTTP routes with 408 timeout', async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const { EventEmitter } = await import('node:events')
+      let registeredHandler
+      const mockConn = {
+        admit: (req) => {
+          if (req.headers?.['x-throw'] === '1') throw new Error('auth backend down')
+          if (req.headers?.['x-owner'] === '1') return { peer: { principal: { kind: 'owner' } } }
+          return { rejection: 403 }
+        },
+      }
+      apply({
+        webServer: {
+          register: (route) => {
+            registeredHandler = route.handler
+            return () => {}
+          },
+        },
+        connection: mockConn,
+      }, { dshHome, bodyReadTimeoutMs: 40 })
+
+      assert.ok(registeredHandler)
+      // Throwing connection.admit -> fail-closed 503
+      const throwCheck = enforceOwnerAdmission(mockConn, { headers: { 'x-throw': '1' } })
+      assert.equal(throwCheck?.status, 503)
+
+      const invoke = async (method, url, bodyObj, headers = { 'x-owner': '1' }) => {
+        const req = new EventEmitter()
+        req.method = method
+        req.url = url
+        req.headers = headers
+        req.destroy = () => {}
+        let status = 0
+        let rawBody = ''
+        const res = {
+          writableEnded: false,
+          writeHead: (s) => { status = s },
+          end: (chunk) => { rawBody = chunk ?? ''; res.writableEnded = true },
+        }
+        const p = registeredHandler(req, res)
+        if (bodyObj !== undefined) {
+          req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+        }
+        req.emit('end')
+        await p
+        return { status, body: JSON.parse(rawBody) }
+      }
+
+      // 1. Saved-dirs GET/POST
+      const sdAdd = await invoke('POST', API_SAVED_DIRS_PATH, { action: 'add', path: root, label: 'Root' })
+      assert.equal(sdAdd.status, 200)
+      assert.equal(sdAdd.body.dirs.length, 1)
+      const sdGet = await invoke('GET', API_SAVED_DIRS_PATH)
+      assert.equal(sdGet.status, 200)
+      assert.equal(sdGet.body.dirs.length, 1)
+
+      // 2. Skills scan + invalid scanId rejection
+      const skScan = await invoke('POST', API_SKILLS_SCAN_PATH, { customDir: root })
+      assert.equal(skScan.status, 200)
+      assert.equal(skScan.body.ok, true)
+      const skBadImport = await invoke('POST', API_SKILLS_IMPORT_PATH, { scanId: 'bogus-id', selections: [] })
+      assert.equal(skBadImport.status, 400)
+
+      // 3. MCP scan + invalid scanId + probe without mcpManager
+      const mcpScan = await invoke('POST', API_MCP_SCAN_PATH, { customDir: root })
+      assert.equal(mcpScan.status, 200)
+      const mcpBadImport = await invoke('POST', API_MCP_IMPORT_PATH, { scanId: 'bogus-id', selections: [] })
+      assert.equal(mcpBadImport.status, 400)
+      const mcpProbe = await invoke('POST', API_MCP_PROBE_PATH, { serverName: 'demo-srv' })
+      assert.equal(mcpProbe.status, 200)
+      assert.equal(mcpProbe.body.ok, false)
+
+      // 4. Slow request body timeout -> HTTP 408
+      const slowReq = new EventEmitter()
+      slowReq.method = 'POST'
+      slowReq.url = API_SAVED_DIRS_PATH
+      slowReq.headers = { 'x-owner': '1' }
+      slowReq.destroy = () => {}
+      let slowStatus = 0
+      const slowRes = {
+        writableEnded: false,
+        writeHead: (s) => { slowStatus = s },
+        end: () => { slowRes.writableEnded = true },
+      }
+      await registeredHandler(slowReq, slowRes)
+      assert.equal(slowStatus, 408, 'stalled POST body must fail with HTTP 408 timeout')
     } finally {
       await rm(root, { recursive: true, force: true })
     }

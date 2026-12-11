@@ -9,7 +9,15 @@
 
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { isValidSqliteFile, walkFilesSafely } from '../core/security.ts'
+import {
+  dedupExistingRealDirs,
+  dedupExistingRealFiles,
+} from '../core/discovery.ts'
+import {
+  getEnvCaseInsensitive,
+  isValidSqliteFile,
+  walkFilesSafelyWithMeta,
+} from '../core/security.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -30,29 +38,56 @@ function getColumnNames(db: DatabaseSync, table: string): Set<string> {
   return new Set(rows.map((r) => String(r.name ?? '')))
 }
 
-function resolveCandidateDbPaths(ctx: ProviderScanContext): Promise<string[]> {
+async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<string[]> {
   if (ctx.customDir) {
-    return walkFilesSafely(ctx.customDir, (_full, name) =>
-      name.endsWith('.db') || name.endsWith('.sqlite') || name.endsWith('.sqlite3'),
-    )
+    return await dedupExistingRealDirs([ctx.customDir])
   }
-  const explicit = ctx.env.PI_DESKTOP_DB?.trim()
-  if (explicit) {
-    return Promise.resolve([explicit])
-  }
-  const dirs: string[] = [
+  const dirCandidates: string[] = [
     join(ctx.homeDir, '.pi', 'desktop'),
     join(ctx.homeDir, 'Library', 'Application Support', 'pi-desktop'),
+    join(ctx.homeDir, 'Library', 'Application Support', 'PI-Desktop'),
     join(ctx.homeDir, '.local', 'share', 'pi-desktop'),
   ]
-  if (ctx.env.APPDATA) dirs.push(join(ctx.env.APPDATA, 'pi-desktop'))
-  if (ctx.env.LOCALAPPDATA) dirs.push(join(ctx.env.LOCALAPPDATA, 'pi-desktop'))
+  const piDesktopDir = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DIR')
+  if (piDesktopDir) dirCandidates.push(piDesktopDir)
+  const piDesktopDataDir = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DATA_DIR')
+  if (piDesktopDataDir) dirCandidates.push(piDesktopDataDir)
+  const xdgData = getEnvCaseInsensitive(ctx.env, 'XDG_DATA_HOME')
+  if (xdgData) dirCandidates.push(join(xdgData, 'pi-desktop'))
+  const appData = getEnvCaseInsensitive(ctx.env, 'APPDATA')
+  if (appData) dirCandidates.push(join(appData, 'pi-desktop'))
+  const localAppData = getEnvCaseInsensitive(ctx.env, 'LOCALAPPDATA')
+  if (localAppData) dirCandidates.push(join(localAppData, 'pi-desktop'))
 
-  return Promise.all(
-    dirs.map((d) => walkFilesSafely(d, (_full, name) =>
-      name.endsWith('.db') || name.endsWith('.sqlite') || name.endsWith('.sqlite3'),
-    )),
-  ).then((lists) => [...new Set(lists.flat())])
+  if (ctx.extraRootsBySource?.['pi-desktop']) dirCandidates.push(...ctx.extraRootsBySource['pi-desktop'])
+  if (ctx.sharedExtraRoots) dirCandidates.push(...ctx.sharedExtraRoots)
+
+  return await dedupExistingRealDirs(dirCandidates)
+}
+
+async function resolveCandidateDbPaths(ctx: ProviderScanContext): Promise<string[]> {
+  const directFiles: string[] = []
+  if (!ctx.customDir) {
+    const explicit = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DB')
+    if (explicit) directFiles.push(explicit)
+  }
+
+  const dirs = await resolvePiDesktopRoots(ctx)
+  const walkedFiles: string[] = []
+  for (const d of dirs) {
+    const walked = await walkFilesSafelyWithMeta(
+      d,
+      (_full, name) => name.endsWith('.db') || name.endsWith('.sqlite') || name.endsWith('.sqlite3'),
+      {
+        ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
+        ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+      },
+    )
+    if (walked.truncated) ctx.onTruncated?.()
+    walkedFiles.push(...walked.files)
+  }
+
+  return await dedupExistingRealFiles([...directFiles, ...walkedFiles])
 }
 
 function parseDesktopMessageRow(row: Record<string, unknown>): NormalizedMessage | undefined {
@@ -246,6 +281,8 @@ function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSe
 
 export const piDesktopProvider: SessionProvider = {
   id: 'pi-desktop',
+
+  resolveRoots: resolvePiDesktopRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
     const candidates = await resolveCandidateDbPaths(ctx)
