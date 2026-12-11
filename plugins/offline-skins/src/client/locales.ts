@@ -66,6 +66,11 @@ export const OFFLINE_SKINS_MESSAGES = {
     'local.truncatedNotice': '目录中的 JSON 文件超过扫描上限，仅检查了前 {maxCandidates} 个候选文件并展示最多 {maxSkipped} 条跳过记录。',
     'local.empty': '未在 $DSH_HOME/skins/ 中发现自定义 JSON 配色文件。',
     'local.skippedTitle': '已跳过的非法 JSON 文件',
+
+    'general.contextMeter.title': '底栏上下文显示',
+    'general.contextMeter.description': '选择对话底栏上下文计量器展示已用比例或剩余比例，实时生效。',
+    'general.contextMeter.used': '已用（默认）',
+    'general.contextMeter.remaining': '剩余',
   },
   en: {
     'panel.title': 'Appearance',
@@ -125,6 +130,11 @@ export const OFFLINE_SKINS_MESSAGES = {
     'local.truncatedNotice': 'Local JSON scan limit reached; checked up to {maxCandidates} candidate files and showing up to {maxSkipped} skipped entries.',
     'local.empty': 'No custom JSON color files found in $DSH_HOME/skins/.',
     'local.skippedTitle': 'Skipped Invalid JSON Files',
+
+    'general.contextMeter.title': 'Footer Context Display',
+    'general.contextMeter.description': 'Choose whether the footer context meter displays used or remaining capacity in real time.',
+    'general.contextMeter.used': 'Used (Default)',
+    'general.contextMeter.remaining': 'Remaining',
   },
 } as const
 

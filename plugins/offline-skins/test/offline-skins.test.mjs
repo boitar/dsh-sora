@@ -36,16 +36,25 @@ import {
   scanLocalJsonThemes,
 } from '../src/index.ts'
 import {
+  CONTEXT_METER_EVENT_NAME,
+  CONTEXT_METER_SETTING_ID,
+  CONTEXT_METER_SETTING_ORDER,
+  CONTEXT_METER_STORAGE_KEY,
   LEGACY_STORAGE_KEY_V1,
   OFFLINE_SKINS_MESSAGES,
   SETTINGS_SECTION_ID,
   STORAGE_KEY_V2,
+  UI_CSS,
   apply as applyClient,
   applyBuiltinTheme,
   applyCustomBackgroundToDocument,
   applyCustomPalette,
+  normalizeContextMeterMode,
   readActiveBrandName,
+  readContextMeterMode,
   readStoredAppearance,
+  subscribeContextMeterMode,
+  writeContextMeterMode,
 } from '../src/client/index.ts'
 
 function createMockDocument() {
@@ -199,6 +208,125 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     )
     const allCss = renderAllBuiltinThemesCss()
     assert.ok(allCss.length < 60_000, `All 10 themes + minimal shell CSS unexpectedly large: ${allCss.length}`)
+  })
+
+  it('disables global chrome text selection with valid CSS selectors, content whitelist, and inner button protection', () => {
+    // Reject illegal wildcard attribute values like [data-slot="sidebar.brand.*"]
+    assert.doesNotMatch(
+      MINIMAL_SHELL_CSS,
+      /\[data-slot="[^"]*\*"\]/,
+      'CSS attribute selectors must use valid ^= prefix syntax instead of literal * wildcards',
+    )
+
+    // Verify balanced CSS braces after stripping comments
+    const stripped = MINIMAL_SHELL_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+    let depth = 0
+    for (const ch of stripped) {
+      if (ch === '{') depth += 1
+      else if (ch === '}') {
+        depth -= 1
+        assert.ok(depth >= 0, 'Unbalanced closing brace in MINIMAL_SHELL_CSS')
+      }
+    }
+    assert.equal(depth, 0, 'Unbalanced opening brace in MINIMAL_SHELL_CSS')
+
+    // Parse top-level selector -> declaration blocks (outside @media)
+    const withoutAtRules = stripped.replace(/@media[^{]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}/g, '')
+    const rules = []
+    const ruleRe = /([^{}]+)\{([^{}]*)\}/g
+    let match
+    while ((match = ruleRe.exec(withoutAtRules)) !== null) {
+      const selectors = match[1]
+        .split(',')
+        .map((s) => s.trim().replace(/\s+/g, ' '))
+        .filter(Boolean)
+      const body = match[2]
+      rules.push({ selectors, body })
+    }
+
+    const hasNone = (body) => /user-select:\s*none\b/.test(body) && /-webkit-user-select:\s*none\b/.test(body)
+    const hasText = (body) => /user-select:\s*text\b/.test(body) && /-webkit-user-select:\s*text\b/.test(body)
+
+    const globalNoneSelectors = [
+      'html[data-dsh-theme]',
+      'html[data-dsh-theme] body',
+      'html[data-dsh-theme] button',
+      'html[data-dsh-theme] [role="button"]',
+      'html[data-dsh-theme] [role="tab"]',
+      'html[data-dsh-theme] [role="menuitem"]',
+      'html[data-dsh-theme] [role="menuitemradio"]',
+      'html[data-dsh-theme] header[data-window-drag]',
+      'html[data-dsh-theme] [data-composer-dock]',
+      'html[data-dsh-theme] [data-slot="sidebar.brand"]',
+      'html[data-dsh-theme] [data-slot^="sidebar.brand."]',
+      'html[data-dsh-theme] [data-slot="conversation.hero.brand.mark"]',
+      'html[data-dsh-theme] [data-slot^="conversation.input."]',
+    ]
+    const chromeIdx = rules.findIndex(
+      (r) => r.selectors.includes('html[data-dsh-theme] body') && hasNone(r.body),
+    )
+    assert.ok(chromeIdx >= 0, 'Missing global non-selectable chrome rule block')
+    for (const sel of globalNoneSelectors) {
+      assert.ok(
+        rules[chromeIdx].selectors.includes(sel),
+        `Missing global non-selectable chrome selector: ${sel}`,
+      )
+    }
+
+    const whitelistTextSelectors = [
+      'html[data-dsh-theme] input',
+      'html[data-dsh-theme] textarea',
+      'html[data-dsh-theme] [contenteditable="true"]',
+      'html[data-dsh-theme] [contenteditable=""]',
+      'html[data-dsh-theme] [role="textbox"]',
+      'html[data-dsh-theme] [data-chat-flow]',
+      'html[data-dsh-theme] [data-chat-flow-kind]',
+      'html[data-dsh-theme] [data-text-interaction-surface]',
+      'html[data-dsh-theme] pre',
+      'html[data-dsh-theme] code',
+      'html[data-dsh-theme] .md-code-block',
+      'html[data-dsh-theme] .md-code-block pre.shiki',
+      'html[data-dsh-theme] .dsh-artifact__source',
+      'html[data-dsh-theme] .dsh-artifact__stage',
+      'html[data-dsh-theme] .dsh-artifact__emptyexample',
+      'html[data-dsh-theme] .dsh-artifact__emptyroot',
+      'html[data-dsh-theme] .xterm',
+      'html[data-dsh-theme] .xterm-screen',
+      'html[data-dsh-theme] .xterm-rows',
+      'html[data-dsh-theme] .cm-content',
+      'html[data-dsh-theme] .cm-line',
+      'html[data-dsh-theme] [data-shortcut-modal="settings"] [role="alert"]',
+      'html[data-dsh-theme] [data-shortcut-modal="settings"] code',
+      'html[data-dsh-theme] [data-shortcut-modal="settings"] pre',
+      'html[data-dsh-theme] .dsh-sora-about__meta-val',
+      'html[data-dsh-theme] [data-copy-version]',
+      'html[data-dsh-theme] [data-selectable="true"]',
+    ]
+    const whitelistIdx = rules.findIndex(
+      (r) => r.selectors.includes('html[data-dsh-theme] [data-chat-flow]') && hasText(r.body),
+    )
+    assert.ok(whitelistIdx > chromeIdx, 'Whitelist rule must follow global chrome disable rule')
+    for (const sel of whitelistTextSelectors) {
+      assert.ok(
+        rules[whitelistIdx].selectors.includes(sel),
+        `Missing selection whitelist selector: ${sel}`,
+      )
+    }
+
+    const innerButtonProtectionSelectors = [
+      'html[data-dsh-theme] [data-chat-flow] button',
+      'html[data-dsh-theme] [data-chat-flow] [role="button"]',
+      'html[data-dsh-theme] [data-chat-flow-kind] button',
+      'html[data-dsh-theme] [data-chat-flow-kind] [role="button"]',
+      'html[data-dsh-theme] [data-text-interaction-surface] button',
+      'html[data-dsh-theme] [data-text-interaction-surface] [role="button"]',
+      'html[data-dsh-theme] .md-code-block button',
+      'html[data-dsh-theme] .md-code-block [role="button"]',
+    ]
+    for (const sel of innerButtonProtectionSelectors) {
+      const idx = rules.findIndex((r) => r.selectors.includes(sel) && hasNone(r.body))
+      assert.ok(idx > whitelistIdx, `Inner button protection ${sel} must follow whitelist rule`)
+    }
   })
 })
 
@@ -880,11 +1008,14 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   })
 
   const names = registered.map((r) => r.spec.name)
-  assert.deepEqual(names, ['settings.section', 'settings.section.icon'])
+  assert.deepEqual(names, ['settings.section', 'settings.section.icon', 'settings.general.item'])
   assert.ok(!names.includes('sidebar.footer.action'), 'Must not register in left sidebar')
   assert.equal(registered[0].spec.id, SETTINGS_SECTION_ID)
   assert.equal(registered[0].spec.order, 220)
   assert.equal(registered[1].spec.id, SETTINGS_SECTION_ID)
+  assert.equal(registered[2].spec.id, CONTEXT_METER_SETTING_ID)
+  assert.equal(registered[2].spec.order, CONTEXT_METER_SETTING_ORDER)
+  assert.equal(CONTEXT_METER_SETTING_ORDER, 25)
 
   // DOM theme + theme-color sync
   const doc = createMockDocument()
@@ -960,6 +1091,99 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   const strippedShellCss = MINIMAL_SHELL_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
   assert.ok(!strippedShellCss.includes('#root'))
   assert.ok(strippedShellCss.includes('prefers-reduced-transparency: reduce'))
+
+  // #12 OKLab palette editor slider & derived chip overflow protection
+  assert.match(UI_CSS, /\.dsh-os-color-row\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s)
+  assert.match(UI_CSS, /\.dsh-os-sliders\s*\{[^}]*flex-direction:\s*column;/s)
+  assert.match(UI_CSS, /\.dsh-os-slider-field\s*\{[^}]*grid-template-columns:\s*38px minmax\(0,\s*1fr\);/s)
+  assert.match(UI_CSS, /\.dsh-os-slider-field\s*>\s*span\s*\{[^}]*white-space:\s*nowrap;/s)
+  assert.match(
+    UI_CSS,
+    /\.dsh-os-slider-field input\[type="range"\]\s*\{[^}]*min-width:\s*0;[^}]*width:\s*100%;[^}]*max-width:\s*100%;[^}]*box-sizing:\s*border-box;/s,
+  )
+  assert.match(UI_CSS, /\.dsh-os-derived-grid\s*\{[^}]*repeat\(5,\s*minmax\(0,\s*1fr\)\);/s)
+  assert.match(
+    UI_CSS,
+    /\.dsh-os-derived-label\s*\{[^}]*min-width:\s*0;[^}]*font-size:\s*10\.5px;[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+  )
+})
+
+test('context meter display mode preference persists, broadcasts live events, syncs storage, and cleans up', () => {
+  assert.equal(normalizeContextMeterMode('remaining'), 'remaining')
+  assert.equal(normalizeContextMeterMode('used'), 'used')
+  assert.equal(normalizeContextMeterMode('bogus'), 'used')
+  assert.equal(normalizeContextMeterMode(null), 'used')
+
+  const map = new Map()
+  const storage = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, String(v)),
+  }
+  const listeners = new Map()
+  const dispatched = []
+  const fakeWin = {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set())
+      listeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn)
+    },
+    dispatchEvent(ev) {
+      dispatched.push(ev)
+      for (const fn of listeners.get(ev.type) ?? []) fn(ev)
+      return true
+    },
+  }
+
+  assert.equal(readContextMeterMode(storage), 'used')
+  const observed = []
+  const unsubscribe = subscribeContextMeterMode((mode) => observed.push(mode), fakeWin, storage)
+
+  const written = writeContextMeterMode('remaining', storage, fakeWin)
+  assert.equal(written, 'remaining')
+  assert.equal(map.get(CONTEXT_METER_STORAGE_KEY), 'remaining')
+  assert.equal(readContextMeterMode(storage), 'remaining')
+  assert.equal(dispatched.length, 1)
+  assert.equal(dispatched[0].type, CONTEXT_METER_EVENT_NAME)
+  assert.deepEqual(observed, ['remaining'])
+
+  // Cross-tab storage event updates live
+  for (const fn of listeners.get('storage') ?? []) {
+    fn({ key: CONTEXT_METER_STORAGE_KEY, newValue: 'used' })
+  }
+  assert.deepEqual(observed, ['remaining', 'used'])
+
+  // Unrelated storage key is ignored
+  for (const fn of listeners.get('storage') ?? []) {
+    fn({ key: 'other-key', newValue: 'remaining' })
+  }
+  assert.deepEqual(observed, ['remaining', 'used'])
+
+  // Cleanup removes both listeners
+  unsubscribe()
+  assert.equal(listeners.get(CONTEXT_METER_EVENT_NAME)?.size ?? 0, 0)
+  assert.equal(listeners.get('storage')?.size ?? 0, 0)
+
+  // Storage throwing errors gracefully falls back to 'used'
+  const brokenStorage = {
+    getItem() {
+      throw new Error('denied')
+    },
+    setItem() {
+      throw new Error('quota')
+    },
+  }
+  assert.equal(readContextMeterMode(brokenStorage), 'used')
+  assert.equal(writeContextMeterMode('remaining', brokenStorage, fakeWin), 'remaining')
+
+  // Bilingual General Settings copy exists
+  assert.equal(OFFLINE_SKINS_MESSAGES.zh['general.contextMeter.title'], '底栏上下文显示')
+  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.title'], 'Footer Context Display')
+  assert.equal(OFFLINE_SKINS_MESSAGES.zh['general.contextMeter.used'], '已用（默认）')
+  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.used'], 'Used (Default)')
+  assert.equal(OFFLINE_SKINS_MESSAGES.zh['general.contextMeter.remaining'], '剩余')
+  assert.equal(OFFLINE_SKINS_MESSAGES.en['general.contextMeter.remaining'], 'Remaining')
 })
 
 describe('Offline custom background image routes & security gates', () => {

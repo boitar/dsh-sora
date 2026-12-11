@@ -42,6 +42,14 @@ import {
   type SupportedLocale,
 } from './locales.ts'
 import {
+  CONTEXT_METER_SETTING_ID,
+  CONTEXT_METER_SETTING_ORDER,
+  readContextMeterMode,
+  subscribeContextMeterMode,
+  writeContextMeterMode,
+  type ContextMeterDisplayMode,
+} from './context-meter-pref.ts'
+import {
   API_BACKGROUND_CURRENT_URL,
   applyBuiltinTheme,
   applyCustomBackgroundToDocument,
@@ -56,6 +64,7 @@ import {
 export { OFFLINE_SKINS_MESSAGES, resolveLocale, t } from './locales.ts'
 export * from '../color-engine.ts'
 export * from '../themes.ts'
+export * from './context-meter-pref.ts'
 export * from './theme-color.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
@@ -329,7 +338,7 @@ function showFloatingToast(doc: Document | undefined, message: string): void {
   }, 3200)
 }
 
-const UI_CSS = `
+export const UI_CSS = `
 .dsh-os-wrap {
   display: flex;
   flex-direction: column;
@@ -412,8 +421,11 @@ const UI_CSS = `
   font-variant-numeric: tabular-nums;
 }
 .dsh-os-bg-slider-row input[type="range"] {
-  width: 100%;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  box-sizing: border-box;
 }
 .dsh-os-bg-val {
   text-align: right;
@@ -526,6 +538,7 @@ const UI_CSS = `
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 .dsh-os-color-row {
   padding: 8px 10px;
@@ -535,17 +548,27 @@ const UI_CSS = `
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
 }
 .dsh-os-color-row-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+.dsh-os-color-row-head > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dsh-os-color-inputs {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 .dsh-os-color-picker {
   width: 26px;
@@ -568,20 +591,31 @@ const UI_CSS = `
   font-size: 11.5px;
 }
 .dsh-os-sliders {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
 }
 .dsh-os-slider-field {
-  display: flex;
+  display: grid;
+  grid-template-columns: 38px minmax(0, 1fr);
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
   font-size: 11px;
   color: var(--dsw-alias-label-secondary, #71717a);
 }
+.dsh-os-slider-field > span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .dsh-os-slider-field input[type="range"] {
-  flex: 1 1 auto;
   min-width: 0;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  box-sizing: border-box;
 }
 .dsh-os-preview-card {
   border-radius: 10px;
@@ -589,19 +623,30 @@ const UI_CSS = `
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
+  overflow: hidden;
   border: 1px solid transparent;
 }
 .dsh-os-derived-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 5px;
+  min-width: 0;
 }
 .dsh-os-derived-chip {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  font-size: 10px;
+  min-width: 0;
+  font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+}
+.dsh-os-derived-label {
+  min-width: 0;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dsh-os-derived-swatch {
   height: 18px;
@@ -708,6 +753,32 @@ const UI_CSS = `
   padding-left: 16px;
   font-size: 11.5px;
   color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-os-general-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 16px 0;
+  border-bottom: 0.5px solid var(--dsw-alias-border-l2, var(--dsh-border, rgba(128,128,128,0.2)));
+}
+.dsh-os-general-row-text {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.dsh-os-general-row-title {
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dsh-os-general-row-desc {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-os-general-row .dsh-os-seg {
+  flex-shrink: 0;
 }
 `
 
@@ -1668,7 +1739,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           // Right: Live mini preview + 5 derived OKLab swatches + WCAG contrast readout
           React.createElement(
             'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+            { style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 } },
             React.createElement(
               'div',
               {
@@ -1713,6 +1784,9 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                     border: `1px solid ${derived.border}`,
                     fontSize: '11px',
                     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                    overflowX: 'auto',
+                    maxWidth: '100%',
+                    boxSizing: 'border-box',
                   },
                 },
                 t(locale, 'editor.previewCode'),
@@ -1741,7 +1815,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             // 5 derived OKLab swatches
             React.createElement(
               'div',
-              null,
+              { style: { minWidth: 0 } },
               React.createElement(
                 'div',
                 { style: { fontSize: '11px', fontWeight: 550, marginBottom: '5px', color: 'var(--dsw-alias-label-secondary)' } },
@@ -1755,7 +1829,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                     'div',
                     { key: label, className: 'dsh-os-derived-chip', title: `${label}: ${hex}` },
                     React.createElement('span', { className: 'dsh-os-derived-swatch', style: { background: hex } }),
-                    React.createElement('span', null, label),
+                    React.createElement('span', { className: 'dsh-os-derived-label' }, label),
                   ),
                 ),
               ),
@@ -1908,6 +1982,73 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
   }
 }
 
+function createContextMeterDisplayRow(ctx: OfflineSkinsClientContext) {
+  return function ContextMeterDisplayRow(): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+    const [mode, setMode] = React.useState<ContextMeterDisplayMode>(() => readContextMeterMode())
+
+    React.useEffect(() => {
+      ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
+      return subscribeContextMeterMode((next) => {
+        setMode(next)
+      })
+    }, [])
+
+    const selectMode = React.useCallback((nextMode: ContextMeterDisplayMode) => {
+      const committed = writeContextMeterMode(nextMode)
+      setMode(committed)
+    }, [])
+
+    const options: ReadonlyArray<readonly [ContextMeterDisplayMode, OfflineSkinsLocaleKey]> = [
+      ['used', 'general.contextMeter.used'],
+      ['remaining', 'general.contextMeter.remaining'],
+    ]
+
+    return React.createElement(
+      'div',
+      {
+        className: 'dsh-os-general-row',
+        'data-context-meter-setting': 'true',
+      },
+      React.createElement(
+        'div',
+        { className: 'dsh-os-general-row-text' },
+        React.createElement('div', { className: 'dsh-os-general-row-title' }, t(locale, 'general.contextMeter.title')),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-general-row-desc' },
+          t(locale, 'general.contextMeter.description'),
+        ),
+      ),
+      React.createElement(
+        'div',
+        {
+          className: 'dsh-os-seg',
+          role: 'radiogroup',
+          'aria-label': t(locale, 'general.contextMeter.title'),
+        },
+        ...options.map(([optMode, labelKey]) => {
+          const active = mode === optMode
+          return React.createElement(
+            'button',
+            {
+              key: optMode,
+              type: 'button',
+              role: 'radio',
+              'aria-checked': active ? 'true' : 'false',
+              'data-active': active ? 'true' : undefined,
+              'data-context-meter-option': optMode,
+              onClick: () => selectMode(optMode),
+            },
+            t(locale, labelKey),
+          )
+        }),
+      ),
+    )
+  }
+}
+
 export function apply(ctx: OfflineSkinsClientContext): void {
   // First-frame synchronous restore from localStorage to prevent flash of white
   if (typeof document !== 'undefined') {
@@ -1988,8 +2129,9 @@ export function apply(ctx: OfflineSkinsClientContext): void {
   }
 
   const AppearanceSection = createAppearanceSettingsSection(ctx)
+  const ContextMeterDisplayRow = createContextMeterDisplayRow(ctx)
 
-  // Only register settings.section + settings.section.icon (NO sidebar.footer.action)
+  // Only register settings.section + settings.section.icon + settings.general.item (NO sidebar.footer.action)
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
       {
@@ -2009,6 +2151,18 @@ export function apply(ctx: OfflineSkinsClientContext): void {
         id: SETTINGS_SECTION_ID,
       },
       PaletteSectionIcon,
+    ),
+  )
+
+  ctx.slots.inject('settings.general.item', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.general.item',
+        id: CONTEXT_METER_SETTING_ID,
+        order: CONTEXT_METER_SETTING_ORDER,
+        locale: LOCALE_NAMESPACE,
+      },
+      ContextMeterDisplayRow,
     ),
   )
 }
