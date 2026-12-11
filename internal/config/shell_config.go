@@ -1,9 +1,12 @@
 package config
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,12 +29,21 @@ const (
 	DSHHomeSourceShellConfig = "shell-config"
 	// DSHHomeSourceDefault indicates the fallback ~/.dsh path is active.
 	DSHHomeSourceDefault = "default"
+
+	maxShellConfigBytes = 1 << 20 // 1 MiB safety cap
 )
 
 // ShellConfig persists shell-level bootstrap settings outside $DSH_HOME.
 type ShellConfig struct {
 	SchemaVersion int    `json:"schemaVersion"`
 	DSHHome       string `json:"dshHome,omitempty"`
+}
+
+// ShellConfigSnapshot captures the raw pre-change state of shell.json so a
+// failed restart/switch transition can roll back losslessly.
+type ShellConfigSnapshot struct {
+	Existed bool
+	Raw     []byte
 }
 
 // userConfigDirFunc is overridden in tests so unit tests never touch the host's
@@ -97,16 +109,39 @@ func LoadShellConfig(appID string) (ShellConfig, bool, error) {
 	return loadShellConfigFromBase(base, cfgPath)
 }
 
-func loadShellConfigFromBase(baseDir, cfgPath string) (ShellConfig, bool, error) {
-	if err := verifyNoSymlinksUnderBase(baseDir, cfgPath); err != nil {
-		return ShellConfig{}, false, err
-	}
-	raw, err := os.ReadFile(cfgPath)
+// SnapshotShellConfig reads the raw bytes (and existence) of shell.json using
+// symlink-safe, parent-root-pinned I/O so callers can roll back on failure.
+func SnapshotShellConfig(appID string) (ShellConfigSnapshot, error) {
+	base, err := userConfigDirFunc()
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ShellConfig{}, false, nil
-		}
-		return ShellConfig{}, false, fmt.Errorf("read %s: %w", cfgPath, err)
+		return ShellConfigSnapshot{}, fmt.Errorf("resolve user config dir: %w", err)
+	}
+	cfgPath := filepath.Join(base, SanitizeAppID(appID), ShellConfigFilename)
+	raw, existed, err := loadShellConfigRawFromBase(base, cfgPath)
+	if err != nil {
+		return ShellConfigSnapshot{}, err
+	}
+	return ShellConfigSnapshot{Existed: existed, Raw: raw}, nil
+}
+
+// RestoreShellConfig rolls shell.json back to a previously captured snapshot:
+// atomically rewriting original bytes if it existed, or removing it otherwise.
+func RestoreShellConfig(appID string, snap ShellConfigSnapshot) error {
+	base, err := userConfigDirFunc()
+	if err != nil {
+		return fmt.Errorf("resolve user config dir: %w", err)
+	}
+	cfgPath := filepath.Join(base, SanitizeAppID(appID), ShellConfigFilename)
+	if snap.Existed {
+		return atomicWriteBytesToBase(base, cfgPath, snap.Raw)
+	}
+	return removeShellConfigInBase(base, cfgPath)
+}
+
+func loadShellConfigFromBase(baseDir, cfgPath string) (ShellConfig, bool, error) {
+	raw, existed, err := loadShellConfigRawFromBase(baseDir, cfgPath)
+	if err != nil || !existed {
+		return ShellConfig{}, existed, err
 	}
 	var sc ShellConfig
 	if err := json.Unmarshal(raw, &sc); err != nil {
@@ -115,8 +150,62 @@ func loadShellConfigFromBase(baseDir, cfgPath string) (ShellConfig, bool, error)
 	return sc, true, nil
 }
 
-// SaveShellConfig atomically persists shell.json with mode 0600 + fsync + os.Rename,
-// rejecting any symlink in the parent directory chain or target file.
+func loadShellConfigRawFromBase(baseDir, cfgPath string) ([]byte, bool, error) {
+	if err := verifyNoSymlinksFullChain(baseDir, cfgPath); err != nil {
+		return nil, false, err
+	}
+	parentDir := filepath.Dir(cfgPath)
+	baseName := filepath.Base(cfgPath)
+
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("open shell config directory %s: %w", parentDir, err)
+	}
+	defer parentRoot.Close()
+
+	lst, err := parentRoot.Lstat(baseName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("lstat %s: %w", cfgPath, err)
+	}
+	if lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("refusing symlink or non-regular shell config file: %s", cfgPath)
+	}
+
+	f, err := parentRoot.OpenFile(baseName, os.O_RDONLY|openNoFollowFlag(), 0)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("open %s: %w", cfgPath, err)
+	}
+	defer f.Close()
+
+	fst, err := f.Stat()
+	if err != nil {
+		return nil, false, fmt.Errorf("fstat %s: %w", cfgPath, err)
+	}
+	if !fst.Mode().IsRegular() || !os.SameFile(lst, fst) {
+		return nil, false, fmt.Errorf("shell config file identity changed during open: %s", cfgPath)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxShellConfigBytes+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s: %w", cfgPath, err)
+	}
+	if len(raw) > maxShellConfigBytes {
+		return nil, false, fmt.Errorf("shell config %s exceeds %d byte ceiling", cfgPath, maxShellConfigBytes)
+	}
+	return raw, true, nil
+}
+
+// SaveShellConfig atomically persists shell.json with mode 0600 + fsync + parent-root-pinned Rename,
+// rejecting any symlink in the full ancestor directory chain or target file.
 func SaveShellConfig(appID string, sc ShellConfig) error {
 	base, err := userConfigDirFunc()
 	if err != nil {
@@ -138,34 +227,59 @@ func saveShellConfigToBase(baseDir, cfgPath string, sc ShellConfig) error {
 		sc.DSHHome = abs
 	}
 
-	if err := verifyNoSymlinksUnderBase(baseDir, cfgPath); err != nil {
-		return err
-	}
-
-	parentDir := filepath.Dir(cfgPath)
-	if err := os.MkdirAll(parentDir, 0o700); err != nil {
-		return fmt.Errorf("create shell config directory %s: %w", parentDir, err)
-	}
-	// Re-verify after MkdirAll to guard against TOCTOU symlink swaps.
-	if err := verifyNoSymlinksUnderBase(baseDir, cfgPath); err != nil {
-		return err
-	}
-
 	payload, err := json.MarshalIndent(sc, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal shell config: %w", err)
 	}
 	payload = append(payload, '\n')
+	return atomicWriteBytesToBase(baseDir, cfgPath, payload)
+}
 
-	tmpFile, err := os.CreateTemp(parentDir, ".shell-*.json.tmp")
+func atomicWriteBytesToBase(baseDir, cfgPath string, payload []byte) error {
+	if err := verifyNoSymlinksFullChain(baseDir, cfgPath); err != nil {
+		return err
+	}
+
+	parentDir := filepath.Dir(cfgPath)
+	baseName := filepath.Base(cfgPath)
+
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return fmt.Errorf("create shell config directory %s: %w", parentDir, err)
+	}
+	// Re-verify full ancestor chain after MkdirAll before pinning the parent directory handle.
+	if err := verifyNoSymlinksFullChain(baseDir, cfgPath); err != nil {
+		return err
+	}
+
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return fmt.Errorf("open shell config root %s: %w", parentDir, err)
+	}
+	defer parentRoot.Close()
+
+	// Reject existing symlink or non-regular target inside the pinned parent root.
+	if existing, err := parentRoot.Lstat(baseName); err == nil {
+		if existing.Mode()&os.ModeSymlink != 0 || !existing.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite symlink or non-regular shell config: %s", cfgPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("lstat %s: %w", cfgPath, err)
+	}
+
+	randBytes := make([]byte, 8)
+	if _, err := rand.Read(randBytes); err != nil {
+		return fmt.Errorf("generate temp shell config suffix: %w", err)
+	}
+	tmpName := fmt.Sprintf(".shell-%s.json.tmp", hex.EncodeToString(randBytes))
+
+	tmpFile, err := parentRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("create temp shell config: %w", err)
 	}
-	tmpPath := tmpFile.Name()
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.Remove(tmpPath)
+			_ = parentRoot.Remove(tmpName)
 		}
 	}()
 
@@ -186,16 +300,60 @@ func saveShellConfigToBase(baseDir, cfgPath string, sc ShellConfig) error {
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp shell config: %w", err)
 	}
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
+
+	// Re-check target immediately before pinned rename to ensure it was not swapped to a symlink.
+	if existing, err := parentRoot.Lstat(baseName); err == nil {
+		if existing.Mode()&os.ModeSymlink != 0 || !existing.Mode().IsRegular() {
+			return fmt.Errorf("refusing to replace symlink or non-regular shell config: %s", cfgPath)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("re-check %s: %w", cfgPath, err)
+	}
+
+	if err := parentRoot.Rename(tmpName, baseName); err != nil {
 		return fmt.Errorf("atomic rename shell config to %s: %w", cfgPath, err)
 	}
 	cleanupTmp = false
 	return nil
 }
 
-// verifyNoSymlinksUnderBase checks baseDir itself (if it exists) and every path
-// component from baseDir down to targetPath to ensure none is a symlink.
-func verifyNoSymlinksUnderBase(baseDir, targetPath string) error {
+func removeShellConfigInBase(baseDir, cfgPath string) error {
+	if err := verifyNoSymlinksFullChain(baseDir, cfgPath); err != nil {
+		return err
+	}
+	parentDir := filepath.Dir(cfgPath)
+	baseName := filepath.Base(cfgPath)
+
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open shell config root %s: %w", parentDir, err)
+	}
+	defer parentRoot.Close()
+
+	lst, err := parentRoot.Lstat(baseName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lstat %s: %w", cfgPath, err)
+	}
+	if lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove symlink or non-regular shell config: %s", cfgPath)
+	}
+	if err := parentRoot.Remove(baseName); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", cfgPath, err)
+	}
+	return nil
+}
+
+// verifyNoSymlinksFullChain verifies that targetPath stays within baseDir and
+// walks every existing path component from the filesystem root down to
+// targetPath, rejecting any symlink (permitting only macOS built-in first-level
+// system links /var -> private/var, /tmp -> private/tmp, /etc -> private/etc).
+func verifyNoSymlinksFullChain(baseDir, targetPath string) error {
 	absBase, err := filepath.Abs(baseDir)
 	if err != nil {
 		return fmt.Errorf("resolve base directory: %w", err)
@@ -205,16 +363,6 @@ func verifyNoSymlinksUnderBase(baseDir, targetPath string) error {
 		return fmt.Errorf("resolve target path: %w", err)
 	}
 
-	// Check if baseDir itself is a symlink (note: ancestor OS symlinks like
-	// macOS /var -> /private/var are allowed; only baseDir and descendants are guarded).
-	if st, err := os.Lstat(absBase); err == nil {
-		if st.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink config base directory: %s", absBase)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("stat config base directory %s: %w", absBase, err)
-	}
-
 	rel, err := filepath.Rel(absBase, absTarget)
 	if err != nil {
 		return fmt.Errorf("relative path from %s to %s: %w", absBase, absTarget, err)
@@ -222,27 +370,54 @@ func verifyNoSymlinksUnderBase(baseDir, targetPath string) error {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("path %s escapes base directory %s", absTarget, absBase)
 	}
-	if rel == "." {
+
+	return checkPathChainNoSymlinks(absTarget)
+}
+
+func checkPathChainNoSymlinks(cleanPath string) error {
+	cleanPath = filepath.Clean(cleanPath)
+	vol := filepath.VolumeName(cleanPath)
+	rest := strings.TrimPrefix(cleanPath, vol)
+	rest = strings.TrimLeft(rest, `/\`)
+
+	cur := vol + string(filepath.Separator)
+	if rest == "" {
 		return nil
 	}
-
-	cur := absBase
-	for _, part := range strings.Split(rel, string(filepath.Separator)) {
-		if part == "" || part == "." {
+	for _, seg := range strings.Split(rest, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
 			continue
 		}
-		cur = filepath.Join(cur, part)
+		cur = filepath.Join(cur, seg)
 		st, err := os.Lstat(cur)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				// Remaining deeper components do not exist yet.
 				return nil
 			}
 			return fmt.Errorf("lstat %s: %w", cur, err)
 		}
 		if st.Mode()&os.ModeSymlink != 0 {
+			if isAllowedDarwinSystemSymlink(cur) {
+				continue
+			}
 			return fmt.Errorf("refusing symlink in shell config path: %s", cur)
 		}
 	}
 	return nil
+}
+
+func isAllowedDarwinSystemSymlink(p string) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	switch p {
+	case "/var", "/tmp", "/etc":
+		target, err := os.Readlink(p)
+		if err != nil {
+			return false
+		}
+		return target == "private"+p || target == "/private"+p
+	default:
+		return false
+	}
 }

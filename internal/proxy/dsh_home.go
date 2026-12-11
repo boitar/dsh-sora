@@ -1,15 +1,18 @@
 package proxy
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 const (
@@ -20,6 +23,11 @@ const (
 
 	// migrationMinHeadroomBytes adds 16 MiB safety buffer on top of 1.2x source size.
 	migrationMinHeadroomBytes uint64 = 16 * 1024 * 1024
+)
+
+var (
+	errSourceSymlink         = errors.New("symlink detected in source directory")
+	errSourceUnexpectedEntry = errors.New("unexpected non-regular entry in source directory")
 )
 
 // DSHHomeApplyRequest describes a validated switch or migrate operation.
@@ -56,8 +64,13 @@ type MigrationStats struct {
 	CopiedBytes uint64
 }
 
-// InspectDSHHome validates targetDir against currentHome, checks symlink safety,
-// overlap/nesting, writability, emptiness, and available disk space.
+type migratedFileDigest struct {
+	size   uint64
+	sha256 string
+}
+
+// InspectDSHHome validates targetDir against currentHome, checks full-chain symlink safety
+// for both source and target, overlap/nesting, writability, emptiness, and available disk space.
 func InspectDSHHome(currentHome, rawTarget string, diskFreeFn func(string) (uint64, error)) DSHHomeInspectResult {
 	res := DSHHomeInspectResult{
 		OK:         true,
@@ -165,23 +178,44 @@ func InspectDSHHome(currentHome, rawTarget string, diskFreeFn func(string) (uint
 	}
 	res.Writable = true
 
-	// Calculate source size (skipping symlinks & transient locks/sockets).
-	srcFiles, srcBytes, srcErr := measureMigratableSource(cleanCurrent)
-	if srcErr != nil && !errors.Is(srcErr, os.ErrNotExist) {
-		res.BlockedCode = "source_scan_failed"
-		res.BlockedReason = fmt.Sprintf("failed to inspect current data directory: %v", srcErr)
+	// Switch is allowed once target path validation + writability pass.
+	res.CanSwitch = true
+
+	// Validate source path full ancestor chain & directory status before permitting migration.
+	srcExists, srcCode, srcPathErr := validateMigratableSourcePath(cleanCurrent)
+	if srcPathErr != nil {
+		res.CanMigrate = false
+		res.MigrateBlockedCode = srcCode
+		res.MigrateBlockedReason = srcPathErr.Error()
 		return res
 	}
-	res.SourceFileCount = srcFiles
-	res.SourceBytes = srcBytes
-	res.RequiredBytes = srcBytes + (srcBytes / 5) + migrationMinHeadroomBytes
+
+	// Calculate source size via os.Root (rejecting symlinks & unexpected entries, skipping transient locks/sockets).
+	if srcExists {
+		srcFiles, srcBytes, srcErr := measureMigratableSource(cleanCurrent)
+		if srcErr != nil {
+			res.CanMigrate = false
+			switch {
+			case errors.Is(srcErr, errSourceSymlink):
+				res.MigrateBlockedCode = "source_symlink_rejected"
+			case errors.Is(srcErr, errSourceUnexpectedEntry):
+				res.MigrateBlockedCode = "source_unexpected_entry"
+			default:
+				res.MigrateBlockedCode = "source_scan_failed"
+			}
+			res.MigrateBlockedReason = fmt.Sprintf("failed to inspect current data directory: %v", srcErr)
+			return res
+		}
+		res.SourceFileCount = srcFiles
+		res.SourceBytes = srcBytes
+	}
+	res.RequiredBytes = res.SourceBytes + (res.SourceBytes / 5) + migrationMinHeadroomBytes
 
 	if diskFreeFn == nil {
 		diskFreeFn = platformDiskFreeBytes
 	}
 	freeBytes, freeErr := diskFreeFn(ancestor)
 	if freeErr != nil {
-		res.CanSwitch = true
 		res.CanMigrate = false
 		res.MigrateBlockedCode = "disk_space_check_failed"
 		res.MigrateBlockedReason = fmt.Sprintf("unable to determine free disk space: %v", freeErr)
@@ -189,9 +223,6 @@ func InspectDSHHome(currentHome, rawTarget string, diskFreeFn func(string) (uint
 	}
 	res.FreeBytes = freeBytes
 	res.HasEnoughSpace = freeBytes >= res.RequiredBytes
-
-	// Switch is allowed once path validation + writability pass.
-	res.CanSwitch = true
 
 	// Migrate requires target directory to be nonexistent or empty, and sufficient free space.
 	if res.TargetExists && !res.TargetEmpty {
@@ -211,9 +242,36 @@ func InspectDSHHome(currentHome, rawTarget string, diskFreeFn func(string) (uint
 	return res
 }
 
+// validateMigratableSourcePath verifies that cleanSrc and all its existing ancestors
+// contain no symlinks (except macOS top-level /var, /tmp, /etc) and that if cleanSrc
+// exists, it is a regular directory rather than a symlink or file.
+func validateMigratableSourcePath(cleanSrc string) (exists bool, blockedCode string, err error) {
+	if strings.TrimSpace(cleanSrc) == "" {
+		return false, "source_empty", errors.New("source data directory path is empty")
+	}
+	if err := checkPathChainNoSymlinks(cleanSrc); err != nil {
+		return false, "source_symlink_rejected", fmt.Errorf("source directory %s is not migratable: %w", cleanSrc, err)
+	}
+	st, statErr := os.Lstat(cleanSrc)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return false, "", nil
+		}
+		return false, "source_stat_failed", fmt.Errorf("stat source directory %s: %w", cleanSrc, statErr)
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return false, "source_symlink_rejected", fmt.Errorf("refusing symlink source directory: %s", cleanSrc)
+	}
+	if !st.IsDir() {
+		return false, "source_not_directory", fmt.Errorf("source path %s exists and is not a regular directory", cleanSrc)
+	}
+	return true, "", nil
+}
+
 // MigrateDSHHomeDir safely copies migratable files from sourceDir to targetDir
-// through a sibling temporary directory on the same volume, verifies file count,
-// total byte count, and key markers, then atomically renames into place.
+// using os.OpenRoot-pinned handles on both source and staging trees, verifies
+// file count, total byte count, per-file SHA-256 digests, and key markers, then
+// atomically renames into place through a pinned parent os.Root.
 // The original sourceDir is NEVER deleted and remains intact as a backup.
 func MigrateDSHHomeDir(sourceDir, targetDir string) (MigrationStats, error) {
 	var stats MigrationStats
@@ -226,8 +284,24 @@ func MigrateDSHHomeDir(sourceDir, targetDir string) (MigrationStats, error) {
 	if err := checkPathChainNoSymlinks(cleanDst); err != nil {
 		return stats, err
 	}
+	srcExists, _, srcErr := validateMigratableSourcePath(cleanSrc)
+	if srcErr != nil {
+		return stats, srcErr
+	}
 
-	// Reject non-empty existing target to prevent clobbering user files.
+	canonSrc := canonicalizeWithExistingAncestor(cleanSrc)
+	canonDst := canonicalizeWithExistingAncestor(cleanDst)
+	if pathsEqualPlatform(canonSrc, canonDst) {
+		return stats, errors.New("target directory is the same as the current data directory")
+	}
+	if isSubPathPlatform(canonSrc, canonDst) {
+		return stats, errors.New("target directory cannot be inside the current data directory")
+	}
+	if isSubPathPlatform(canonDst, canonSrc) {
+		return stats, errors.New("target directory cannot be a parent of the current data directory")
+	}
+
+	// Reject non-empty or non-directory existing target before creating staging dir.
 	targetExistedEmpty := false
 	if st, err := os.Lstat(cleanDst); err == nil {
 		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
@@ -246,6 +320,10 @@ func MigrateDSHHomeDir(sourceDir, targetDir string) (MigrationStats, error) {
 	}
 
 	parentDir := filepath.Dir(cleanDst)
+	dstBase := filepath.Base(cleanDst)
+	if dstBase == "" || dstBase == "." || dstBase == ".." || dstBase == string(filepath.Separator) {
+		return stats, fmt.Errorf("invalid target directory name: %s", cleanDst)
+	}
 	if err := os.MkdirAll(parentDir, 0o700); err != nil {
 		return stats, fmt.Errorf("create target parent %s: %w", parentDir, err)
 	}
@@ -253,29 +331,61 @@ func MigrateDSHHomeDir(sourceDir, targetDir string) (MigrationStats, error) {
 		return stats, err
 	}
 
-	tmpDir := fmt.Sprintf("%s.dsh-migrating-%d", cleanDst, time.Now().UTC().UnixNano())
-	if err := os.Mkdir(tmpDir, 0o700); err != nil {
-		return stats, fmt.Errorf("create staging directory %s: %w", tmpDir, err)
+	parentRoot, err := os.OpenRoot(parentDir)
+	if err != nil {
+		return stats, fmt.Errorf("open target parent root %s: %w", parentDir, err)
+	}
+	defer parentRoot.Close()
+
+	randBuf := make([]byte, 8)
+	if _, err := rand.Read(randBuf); err != nil {
+		return stats, fmt.Errorf("generate staging suffix: %w", err)
+	}
+	tmpName := fmt.Sprintf("%s.dsh-migrating-%s", dstBase, hex.EncodeToString(randBuf))
+	if err := parentRoot.Mkdir(tmpName, 0o700); err != nil {
+		return stats, fmt.Errorf("create staging directory %s: %w", filepath.Join(parentDir, tmpName), err)
 	}
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
-			_ = os.RemoveAll(tmpDir)
+			_ = parentRoot.RemoveAll(tmpName)
 		}
 	}()
 
-	srcHasCreds := isRegularFileLstat(filepath.Join(cleanSrc, ".credentials.yaml"))
-	srcHasProfiles := isDirLstat(filepath.Join(cleanSrc, "profiles"))
+	stagingRoot, err := parentRoot.OpenRoot(tmpName)
+	if err != nil {
+		return stats, fmt.Errorf("open staging root %s: %w", tmpName, err)
+	}
+	stagingClosed := false
+	closeStaging := func() error {
+		if stagingClosed {
+			return nil
+		}
+		stagingClosed = true
+		return stagingRoot.Close()
+	}
+	defer func() {
+		_ = closeStaging()
+	}()
 
-	// Copy sourceDir tree if it exists (an uninitialized sourceDir yields a clean empty target).
-	if srcSt, err := os.Lstat(cleanSrc); err == nil && srcSt.IsDir() {
-		expectedFiles, expectedBytes, err := copyTreeSecure(cleanSrc, tmpDir)
+	var srcHasCreds, srcHasProfiles bool
+	if srcExists {
+		srcRoot, err := os.OpenRoot(cleanSrc)
+		if err != nil {
+			return stats, fmt.Errorf("open source root %s: %w", cleanSrc, err)
+		}
+		defer srcRoot.Close()
+
+		srcHasCreds = isRegularFileInRoot(srcRoot, ".credentials.yaml")
+		srcHasProfiles = isDirInRoot(srcRoot, "profiles")
+
+		manifest, expectedFiles, expectedBytes, err := copyTreeWithRoots(srcRoot, stagingRoot)
 		if err != nil {
 			return stats, err
 		}
 
-		// Verify staged tree regular file count & total bytes match exactly.
-		actualFiles, actualBytes, err := countRegularTree(tmpDir)
+		// Verify every staged regular file's count, size, and SHA-256 hash matches source.
+		actualFiles, actualBytes, err := verifyStagedTreeWithRoot(stagingRoot, manifest)
 		if err != nil {
 			return stats, fmt.Errorf("verify staged migration tree: %w", err)
 		}
@@ -287,209 +397,381 @@ func MigrateDSHHomeDir(sourceDir, targetDir string) (MigrationStats, error) {
 		}
 		stats.CopiedFiles = actualFiles
 		stats.CopiedBytes = actualBytes
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return stats, fmt.Errorf("stat source directory %s: %w", cleanSrc, err)
 	}
 
 	// Verify key artifacts if they existed in source.
-	if srcHasCreds && !isRegularFileLstat(filepath.Join(tmpDir, ".credentials.yaml")) {
+	if srcHasCreds && !isRegularFileInRoot(stagingRoot, ".credentials.yaml") {
 		return stats, errors.New("migration verification failed: .credentials.yaml missing in target")
 	}
-	if srcHasProfiles && !isDirLstat(filepath.Join(tmpDir, "profiles")) {
+	if srcHasProfiles && !isDirInRoot(stagingRoot, "profiles") {
 		return stats, errors.New("migration verification failed: profiles/ directory missing in target")
 	}
 
-	// Atomically move staging directory into final target location.
+	// Close staging root handle before renaming (required on Windows).
+	if err := closeStaging(); err != nil {
+		return stats, fmt.Errorf("close staging root: %w", err)
+	}
+
+	// Atomically move staging directory into final target location via pinned parentRoot.
 	if targetExistedEmpty {
-		entries, readErr := os.ReadDir(cleanDst)
-		if readErr != nil {
-			return stats, fmt.Errorf("re-check empty target %s: %w", cleanDst, readErr)
+		dstInfo, err := parentRoot.Lstat(dstBase)
+		if err != nil {
+			return stats, fmt.Errorf("re-check empty target %s: %w", cleanDst, err)
 		}
-		if len(entries) > 0 {
+		if dstInfo.Mode()&os.ModeSymlink != 0 || !dstInfo.IsDir() {
+			return stats, fmt.Errorf("target %s changed to non-directory during migration", cleanDst)
+		}
+		empty, err := isRootDirEmpty(parentRoot, dstBase)
+		if err != nil {
+			return stats, fmt.Errorf("re-check empty target %s: %w", cleanDst, err)
+		}
+		if !empty {
 			return stats, fmt.Errorf("target directory %s became non-empty during migration", cleanDst)
 		}
-		if err := os.Remove(cleanDst); err != nil {
+		if err := parentRoot.Remove(dstBase); err != nil {
 			return stats, fmt.Errorf("remove empty placeholder target %s: %w", cleanDst, err)
+		}
+	} else {
+		if _, err := parentRoot.Lstat(dstBase); err == nil {
+			return stats, fmt.Errorf("target path %s appeared unexpectedly during migration", cleanDst)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return stats, fmt.Errorf("check target path %s before publish: %w", cleanDst, err)
 		}
 	}
 
-	if err := os.Rename(tmpDir, cleanDst); err != nil {
+	if err := parentRoot.Rename(tmpName, dstBase); err != nil {
 		if targetExistedEmpty {
-			_ = os.Mkdir(cleanDst, 0o700)
+			_ = parentRoot.Mkdir(dstBase, 0o700)
 		}
-		return stats, fmt.Errorf("atomic rename %s -> %s: %w", tmpDir, cleanDst, err)
+		return stats, fmt.Errorf("atomic rename %s -> %s: %w", tmpName, cleanDst, err)
 	}
 
 	cleanupTmp = false
 	return stats, nil
 }
 
-func copyTreeSecure(srcRoot, dstRoot string) (int, uint64, error) {
+func readRootDirEntries(r *os.Root) ([]fs.DirEntry, error) {
+	f, err := r.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+func isRootDirEmpty(parentRoot *os.Root, name string) (bool, error) {
+	sub, err := parentRoot.OpenRoot(name)
+	if err != nil {
+		return false, err
+	}
+	defer sub.Close()
+	f, err := sub.Open(".")
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(1)
+	if errors.Is(err, io.EOF) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return len(entries) == 0, nil
+}
+
+func copyTreeWithRoots(srcRoot, dstRoot *os.Root) (map[string]migratedFileDigest, int, uint64, error) {
+	manifest := make(map[string]migratedFileDigest)
 	var fileCount int
 	var totalBytes uint64
 
-	var walk func(srcDir, dstDir string) error
-	walk = func(srcDir, dstDir string) error {
-		entries, err := os.ReadDir(srcDir)
+	var walk func(curSrc, curDst *os.Root, relPrefix string) error
+	walk = func(curSrc, curDst *os.Root, relPrefix string) error {
+		entries, err := readRootDirEntries(curSrc)
 		if err != nil {
-			return fmt.Errorf("read source dir %s: %w", srcDir, err)
+			return fmt.Errorf("read source dir %q: %w", relPrefix, err)
 		}
 		for _, entry := range entries {
 			name := entry.Name()
-			srcPath := filepath.Join(srcDir, name)
-			dstPath := filepath.Join(dstDir, name)
+			relPath := name
+			if relPrefix != "" {
+				relPath = path.Join(relPrefix, name)
+			}
 
-			info, err := os.Lstat(srcPath)
+			info, err := curSrc.Lstat(name)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				return fmt.Errorf("lstat %s: %w", srcPath, err)
+				return fmt.Errorf("lstat source %q: %w", relPath, err)
 			}
 			mode := info.Mode()
-			// Never follow or copy symlinks to prevent directory escape.
+
+			// Explicitly reject symlinks inside source (never follow, never silently drop).
 			if mode&os.ModeSymlink != 0 {
-				continue
+				return fmt.Errorf("%w: %s", errSourceSymlink, relPath)
 			}
-			// Skip transient lock files, sockets, pipes, and device nodes.
+
+			// Skip known transient lock files, sockets, pipes, and device nodes.
 			if isTransientMigrationEntry(name, mode) {
 				continue
 			}
 
 			if info.IsDir() {
-				if err := os.MkdirAll(dstPath, 0o700); err != nil {
-					return fmt.Errorf("create dir %s: %w", dstPath, err)
+				subSrc, err := curSrc.OpenRoot(name)
+				if err != nil {
+					return fmt.Errorf("open source subdir %q: %w", relPath, err)
 				}
-				if err := walk(srcPath, dstPath); err != nil {
-					return err
+				dotInfo, dotErr := subSrc.Lstat(".")
+				if dotErr != nil || !dotInfo.IsDir() || !os.SameFile(info, dotInfo) {
+					_ = subSrc.Close()
+					return fmt.Errorf("source subdirectory identity changed during open: %s", relPath)
+				}
+
+				if err := curDst.Mkdir(name, 0o700); err != nil {
+					_ = subSrc.Close()
+					return fmt.Errorf("create staged dir %q: %w", relPath, err)
+				}
+				subDst, err := curDst.OpenRoot(name)
+				if err != nil {
+					_ = subSrc.Close()
+					return fmt.Errorf("open staged subdir %q: %w", relPath, err)
+				}
+				walkErr := walk(subSrc, subDst, relPath)
+				closeDstErr := subDst.Close()
+				closeSrcErr := subSrc.Close()
+				if walkErr != nil {
+					return walkErr
+				}
+				if closeDstErr != nil {
+					return closeDstErr
+				}
+				if closeSrcErr != nil {
+					return closeSrcErr
 				}
 				continue
 			}
 
 			if !mode.IsRegular() {
-				continue
+				return fmt.Errorf("%w: %s (mode %s)", errSourceUnexpectedEntry, relPath, mode)
 			}
 
-			n, err := copyRegularFileSecure(srcPath, dstPath, mode.Perm())
+			digest, err := copyRegularFileWithRoots(curSrc, curDst, name, relPath, info)
 			if err != nil {
 				return err
 			}
+			manifest[relPath] = digest
 			fileCount++
-			totalBytes += n
+			totalBytes += digest.size
 		}
 		return nil
 	}
 
-	if err := walk(srcRoot, dstRoot); err != nil {
-		return 0, 0, err
+	if err := walk(srcRoot, dstRoot, ""); err != nil {
+		return nil, 0, 0, err
 	}
-	return fileCount, totalBytes, nil
+	return manifest, fileCount, totalBytes, nil
 }
 
-func copyRegularFileSecure(srcPath, dstPath string, srcPerm fs.FileMode) (uint64, error) {
-	in, err := os.Open(srcPath)
+func copyRegularFileWithRoots(
+	curSrc, curDst *os.Root,
+	name, relPath string,
+	lstatInfo fs.FileInfo,
+) (migratedFileDigest, error) {
+	in, err := curSrc.OpenFile(name, os.O_RDONLY|openNoFollowFlag(), 0)
 	if err != nil {
-		return 0, fmt.Errorf("open source file %s: %w", srcPath, err)
+		return migratedFileDigest{}, fmt.Errorf("open source file %q: %w", relPath, err)
 	}
 	defer in.Close()
 
+	fstat, err := in.Stat()
+	if err != nil {
+		return migratedFileDigest{}, fmt.Errorf("fstat source file %q: %w", relPath, err)
+	}
+	if !fstat.Mode().IsRegular() || !os.SameFile(lstatInfo, fstat) {
+		return migratedFileDigest{}, fmt.Errorf("source file identity changed during open: %s", relPath)
+	}
+
 	// Preserve owner-only permissions (0600 for regular files, 0700 if owner-executable).
 	perm := fs.FileMode(0o600)
-	if runtime.GOOS != "windows" && srcPerm&0o100 != 0 {
+	if runtime.GOOS != "windows" && fstat.Mode().Perm()&0o100 != 0 {
 		perm = 0o700
 	}
 
-	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+	out, err := curDst.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
 	if err != nil {
-		return 0, fmt.Errorf("create target file %s: %w", dstPath, err)
+		return migratedFileDigest{}, fmt.Errorf("create target file %q: %w", relPath, err)
 	}
 
-	written, copyErr := io.Copy(out, in)
+	hasher := sha256.New()
+	written, copyErr := io.Copy(out, io.TeeReader(in, hasher))
 	if copyErr != nil {
 		_ = out.Close()
-		return 0, fmt.Errorf("copy %s -> %s: %w", srcPath, dstPath, copyErr)
+		return migratedFileDigest{}, fmt.Errorf("copy %q: %w", relPath, copyErr)
 	}
 	if err := out.Sync(); err != nil {
 		_ = out.Close()
-		return 0, fmt.Errorf("fsync %s: %w", dstPath, err)
+		return migratedFileDigest{}, fmt.Errorf("fsync %q: %w", relPath, err)
 	}
 	if err := out.Close(); err != nil {
-		return 0, fmt.Errorf("close %s: %w", dstPath, err)
+		return migratedFileDigest{}, fmt.Errorf("close %q: %w", relPath, err)
 	}
-	return uint64(written), nil
+
+	return migratedFileDigest{
+		size:   uint64(written),
+		sha256: hex.EncodeToString(hasher.Sum(nil)),
+	}, nil
 }
 
-func countRegularTree(root string) (int, uint64, error) {
+func verifyStagedTreeWithRoot(
+	stagingRoot *os.Root,
+	expected map[string]migratedFileDigest,
+) (int, uint64, error) {
 	var files int
-	var bytes uint64
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == root {
-			return nil
-		}
-		info, err := os.Lstat(path)
+	var totalBytes uint64
+	seen := make(map[string]struct{}, len(expected))
+
+	var walk func(cur *os.Root, relPrefix string) error
+	walk = func(cur *os.Root, relPrefix string) error {
+		entries, err := readRootDirEntries(cur)
 		if err != nil {
-			return err
+			return fmt.Errorf("read staged dir %q: %w", relPrefix, err)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("unexpected symlink in staged directory: %s", path)
-		}
-		if info.Mode().IsRegular() {
+		for _, entry := range entries {
+			name := entry.Name()
+			relPath := name
+			if relPrefix != "" {
+				relPath = path.Join(relPrefix, name)
+			}
+			info, err := cur.Lstat(name)
+			if err != nil {
+				return fmt.Errorf("lstat staged %q: %w", relPath, err)
+			}
+			mode := info.Mode()
+			if mode&os.ModeSymlink != 0 {
+				return fmt.Errorf("unexpected symlink in staged directory: %s", relPath)
+			}
+			if info.IsDir() {
+				sub, err := cur.OpenRoot(name)
+				if err != nil {
+					return fmt.Errorf("open staged subdir %q: %w", relPath, err)
+				}
+				walkErr := walk(sub, relPath)
+				closeErr := sub.Close()
+				if walkErr != nil {
+					return walkErr
+				}
+				if closeErr != nil {
+					return closeErr
+				}
+				continue
+			}
+			if !mode.IsRegular() {
+				return fmt.Errorf("unexpected non-regular file in staged directory: %s", relPath)
+			}
+
+			want, ok := expected[relPath]
+			if !ok {
+				return fmt.Errorf("unexpected extra file in staged directory: %s", relPath)
+			}
+			f, err := cur.OpenFile(name, os.O_RDONLY|openNoFollowFlag(), 0)
+			if err != nil {
+				return fmt.Errorf("open staged file %q: %w", relPath, err)
+			}
+			fst, statErr := f.Stat()
+			if statErr != nil {
+				_ = f.Close()
+				return fmt.Errorf("fstat staged file %q: %w", relPath, statErr)
+			}
+			if !fst.Mode().IsRegular() || !os.SameFile(info, fst) {
+				_ = f.Close()
+				return fmt.Errorf("staged file identity changed during verify: %s", relPath)
+			}
+			h := sha256.New()
+			n, copyErr := io.Copy(h, f)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return fmt.Errorf("hash staged file %q: %w", relPath, copyErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("close staged file %q: %w", relPath, closeErr)
+			}
+			gotHash := hex.EncodeToString(h.Sum(nil))
+			if uint64(n) != want.size || gotHash != want.sha256 {
+				return fmt.Errorf(
+					"staged file checksum mismatch for %s: got %d bytes (%s), want %d bytes (%s)",
+					relPath, n, gotHash, want.size, want.sha256,
+				)
+			}
+			seen[relPath] = struct{}{}
 			files++
-			bytes += uint64(info.Size())
+			totalBytes += uint64(n)
 		}
 		return nil
-	})
-	return files, bytes, err
+	}
+
+	if err := walk(stagingRoot, ""); err != nil {
+		return 0, 0, err
+	}
+	if len(seen) != len(expected) {
+		return 0, 0, fmt.Errorf("staged file count mismatch: verified %d of %d expected files", len(seen), len(expected))
+	}
+	return files, totalBytes, nil
 }
 
-func measureMigratableSource(srcRoot string) (int, uint64, error) {
-	st, err := os.Lstat(srcRoot)
+func measureMigratableSource(srcPath string) (int, uint64, error) {
+	srcRoot, err := os.OpenRoot(srcPath)
 	if err != nil {
 		return 0, 0, err
 	}
-	if !st.IsDir() {
-		return 0, 0, nil
-	}
+	defer srcRoot.Close()
 
 	var files int
 	var total uint64
-	var walk func(dir string) error
-	walk = func(dir string) error {
-		entries, err := os.ReadDir(dir)
+	var walk func(cur *os.Root, relPrefix string) error
+	walk = func(cur *os.Root, relPrefix string) error {
+		entries, err := readRootDirEntries(cur)
 		if err != nil {
 			return err
 		}
 		for _, entry := range entries {
 			name := entry.Name()
-			full := filepath.Join(dir, name)
-			info, err := os.Lstat(full)
+			relPath := name
+			if relPrefix != "" {
+				relPath = path.Join(relPrefix, name)
+			}
+			info, err := cur.Lstat(name)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
 				return err
 			}
 			mode := info.Mode()
-			if mode&os.ModeSymlink != 0 || isTransientMigrationEntry(name, mode) {
+			if mode&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s", errSourceSymlink, relPath)
+			}
+			if isTransientMigrationEntry(name, mode) {
 				continue
 			}
 			if info.IsDir() {
-				if err := walk(full); err != nil {
+				sub, err := cur.OpenRoot(name)
+				if err != nil {
 					return err
+				}
+				walkErr := walk(sub, relPath)
+				closeErr := sub.Close()
+				if walkErr != nil {
+					return walkErr
+				}
+				if closeErr != nil {
+					return closeErr
 				}
 				continue
 			}
-			if mode.IsRegular() {
-				files++
-				total += uint64(info.Size())
+			if !mode.IsRegular() {
+				return fmt.Errorf("%w: %s (mode %s)", errSourceUnexpectedEntry, relPath, mode)
 			}
+			files++
+			total += uint64(info.Size())
 		}
 		return nil
 	}
-	if err := walk(srcRoot); err != nil {
+	if err := walk(srcRoot, ""); err != nil {
 		return 0, 0, err
 	}
 	return files, total, nil
@@ -651,12 +933,12 @@ func isSubPathPlatform(parent, child string) bool {
 	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func isRegularFileLstat(p string) bool {
-	st, err := os.Lstat(p)
-	return err == nil && st.Mode().IsRegular()
+func isRegularFileInRoot(r *os.Root, name string) bool {
+	st, err := r.Lstat(name)
+	return err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular()
 }
 
-func isDirLstat(p string) bool {
-	st, err := os.Lstat(p)
-	return err == nil && st.IsDir()
+func isDirInRoot(r *os.Root, name string) bool {
+	st, err := r.Lstat(name)
+	return err == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir()
 }

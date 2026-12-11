@@ -146,13 +146,6 @@ func TestMigrateDSHHomeDirCopiesVerifiesSkipsTransientAndPreservesBackup(t *test
 	if err := os.WriteFile(filepath.Join(src, ".dsh-sora-abc.wake.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatalf("write .wake.json: %v", err)
 	}
-	if runtime.GOOS != "windows" {
-		outside := filepath.Join(t.TempDir(), "escape.txt")
-		_ = os.WriteFile(outside, []byte("outside"), 0o600)
-		if err := os.Symlink(outside, filepath.Join(src, "escape-link")); err != nil {
-			t.Fatalf("write symlink: %v", err)
-		}
-	}
 
 	// Migrate into an existing empty directory
 	dstEmpty := filepath.Join(parent, "dst-empty")
@@ -180,8 +173,8 @@ func TestMigrateDSHHomeDirCopiesVerifiesSkipsTransientAndPreservesBackup(t *test
 			t.Errorf("migrated .credentials.yaml perm = %o, want 0600", st.Mode().Perm())
 		}
 	}
-	// Transient files and symlinks MUST NOT be copied
-	for _, skipped := range []string{".singleinstance.lock", ".dsh-sora-abc.lock", ".dsh-sora-abc.sock", ".dsh-sora-abc.wake.json", "escape-link"} {
+	// Transient files MUST NOT be copied
+	for _, skipped := range []string{".singleinstance.lock", ".dsh-sora-abc.lock", ".dsh-sora-abc.sock", ".dsh-sora-abc.wake.json"} {
 		if _, err := os.Lstat(filepath.Join(dstEmpty, skipped)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("expected %s to be skipped, got err=%v", skipped, err)
 		}
@@ -393,5 +386,181 @@ func TestProxyDSHHomeRoutesSecurityAndConcurrency(t *testing.T) {
 	_ = respLocked.Body.Close()
 	if respLocked.StatusCode != http.StatusConflict {
 		t.Fatalf("locked apply status = %d, want 409", respLocked.StatusCode)
+	}
+}
+
+func TestDSHHomeRejectsSymlinkSourceAncestorsAndInternalSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX symlink test")
+	}
+
+	plentyDisk := func(string) (uint64, error) { return 10 * 1024 * 1024 * 1024, nil }
+
+	// 1. Direct symlink source directory containing task-sidebar-state.json
+	parent := t.TempDir()
+	realSrc := filepath.Join(parent, "real-source")
+	if err := os.MkdirAll(realSrc, 0o700); err != nil {
+		t.Fatalf("mkdir realSrc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realSrc, "task-sidebar-state.json"), []byte(`{"version":1,"revision":3}`), 0o600); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	symSrc := filepath.Join(parent, "symlink-source")
+	if err := os.Symlink(realSrc, symSrc); err != nil {
+		t.Fatalf("symlink source: %v", err)
+	}
+
+	dst := filepath.Join(parent, "migrated-dst")
+	diag := InspectDSHHome(symSrc, dst, plentyDisk)
+	if diag.CanMigrate {
+		t.Fatalf("expected InspectDSHHome(symlink-source) CanMigrate=false, got %+v", diag)
+	}
+	if diag.MigrateBlockedCode != "source_symlink_rejected" || diag.MigrateBlockedReason == "" {
+		t.Fatalf("expected source_symlink_rejected with reason, got %+v", diag)
+	}
+	if _, err := MigrateDSHHomeDir(symSrc, dst); err == nil {
+		t.Fatalf("expected MigrateDSHHomeDir(symlink-source) to fail")
+	}
+	if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected target %s NOT to be created on symlink-source failure, err=%v", dst, err)
+	}
+
+	// Verify HTTP apply endpoint also rejects migrate when current DSHHome is a symlink
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	manageCalled := false
+	srv, err := Start(context.Background(), Options{
+		AppConfig: config.AppConfig{
+			AppName:          "DSH Sora",
+			AppID:            "io.github.dsh-sora.sym-test",
+			DSHHome:          symSrc,
+			DSHHomeSource:    config.DSHHomeSourceDefault,
+			CanChangeDSHHome: true,
+		},
+		BackendURL:    backend.URL,
+		DiskFreeBytes: plentyDisk,
+		ManageDSHHome: func(DSHHomeApplyRequest) error {
+			manageCalled = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	defer srv.Close(context.Background())
+
+	bodyBytes, _ := json.Marshal(map[string]string{"targetDir": dst, "mode": DSHHomeModeMigrate})
+	req, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/dsh-home/apply", bytes.NewReader(bodyBytes))
+	req.Header.Set(BridgeHeaderName, "1")
+	req.Header.Set("Origin", srv.BaseURL())
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set(CSRFHeaderName, srv.CSRFToken())
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST apply on symlink-source: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("apply status on symlink-source = %d, want 400", resp.StatusCode)
+	}
+	if manageCalled {
+		t.Fatalf("ManageDSHHome must not be invoked when source is a symlink")
+	}
+
+	// 2. Ancestor symlink above source directory (alias-parent/dsh)
+	realParent := filepath.Join(parent, "real-parent")
+	if err := os.MkdirAll(filepath.Join(realParent, "dsh"), 0o700); err != nil {
+		t.Fatalf("mkdir real-parent/dsh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realParent, "dsh", "task-sidebar-state.json"), []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatalf("write nested state: %v", err)
+	}
+	aliasParent := filepath.Join(parent, "alias-parent")
+	if err := os.Symlink(realParent, aliasParent); err != nil {
+		t.Fatalf("symlink alias-parent: %v", err)
+	}
+	aliasedSrc := filepath.Join(aliasParent, "dsh")
+	dst2 := filepath.Join(parent, "migrated-dst-2")
+	diagAnc := InspectDSHHome(aliasedSrc, dst2, plentyDisk)
+	if diagAnc.CanMigrate || diagAnc.MigrateBlockedCode != "source_symlink_rejected" {
+		t.Fatalf("expected ancestor symlink source blocked, got %+v", diagAnc)
+	}
+	if _, err := MigrateDSHHomeDir(aliasedSrc, dst2); err == nil {
+		t.Fatalf("expected MigrateDSHHomeDir to fail on ancestor symlink source")
+	}
+	if _, err := os.Lstat(dst2); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dst2 not created, err=%v", err)
+	}
+
+	// 3. Source path exists as regular file (not directory)
+	fileSrc := filepath.Join(parent, "file-as-source")
+	if err := os.WriteFile(fileSrc, []byte("not a dir"), 0o600); err != nil {
+		t.Fatalf("write fileSrc: %v", err)
+	}
+	dst3 := filepath.Join(parent, "migrated-dst-3")
+	diagFile := InspectDSHHome(fileSrc, dst3, plentyDisk)
+	if diagFile.CanMigrate || diagFile.MigrateBlockedCode != "source_not_directory" {
+		t.Fatalf("expected non-dir source blocked, got %+v", diagFile)
+	}
+	if _, err := MigrateDSHHomeDir(fileSrc, dst3); err == nil {
+		t.Fatalf("expected MigrateDSHHomeDir to fail on non-directory source")
+	}
+
+	// 4. Internal symlink file inside source directory -> blocked with zero escape & zero stale staging dir
+	outsideDir := t.TempDir()
+	outsideSecret := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("top-secret"), 0o600); err != nil {
+		t.Fatalf("write outsideSecret: %v", err)
+	}
+	srcWithFileLink := filepath.Join(parent, "src-file-link")
+	if err := os.MkdirAll(srcWithFileLink, 0o700); err != nil {
+		t.Fatalf("mkdir srcWithFileLink: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcWithFileLink, "normal.txt"), []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write normal.txt: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(srcWithFileLink, "escape.txt")); err != nil {
+		t.Fatalf("symlink escape.txt: %v", err)
+	}
+	dst4 := filepath.Join(parent, "migrated-dst-4")
+	diagIntFile := InspectDSHHome(srcWithFileLink, dst4, plentyDisk)
+	if diagIntFile.CanMigrate || diagIntFile.MigrateBlockedCode != "source_symlink_rejected" {
+		t.Fatalf("expected internal symlink file blocked in inspect, got %+v", diagIntFile)
+	}
+	if _, err := MigrateDSHHomeDir(srcWithFileLink, dst4); err == nil {
+		t.Fatalf("expected MigrateDSHHomeDir to reject internal symlink file")
+	}
+	if _, err := os.Lstat(dst4); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dst4 not created when source contains symlink file, err=%v", err)
+	}
+
+	// 5. Internal symlink subdirectory inside source directory -> blocked with zero escape
+	srcWithDirLink := filepath.Join(parent, "src-dir-link")
+	if err := os.MkdirAll(srcWithDirLink, 0o700); err != nil {
+		t.Fatalf("mkdir srcWithDirLink: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(srcWithDirLink, "linked-subdir")); err != nil {
+		t.Fatalf("symlink linked-subdir: %v", err)
+	}
+	dst5 := filepath.Join(parent, "migrated-dst-5")
+	diagIntDir := InspectDSHHome(srcWithDirLink, dst5, plentyDisk)
+	if diagIntDir.CanMigrate || diagIntDir.MigrateBlockedCode != "source_symlink_rejected" {
+		t.Fatalf("expected internal symlink subdir blocked in inspect, got %+v", diagIntDir)
+	}
+	if _, err := MigrateDSHHomeDir(srcWithDirLink, dst5); err == nil {
+		t.Fatalf("expected MigrateDSHHomeDir to reject internal symlink subdir")
+	}
+	if _, err := os.Lstat(dst5); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected dst5 not created when source contains symlink subdir, err=%v", err)
+	}
+	// Ensure no staging temp directories leaked in parent
+	entries, _ := os.ReadDir(parent)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".dsh-migrating-") {
+			t.Errorf("leaked staging directory: %s", e.Name())
+		}
 	}
 }

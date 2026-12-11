@@ -43,6 +43,155 @@ func filterDSHHomeArgs(args []string) []string {
 	return out
 }
 
+type dshHomeTransitionDeps struct {
+	AppID             string
+	CurrentDSHHome    string
+	RawArgs           []string
+	ResolveExecutable func() (string, error)
+	SnapshotConfig    func(appID string) (config.ShellConfigSnapshot, error)
+	SaveConfig        func(appID string, sc config.ShellConfig) error
+	RestoreConfig     func(appID string, snap config.ShellConfigSnapshot) error
+	MigrateDir        func(sourceDir, targetDir string) (proxy.MigrationStats, error)
+	StopBackend       func() error
+	RecoverBackend    func(stage string, cause error) error
+	BeforeRelaunch    func()
+	AfterRelaunch     func()
+	StartReplacement  func(exePath string, args []string) (int, error)
+	QuitApp           func()
+	Logf              func(format string, args ...any)
+}
+
+// executeDSHHomeTransition runs the transactional switch/migrate lifecycle:
+// 1. Validate replacement executable & capture pre-change shell.json snapshot before any mutation.
+// 2. Stop backend -> optional data migration -> persist new shell.json.
+// 3. Start replacement process; if starting fails, strictly roll back shell.json to its
+//    exact pre-change state (restoring bytes or removing if previously absent) and recover backend.
+func executeDSHHomeTransition(req proxy.DSHHomeApplyRequest, deps dshHomeTransitionDeps) error {
+	logf := deps.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+
+	resolveExe := deps.ResolveExecutable
+	if resolveExe == nil {
+		resolveExe = os.Executable
+	}
+	snapshotCfg := deps.SnapshotConfig
+	if snapshotCfg == nil {
+		snapshotCfg = config.SnapshotShellConfig
+	}
+	saveCfg := deps.SaveConfig
+	if saveCfg == nil {
+		saveCfg = config.SaveShellConfig
+	}
+	restoreCfg := deps.RestoreConfig
+	if restoreCfg == nil {
+		restoreCfg = config.RestoreShellConfig
+	}
+	migrateDir := deps.MigrateDir
+	if migrateDir == nil {
+		migrateDir = proxy.MigrateDSHHomeDir
+	}
+	startReplacement := deps.StartReplacement
+	if startReplacement == nil {
+		startReplacement = func(exePath string, args []string) (int, error) {
+			cmd := exec.Command(exePath, args...)
+			if err := cmd.Start(); err != nil {
+				return 0, err
+			}
+			pid := 0
+			if cmd.Process != nil {
+				pid = cmd.Process.Pid
+			}
+			return pid, nil
+		}
+	}
+
+	// Step 1: Resolve and verify executable BEFORE touching backend or shell.json.
+	exePath, exeErr := resolveExe()
+	if exeErr != nil {
+		logf("error: resolve executable before DSH_HOME %s: %v (shell.json untouched)", req.Mode, exeErr)
+		return fmt.Errorf("resolve executable for relaunch: %w", exeErr)
+	}
+	exePath = strings.TrimSpace(exePath)
+	if exePath == "" {
+		err := errors.New("resolved executable path is empty")
+		logf("error: %v (shell.json untouched)", err)
+		return err
+	}
+	if fi, statErr := os.Stat(exePath); statErr != nil || fi.IsDir() {
+		if statErr == nil {
+			statErr = fmt.Errorf("resolved executable path %s is a directory", exePath)
+		}
+		logf("error: invalid executable %s before DSH_HOME %s: %v (shell.json untouched)", exePath, req.Mode, statErr)
+		return fmt.Errorf("validate executable %s: %w", exePath, statErr)
+	}
+
+	// Step 2: Capture exact pre-change shell.json snapshot before any mutation.
+	oldSnap, snapErr := snapshotCfg(deps.AppID)
+	if snapErr != nil {
+		logf("error: snapshot shell.json before DSH_HOME %s: %v (shell.json untouched)", req.Mode, snapErr)
+		return fmt.Errorf("snapshot shell.json: %w", snapErr)
+	}
+
+	logf("starting DSH_HOME %s: %s -> %s", req.Mode, deps.CurrentDSHHome, req.TargetDir)
+
+	if deps.StopBackend != nil {
+		if stopErr := deps.StopBackend(); stopErr != nil {
+			logf("warning: stop DSH backend before %s: %v", req.Mode, stopErr)
+		}
+	}
+
+	recoverOriginal := func(stage string, cause error) error {
+		if deps.RecoverBackend != nil {
+			return deps.RecoverBackend(stage, cause)
+		}
+		return cause
+	}
+
+	if req.Mode == proxy.DSHHomeModeMigrate {
+		stats, migErr := migrateDir(deps.CurrentDSHHome, req.TargetDir)
+		if migErr != nil {
+			return recoverOriginal("migrate", migErr)
+		}
+		logf("migrated %d files (%d bytes) to %s (backup preserved at %s)", stats.CopiedFiles, stats.CopiedBytes, req.TargetDir, deps.CurrentDSHHome)
+	}
+
+	if saveErr := saveCfg(deps.AppID, config.ShellConfig{
+		SchemaVersion: config.ShellConfigSchemaVersion,
+		DSHHome:       req.TargetDir,
+	}); saveErr != nil {
+		if rbErr := restoreCfg(deps.AppID, oldSnap); rbErr != nil {
+			logf("error: rollback shell.json after save failure: %v", rbErr)
+		}
+		return recoverOriginal("save-shell-config", saveErr)
+	}
+
+	if deps.BeforeRelaunch != nil {
+		deps.BeforeRelaunch()
+	}
+
+	relaunchArgs := filterDSHHomeArgs(deps.RawArgs)
+	pid, startErr := startReplacement(exePath, relaunchArgs)
+	if startErr != nil {
+		logf("error: relaunch %s failed: %v (rolling back shell.json)", exePath, startErr)
+		if rbErr := restoreCfg(deps.AppID, oldSnap); rbErr != nil {
+			logf("error: failed to roll back shell.json after relaunch failure: %v", rbErr)
+		}
+		_ = recoverOriginal("relaunch", startErr)
+		return fmt.Errorf("relaunch %s: %w", exePath, startErr)
+	}
+
+	logf("relaunched %s (pid=%d) for new DSH_HOME=%s", exePath, pid, req.TargetDir)
+	if deps.AfterRelaunch != nil {
+		deps.AfterRelaunch()
+	}
+	if deps.QuitApp != nil {
+		deps.QuitApp()
+	}
+	return nil
+}
+
 func main() {
 	log.SetPrefix("[dsh-sora] ")
 	log.SetFlags(log.LstdFlags)
@@ -129,78 +278,65 @@ func main() {
 		// Give the HTTP 202 Accepted response a brief moment to flush to the WebView.
 		time.Sleep(150 * time.Millisecond)
 
-		log.Printf("starting DSH_HOME %s: %s -> %s", req.Mode, cfg.DSHHome, req.TargetDir)
-
-		procMu.Lock()
-		activeProc := proc
-		procMu.Unlock()
-		if activeProc != nil {
-			if stopErr := activeProc.Stop(); stopErr != nil {
-				log.Printf("warning: stop DSH backend before %s: %v", req.Mode, stopErr)
-			}
-		}
-
-		recoverBackend := func(stage string, cause error) error {
-			log.Printf("error: DSH_HOME %s failed at %s: %v (preserving shell.json and restarting original backend)", req.Mode, stage, cause)
-			recCtx, recCancel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer recCancel()
-			restarted, restartErr := startBackend(recCtx, cfg.DSHHome)
-			if restartErr != nil {
-				log.Printf("error: failed to restart original DSH backend after %s failure: %v", stage, restartErr)
-				return cause
-			}
-			procMu.Lock()
-			proc = restarted
-			procMu.Unlock()
-			info := restarted.Info()
-			if proxySrv != nil {
-				if updErr := proxySrv.UpdateBackend(recCtx, info.BaseURL, info.TokenURL); updErr != nil {
-					log.Printf("error: failed to rebind proxy backend after recovery: %v", updErr)
+		var proxyClosedBeforeRelaunch bool
+		return executeDSHHomeTransition(req, dshHomeTransitionDeps{
+			AppID:          cfg.AppID,
+			CurrentDSHHome: cfg.DSHHome,
+			RawArgs:        os.Args[1:],
+			StopBackend: func() error {
+				procMu.Lock()
+				activeProc := proc
+				procMu.Unlock()
+				if activeProc != nil {
+					return activeProc.Stop()
 				}
-			}
-			return cause
-		}
-
-		if req.Mode == proxy.DSHHomeModeMigrate {
-			stats, migErr := proxy.MigrateDSHHomeDir(cfg.DSHHome, req.TargetDir)
-			if migErr != nil {
-				return recoverBackend("migrate", migErr)
-			}
-			log.Printf("migrated %d files (%d bytes) to %s (backup preserved at %s)", stats.CopiedFiles, stats.CopiedBytes, req.TargetDir, cfg.DSHHome)
-		}
-
-		if saveErr := config.SaveShellConfig(cfg.AppID, config.ShellConfig{
-			SchemaVersion: config.ShellConfigSchemaVersion,
-			DSHHome:       req.TargetDir,
-		}); saveErr != nil {
-			return recoverBackend("save-shell-config", saveErr)
-		}
-
-		// Release single-instance lock & proxy before launching the replacement process.
-		if err := guard.Close(); err != nil {
-			log.Printf("warning: close single-instance guard before relaunch: %v", err)
-		}
-		if proxySrv != nil {
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = proxySrv.Close(shutdownCtx)
-			cancel()
-		}
-
-		exe, exeErr := os.Executable()
-		if exeErr != nil {
-			log.Printf("error: resolve executable for relaunch: %v", exeErr)
-			mygo.App.Quit()
-			return exeErr
-		}
-		relaunchArgs := filterDSHHomeArgs(os.Args[1:])
-		cmd := exec.Command(exe, relaunchArgs...)
-		if startErr := cmd.Start(); startErr != nil {
-			log.Printf("error: relaunch %s failed: %v", exe, startErr)
-		} else {
-			log.Printf("relaunched %s (pid=%d) for new DSH_HOME=%s", exe, cmd.Process.Pid, req.TargetDir)
-		}
-		mygo.App.Quit()
-		return nil
+				return nil
+			},
+			RecoverBackend: func(stage string, cause error) error {
+				log.Printf("error: DSH_HOME %s failed at %s: %v (shell.json preserved/rolled back; restarting original backend)", req.Mode, stage, cause)
+				recCtx, recCancel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer recCancel()
+				restarted, restartErr := startBackend(recCtx, cfg.DSHHome)
+				if restartErr != nil {
+					log.Printf("error: failed to restart original DSH backend after %s failure: %v", stage, restartErr)
+					return cause
+				}
+				procMu.Lock()
+				proc = restarted
+				procMu.Unlock()
+				info := restarted.Info()
+				if proxySrv != nil && !proxyClosedBeforeRelaunch {
+					if updErr := proxySrv.UpdateBackend(recCtx, info.BaseURL, info.TokenURL); updErr != nil {
+						log.Printf("error: failed to rebind proxy backend after recovery: %v", updErr)
+					}
+				}
+				return cause
+			},
+			BeforeRelaunch: func() {
+				// Only free a fixed user-specified proxy port before launching the replacement;
+				// ephemeral proxy ports and current-DSH_HOME single-instance locks do not collide
+				// with the new target DSH_HOME, allowing live recovery if relaunch fails.
+				if cfg.ProxyPort != 0 && proxySrv != nil {
+					proxyClosedBeforeRelaunch = true
+					shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = proxySrv.Close(shutdownCtx)
+					cancel()
+				}
+			},
+			AfterRelaunch: func() {
+				if err := guard.Close(); err != nil {
+					log.Printf("warning: close single-instance guard after relaunch: %v", err)
+				}
+				if proxySrv != nil && !proxyClosedBeforeRelaunch {
+					shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = proxySrv.Close(shutdownCtx)
+					cancel()
+				}
+			},
+			QuitApp: func() {
+				mygo.App.Quit()
+			},
+		})
 	}
 
 	proxySrv, err = proxy.Start(bootCtx, proxy.Options{
