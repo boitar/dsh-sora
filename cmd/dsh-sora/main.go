@@ -17,6 +17,7 @@ import (
 	"github.com/boitar/dsh-sora/internal/credentials"
 	"github.com/boitar/dsh-sora/internal/harness"
 	"github.com/boitar/dsh-sora/internal/proxy"
+	"github.com/boitar/dsh-sora/internal/rootfs"
 	"github.com/boitar/dsh-sora/internal/singleinstance"
 	"github.com/boitar/dsh-sora/internal/webview"
 	"github.com/egoist/mygo"
@@ -193,6 +194,13 @@ func executeDSHHomeTransition(req proxy.DSHHomeApplyRequest, deps dshHomeTransit
 }
 
 func main() {
+	// Internal stdio rootfs helper mode: exit before touching single-instance locks,
+	// Cocoa/WebView/tray initialization, or local proxy setup so there is zero Dock
+	// icon on macOS, zero console flash on Windows, and immediate exit on stdin EOF.
+	if len(os.Args) >= 2 && os.Args[1] == "--internal-rootfs-helper" {
+		os.Exit(rootfs.RunHelper(os.Args[2:], os.Stdin, os.Stdout))
+	}
+
 	log.SetPrefix("[dsh-sora] ")
 	log.SetFlags(log.LstdFlags)
 

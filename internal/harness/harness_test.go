@@ -271,3 +271,25 @@ func TestBuildChildEnvMnemeMemoryDir(t *testing.T) {
 		t.Fatalf("MNEME_MEMORY_DIR = %q (ok=%v), want explicit %q", got2, ok2, explicit)
 	}
 }
+
+func TestBuildChildEnvRootFSHelper(t *testing.T) {
+	// Even if ambient env tries to disable or spoof the helper, buildChildEnv must enforce
+	// DSH_SORA_REQUIRE_ROOTFS_HELPER=1 and pin DSH_SORA_ROOTFS_HELPER to os.Executable().
+	t.Setenv("DSH_SORA_REQUIRE_ROOTFS_HELPER", "0")
+	t.Setenv("DSH_SORA_ROOTFS_HELPER", "/tmp/spoofed-helper")
+
+	wantExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable(): %v", err)
+	}
+
+	env := buildChildEnv(Options{DSHHome: t.TempDir()}, "")
+	reqVal, reqOK := envValue(env, "DSH_SORA_REQUIRE_ROOTFS_HELPER")
+	if !reqOK || reqVal != "1" {
+		t.Fatalf("DSH_SORA_REQUIRE_ROOTFS_HELPER = %q (ok=%v), want 1", reqVal, reqOK)
+	}
+	binVal, binOK := envValue(env, "DSH_SORA_ROOTFS_HELPER")
+	if !binOK || binVal != wantExe {
+		t.Fatalf("DSH_SORA_ROOTFS_HELPER = %q (ok=%v), want %q", binVal, binOK, wantExe)
+	}
+}

@@ -26,6 +26,7 @@ import {
 } from './store.ts'
 
 export * from './store.ts'
+export * from './rootfs-client.ts'
 
 export const name = 'dsh-sora-prompt-stash'
 export const API_PREFIX_PATH = '/api/dsh-sora/prompt-stash'
@@ -38,6 +39,8 @@ export const DEFAULT_BODY_READ_TIMEOUT_MS = 15_000
 export interface PromptStashPluginConfig {
   readonly dshHome?: string
   readonly bodyReadTimeoutMs?: number
+  readonly rootfsHelperBin?: string
+  readonly requireRootfsHelper?: boolean
 }
 
 export interface ConnectionAdmissionResult {
@@ -71,6 +74,7 @@ export interface PromptStashHostContext {
   }
   readonly inject?: (deps: readonly string[], callback: (child: PromptStashHostContext) => void) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
+  readonly on?: (event: string, listener: () => void) => unknown
 }
 
 function resolveDshHome(config: PromptStashPluginConfig): string {
@@ -473,7 +477,20 @@ export function apply(
   config: PromptStashPluginConfig = {},
 ): { readonly store: PromptStashStore } {
   const dshHome = resolveDshHome(config)
-  const store = new PromptStashStore(dshHome)
+  const store = new PromptStashStore(dshHome, {
+    rootfsHelperBin: config.rootfsHelperBin,
+    requireRootfsHelper: config.requireRootfsHelper,
+  })
+
+  const disposeStore = (): void => {
+    void store.close()
+  }
+  if (typeof ctx.on === 'function') {
+    ctx.on('dispose', disposeStore)
+  }
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => disposeStore, 'dsh-sora-prompt-stash:rootfs-helper-cleanup')
+  }
 
   const mountWebServer = (wsCtx: PromptStashHostContext): void => {
     const webServer =

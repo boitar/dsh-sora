@@ -81,8 +81,9 @@ type startedChild struct {
 }
 
 var (
-	tokenURLRe  = regexp.MustCompile(`https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d+/[^\s"'<>]*[?&]token=[^\s&"'<>]+`)
-	ansiStripRe = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	tokenURLRe            = regexp.MustCompile(`https?://(?:127\.0\.0\.1|localhost|\[::1\]):\d+/[^\s"'<>]*[?&]token=[^\s&"'<>]+`)
+	ansiStripRe           = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	resolveExecutableFunc = os.Executable
 )
 
 // AllocateLoopbackPort reserves a free TCP port on 127.0.0.1.
@@ -448,6 +449,14 @@ func buildChildEnv(opts Options, runtimeDir string) []string {
 	}
 	env = setEnvVar(env, "DSH_TELEMETRY_DISABLED", "1")
 	env = setEnvVar(env, "NO_COLOR", "1")
+	// Always require the Go os.OpenRoot helper in production shell launches (fail-closed)
+	// and point it at our own shell binary (--internal-rootfs-helper), ignoring ambient overrides.
+	env = setEnvVar(env, "DSH_SORA_REQUIRE_ROOTFS_HELPER", "1")
+	if exePath, err := resolveExecutableFunc(); err == nil {
+		if trimmed := strings.TrimSpace(exePath); trimmed != "" {
+			env = setEnvVar(env, "DSH_SORA_ROOTFS_HELPER", trimmed)
+		}
+	}
 	if skillsDir := resolveBundledSkillDir(runtimeDir); skillsDir != "" && !hasNonEmptyEnvVar(env, "DSH_BUNDLED_SKILL_DIR") {
 		env = setEnvVar(env, "DSH_BUNDLED_SKILL_DIR", skillsDir)
 	}

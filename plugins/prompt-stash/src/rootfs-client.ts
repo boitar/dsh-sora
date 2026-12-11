@@ -1,0 +1,437 @@
+/**
+ * Persistent stdio JSON-lines client for Go's `dsh-sora --internal-rootfs-helper`
+ * (`os.OpenRoot` kernel-pinned directory descriptor engine).
+ *
+ * Eliminates Node.js parent-directory replacement TOCTOU on both macOS and Windows
+ * with zero CGO and zero extra binaries.
+ *
+ * @module @dsh-sora/dsh-prompt-stash/rootfs-client
+ */
+
+import { spawn } from 'node:child_process'
+import type { ChildProcess } from 'node:child_process'
+
+export const DEFAULT_ROOTFS_REQUEST_TIMEOUT_MS = 30_000
+
+export interface RootFSStatResult {
+  readonly exists: boolean
+  readonly isRegular: boolean
+  readonly isDir: boolean
+  readonly isSymlink: boolean
+  readonly size: number
+}
+
+export interface RootFSDirEntry {
+  readonly name: string
+  readonly isDir: boolean
+  readonly isSymlink: boolean
+  readonly isRegular: boolean
+}
+
+export interface RootFSListDirResult {
+  readonly exists: boolean
+  readonly entries: readonly RootFSDirEntry[]
+}
+
+interface HelperRequest {
+  readonly id: string
+  readonly op: 'ping' | 'stat' | 'read' | 'write_atomic' | 'remove' | 'list_dir'
+  readonly relPath?: string
+  readonly relDir?: string
+  readonly relName?: string
+  readonly dataBase64?: string
+  readonly maxBytes?: number
+  readonly mode?: number
+  readonly createDirs?: boolean
+}
+
+interface HelperResponse {
+  readonly id?: string
+  readonly ok: boolean
+  readonly code?: string
+  readonly error?: string
+  readonly pong?: boolean
+  readonly exists?: boolean
+  readonly isRegular?: boolean
+  readonly isDir?: boolean
+  readonly isSymlink?: boolean
+  readonly size?: number
+  readonly dataBase64?: string
+  readonly removed?: boolean
+  readonly entries?: readonly RootFSDirEntry[]
+}
+
+export class RootFSProtocolError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string) {
+    super(message)
+    this.name = 'RootFSProtocolError'
+    this.code = code
+  }
+}
+
+interface PendingCall {
+  readonly id: string
+  readonly resolve: (resp: HelperResponse) => void
+  readonly reject: (err: Error) => void
+  readonly timer: ReturnType<typeof setTimeout>
+}
+
+export interface RootFSHelperClientOptions {
+  readonly requestTimeoutMs?: number
+}
+
+export class RootFSHelperClient {
+  readonly helperBin: string
+  readonly rootDir: string
+  readonly subdir: string
+  readonly requestTimeoutMs: number
+
+  private child: ChildProcess | null = null
+  private stdoutBuf = ''
+  private stderrTail = ''
+  private pending: PendingCall | null = null
+  private fatalError: RootFSProtocolError | null = null
+  private seq = 0
+  private queue: Promise<void> = Promise.resolve()
+  private closePromise: Promise<void> | null = null
+  private lastPid: number | null = null
+
+  constructor(
+    helperBin: string,
+    rootDir: string,
+    subdir: string,
+    options: RootFSHelperClientOptions = {},
+  ) {
+    this.helperBin = helperBin
+    this.rootDir = rootDir
+    this.subdir = subdir
+    this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_ROOTFS_REQUEST_TIMEOUT_MS
+  }
+
+  /** Current running helper PID, or null if not running. */
+  get pid(): number | null {
+    return this.child?.pid ?? null
+  }
+
+  /** Last spawned helper PID (for lifecycle assertions after close). */
+  get lastSpawnedPid(): number | null {
+    return this.lastPid
+  }
+
+  private ensureChild(): ChildProcess {
+    if (this.child && this.child.exitCode === null && !this.child.killed) {
+      return this.child
+    }
+    this.stdoutBuf = ''
+    this.stderrTail = ''
+    this.fatalError = null
+
+    let proc: ChildProcess
+    try {
+      proc = spawn(
+        this.helperBin,
+        ['--internal-rootfs-helper', '--root', this.rootDir, '--subdir', this.subdir],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        },
+      )
+    } catch (err) {
+      throw new RootFSProtocolError(
+        'ROOTFS_HELPER_UNAVAILABLE',
+        `Failed to spawn rootfs helper (${this.helperBin}): ${err instanceof Error ? err.message : String(err)}`,
+      )
+    }
+
+    this.child = proc
+    if (typeof proc.pid === 'number') {
+      this.lastPid = proc.pid
+    }
+
+    proc.stdout?.setEncoding('utf8')
+    proc.stdout?.on('data', (chunk: string) => {
+      if (this.child !== proc) return
+      this.stdoutBuf += chunk
+      this.drainStdoutLines()
+    })
+
+    proc.stderr?.setEncoding('utf8')
+    proc.stderr?.on('data', (chunk: string) => {
+      if (this.child !== proc) return
+      this.stderrTail = (this.stderrTail + chunk).slice(-2048)
+    })
+
+    proc.stdin?.on('error', () => {
+      // Handled via child close/error lifecycle below so EPIPE never crashes the host.
+    })
+
+    proc.on('error', (err) => {
+      if (this.child === proc) {
+        this.child = null
+      }
+      const protoErr = new RootFSProtocolError(
+        'ROOTFS_HELPER_UNAVAILABLE',
+        `RootFS helper spawn/process error (${this.helperBin}): ${err.message}`,
+      )
+      this.fatalError = protoErr
+      this.rejectPending(protoErr)
+    })
+
+    proc.on('close', (code, signal) => {
+      if (this.child === proc) {
+        if (this.stdoutBuf.trim().length > 0) {
+          this.handleResponseLine(this.stdoutBuf.trim())
+        }
+        this.stdoutBuf = ''
+        this.child = null
+      }
+      if (this.pending) {
+        const err =
+          this.fatalError
+          ?? new RootFSProtocolError(
+            'ROOTFS_HELPER_UNAVAILABLE',
+            `RootFS helper exited unexpectedly (code=${String(code)}, signal=${String(signal)})${this.stderrTail.trim() ? `: ${this.stderrTail.trim()}` : ''}`,
+          )
+        this.rejectPending(err)
+      }
+    })
+
+    return proc
+  }
+
+  private drainStdoutLines(): void {
+    while (true) {
+      const nl = this.stdoutBuf.indexOf('\n')
+      if (nl === -1) break
+      const line = this.stdoutBuf.slice(0, nl).replace(/\r$/, '')
+      this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
+      if (!line.trim()) continue
+      this.handleResponseLine(line)
+    }
+  }
+
+  private handleResponseLine(line: string): void {
+    let resp: HelperResponse
+    try {
+      resp = JSON.parse(line) as HelperResponse
+    } catch {
+      const err = new RootFSProtocolError(
+        'ROOTFS_HELPER_UNAVAILABLE',
+        `RootFS helper emitted malformed JSON: ${line.slice(0, 200)}`,
+      )
+      this.fatalError = err
+      this.rejectPending(err)
+      return
+    }
+
+    // Unsolicited startup error emitted by RunHelper before entering ServeLoop (e.g. SYMLINK_REJECTED).
+    if (!resp.id && !resp.ok) {
+      const err = new RootFSProtocolError(
+        resp.code || 'IO_ERROR',
+        resp.error || 'RootFS helper rejected target root',
+      )
+      this.fatalError = err
+      this.rejectPending(err)
+      return
+    }
+
+    const active = this.pending
+    if (!active) return
+    if (resp.id && resp.id !== active.id) return
+
+    clearTimeout(active.timer)
+    this.pending = null
+    if (resp.ok) {
+      active.resolve(resp)
+    } else {
+      active.reject(
+        new RootFSProtocolError(
+          resp.code || 'IO_ERROR',
+          resp.error || 'RootFS helper operation failed',
+        ),
+      )
+    }
+  }
+
+  private rejectPending(err: Error): void {
+    const active = this.pending
+    if (!active) return
+    clearTimeout(active.timer)
+    this.pending = null
+    active.reject(err)
+  }
+
+  private async send(reqBody: Omit<HelperRequest, 'id'>): Promise<HelperResponse> {
+    const prev = this.queue
+    let release!: () => void
+    const next = new Promise<void>((res) => {
+      release = res
+    })
+    this.queue = prev.then(() => next, () => next)
+    await prev
+
+    try {
+      return await this.sendUnlocked(reqBody)
+    } finally {
+      release()
+    }
+  }
+
+  private sendUnlocked(reqBody: Omit<HelperRequest, 'id'>): Promise<HelperResponse> {
+    const proc = this.ensureChild()
+    if (this.fatalError) {
+      return Promise.reject(this.fatalError)
+    }
+    const stdin = proc.stdin
+    if (!stdin || stdin.destroyed || !stdin.writable) {
+      return Promise.reject(
+        new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper stdin is not writable'),
+      )
+    }
+
+    this.seq += 1
+    const id = String(this.seq)
+    const payload = `${JSON.stringify({ id, ...reqBody })}\n`
+
+    return new Promise<HelperResponse>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pending?.id === id) {
+          this.pending = null
+          try { proc.kill('SIGKILL') } catch { /* ignore */ }
+          reject(
+            new RootFSProtocolError(
+              'ROOTFS_HELPER_UNAVAILABLE',
+              `RootFS helper timed out after ${this.requestTimeoutMs}ms on op=${reqBody.op}`,
+            ),
+          )
+        }
+      }, this.requestTimeoutMs)
+      timer.unref?.()
+
+      this.pending = { id, resolve, reject, timer }
+
+      stdin.write(payload, 'utf8', (writeErr) => {
+        if (writeErr && this.pending?.id === id) {
+          // Wait briefly for close/stdout fatal error if helper already wrote a structured error before exiting.
+          setImmediate(() => {
+            if (this.pending?.id === id) {
+              const err =
+                this.fatalError
+                ?? new RootFSProtocolError(
+                  'ROOTFS_HELPER_UNAVAILABLE',
+                  `Failed writing to RootFS helper stdin: ${writeErr.message}`,
+                )
+              this.rejectPending(err)
+            }
+          })
+        }
+      })
+    })
+  }
+
+  async ping(): Promise<void> {
+    const resp = await this.send({ op: 'ping' })
+    if (!resp.pong) {
+      throw new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper ping did not return pong')
+    }
+  }
+
+  async stat(relPath: string): Promise<RootFSStatResult> {
+    const resp = await this.send({ op: 'stat', relPath })
+    return {
+      exists: Boolean(resp.exists),
+      isRegular: Boolean(resp.isRegular),
+      isDir: Boolean(resp.isDir),
+      isSymlink: Boolean(resp.isSymlink),
+      size: typeof resp.size === 'number' ? resp.size : 0,
+    }
+  }
+
+  async read(relPath: string, maxBytes: number): Promise<Buffer | null> {
+    const resp = await this.send({ op: 'read', relPath, maxBytes })
+    if (!resp.exists) return null
+    return Buffer.from(resp.dataBase64 ?? '', 'base64')
+  }
+
+  async writeAtomic(
+    relDir: string,
+    relName: string,
+    data: Buffer,
+    mode: number = 0o600,
+    createDirs: boolean = true,
+  ): Promise<void> {
+    await this.send({
+      op: 'write_atomic',
+      relDir,
+      relName,
+      dataBase64: data.toString('base64'),
+      mode,
+      createDirs,
+    })
+  }
+
+  async remove(relPath: string): Promise<boolean> {
+    const resp = await this.send({ op: 'remove', relPath })
+    return Boolean(resp.removed)
+  }
+
+  async listDir(relDir: string = ''): Promise<RootFSListDirResult> {
+    const resp = await this.send({ op: 'list_dir', relDir })
+    return {
+      exists: Boolean(resp.exists),
+      entries: Array.isArray(resp.entries) ? resp.entries : [],
+    }
+  }
+
+  /**
+   * Gracefully shuts down the helper by closing stdin (triggering clean EOF exit 0)
+   * and waiting for process exit so zero helper processes linger.
+   */
+  async close(): Promise<void> {
+    if (this.closePromise) {
+      await this.closePromise
+      return
+    }
+    const proc = this.child
+    if (!proc) {
+      return
+    }
+    this.closePromise = new Promise<void>((resolve) => {
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        clearTimeout(killTimer)
+        if (this.child === proc) {
+          this.child = null
+        }
+        this.closePromise = null
+        resolve()
+      }
+
+      const killTimer = setTimeout(() => {
+        try { proc.kill('SIGKILL') } catch { /* ignore */ }
+        finish()
+      }, 2000)
+      killTimer.unref?.()
+
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        finish()
+        return
+      }
+
+      proc.once('close', finish)
+      proc.once('exit', finish)
+
+      try {
+        proc.stdin?.end()
+      } catch {
+        try { proc.kill('SIGTERM') } catch { /* ignore */ }
+      }
+    })
+
+    await this.closePromise
+  }
+}

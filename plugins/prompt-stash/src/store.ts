@@ -24,6 +24,7 @@ import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, mkdir, open, readlink, realpath, rename, unlink } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { dirname, join, parse, resolve, sep } from 'node:path'
+import { RootFSHelperClient, RootFSProtocolError } from './rootfs-client.ts'
 
 export const PROMPT_STASH_DIRNAME = 'prompt-stash'
 export const PROMPT_STASH_INDEX_FILENAME = 'index.json'
@@ -801,23 +802,130 @@ function sanitizeLoadedIndex(raw: unknown): PromptStashIndexFile {
   return { version: PROMPT_STASH_SCHEMA_VERSION, items }
 }
 
+export interface PromptStashStoreOptions {
+  /**
+   * Path to the `dsh-sora` binary supporting `--internal-rootfs-helper`.
+   * Defaults to `process.env.DSH_SORA_ROOTFS_HELPER`.
+   */
+  readonly rootfsHelperBin?: string
+  /**
+   * When true (or when `DSH_SORA_REQUIRE_ROOTFS_HELPER=1`), fail-closed with
+   * HTTP 503 `ROOTFS_HELPER_UNAVAILABLE` if the Go `os.OpenRoot` helper is not
+   * configured or cannot run — never silently downgrade to string-path Node fs.
+   */
+  readonly requireRootfsHelper?: boolean
+  readonly rootfsRequestTimeoutMs?: number
+}
+
+function mapRootFSError(err: unknown): never {
+  if (err instanceof PromptStashError) throw err
+  if (err instanceof RootFSProtocolError) {
+    switch (err.code) {
+      case 'SYMLINK_REJECTED':
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', err.message)
+      case 'TOCTOU_DETECTED':
+        throw new PromptStashError(400, 'TOCTOU_DETECTED', err.message)
+      case 'INVALID_PATH':
+        throw new PromptStashError(400, 'INVALID_PATH', err.message)
+      case 'FILE_TOO_LARGE':
+      case 'FRAME_TOO_LARGE':
+        throw new PromptStashError(413, 'FILE_TOO_LARGE', err.message)
+      case 'ROOTFS_HELPER_UNAVAILABLE':
+        throw new PromptStashError(503, 'ROOTFS_HELPER_UNAVAILABLE', err.message)
+      default:
+        throw new PromptStashError(500, 'ROOTFS_IO_ERROR', err.message)
+    }
+  }
+  throw err
+}
+
 export class PromptStashStore {
   readonly dshHome: string
   readonly rootDir: string
   readonly indexPath: string
   readonly blobsDir: string
+  readonly requireRootfsHelper: boolean
+  readonly usesRootfsHelper: boolean
 
-  constructor(dshHome: string) {
+  private readonly rootfsClient: RootFSHelperClient | null
+
+  constructor(dshHome: string, options: PromptStashStoreOptions = {}) {
     this.dshHome = resolve(dshHome)
     this.rootDir = join(this.dshHome, PROMPT_STASH_DIRNAME)
     this.indexPath = join(this.rootDir, PROMPT_STASH_INDEX_FILENAME)
     this.blobsDir = join(this.rootDir, PROMPT_STASH_BLOBS_DIRNAME)
+
+    const helperBin = (
+      options.rootfsHelperBin !== undefined
+        ? options.rootfsHelperBin
+        : (process.env.DSH_SORA_ROOTFS_HELPER ?? '')
+    ).trim()
+    this.requireRootfsHelper =
+      options.requireRootfsHelper !== undefined
+        ? Boolean(options.requireRootfsHelper)
+        : process.env.DSH_SORA_REQUIRE_ROOTFS_HELPER === '1'
+
+    if (helperBin.length > 0) {
+      this.rootfsClient = new RootFSHelperClient(helperBin, this.dshHome, PROMPT_STASH_DIRNAME, {
+        requestTimeoutMs: options.rootfsRequestTimeoutMs,
+      })
+      this.usesRootfsHelper = true
+    } else {
+      this.rootfsClient = null
+      this.usesRootfsHelper = false
+    }
+  }
+
+  get helperPid(): number | null {
+    return this.rootfsClient?.pid ?? null
+  }
+
+  get lastHelperPid(): number | null {
+    return this.rootfsClient?.lastSpawnedPid ?? null
+  }
+
+  async close(): Promise<void> {
+    if (this.rootfsClient) {
+      await this.rootfsClient.close()
+    }
+  }
+
+  /**
+   * Returns the active Go `os.OpenRoot` helper client when enabled; throws
+   * fail-closed `503 ROOTFS_HELPER_UNAVAILABLE` if production shell enforcement
+   * (`DSH_SORA_REQUIRE_ROOTFS_HELPER=1`) is set without a configured helper.
+   *
+   * Returns `null` ONLY in standalone pure-Node dev/compat mode (neither
+   * `rootfsHelperBin`/`DSH_SORA_ROOTFS_HELPER` nor `DSH_SORA_REQUIRE_ROOTFS_HELPER=1`),
+   * where defense-in-depth `assertNoSymlinkAncestorsAndPath` + `openPinnedDirGuard` applies.
+   */
+  private getRootFSClientOrThrow(): RootFSHelperClient | null {
+    if (this.rootfsClient) return this.rootfsClient
+    if (this.requireRootfsHelper) {
+      throw new PromptStashError(
+        503,
+        'ROOTFS_HELPER_UNAVAILABLE',
+        'Go os.OpenRoot helper is required (DSH_SORA_REQUIRE_ROOTFS_HELPER=1) but DSH_SORA_ROOTFS_HELPER is not configured',
+      )
+    }
+    return null
   }
 
   private async readIndexUnlocked(): Promise<PromptStashIndexFile> {
-    const dir = await assertExistingDirChainNoSymlinks(this.dshHome, [PROMPT_STASH_DIRNAME])
-    if (!dir) return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
-    const buf = await readRegularFileBoundedNoFollow(this.indexPath, MAX_INDEX_FILE_BYTES, this.dshHome)
+    const client = this.getRootFSClientOrThrow()
+    let buf: Buffer | null
+    if (client) {
+      try {
+        buf = await client.read(PROMPT_STASH_INDEX_FILENAME, MAX_INDEX_FILE_BYTES)
+      } catch (err) {
+        mapRootFSError(err)
+      }
+    } else {
+      // Pure-Node dev/compat fallback (production Go shell enforces DSH_SORA_REQUIRE_ROOTFS_HELPER=1).
+      const dir = await assertExistingDirChainNoSymlinks(this.dshHome, [PROMPT_STASH_DIRNAME])
+      if (!dir) return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
+      buf = await readRegularFileBoundedNoFollow(this.indexPath, MAX_INDEX_FILE_BYTES, this.dshHome)
+    }
     if (!buf) return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
     try {
       return sanitizeLoadedIndex(JSON.parse(buf.toString('utf8')) as unknown)
@@ -836,8 +944,19 @@ export class PromptStashStore {
         `Prompt stash index size (${byteLen} bytes) exceeds ${MAX_INDEX_FILE_BYTES} byte limit`,
       )
     }
+    const payload = Buffer.from(serialized, 'utf8')
+    const client = this.getRootFSClientOrThrow()
+    if (client) {
+      try {
+        await client.writeAtomic('', PROMPT_STASH_INDEX_FILENAME, payload, 0o600, true)
+      } catch (err) {
+        mapRootFSError(err)
+      }
+      return
+    }
+    // Pure-Node dev/compat fallback (production Go shell enforces DSH_SORA_REQUIRE_ROOTFS_HELPER=1).
     await ensureSafeDirChain(this.dshHome, [PROMPT_STASH_DIRNAME])
-    await atomicWriteFileNoFollow(this.indexPath, Buffer.from(serialized, 'utf8'), this.dshHome)
+    await atomicWriteFileNoFollow(this.indexPath, payload, this.dshHome)
   }
 
   async listItems(): Promise<readonly PromptStashItem[]> {
@@ -857,6 +976,36 @@ export class PromptStashStore {
     const sha256 = createHash('sha256').update(data).digest('hex')
     const prefix = sha256.slice(0, 2)
     return withStoreLock(this.rootDir, async () => {
+      const client = this.getRootFSClientOrThrow()
+      if (client) {
+        const relDir = `${PROMPT_STASH_BLOBS_DIRNAME}/${prefix}`
+        const relPath = `${relDir}/${sha256}`
+        try {
+          const st = await client.stat(relPath)
+          if (st.exists) {
+            if (st.isSymlink || !st.isRegular) {
+              throw new PromptStashError(400, 'SYMLINK_REJECTED', 'Refusing symlinked blob file')
+            }
+            // Content-addressed deduplication ONLY when on-disk SHA-256 actually matches;
+            // same-size corrupted blobs are self-healed via atomic overwrite below.
+            if (st.size === data.byteLength) {
+              const existing = await client.read(relPath, MAX_BLOB_BYTES)
+              if (existing !== null) {
+                const existingHash = createHash('sha256').update(existing).digest('hex')
+                if (existingHash === sha256) {
+                  return { sha256, size: data.byteLength }
+                }
+              }
+            }
+          }
+          await client.writeAtomic(relDir, sha256, data, 0o600, true)
+          return { sha256, size: data.byteLength }
+        } catch (err) {
+          mapRootFSError(err)
+        }
+      }
+
+      // Pure-Node dev/compat fallback (production Go shell enforces DSH_SORA_REQUIRE_ROOTFS_HELPER=1).
       const bucketDir = await ensureSafeDirChain(this.dshHome, [
         PROMPT_STASH_DIRNAME,
         PROMPT_STASH_BLOBS_DIRNAME,
@@ -897,14 +1046,25 @@ export class PromptStashStore {
     }
     const prefix = sha256.slice(0, 2)
     return withStoreLock(this.rootDir, async () => {
-      const bucketDir = await assertExistingDirChainNoSymlinks(this.dshHome, [
-        PROMPT_STASH_DIRNAME,
-        PROMPT_STASH_BLOBS_DIRNAME,
-        prefix,
-      ])
-      if (!bucketDir) return null
-      const filePath = join(bucketDir, sha256)
-      const data = await readRegularFileBoundedNoFollow(filePath, MAX_BLOB_BYTES, this.dshHome)
+      const client = this.getRootFSClientOrThrow()
+      let data: Buffer | null
+      if (client) {
+        try {
+          data = await client.read(`${PROMPT_STASH_BLOBS_DIRNAME}/${prefix}/${sha256}`, MAX_BLOB_BYTES)
+        } catch (err) {
+          mapRootFSError(err)
+        }
+      } else {
+        // Pure-Node dev/compat fallback (production Go shell enforces DSH_SORA_REQUIRE_ROOTFS_HELPER=1).
+        const bucketDir = await assertExistingDirChainNoSymlinks(this.dshHome, [
+          PROMPT_STASH_DIRNAME,
+          PROMPT_STASH_BLOBS_DIRNAME,
+          prefix,
+        ])
+        if (!bucketDir) return null
+        const filePath = join(bucketDir, sha256)
+        data = await readRegularFileBoundedNoFollow(filePath, MAX_BLOB_BYTES, this.dshHome)
+      }
       if (!data) return null
       const actualHash = createHash('sha256').update(data).digest('hex')
       if (actualHash !== sha256) {
@@ -959,7 +1119,25 @@ export class PromptStashStore {
       }
 
       // Verify all referenced blobs actually exist safely on disk
+      const client = this.getRootFSClientOrThrow()
       for (const att of attachments) {
+        if (client) {
+          let st
+          try {
+            st = await client.stat(`${PROMPT_STASH_BLOBS_DIRNAME}/${att.sha256.slice(0, 2)}/${att.sha256}`)
+          } catch (err) {
+            mapRootFSError(err)
+          }
+          if (!st.exists) {
+            throw new PromptStashError(400, 'MISSING_BLOB', `Attachment blob not found: ${att.sha256}`)
+          }
+          if (st.isSymlink || !st.isRegular) {
+            throw new PromptStashError(400, 'SYMLINK_REJECTED', 'Refusing symlinked blob file')
+          }
+          continue
+        }
+
+        // Pure-Node dev/compat fallback (production Go shell enforces DSH_SORA_REQUIRE_ROOTFS_HELPER=1).
         const bucketDir = await assertExistingDirChainNoSymlinks(this.dshHome, [
           PROMPT_STASH_DIRNAME,
           PROMPT_STASH_BLOBS_DIRNAME,
@@ -1021,9 +1199,21 @@ export class PromptStashStore {
         stillReferenced.add(att.sha256)
       }
     }
+    const client = this.getRootFSClientOrThrow()
     const deleted: string[] = []
     for (const sha of candidateHashes) {
       if (stillReferenced.has(sha) || !isValidSha256(sha)) continue
+      if (client) {
+        try {
+          const removed = await client.remove(`${PROMPT_STASH_BLOBS_DIRNAME}/${sha.slice(0, 2)}/${sha}`)
+          if (removed) {
+            deleted.push(sha)
+          }
+        } catch {
+          // Ignore ENOENT or transient unlink errors
+        }
+        continue
+      }
       const bucketDir = await assertExistingDirChainNoSymlinks(this.dshHome, [
         PROMPT_STASH_DIRNAME,
         PROMPT_STASH_BLOBS_DIRNAME,

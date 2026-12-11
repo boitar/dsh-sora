@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
-import { describe, it } from 'node:test'
+import { after, before, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
 
 import {
   API_BLOBS_PATH,
@@ -812,5 +815,360 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
     )
     assert.deepEqual(activeAttsC, [], 'added attachments must be removed on setDraft failure')
     assert.deepEqual(releasedC, ['rb-0', 'rb-1'], 'created drafts must be released on setDraft failure')
+  })
+
+  describe('Go os.OpenRoot --internal-rootfs-helper E2E integration & TOCTOU immunity', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
+    let binDir = ''
+    let helperBin = ''
+
+    before(async () => {
+      binDir = await mkdtemp(join(tmpdir(), 'dsh-sora-rootfs-bin-'))
+      helperBin = join(binDir, process.platform === 'win32' ? 'dsh-sora.exe' : 'dsh-sora')
+      execFileSync('go', ['build', '-o', helperBin, './cmd/dsh-sora'], {
+        cwd: repoRoot,
+        stdio: 'pipe',
+        env: { ...process.env, CGO_ENABLED: '0' },
+      })
+    })
+
+    after(async () => {
+      if (binDir) {
+        await rm(binDir, { recursive: true, force: true })
+      }
+    })
+
+    it('supports full CRUD, 16 MiB index cap, orphan GC, and corrupted-blob self-healing via Go os.OpenRoot', async () => {
+      const dshHome = await makeTempHome()
+      const store = new PromptStashStore(dshHome, {
+        rootfsHelperBin: helperBin,
+        requireRootfsHelper: true,
+      })
+      try {
+        assert.equal(store.usesRootfsHelper, true)
+        assert.deepEqual(await store.listItems(), [])
+
+        // 1. putBlob / getBlob / createItem / listItems / deleteItem
+        const payload = Buffer.from('0123456789abcdef-rootfs-e2e-payload')
+        const blob = await store.putBlob(payload)
+        const loaded = await store.getBlob(blob.sha256)
+        assert.ok(loaded)
+        assert.deepEqual(loaded.data, payload)
+
+        const item = await store.createItem({
+          title: 'RootFS draft',
+          text: 'Hello via os.OpenRoot',
+          attachments: [
+            {
+              id: 'a-1',
+              sha256: blob.sha256,
+              kind: 'file',
+              name: 'note.txt',
+              mimeType: 'text/plain',
+              size: blob.size,
+            },
+          ],
+        })
+        const listed = await store.listItems()
+        assert.equal(listed.length, 1)
+        assert.equal(listed[0].id, item.id)
+
+        // 2. Corrupt blob on disk with same size -> getBlob fails closed (500) -> putBlob self-heals
+        const blobDiskPath = join(dshHome, 'prompt-stash', 'blobs', blob.sha256.slice(0, 2), blob.sha256)
+        const corrupted = Buffer.from('XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX')
+        assert.equal(corrupted.byteLength, payload.byteLength)
+        await writeFile(blobDiskPath, corrupted)
+        await assert.rejects(
+          () => store.getBlob(blob.sha256),
+          (err) => err instanceof PromptStashError && err.status === 500 && err.code === 'BLOB_INTEGRITY_ERROR',
+        )
+        await store.putBlob(payload)
+        const healed = await store.getBlob(blob.sha256)
+        assert.ok(healed)
+        assert.deepEqual(healed.data, payload)
+
+        // 3. Delete item -> ref-counted GC removes unreferenced blob via helper
+        const del = await store.deleteItem(item.id)
+        assert.deepEqual(del.deletedBlobs, [blob.sha256])
+        assert.equal(await store.getBlob(blob.sha256), null)
+
+        // 4. 16 MiB index ceiling + orphan blob GC via helper
+        const bigText = 'B'.repeat(MAX_STASH_TEXT_BYTES)
+        const ids = []
+        let hitLimit = false
+        let orphanSha = null
+        for (let i = 0; i < 40; i += 1) {
+          const b = await store.putBlob(Buffer.from(`rootfs-cap-blob-${i}`))
+          try {
+            const created = await store.createItem({
+              title: `Cap ${i}`,
+              text: bigText,
+              draftSnapshot: { text: bigText, references: [] },
+              attachments: [
+                { id: `c-${i}`, sha256: b.sha256, kind: 'file', name: `c-${i}.txt`, mimeType: 'text/plain', size: b.size },
+              ],
+            })
+            ids.push(created.id)
+          } catch (err) {
+            assert.ok(err instanceof PromptStashError)
+            assert.equal(err.status, 413)
+            assert.equal(err.code, 'INDEX_LIMIT_EXCEEDED')
+            hitLimit = true
+            orphanSha = b.sha256
+            break
+          }
+        }
+        assert.equal(hitLimit, true)
+        assert.ok(ids.length >= 25)
+        assert.equal(await store.getBlob(orphanSha), null)
+        const idxStat = await stat(store.indexPath)
+        assert.ok(idxStat.size <= MAX_INDEX_FILE_BYTES)
+        await store.deleteItem(ids[0])
+      } finally {
+        await store.close()
+        await rm(dshHome, { recursive: true, force: true })
+      }
+    })
+
+    it('rejects alias-parent -> real-parent ancestor symlink under Go os.OpenRoot with zero writes to real-parent', async () => {
+      const sandbox = await makeTempHome()
+      const realParent = join(sandbox, 'real-parent')
+      const aliasParent = join(sandbox, 'alias-parent')
+      await mkdir(realParent, { recursive: true })
+      await symlink(realParent, aliasParent)
+
+      const aliasedHome = join(aliasParent, 'dsh')
+      const store = new PromptStashStore(aliasedHome, {
+        rootfsHelperBin: helperBin,
+        requireRootfsHelper: true,
+      })
+      try {
+        await assert.rejects(
+          () => store.listItems(),
+          (err) => err instanceof PromptStashError && err.code === 'SYMLINK_REJECTED',
+        )
+        await assert.rejects(
+          () => store.createItem({ text: 'escape attempt via Go helper' }),
+          (err) => err instanceof PromptStashError && err.code === 'SYMLINK_REJECTED',
+        )
+        await assert.rejects(
+          () => store.putBlob(Buffer.from('escape-blob-via-helper')),
+          (err) => err instanceof PromptStashError && err.code === 'SYMLINK_REJECTED',
+        )
+        assert.deepEqual(await readdir(realParent), [], 'real-parent must stay 100% untouched')
+      } finally {
+        await store.close()
+        await rm(sandbox, { recursive: true, force: true })
+      }
+    })
+
+    it('defeats real parent-directory replacement TOCTOU attacks with strictly 0 files in outsideDir', async () => {
+      const sandbox = await makeTempHome()
+      const dshHome = join(sandbox, 'dsh-home')
+      const outsideDir = join(sandbox, 'outside')
+      await mkdir(dshHome, { recursive: true })
+      await mkdir(outsideDir, { recursive: true })
+
+      const store = new PromptStashStore(dshHome, {
+        rootfsHelperBin: helperBin,
+        requireRootfsHelper: true,
+      })
+      try {
+        // 1. Initialize & write first blob + first draft so stashRoot is pinned in Go kernel fd
+        const initBlobData = Buffer.from('initial-pinned-blob-data')
+        const initBlob = await store.putBlob(initBlobData)
+        const firstItem = await store.createItem({
+          title: 'First draft',
+          text: 'Pinned before swap',
+          attachments: [
+            {
+              id: 'init-att',
+              sha256: initBlob.sha256,
+              kind: 'file',
+              name: 'init.txt',
+              mimeType: 'text/plain',
+              size: initBlob.size,
+            },
+          ],
+        })
+
+        // 2. Real TOCTOU attack A: rename prompt-stash -> prompt-stash.moved & symlink prompt-stash -> outsideDir
+        const stashPath = join(dshHome, 'prompt-stash')
+        const movedStashPath = join(dshHome, 'prompt-stash.moved')
+        await rename(stashPath, movedStashPath)
+        await symlink(outsideDir, stashPath)
+
+        // 3. Real TOCTOU attack B: inside the pinned dir's blobs/<sha2>, rename & replace with symlink -> outsideDir
+        const targetPrefix = initBlob.sha256.slice(0, 2)
+        const bucketPath = join(movedStashPath, 'blobs', targetPrefix)
+        const movedBucketPath = join(movedStashPath, 'blobs', `${targetPrefix}.moved`)
+        await rename(bucketPath, movedBucketPath)
+        await symlink(outsideDir, bucketPath)
+
+        // 4. Mine a new payload whose sha256 starts with targetPrefix to force a write into swapped blobs/<sha2>
+        let collidingPayload = null
+        for (let i = 0; i < 100000; i += 1) {
+          const cand = Buffer.from(`attack-blob-candidate-${i}`)
+          if (createHash('sha256').update(cand).digest('hex').startsWith(targetPrefix)) {
+            collidingPayload = cand
+            break
+          }
+        }
+        assert.ok(collidingPayload, 'found payload targeting swapped blob bucket')
+
+        // putBlob targeting swapped blobs/<sha2> MUST be hard-rejected with SYMLINK_REJECTED!
+        await assert.rejects(
+          () => store.putBlob(collidingPayload),
+          (err) => err instanceof PromptStashError && err.code === 'SYMLINK_REJECTED',
+        )
+
+        // createItem + putBlob (different clean bucket) + deleteItem MUST NOT create any temp or final file in outsideDir!
+        let cleanBucketPayload = null
+        for (let i = 0; i < 1000; i += 1) {
+          const cand = Buffer.from(`clean-bucket-payload-${i}`)
+          if (!createHash('sha256').update(cand).digest('hex').startsWith(targetPrefix)) {
+            cleanBucketPayload = cand
+            break
+          }
+        }
+        const cleanBlob = await store.putBlob(cleanBucketPayload)
+        const secondItem = await store.createItem({
+          title: 'Second draft after parent swap',
+          text: 'Still pinned to original directory inode',
+          attachments: [
+            {
+              id: 'clean-att',
+              sha256: cleanBlob.sha256,
+              kind: 'file',
+              name: 'clean.txt',
+              mimeType: 'text/plain',
+              size: cleanBlob.size,
+            },
+          ],
+        })
+        await store.deleteItem(firstItem.id)
+        await store.deleteItem(secondItem.id)
+
+        // CRITICAL ASSERTION: outsideDir MUST contain strictly 0 files (0 temp files, 0 final files)!
+        const outsideEntries = await readdir(outsideDir)
+        assert.deepEqual(outsideEntries, [], `outsideDir must remain strictly empty, found: ${outsideEntries.join(', ')}`)
+      } finally {
+        await store.close()
+        await rm(sandbox, { recursive: true, force: true })
+      }
+    })
+
+    it('fails closed with 503 ROOTFS_HELPER_UNAVAILABLE when DSH_SORA_REQUIRE_ROOTFS_HELPER=1 without valid helper', async () => {
+      const dshHome = await makeTempHome()
+      const prevReq = process.env.DSH_SORA_REQUIRE_ROOTFS_HELPER
+      const prevBin = process.env.DSH_SORA_ROOTFS_HELPER
+      try {
+        // (a) Env requires helper, no helper configured -> 503 fail-closed, 0 files written
+        process.env.DSH_SORA_REQUIRE_ROOTFS_HELPER = '1'
+        delete process.env.DSH_SORA_ROOTFS_HELPER
+
+        const missingStore = new PromptStashStore(dshHome)
+        assert.equal(missingStore.usesRootfsHelper, false)
+        assert.equal(missingStore.requireRootfsHelper, true)
+        await assert.rejects(
+          () => missingStore.listItems(),
+          (err) => err instanceof PromptStashError && err.status === 503 && err.code === 'ROOTFS_HELPER_UNAVAILABLE',
+        )
+        await assert.rejects(
+          () => missingStore.createItem({ text: 'must not fallback' }),
+          (err) => err instanceof PromptStashError && err.status === 503 && err.code === 'ROOTFS_HELPER_UNAVAILABLE',
+        )
+        assert.deepEqual(await readdir(dshHome), [], 'must not silently fall back and create files')
+
+        // (b) Invalid helper binary path -> 503 fail-closed, 0 files written
+        const brokenStore = new PromptStashStore(dshHome, {
+          rootfsHelperBin: join(dshHome, 'nonexistent-dsh-sora-helper'),
+          requireRootfsHelper: true,
+        })
+        try {
+          await assert.rejects(
+            () => brokenStore.createItem({ text: 'must not fallback on ENOENT' }),
+            (err) => err instanceof PromptStashError && err.status === 503 && err.code === 'ROOTFS_HELPER_UNAVAILABLE',
+          )
+          assert.deepEqual(await readdir(dshHome), [], 'must not silently fall back when helper spawn fails')
+        } finally {
+          await brokenStore.close()
+        }
+      } finally {
+        if (prevReq === undefined) delete process.env.DSH_SORA_REQUIRE_ROOTFS_HELPER
+        else process.env.DSH_SORA_REQUIRE_ROOTFS_HELPER = prevReq
+        if (prevBin === undefined) delete process.env.DSH_SORA_ROOTFS_HELPER
+        else process.env.DSH_SORA_ROOTFS_HELPER = prevBin
+        await rm(dshHome, { recursive: true, force: true })
+      }
+    })
+
+    it('cleanly exits the helper process on store.close() and plugin dispose with zero lingering processes', async () => {
+      const dshHome = await makeTempHome()
+      const store = new PromptStashStore(dshHome, {
+        rootfsHelperBin: helperBin,
+        requireRootfsHelper: true,
+      })
+      try {
+        await store.createItem({ text: 'spawn helper' })
+        const pid = store.helperPid
+        assert.ok(typeof pid === 'number' && pid > 0, 'helper process should be running')
+        // Verify process is alive right now
+        assert.doesNotThrow(() => process.kill(pid, 0))
+
+        await store.close()
+        assert.equal(store.helperPid, null)
+
+        // Process MUST have exited cleanly (ESRCH)
+        let alive = true
+        for (let attempt = 0; attempt < 20; attempt += 1) {
+          try {
+            process.kill(pid, 0)
+            await new Promise((r) => setTimeout(r, 25))
+          } catch (err) {
+            if (err && err.code === 'ESRCH') {
+              alive = false
+              break
+            }
+          }
+        }
+        assert.equal(alive, false, `helper PID ${pid} must not linger after store.close()`)
+
+        // Verify plugin apply() wires ctx.on('dispose') to close the helper
+        let disposeHandler = null
+        const { store: pluginStore } = apply(
+          {
+            webServer: { register: () => () => {} },
+            connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+            on(event, listener) {
+              if (event === 'dispose') disposeHandler = listener
+            },
+          },
+          { dshHome, rootfsHelperBin: helperBin, requireRootfsHelper: true },
+        )
+        assert.equal(typeof disposeHandler, 'function')
+        await pluginStore.listItems()
+        const pluginPid = pluginStore.helperPid
+        assert.ok(typeof pluginPid === 'number' && pluginPid > 0)
+
+        disposeHandler()
+        let pluginAlive = true
+        for (let attempt = 0; attempt < 40; attempt += 1) {
+          try {
+            process.kill(pluginPid, 0)
+            await new Promise((r) => setTimeout(r, 25))
+          } catch (err) {
+            if (err && err.code === 'ESRCH') {
+              pluginAlive = false
+              break
+            }
+          }
+        }
+        assert.equal(pluginAlive, false, `plugin helper PID ${pluginPid} must exit on ctx dispose`)
+      } finally {
+        await store.close()
+        await rm(dshHome, { recursive: true, force: true })
+      }
+    })
   })
 })
