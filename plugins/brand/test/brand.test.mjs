@@ -6,8 +6,10 @@ import {
   DEFAULT_BRAND_NAME,
   DEFAULT_BRAND_SVG,
   FAVICON_ROUTE_PATH,
+  MAX_FEEDBACK_LENGTH,
   apply as applyHost,
   buildBrandHeadBootstrapScript,
+  resolveFeedback,
   serializeJsonForInlineScript,
 } from '../src/index.ts'
 import {
@@ -17,6 +19,7 @@ import {
   BrandName,
   apply as applyClient,
   inject,
+  readBrandRuntime,
   resolveLocale,
   t,
 } from '../src/client/index.ts'
@@ -50,6 +53,7 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.equal(globalRow.value.version, 'v0.2.1')
     assert.equal(BRAND_RELEASE_VERSION, 'v0.2.1')
     assert.equal(globalRow.value.defaultLocale, 'zh')
+    assert.equal(globalRow.value.feedback, '')
     assert.ok(globalRow.value.svgDataUri.startsWith('data:image/svg+xml'))
     assert.ok(table.some((r) => r.kind === 'html' && String(r.html).includes('rel="icon"')))
 
@@ -108,6 +112,8 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.equal(t('zh', 'about.versionValue'), 'v0.2.1')
     assert.equal(t('en', 'about.versionValue'), 'v0.2.1')
     assert.equal(t('zh', 'about.authorValue'), 'Gemini 4 Neon')
+    assert.equal(t('zh', 'about.feedbackLabel'), '问题反馈')
+    assert.equal(t('en', 'about.feedbackLabel'), 'Feedback')
     assert.match(t('zh', 'about.highlight.1'), /Cordis/)
     assert.match(t('zh', 'about.highlight.2'), /左侧栏导航/)
     assert.match(t('zh', 'about.highlight.3'), /OKLab/)
@@ -158,6 +164,9 @@ describe('@dsh-sora/dsh-brand', () => {
 
       const aboutTree = aboutEntry.component()
       assert.equal(aboutTree.type, 'section')
+      const metaGrid = aboutTree.children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
+      assert.ok(metaGrid)
+      assert.equal(metaGrid.children.length, 5)
 
       const markEl = BrandMark({ size: 24 })
       assert.equal(markEl.type, 'img')
@@ -195,5 +204,95 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.ok(!headScript.includes('</script>'))
     assert.ok(!headScript.includes('\u2028'))
     assert.ok(!headScript.includes('\u2029'))
+  })
+
+  it('supports optional feedback field with trimming, 120-char clamp, and conditional 6th About card', () => {
+    assert.equal(resolveFeedback(undefined), '')
+    assert.equal(resolveFeedback('   '), '')
+    assert.equal(resolveFeedback('  support@example.org  '), 'support@example.org')
+    const overlong = 'a'.repeat(MAX_FEEDBACK_LENGTH + 25)
+    assert.equal(resolveFeedback(overlong).length, MAX_FEEDBACK_LENGTH)
+
+    const listeners = new Map()
+    const hostCtx = {
+      on(event, fn) {
+        listeners.set(event, fn)
+        return () => listeners.delete(event)
+      },
+    }
+    const dispose = applyHost(hostCtx, {
+      brandName: 'Custom Brand',
+      feedback: '  support@example.org  ',
+    })
+    const table = []
+    listeners.get('webserver/index-inject')(table)
+    const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_SORA_BRAND__')
+    assert.ok(globalRow)
+    assert.equal(globalRow.value.feedback, 'support@example.org')
+    dispose()
+
+    const registered = []
+    const makeCtx = (lang) => ({
+      locale: {
+        getSnapshot: () => ({ active: lang }),
+      },
+      slots: {
+        inject(_slot, fn) {
+          const out = fn()
+          if (out && typeof out[Symbol.iterator] === 'function') {
+            for (const _item of out) { /* iterate generator */ }
+          }
+        },
+        register(spec, component) {
+          registered.push({ spec, component })
+          return () => {}
+        },
+      },
+    })
+
+    const prevBrand = globalThis.__DSH_SORA_BRAND__
+    globalThis.__DSH_TEST_REACT__ = {
+      createElement(type, props, ...children) {
+        return { type, props, children }
+      },
+      useEffect() {},
+    }
+    try {
+      globalThis.__DSH_SORA_BRAND__ = {
+        name: 'Example Workspace',
+        feedback: '  support@example.org  ',
+      }
+      assert.equal(readBrandRuntime().feedback, 'support@example.org')
+
+      applyClient(makeCtx('zh'))
+      const zhAbout = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === ABOUT_SECTION_ID)
+      const zhTree = zhAbout.component()
+      const zhMetaGrid = zhTree.children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
+      assert.equal(zhMetaGrid.children.length, 6)
+      const licenseCard = zhMetaGrid.children[4]
+      const feedbackCard = zhMetaGrid.children[5]
+      assert.equal(licenseCard.props.key, 'about.licenseLabel')
+      assert.equal(feedbackCard.props.key, 'about.feedbackLabel')
+      assert.equal(feedbackCard.children[0].children[0], '问题反馈')
+      assert.equal(feedbackCard.children[1].props.className, 'dsh-sora-about__meta-val')
+      assert.equal(feedbackCard.children[1].props['data-selectable'], 'true')
+      assert.equal(feedbackCard.children[1].children[0], 'support@example.org')
+
+      registered.length = 0
+      applyClient(makeCtx('en'))
+      const enAbout = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === ABOUT_SECTION_ID)
+      const enMetaGrid = enAbout.component().children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
+      assert.equal(enMetaGrid.children.length, 6)
+      assert.equal(enMetaGrid.children[5].children[0].children[0], 'Feedback')
+
+      globalThis.__DSH_SORA_BRAND__ = { name: 'Example Workspace', feedback: '   ' }
+      assert.equal(readBrandRuntime().feedback, '')
+      const emptyMetaGrid = enAbout.component().children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
+      assert.equal(emptyMetaGrid.children.length, 5)
+    } finally {
+      delete globalThis.__DSH_TEST_REACT__
+      if (prevBrand === undefined) delete globalThis.__DSH_SORA_BRAND__
+      else globalThis.__DSH_SORA_BRAND__ = prevBrand
+    }
   })
 })

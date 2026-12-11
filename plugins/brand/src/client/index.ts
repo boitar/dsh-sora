@@ -41,7 +41,10 @@ function getReact(): ReactLike {
 interface BrandRuntimePayload {
   readonly name?: string
   readonly svgDataUri?: string
+  readonly feedback?: string
 }
+
+const MAX_FEEDBACK_LENGTH = 120
 
 interface LocaleServiceLike {
   register?(
@@ -83,7 +86,11 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   return resolveLocale(navLang)
 }
 
-export function readBrandRuntime(): { readonly name: string; readonly svgDataUri: string } {
+export function readBrandRuntime(): {
+  readonly name: string
+  readonly svgDataUri: string
+  readonly feedback: string
+} {
   const g = globalThis as { __DSH_SORA_BRAND__?: BrandRuntimePayload }
   const payload = g.__DSH_SORA_BRAND__
   const name = typeof payload?.name === 'string' && payload.name.trim()
@@ -92,7 +99,11 @@ export function readBrandRuntime(): { readonly name: string; readonly svgDataUri
   const svgDataUri = typeof payload?.svgDataUri === 'string' && payload.svgDataUri.startsWith('data:image/svg+xml')
     ? payload.svgDataUri
     : svgToDataUri(DEFAULT_BRAND_SVG)
-  return { name, svgDataUri }
+  const rawFeedback = typeof payload?.feedback === 'string' ? payload.feedback.trim() : ''
+  const feedback = rawFeedback.length > MAX_FEEDBACK_LENGTH
+    ? rawFeedback.slice(0, MAX_FEEDBACK_LENGTH).trim()
+    : rawFeedback
+  return { name, svgDataUri, feedback }
 }
 
 export function syncDocumentBrand(name: string, svgDataUri: string): void {
@@ -298,6 +309,20 @@ function createAboutSection(localeSvc?: LocaleServiceLike) {
             h('div', { className: 'dsh-sora-about__meta-val' }, t(locale, valKey)),
           ),
         ),
+        ...(brand.feedback
+          ? [
+              h(
+                'div',
+                { key: 'about.feedbackLabel', className: 'dsh-sora-about__meta-card' },
+                h('div', { className: 'dsh-sora-about__meta-label' }, t(locale, 'about.feedbackLabel')),
+                h(
+                  'div',
+                  { className: 'dsh-sora-about__meta-val', 'data-selectable': 'true' },
+                  brand.feedback,
+                ),
+              ),
+            ]
+          : []),
       ),
       h(
         'div',

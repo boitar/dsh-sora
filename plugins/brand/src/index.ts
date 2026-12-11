@@ -14,12 +14,15 @@ export { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri }
 export const name = 'dsh-sora-brand'
 export const BRAND_RELEASE_VERSION = 'v0.2.1'
 export const FAVICON_ROUTE_PATH = '/api/dsh-sora/brand/favicon.svg'
+export const MAX_FEEDBACK_LENGTH = 120
 
 export interface BrandPluginConfig {
   readonly brandName?: string
   readonly svgIcon?: string
   /** Optional preferred initial locale (e.g. "zh"); omitted follows browser language. Never overrides user-saved preference. */
   readonly defaultLocale?: string
+  /** Optional feedback or contact value displayed on the About page (trimmed, max 120 chars; defaults to ""). */
+  readonly feedback?: string
 }
 
 interface IndexInjection {
@@ -92,6 +95,7 @@ export function buildBrandHeadBootstrapScript(payload: {
   readonly svgDataUri: string
   readonly faviconPath: string
   readonly defaultLocale?: string
+  readonly feedback?: string
 }): string {
   const payloadJson = serializeJsonForInlineScript(payload)
   const nameJson = serializeJsonForInlineScript(payload.name)
@@ -111,6 +115,15 @@ function resolveDefaultLocale(raw?: string): string | undefined {
     return trimmed
   }
   return undefined
+}
+
+export function resolveFeedback(raw?: string): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (!trimmed) return ''
+  return trimmed.length > MAX_FEEDBACK_LENGTH
+    ? trimmed.slice(0, MAX_FEEDBACK_LENGTH).trim()
+    : trimmed
 }
 
 function buildLocaleBootstrapScript(defaultLocale?: string): string {
@@ -141,6 +154,7 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
   const svgMarkup = resolveSvg(config.svgIcon)
   const svgDataUri = svgToDataUri(svgMarkup)
   const defaultLocale = resolveDefaultLocale(config.defaultLocale)
+  const feedback = resolveFeedback(config.feedback)
 
   const disposers: Array<() => void> = []
 
@@ -153,6 +167,7 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
           version: BRAND_RELEASE_VERSION,
           svgDataUri,
           faviconPath: FAVICON_ROUTE_PATH,
+          feedback,
           ...(defaultLocale ? { defaultLocale } : {}),
         }
         table.push({

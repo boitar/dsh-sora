@@ -214,6 +214,63 @@ class ApplyOverlayTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Cordis layer conflict.*org-enforced-lock"):
                 apply_overlay(REPO_ROOT, overlay_dir, root / "staged-conflict")
 
+    def test_brand_feedback_passthrough_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir = root / "ov"
+            overlay_dir.mkdir()
+
+            # Default / omitted feedback emits no feedback key
+            (overlay_dir / "overlay.json").write_text(
+                json.dumps({"schemaVersion": 1, "brand": {"appName": "CustomApp"}}),
+                encoding="utf-8",
+            )
+            out_empty = root / "staged-empty"
+            apply_overlay(REPO_ROOT, overlay_dir, out_empty)
+            bundle_empty = (out_empty / "cordis.bundle.yml").read_text(encoding="utf-8")
+            self.assertNotIn("feedback:", bundle_empty)
+
+            # Valid trimmed feedback passes through into dsh-sora-brand config
+            (overlay_dir / "overlay.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "brand": {"appName": "CustomApp", "feedback": "  support@example.org  "},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_with_fb = root / "staged-fb"
+            apply_overlay(REPO_ROOT, overlay_dir, out_with_fb)
+            bundle_fb = (out_with_fb / "cordis.bundle.yml").read_text(encoding="utf-8")
+            self.assertIn('feedback: "support@example.org"', bundle_fb)
+
+            # Overlong feedback (> 120 chars) must fail closed
+            (overlay_dir / "overlay.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "brand": {"appName": "CustomApp", "feedback": "x" * 121},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "brand.feedback"):
+                apply_overlay(REPO_ROOT, overlay_dir, root / "staged-long")
+
+            # Non-string feedback must fail closed
+            (overlay_dir / "overlay.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "brand": {"appName": "CustomApp", "feedback": 12345},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "brand.feedback"):
+                apply_overlay(REPO_ROOT, overlay_dir, root / "staged-badtype")
+
 
 if __name__ == "__main__":
     unittest.main()

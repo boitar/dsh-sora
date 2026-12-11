@@ -243,6 +243,15 @@ def apply_overlay(
     brand_override_lines: list[str] = []
     if isinstance(brand.get("appName"), str) and brand["appName"].strip():
         brand_override_lines.append(f"    brandName: {json.dumps(brand['appName'].strip(), ensure_ascii=False)}")
+    feedback_raw = brand.get("feedback")
+    if isinstance(feedback_raw, str):
+        feedback = feedback_raw.strip()
+        if len(feedback) > 120:
+            raise ValueError(f"brand.feedback exceeds maximum length of 120 characters (got {len(feedback)})")
+        if feedback:
+            brand_override_lines.append(f"    feedback: {json.dumps(feedback, ensure_ascii=False)}")
+    elif feedback_raw is not None:
+        raise ValueError("brand.feedback must be a string")
     default_locale = defaults.get("defaultLocale") or brand.get("defaultLocale")
     if isinstance(default_locale, str) and default_locale.strip():
         loc = default_locale.strip()
