@@ -99,7 +99,9 @@ export function readBrandRuntime(): {
   const svgDataUri = typeof payload?.svgDataUri === 'string' && payload.svgDataUri.startsWith('data:image/svg+xml')
     ? payload.svgDataUri
     : svgToDataUri(DEFAULT_BRAND_SVG)
-  const rawFeedback = typeof payload?.feedback === 'string' ? payload.feedback.trim() : ''
+  const rawFeedback = typeof payload?.feedback === 'string'
+    ? payload.feedback.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim()
+    : ''
   const feedback = rawFeedback.length > MAX_FEEDBACK_LENGTH
     ? rawFeedback.slice(0, MAX_FEEDBACK_LENGTH).trim()
     : rawFeedback

@@ -245,7 +245,7 @@ def apply_overlay(
         brand_override_lines.append(f"    brandName: {json.dumps(brand['appName'].strip(), ensure_ascii=False)}")
     feedback_raw = brand.get("feedback")
     if isinstance(feedback_raw, str):
-        feedback = feedback_raw.strip()
+        feedback = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", feedback_raw).strip()
         if len(feedback) > 120:
             raise ValueError(f"brand.feedback exceeds maximum length of 120 characters (got {len(feedback)})")
         if feedback:

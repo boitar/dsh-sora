@@ -53,7 +53,7 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.equal(globalRow.value.version, 'v0.2.1')
     assert.equal(BRAND_RELEASE_VERSION, 'v0.2.1')
     assert.equal(globalRow.value.defaultLocale, 'zh')
-    assert.equal(globalRow.value.feedback, '')
+    assert.equal('feedback' in globalRow.value, false)
     assert.ok(globalRow.value.svgDataUri.startsWith('data:image/svg+xml'))
     assert.ok(table.some((r) => r.kind === 'html' && String(r.html).includes('rel="icon"')))
 
@@ -210,6 +210,7 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.equal(resolveFeedback(undefined), '')
     assert.equal(resolveFeedback('   '), '')
     assert.equal(resolveFeedback('  support@example.org  '), 'support@example.org')
+    assert.equal(resolveFeedback('\x00  help\n\tdesk\x7f  '), 'helpdesk')
     const overlong = 'a'.repeat(MAX_FEEDBACK_LENGTH + 25)
     assert.equal(resolveFeedback(overlong).length, MAX_FEEDBACK_LENGTH)
 

@@ -119,11 +119,11 @@ function resolveDefaultLocale(raw?: string): string | undefined {
 
 export function resolveFeedback(raw?: string): string {
   if (typeof raw !== 'string') return ''
-  const trimmed = raw.trim()
-  if (!trimmed) return ''
-  return trimmed.length > MAX_FEEDBACK_LENGTH
-    ? trimmed.slice(0, MAX_FEEDBACK_LENGTH).trim()
-    : trimmed
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f-\u009f]/g, '').trim()
+  if (!cleaned) return ''
+  return cleaned.length > MAX_FEEDBACK_LENGTH
+    ? cleaned.slice(0, MAX_FEEDBACK_LENGTH).trim()
+    : cleaned
 }
 
 function buildLocaleBootstrapScript(defaultLocale?: string): string {
@@ -167,8 +167,8 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
           version: BRAND_RELEASE_VERSION,
           svgDataUri,
           faviconPath: FAVICON_ROUTE_PATH,
-          feedback,
           ...(defaultLocale ? { defaultLocale } : {}),
+          ...(feedback ? { feedback } : {}),
         }
         table.push({
           kind: 'global',
