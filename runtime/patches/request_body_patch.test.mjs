@@ -1,22 +1,28 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
-import { dirname, join } from 'node:path'
-import { describe, it } from 'node:test'
+import { execFileSync } from 'node:child_process'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
 import { stripTypeScriptTypes } from 'node:module'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { describe, it } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(__dirname, '..', '..')
 const PATCH_PATH = join(__dirname, '0001-llm-pi-ai-request-body-patch.patch')
 const GATEWAYS_PATH = join(__dirname, '..', 'presets', 'gateways.json')
+const LOCK_PATH = join(REPO_ROOT, 'runtime', 'upstream.lock.json')
 
 /**
- * Extract the pure requestBodyPatch helper implementation directly from the
- * unified diff so tests exercise the exact code shipped inside the patch.
+ * Extract the pure requestBodyPatch + sessionIdHeaders helper implementation
+ * directly from the unified diff so tests exercise the exact code shipped inside the patch.
  */
 function loadPatchedRuntime() {
   const patchText = readFileSync(PATCH_PATH, 'utf8')
   const catalogSection = patchText.split('diff --git a/packages/llm/llm-pi-ai/src/config.ts')[0]
   assert.ok(catalogSection.includes('export function applyRequestBodyPatch'), 'patch must export applyRequestBodyPatch')
+  assert.ok(catalogSection.includes('export function injectSessionIdHeaders'), 'patch must export injectSessionIdHeaders')
 
   // Collect added lines from the first hunk in catalog.ts (types + pure helpers up to validateRequestBodyPatchRules).
   const lines = catalogSection.split('\n')
@@ -33,25 +39,139 @@ function loadPatchedRuntime() {
     }
   }
   const tsSource = extracted.join('\n')
-  assert.ok(tsSource.includes('applyRequestBodyPatch'), 'failed to extract helper source from patch')
+  assert.ok(tsSource.includes('applyRequestBodyPatch'), 'failed to extract applyRequestBodyPatch from patch')
+  assert.ok(tsSource.includes('injectSessionIdHeaders'), 'failed to extract injectSessionIdHeaders from patch')
 
   // Convert to executable JS by stripping TS types and exporting via Function return.
   const jsSource = stripTypeScriptTypes(tsSource, { mode: 'strip' })
     .replace(/\bexport\s+/g, '')
-  const factory = new Function(`"use strict";\n${jsSource}\nreturn { parseRequestBodyPatchPath, applyRequestBodyPatch };`)
+  const factory = new Function(
+    `"use strict";\n${jsSource}\nreturn { parseRequestBodyPatchPath, applyRequestBodyPatch, DEFAULT_SESSION_ID_HEADERS, COMPACTION_HEADER_NAME, validateSessionIdHeaderName, sanitizeSessionIdHeaderValue, injectSessionIdHeaders };`,
+  )
   return factory()
 }
 
-const { parseRequestBodyPatchPath, applyRequestBodyPatch } = loadPatchedRuntime()
+/**
+ * Provision (and cache under ~/.cache/dsh-mygo/test-pi-ai-harness) a pristine
+ * `@deepseek-ai/dsh-llm-pi-ai` + `@earendil-works/pi-ai` install from the local
+ * npm cache, copy it into a disposable temp sandbox, and apply the current
+ * `scripts/build_common.py::patch_llm_pi_ai_package` so the wire-level HTTP
+ * test always exercises the exact live patch code.
+ */
+function preparePatchedLivePiAiSandbox() {
+  const lock = JSON.parse(readFileSync(LOCK_PATH, 'utf8'))
+  const rawTag = lock.upstream?.deepseekHarness?.tag ?? 'dsh-v0.2.2-rc.5'
+  const dshVersion = rawTag.replace(/^dsh-v/, '')
+  const cacheRoot = join(homedir(), '.cache', 'dsh-mygo')
+  const npmCache = join(cacheRoot, 'npm')
+  const harnessDir = join(cacheRoot, `test-pi-ai-harness-${dshVersion}`)
+  const harnessNm = join(harnessDir, 'node_modules')
+  const pristinePkg = join(harnessNm, '@deepseek-ai', 'dsh-llm-pi-ai')
+
+  if (!existsSync(join(pristinePkg, 'lib', 'index.js'))) {
+    mkdirSync(harnessDir, { recursive: true })
+    const pkgJson = {
+      name: 'dsh-mygo-pi-ai-wire-test',
+      private: true,
+      type: 'module',
+      dependencies: {
+        '@deepseek-ai/dsh-llm-pi-ai': dshVersion,
+        '@deepseek-ai/dsh-llm': dshVersion,
+        '@deepseek-ai/dsh-timeout': dshVersion,
+      },
+    }
+    writeFileSync(join(harnessDir, 'package.json'), JSON.stringify(pkgJson, null, 2))
+    const npmBin = join(dirname(process.execPath), process.platform === 'win32' ? 'npm.cmd' : 'npm')
+    execFileSync(
+      npmBin,
+      [
+        'install',
+        '--no-audit',
+        '--no-fund',
+        '--prefer-offline',
+        '--registry=https://registry.npmjs.org/',
+        '--cache',
+        npmCache,
+      ],
+      { cwd: harnessDir, stdio: 'pipe' },
+    )
+  }
+
+  const sandboxDir = mkdtempSync(join(tmpdir(), 'dsh-mygo-pi-ai-wire-'))
+  const sandboxNm = join(sandboxDir, 'node_modules')
+  const sandboxDeepseek = join(sandboxNm, '@deepseek-ai')
+  mkdirSync(sandboxDeepseek, { recursive: true })
+
+  // Copy dsh-llm-pi-ai so patching never mutates the cached pristine copy; symlink sibling scopes/deps.
+  const sandboxPkg = join(sandboxDeepseek, 'dsh-llm-pi-ai')
+  cpSync(pristinePkg, sandboxPkg, { recursive: true })
+
+  // Link all peer/runtime dependencies from harnessNm into sandboxNm.
+  const entries = execFileSync(
+    process.execPath,
+    ['-e', `import('node:fs').then(fs => console.log(JSON.stringify(fs.readdirSync(${JSON.stringify(harnessNm)}))))`],
+    { encoding: 'utf8' },
+  )
+  for (const entry of JSON.parse(entries)) {
+    if (entry === '@deepseek-ai') {
+      const dsEntries = execFileSync(
+        process.execPath,
+        ['-e', `import('node:fs').then(fs => console.log(JSON.stringify(fs.readdirSync(${JSON.stringify(join(harnessNm, '@deepseek-ai'))}))))`],
+        { encoding: 'utf8' },
+      )
+      for (const dsEntry of JSON.parse(dsEntries)) {
+        if (dsEntry === 'dsh-llm-pi-ai') continue
+        symlinkSync(join(harnessNm, '@deepseek-ai', dsEntry), join(sandboxDeepseek, dsEntry))
+      }
+      continue
+    }
+    symlinkSync(join(harnessNm, entry), join(sandboxNm, entry))
+  }
+
+  // Apply the current build_common.py patch_llm_pi_ai_package to the sandbox copy.
+  const pyPatch = [
+    'import json, sys',
+    'from pathlib import Path',
+    `sys.path.insert(0, ${JSON.stringify(join(REPO_ROOT, 'scripts'))})`,
+    'from build_common import patch_llm_pi_ai_package',
+    `res = patch_llm_pi_ai_package(Path(${JSON.stringify(sandboxPkg)}), Path(${JSON.stringify(PATCH_PATH)}))`,
+    'print(json.dumps(res))',
+  ].join('\n')
+  const patchOut = execFileSync('python3', ['-c', pyPatch], { encoding: 'utf8' })
+  const patchRes = JSON.parse(patchOut.trim())
+  assert.equal(patchRes.libJsPatched, true, 'sandbox lib/index.js must be freshly patched')
+
+  return {
+    sandboxDir,
+    moduleUrl: pathToFileURL(join(sandboxPkg, 'lib', 'index.js')).href,
+    cleanup() {
+      rmSync(sandboxDir, { recursive: true, force: true })
+    },
+  }
+}
+
+const {
+  parseRequestBodyPatchPath,
+  applyRequestBodyPatch,
+  DEFAULT_SESSION_ID_HEADERS,
+  COMPACTION_HEADER_NAME,
+  validateSessionIdHeaderName,
+  sanitizeSessionIdHeaderValue,
+  injectSessionIdHeaders,
+} = loadPatchedRuntime()
 const gatewaysCatalog = JSON.parse(readFileSync(GATEWAYS_PATH, 'utf8'))
 
 describe('0001-llm-pi-ai-request-body-patch.patch structure', () => {
-  it('patches catalog.ts, config.ts, and adapter.ts cleanly', () => {
+  it('patches catalog.ts, config.ts, and adapter.ts cleanly with requestBodyPatch and sessionIdHeaders', () => {
     const patchText = readFileSync(PATCH_PATH, 'utf8')
     assert.ok(patchText.includes('diff --git a/packages/llm/llm-pi-ai/src/catalog.ts b/packages/llm/llm-pi-ai/src/catalog.ts'))
     assert.ok(patchText.includes('diff --git a/packages/llm/llm-pi-ai/src/config.ts b/packages/llm/llm-pi-ai/src/config.ts'))
     assert.ok(patchText.includes('diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts'))
     assert.ok(patchText.includes('onPayload: (payload: unknown) => applyRequestBodyPatch'))
+    assert.ok(patchText.includes('export function injectSessionIdHeaders'))
+    assert.ok(patchText.includes('export function buildPiOptions'))
+    assert.ok(patchText.includes('sessionIdHeaders: z.union([z.array(z.string())])'))
+    assert.equal(patchText.includes('.optional()'), false, 'Schemastery has no .optional() method')
   })
 })
 
@@ -193,5 +313,342 @@ describe('applyRequestBodyPatch behavior', () => {
     assert.equal(applyRequestBodyPatch({ model: 'm' }, [], { enabled: true }), undefined)
     assert.equal(applyRequestBodyPatch(null, [{ set: { a: 1 } }], { enabled: true }), undefined)
     assert.equal(applyRequestBodyPatch([1, 2, 3], [{ set: { a: 1 } }], { enabled: true }), undefined)
+  })
+})
+
+describe('sessionIdHeaders injection behavior & security', () => {
+  it('injects default x-session-id and x-deepseek-harness-session-id headers without mutating inputs', () => {
+    assert.deepEqual([...DEFAULT_SESSION_ID_HEADERS], ['x-session-id', 'x-deepseek-harness-session-id'])
+    assert.equal(COMPACTION_HEADER_NAME, 'x-deepseek-harness-compact')
+
+    const existingHeaders = { 'x-trace-id': 'trace-1' }
+    const modelHeaders = { 'x-model-tag': 'v1' }
+    const out = injectSessionIdHeaders({
+      sessionId: 'sess-abc-123',
+      existingHeaders,
+      modelHeaders,
+    })
+
+    assert.deepEqual(out, {
+      'x-trace-id': 'trace-1',
+      'x-session-id': 'sess-abc-123',
+      'x-deepseek-harness-session-id': 'sess-abc-123',
+    })
+    assert.notEqual(out, existingHeaders)
+    assert.deepEqual(existingHeaders, { 'x-trace-id': 'trace-1' })
+    assert.deepEqual(modelHeaders, { 'x-model-tag': 'v1' })
+  })
+
+  it('supports custom compat.sessionIdHeaders and explicit disable via []', () => {
+    const custom = injectSessionIdHeaders({
+      sessionId: 'sess-custom-1',
+      sessionIdHeaders: ['x-custom-session'],
+      existingHeaders: { 'x-app': 'ok' },
+    })
+    assert.deepEqual(custom, {
+      'x-app': 'ok',
+      'x-custom-session': 'sess-custom-1',
+    })
+
+    const disabled = injectSessionIdHeaders({
+      sessionId: 'sess-disabled-1',
+      purpose: 'compaction',
+      sessionIdHeaders: [],
+      existingHeaders: { 'x-app': 'ok' },
+    })
+    assert.deepEqual(disabled, { 'x-app': 'ok' })
+  })
+
+  it('preserves explicit headers case-insensitively across model.headers and existingHeaders without mutating', () => {
+    const modelHeaders = Object.freeze({ 'X-Session-ID': 'manual' })
+    const existingHeaders = Object.freeze({ 'X-Custom-Keep': 'yes' })
+
+    const out = injectSessionIdHeaders({
+      sessionId: 'sess-runtime-999',
+      modelHeaders,
+      existingHeaders,
+    })
+
+    assert.equal('x-session-id' in out, false, 'must not duplicate or override model.headers X-Session-ID')
+    assert.equal('X-Session-ID' in out, false, 'model.headers stays on model.headers without duplication')
+    assert.equal(out['x-deepseek-harness-session-id'], 'sess-runtime-999')
+    assert.equal(out['X-Custom-Keep'], 'yes')
+    assert.deepEqual(modelHeaders, { 'X-Session-ID': 'manual' })
+
+    const existingOverride = injectSessionIdHeaders({
+      sessionId: 'sess-runtime-999',
+      existingHeaders: { 'X-Session-ID': 'manual-opt', 'X-DeepSeek-Harness-Session-ID': 'manual-dsh' },
+    })
+    assert.deepEqual(existingOverride, {
+      'X-Session-ID': 'manual-opt',
+      'X-DeepSeek-Harness-Session-ID': 'manual-dsh',
+    })
+  })
+
+  it('adds x-deepseek-harness-compact=1 for compaction requests unless disabled or explicitly set', () => {
+    const out = injectSessionIdHeaders({
+      sessionId: 'sess-compact-1',
+      purpose: 'compaction',
+    })
+    assert.equal(out['x-session-id'], 'sess-compact-1')
+    assert.equal(out['x-deepseek-harness-session-id'], 'sess-compact-1')
+    assert.equal(out['x-deepseek-harness-compact'], '1')
+
+    const explicitCompact = injectSessionIdHeaders({
+      sessionId: 'sess-compact-1',
+      purpose: 'compaction',
+      modelHeaders: { 'X-DeepSeek-Harness-Compact': '0' },
+    })
+    assert.equal('x-deepseek-harness-compact' in explicitCompact, false)
+  })
+
+  it('rejects control characters / CRLF / NUL / blank sessionId values and invalid header names', () => {
+    for (const badSessionId of [
+      undefined,
+      null,
+      '',
+      '   ',
+      'sess-1\r\nX-Injected: evil',
+      'sess-1\nX-Injected: evil',
+      'sess-1\rX-Injected: evil',
+      'sess-1\x00tail',
+      'sess-1\ttab',
+      'sess-1\x1fctrl',
+      'sess-1\x7fdel',
+      12345,
+    ]) {
+      assert.equal(sanitizeSessionIdHeaderValue(badSessionId), undefined)
+      const out = injectSessionIdHeaders({ sessionId: badSessionId })
+      assert.deepEqual(out, {})
+    }
+
+    const badHeaderNames = [
+      '',
+      '-leading-dash',
+      'x bad space',
+      'x-bad:colon',
+      'x-bad\r\nline',
+      'x_underscore',
+      'x-' + 'a'.repeat(64),
+      123,
+      null,
+    ]
+    for (const badName of badHeaderNames) {
+      assert.throws(() => validateSessionIdHeaderName(badName), /must match/)
+      assert.throws(
+        () => injectSessionIdHeaders({ sessionId: 'sess-ok', sessionIdHeaders: [badName] }),
+        /must match/,
+      )
+    }
+  })
+})
+
+describe('live HTTP wire-level integration with patched dsh-llm-pi-ai + @earendil-works/pi-ai', () => {
+  it('sends identical x-session-id and x-deepseek-harness-session-id across 2 turns, respects overrides/disable/compaction/onPayload', async () => {
+    const sandbox = preparePatchedLivePiAiSandbox()
+    const captured = []
+    let server
+
+    try {
+      server = http.createServer(async (req, res) => {
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        const rawBody = Buffer.concat(chunks).toString('utf8')
+        captured.push({
+          url: req.url,
+          headers: { ...req.headers },
+          body: rawBody ? JSON.parse(rawBody) : null,
+        })
+
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+        })
+        const sse = [
+          `data: ${JSON.stringify({
+            id: `chatcmpl-test-${captured.length}`,
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: 'test-model',
+            choices: [{ index: 0, delta: { role: 'assistant', content: 'pong' }, finish_reason: null }],
+          })}\n\n`,
+          `data: ${JSON.stringify({
+            id: `chatcmpl-test-${captured.length}`,
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: 'test-model',
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+            usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+          })}\n\n`,
+          'data: [DONE]\n\n',
+        ].join('')
+        res.end(sse)
+      })
+
+      await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+      const { port } = server.address()
+      const baseURL = `http://127.0.0.1:${port}/v1`
+
+      const mod = await import(sandbox.moduleUrl)
+      assert.equal(typeof mod.PiAiAdapter, 'function')
+      assert.equal(typeof mod.Config, 'function')
+      assert.equal(typeof mod.resolveProfiles, 'function')
+      assert.equal(typeof mod.buildPiOptions, 'function')
+
+      // Validate through Schemastery Config first to guarantee omitted sessionIdHeaders is NOT materialized to [].
+      const parsedConfig = mod.Config({
+        providers: {
+          'default-gw': {
+            api: 'openai-completions',
+            baseURL,
+            compat: {
+              supportsDeveloperRole: false,
+              requestBodyPatch: [
+                { whenThinking: 'always', set: { 'extra_meta.from_patch': true } },
+              ],
+            },
+            models: [{ id: 'test-model', contextWindow: 32768, maxTokens: 4096 }],
+          },
+          'custom-gw': {
+            api: 'openai-completions',
+            baseURL,
+            compat: {
+              sessionIdHeaders: ['x-custom-session'],
+            },
+            models: [{ id: 'test-model', contextWindow: 32768, maxTokens: 4096 }],
+          },
+          'disabled-gw': {
+            api: 'openai-completions',
+            baseURL,
+            compat: {
+              sessionIdHeaders: [],
+            },
+            models: [{ id: 'test-model', contextWindow: 32768, maxTokens: 4096 }],
+          },
+          'manual-hdr-gw': {
+            api: 'openai-completions',
+            baseURL,
+            headers: {
+              'X-Session-ID': 'manual-fixed-id',
+            },
+            models: [{ id: 'test-model', contextWindow: 32768, maxTokens: 4096 }],
+          },
+        },
+      })
+
+      const resolvedProfiles = mod.resolveProfiles(structuredClone(parsedConfig.providers.get()), 'strict')
+      assert.equal(resolvedProfiles.get('default-gw').sessionIdHeaders.has('test-model'), false, 'omitted sessionIdHeaders must stay absent so defaults apply')
+      assert.deepEqual(resolvedProfiles.get('custom-gw').sessionIdHeaders.get('test-model'), ['x-custom-session'])
+      assert.deepEqual(resolvedProfiles.get('disabled-gw').sessionIdHeaders.get('test-model'), [])
+
+      // Invalid compat.sessionIdHeaders must be rejected during strict profile resolution.
+      assert.throws(() => mod.resolveProfiles({
+        'bad-gw': {
+          api: 'openai-completions',
+          baseURL,
+          compat: { sessionIdHeaders: ['bad header:name'] },
+          models: [{ id: 'test-model', contextWindow: 32768, maxTokens: 4096 }],
+        },
+      }, 'strict'), /must match/)
+
+      const adapter = new mod.PiAiAdapter({
+        profiles: () => resolvedProfiles,
+        resolveApiKey: async () => 'test-key-local',
+        auth: {
+          credentials: {
+            get: async () => undefined,
+            set: async () => {},
+            delete: async () => {},
+            list: async () => [],
+          },
+          authContext: {
+            env: {},
+            fetch: globalThis.fetch,
+          },
+        },
+      })
+
+      async function runTurn(provider, sessionId, extra = {}) {
+        const chunks = []
+        for await (const chunk of adapter.stream({
+          provider,
+          model: 'test-model',
+          sessionId,
+          messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+          ...extra,
+        })) {
+          chunks.push(chunk)
+        }
+        return chunks
+      }
+
+      // 1. Two consecutive turns with the SAME sessionId on default-gw (+ onPayload coexistence).
+      const stickySessionId = 'sess-wire-sticky-20261211'
+      await runTurn('default-gw', stickySessionId)
+      await runTurn('default-gw', stickySessionId)
+
+      assert.equal(captured.length, 2)
+      assert.equal(captured[0].headers['x-session-id'], stickySessionId)
+      assert.equal(captured[0].headers['x-deepseek-harness-session-id'], stickySessionId)
+      assert.equal(captured[1].headers['x-session-id'], stickySessionId)
+      assert.equal(captured[1].headers['x-deepseek-harness-session-id'], stickySessionId)
+      assert.equal(captured[0].headers['x-session-id'], captured[1].headers['x-session-id'])
+      assert.equal(captured[0].headers['x-deepseek-harness-session-id'], captured[1].headers['x-deepseek-harness-session-id'])
+      assert.equal(captured[0].body?.extra_meta?.from_patch, true, 'requestBodyPatch onPayload must coexist cleanly')
+      assert.equal(captured[1].body?.extra_meta?.from_patch, true)
+
+      // 2. Custom sessionIdHeaders + compaction header.
+      await runTurn('custom-gw', stickySessionId, { purpose: 'compaction' })
+      assert.equal(captured[2].headers['x-custom-session'], stickySessionId)
+      assert.equal(captured[2].headers['x-session-id'], undefined)
+      assert.equal(captured[2].headers['x-deepseek-harness-session-id'], undefined)
+      assert.equal(captured[2].headers['x-deepseek-harness-compact'], '1')
+
+      // 3. Disabled via sessionIdHeaders: [].
+      await runTurn('disabled-gw', stickySessionId, { purpose: 'compaction' })
+      assert.equal(captured[3].headers['x-session-id'], undefined)
+      assert.equal(captured[3].headers['x-deepseek-harness-session-id'], undefined)
+      assert.equal(captured[3].headers['x-deepseek-harness-compact'], undefined)
+
+      // 4. Case-insensitive preservation of manually configured X-Session-ID header.
+      await runTurn('manual-hdr-gw', stickySessionId)
+      assert.equal(captured[4].headers['x-session-id'], 'manual-fixed-id')
+      assert.equal(captured[4].headers['x-deepseek-harness-session-id'], stickySessionId)
+
+      // 5. Control-character sessionId must never be emitted in HTTP headers.
+      await runTurn('default-gw', 'bad\r\nX-Injected: yes')
+      assert.equal(captured[5].headers['x-session-id'], undefined)
+      assert.equal(captured[5].headers['x-deepseek-harness-session-id'], undefined)
+      assert.equal(captured[5].headers['x-injected'], undefined)
+
+      // 6. Direct buildPiOptions check: model.headers case-insensitive preservation + non-mutation + onPayload coexistence.
+      const frozenModelHeaders = Object.freeze({ 'X-Session-ID': 'manual-model-hdr' })
+      const piOpts = mod.buildPiOptions(
+        {
+          provider: 'default-gw',
+          model: 'test-model',
+          sessionId: stickySessionId,
+        },
+        resolvedProfiles.get('default-gw'),
+        {
+          id: 'test-model',
+          baseUrl: baseURL,
+          headers: frozenModelHeaders,
+        },
+        'off',
+        'test-key-local',
+        undefined,
+        undefined,
+      )
+      assert.equal('x-session-id' in piOpts.headers, false, 'buildPiOptions must not overwrite or duplicate model.headers X-Session-ID')
+      assert.equal(piOpts.headers['x-deepseek-harness-session-id'], stickySessionId)
+      assert.equal(typeof piOpts.onPayload, 'function', 'buildPiOptions must preserve onPayload alongside session headers')
+      assert.deepEqual(frozenModelHeaders, { 'X-Session-ID': 'manual-model-hdr' })
+    } finally {
+      if (server) {
+        await new Promise((resolveClose) => server.close(resolveClose))
+      }
+      sandbox.cleanup()
+    }
   })
 })

@@ -1,5 +1,5 @@
 diff --git a/packages/llm/llm-pi-ai/src/adapter.ts b/packages/llm/llm-pi-ai/src/adapter.ts
-index f3f9ac00..bfec3a60 100644
+index f3f9ac0..c391064 100644
 --- a/packages/llm/llm-pi-ai/src/adapter.ts
 +++ b/packages/llm/llm-pi-ai/src/adapter.ts
 @@ -35,6 +35,7 @@ import type {
@@ -14,46 +14,114 @@ index f3f9ac00..bfec3a60 100644
  } from '@deepseek-ai/dsh-llm'
  import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
  import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
-+import { applyRequestBodyPatch } from './catalog.ts'
++import { applyRequestBodyPatch, injectSessionIdHeaders } from './catalog.ts'
  import type { ResolvedPiAiProviderProfile } from './config.ts'
  import { requestImageTarget, toPiContext } from './context.ts'
  import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
-@@ -472,11 +474,30 @@ export class PiAiAdapter extends LlmAdapter {
+@@ -251,6 +253,8 @@ function requestHeaders(
+   options: GenerateOptions<string>,
+   baseURL: string,
+   prepare: PiAiAdapterOptions['prepareHeaders'],
++  modelHeaders?: Readonly<Record<string, string>>,
++  sessionIdHeaders?: readonly string[],
+ ): Record<string, string> {
+   try {
+     const initial = new Headers()
+@@ -265,7 +269,13 @@ function requestHeaders(
+     })
+     const headers = prepare === undefined ? initial : prepare(request, initial)
+     for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value)
+-    return Object.fromEntries(headers)
++    return injectSessionIdHeaders({
++      sessionId: options.sessionId === undefined ? undefined : String(options.sessionId),
++      purpose: options.purpose,
++      sessionIdHeaders,
++      modelHeaders,
++      existingHeaders: Object.fromEntries(headers),
++    })
+   } catch (error) {
+     throw new LlmError(
+       `pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`,
+@@ -274,6 +284,54 @@ function requestHeaders(
+   }
+ }
+ 
++/** Assemble per-request pi-ai stream options, including `onPayload` body patches and session-affinity HTTP headers. */
++export function buildPiOptions(
++  request: Pick<GenerateOptions, 'temperature' | 'maxTokens' | 'sessionId' | 'purpose' | 'provider' | 'model'>,
++  profile: Pick<ResolvedPiAiProviderProfile, 'headers' | 'thinkingBudgets' | 'cacheRetention' | 'transport' | 'timeoutMs' | 'websocketConnectTimeoutMs' | 'requestBodyPatches' | 'sessionIdHeaders'>,
++  model: Pick<Model<Api>, 'id' | 'baseUrl' | 'headers' | 'thinkingLevelMap'>,
++  reasoning: ModelThinkingLevel | undefined,
++  apiKey: string | undefined,
++  signal: AbortSignal | undefined,
++  prepareHeaders?: PiAiAdapterOptions['prepareHeaders'],
++): SimpleStreamOptions {
++  const bodyPatchRules = profile.requestBodyPatches?.get(model.id)
++  const thinkingEnabled = reasoning !== undefined && reasoning !== 'off'
++  const mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : undefined
++  const thinkingEffort = thinkingEnabled
++    ? (typeof mappedEffort === 'string' && mappedEffort.length > 0 ? mappedEffort : reasoning)
++    : undefined
++  const thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== undefined
++    && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning)
++    ? profile.thinkingBudgets[reasoning as keyof ThinkingBudgets]
++    : undefined
++  const configuredSessionHeaders = profile.sessionIdHeaders?.get(model.id)
++  const headers = requestHeaders(
++    profile.headers,
++    request as GenerateOptions<string>,
++    model.baseUrl,
++    prepareHeaders,
++    model.headers,
++    configuredSessionHeaders,
++  )
++  return {
++    ...profileOptions(profile as ResolvedPiAiProviderProfile, reasoning, apiKey),
++    ...request.temperature === undefined ? {} : { temperature: request.temperature },
++    ...request.maxTokens === undefined ? {} : { maxTokens: request.maxTokens },
++    ...request.sessionId === undefined ? {} : { sessionId: String(request.sessionId) },
++    ...bodyPatchRules === undefined || bodyPatchRules.length === 0
++      ? {}
++      : {
++        onPayload: (payload: unknown) => applyRequestBodyPatch(payload, bodyPatchRules, {
++          enabled: thinkingEnabled,
++          ...thinkingEffort === undefined ? {} : { effort: thinkingEffort },
++          ...thinkingBudget === undefined ? {} : { budget: thinkingBudget },
++        }),
++      },
++    ...signal === undefined ? {} : { signal },
++    headers,
++  }
++}
++
+ /**
+  * pi-ai-backed multi-provider adapter. Each operation reads the current
+  * profiles, so a configuration change reaches the next request without a
+@@ -472,14 +530,11 @@ export class PiAiAdapter extends LlmAdapter {
        const { context, digest } = bindThinkingToPrefix(converted, model.api, prefixDigests, manualThinking, (count) => {
          this.config.onThinkingOmitted?.({ provider: options.provider, model: options.model, count })
        })
-+      const bodyPatchRules = profile.requestBodyPatches.get(model.id)
-+      const thinkingEnabled = reasoning !== undefined && reasoning !== 'off'
-+      const mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : undefined
-+      const thinkingEffort = thinkingEnabled
-+        ? (typeof mappedEffort === 'string' && mappedEffort.length > 0 ? mappedEffort : reasoning)
-+        : undefined
-+      const thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== undefined
-+        && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning)
-+        ? profile.thinkingBudgets[reasoning as keyof ThinkingBudgets]
-+        : undefined
-       const events = snapshot.models.streamSimple(model, context, {
-         ...profileOptions(profile, reasoning, apiKey),
-         ...options.temperature === undefined ? {} : { temperature: options.temperature },
-         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
-         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
-+        ...bodyPatchRules === undefined || bodyPatchRules.length === 0
-+          ? {}
-+          : {
-+            onPayload: (payload: unknown) => applyRequestBodyPatch(payload, bodyPatchRules, {
-+              enabled: thinkingEnabled,
-+              ...thinkingEffort === undefined ? {} : { effort: thinkingEffort },
-+              ...thinkingBudget === undefined ? {} : { budget: thinkingBudget },
-+            }),
-+          },
-         signal: watchdog.signal,
-         headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
-       })
+-      const events = snapshot.models.streamSimple(model, context, {
+-        ...profileOptions(profile, reasoning, apiKey),
+-        ...options.temperature === undefined ? {} : { temperature: options.temperature },
+-        ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
+-        ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
+-        signal: watchdog.signal,
+-        headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
+-      })
++      const events = snapshot.models.streamSimple(
++        model,
++        context,
++        buildPiOptions(options, profile, model, reasoning, apiKey, watchdog.signal, this.config.prepareHeaders),
++      )
+       const iterator = toStreamChunks(events, model.contextWindow, options.signal, model.id, digest)[Symbol.asyncIterator]()
+       let exhausted = false
+       try {
 diff --git a/packages/llm/llm-pi-ai/src/catalog.ts b/packages/llm/llm-pi-ai/src/catalog.ts
-index b2103095..60493d54 100644
+index b210309..8cb5952 100644
 --- a/packages/llm/llm-pi-ai/src/catalog.ts
 +++ b/packages/llm/llm-pi-ai/src/catalog.ts
-@@ -163,6 +163,218 @@ const CHAT_TEMPLATE_VAR_GATE: Record<PiAiChatTemplateVar, true> = {
+@@ -163,6 +163,329 @@ const CHAT_TEMPLATE_VAR_GATE: Record<PiAiChatTemplateVar, true> = {
  /** The request-state placeholders a profile may name. */
  export const CHAT_TEMPLATE_VARS = Object.keys(CHAT_TEMPLATE_VAR_GATE) as readonly PiAiChatTemplateVar[]
  
@@ -224,6 +292,99 @@ index b2103095..60493d54 100644
 +  return cloned
 +}
 +
++/** Default HTTP header names injected with `request.sessionId` for KV-cache affinity routing. */
++export const DEFAULT_SESSION_ID_HEADERS = ['x-session-id', 'x-deepseek-harness-session-id'] as const
++
++/** HTTP header marking compaction requests, mirroring `dsh-llm-deepseek`. */
++export const COMPACTION_HEADER_NAME = 'x-deepseek-harness-compact'
++
++/** Strict HTTP header name allowlist for `compat.sessionIdHeaders`. */
++const SESSION_ID_HEADER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/
++
++/** Rejects any ASCII control character (including CR, LF, NUL, TAB) in session header values. */
++const SESSION_ID_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/
++
++/** Inputs for {@link injectSessionIdHeaders}. */
++export interface SessionIdHeaderInjectionOptions {
++  /** Session identifier from the request. */
++  sessionId?: unknown
++  /** Optional request purpose (e.g. `'compaction'`). */
++  purpose?: unknown
++  /** Configured header names (`undefined` => defaults, `[]` => disabled). */
++  sessionIdHeaders?: readonly string[]
++  /** Headers already attached to `model.headers` (case-insensitively preserved, never mutated). */
++  modelHeaders?: Readonly<Record<string, string>>
++  /** Headers already present on the request/options (case-insensitively preserved, never mutated). */
++  existingHeaders?: Readonly<Record<string, string>>
++}
++
++/** Validate one HTTP header name against the strict allowlist. */
++export function validateSessionIdHeaderName(name: unknown): string {
++  if (typeof name !== 'string' || !SESSION_ID_HEADER_NAME_RE.test(name)) {
++    throw new Error(`sessionIdHeaders entry ${JSON.stringify(name)} must match /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/`)
++  }
++  return name
++}
++
++/**
++ * Validate and normalize a session id for safe HTTP header emission.
++ * Returns `undefined` when absent, blank/whitespace-only, or containing any ASCII control character.
++ */
++export function sanitizeSessionIdHeaderValue(sessionId: unknown): string | undefined {
++  if (typeof sessionId !== 'string') return undefined
++  if (SESSION_ID_CONTROL_CHAR_RE.test(sessionId)) return undefined
++  const trimmed = sessionId.trim()
++  return trimmed.length === 0 ? undefined : trimmed
++}
++
++/**
++ * Produce a new headers object with session-affinity (and compaction) headers injected
++ * without mutating `existingHeaders` or `modelHeaders` and without overriding or duplicating
++ * any explicitly configured header (matched case-insensitively).
++ */
++export function injectSessionIdHeaders(opts: SessionIdHeaderInjectionOptions): Record<string, string> {
++  const headerNames = opts.sessionIdHeaders === undefined
++    ? DEFAULT_SESSION_ID_HEADERS
++    : opts.sessionIdHeaders
++  if (!Array.isArray(headerNames)) {
++    throw new Error('sessionIdHeaders must be an array of HTTP header names')
++  }
++  const validatedNames = headerNames.map(validateSessionIdHeaderName)
++
++  const out: Record<string, string> = {}
++  const presentLower = new Set<string>()
++  if (opts.existingHeaders !== undefined) {
++    for (const [k, v] of Object.entries(opts.existingHeaders)) {
++      out[k] = v
++      presentLower.add(k.toLowerCase())
++    }
++  }
++  if (opts.modelHeaders !== undefined) {
++    for (const k of Object.keys(opts.modelHeaders)) {
++      presentLower.add(k.toLowerCase())
++    }
++  }
++
++  if (validatedNames.length === 0) return out
++
++  const safeSessionId = sanitizeSessionIdHeaderValue(opts.sessionId)
++  if (safeSessionId !== undefined) {
++    for (const name of validatedNames) {
++      const lower = name.toLowerCase()
++      if (presentLower.has(lower)) continue
++      out[name] = safeSessionId
++      presentLower.add(lower)
++    }
++  }
++
++  if (opts.purpose === 'compaction' && !presentLower.has(COMPACTION_HEADER_NAME)) {
++    out[COMPACTION_HEADER_NAME] = '1'
++    presentLower.add(COMPACTION_HEADER_NAME)
++  }
++
++  return out
++}
++
 +/** Validate a configured `requestBodyPatch` array at profile-resolution time. */
 +function validateRequestBodyPatchRules(
 +  provider: string,
@@ -269,10 +430,28 @@ index b2103095..60493d54 100644
 +  }
 +}
 +
++/** Validate a configured `sessionIdHeaders` array at profile-resolution time. */
++function validateSessionIdHeaders(
++  provider: string,
++  site: string,
++  headers: unknown,
++): void {
++  if (!Array.isArray(headers)) {
++    invalid(provider, `${site} sets compat "sessionIdHeaders", which must be an array of HTTP header names`)
++  }
++  for (let i = 0; i < headers.length; i += 1) {
++    try {
++      validateSessionIdHeaderName(headers[i])
++    } catch (error) {
++      invalid(provider, `${site} compat.sessionIdHeaders[${i}]: ${(error as Error).message}`)
++    }
++  }
++}
++
  let providerIndex: Map<string, Provider> | undefined
  
  /**
-@@ -458,8 +670,19 @@ export interface PiAiCompatProfile {
+@@ -458,8 +781,25 @@ export interface PiAiCompatProfile {
    allowEmptySignature?: boolean
    /** Whether the endpoint accepts Anthropic strict tool schemas; `anthropic-messages`. */
    supportsStrictTools?: boolean
@@ -281,10 +460,16 @@ index b2103095..60493d54 100644
 +   * callback before dispatch; works across all wire protocols.
 +   */
 +  requestBodyPatch?: PiAiRequestBodyPatchRule[]
++  /**
++   * HTTP header names injected with `request.sessionId` for upstream sticky
++   * routing / KV-cache affinity. Defaults to `['x-session-id', 'x-deepseek-harness-session-id']`
++   * when omitted; pass `[]` to disable session-header injection explicitly.
++   */
++  sessionIdHeaders?: string[]
  }
  
 +/** Adapter-owned compat extension fields applied outside pi-ai's upstream compat schema. */
-+type AdapterExtensionCompatField = 'requestBodyPatch'
++type AdapterExtensionCompatField = 'requestBodyPatch' | 'sessionIdHeaders'
 +
 +/** Subset of {@link PiAiCompatProfile} forwarded to pi-ai's upstream `Model.compat`. */
 +type UpstreamPiAiCompatProfile = Omit<PiAiCompatProfile, AdapterExtensionCompatField>
@@ -292,7 +477,7 @@ index b2103095..60493d54 100644
  /** Compile-time constraint that `T` is `never`. */
  type AssertNever<T extends never> = T
  
-@@ -467,14 +690,14 @@ type AssertNever<T extends never> = T
+@@ -467,14 +807,14 @@ type AssertNever<T extends never> = T
   * Proof that every documented field is one a gate offers. A field the profile
   * declares past the gates fails compilation with its own name in the error.
   */
@@ -309,7 +494,7 @@ index b2103095..60493d54 100644
  
  /** Compile-time constraint that `T` is `true`. */
  type AssertTrue<T extends true> = T
-@@ -492,8 +715,8 @@ type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & Anthropi
+@@ -492,8 +832,8 @@ type UpstreamCompat = OpenAICompletionsCompat & OpenAIResponsesCompat & Anthropi
   * union would otherwise leave configuration silently behind.
   */
  export type EveryProfileFieldMatchesUpstream = AssertTrue<
@@ -320,11 +505,11 @@ index b2103095..60493d54 100644
      : false
  >
  
-@@ -513,12 +736,19 @@ export type EveryProfileFieldMatchesUpstream = AssertTrue<
+@@ -513,12 +853,26 @@ export type EveryProfileFieldMatchesUpstream = AssertTrue<
   */
  function configuredCompatEntries(compat: PiAiCompatProfile | undefined): readonly (readonly [string, unknown])[] {
    return Object.entries(compat ?? {}).flatMap(([field, value]) => {
-+    if (field === 'requestBodyPatch') return []
++    if (field === 'requestBodyPatch' || field === 'sessionIdHeaders') return []
      const empty = typeof value === 'object' && value !== null && !Array.isArray(value)
        && Object.keys(value as object).length === 0
      return empty ? [] : [[field, value] as const]
@@ -337,10 +522,17 @@ index b2103095..60493d54 100644
 +  return rules === undefined || rules.length === 0 ? undefined : rules
 +}
 +
++/** Return explicitly configured `sessionIdHeaders` (preserving `[]` as explicit disable), or `undefined` when absent. */
++function configuredSessionIdHeaders(compat: PiAiCompatProfile | undefined): readonly string[] | undefined {
++  if (compat === undefined || !Object.prototype.hasOwnProperty.call(compat, 'sessionIdHeaders')) return undefined
++  const headers = compat.sessionIdHeaders
++  return headers === undefined ? undefined : [...headers]
++}
++
  /**
   * The protocols offering one compat field, in {@link COMPAT_GATES} order.
   * @param field - configured compat field name.
-@@ -573,6 +803,13 @@ function assertOfferedCompatFields(
+@@ -573,6 +927,20 @@ function assertOfferedCompatFields(
    // name is never in the schema, so schemastery cannot have materialized it —
    // whatever its value, a person wrote it and expects it to do something.
    for (const [field, value] of Object.entries(compat ?? {})) {
@@ -351,45 +543,58 @@ index b2103095..60493d54 100644
 +      validateRequestBodyPatchRules(provider, site, value)
 +      continue
 +    }
++    if (field === 'sessionIdHeaders') {
++      if (value == null) {
++        invalid(provider, `${site} sets compat "sessionIdHeaders" with no value; give it an array of HTTP header names (or [] to disable) or remove the key`)
++      }
++      validateSessionIdHeaders(provider, site, value)
++      continue
++    }
      // The name is judged before the value, so a withheld or misspelled key
      // written bare is refused for being that name rather than for being empty:
      // the other order sends someone to supply a value the key would be refused
-@@ -844,6 +1081,8 @@ export interface RouteCatalog {
+@@ -844,6 +1212,10 @@ export interface RouteCatalog {
     * picked, so only an explicit configuration lands here.
     */
    configuredMaxTokens: ReadonlyMap<string, number>
 +  /** Effective declarative `onPayload` request-body patch rules, by model id. */
 +  requestBodyPatches: ReadonlyMap<string, readonly PiAiRequestBodyPatchRule[]>
++  /** Effective session-id HTTP header names, by model id (absent => defaults, empty => disabled). */
++  sessionIdHeaders: ReadonlyMap<string, readonly string[]>
  }
  
  /**
-@@ -909,6 +1148,8 @@ export function resolveRouteModels(
+@@ -909,6 +1281,10 @@ export function resolveRouteModels(
    assertOfferedCompatFields(provider, 'route', request.compat)
    const seen = new Set<string>()
    const configuredMaxTokens = new Map<string, number>()
 +  const requestBodyPatches = new Map<string, readonly PiAiRequestBodyPatchRule[]>()
 +  const routeRequestBodyPatch = configuredRequestBodyPatch(request.compat)
++  const sessionIdHeaders = new Map<string, readonly string[]>()
++  const routeSessionIdHeaders = configuredSessionIdHeaders(request.compat)
    const resolveEntry = (entry: PiAiModelProfile): Model<Api> => {
      assertOfferedCompatFields(provider, `model "${entry.id}"`, entry.compat)
      if (entry.id.length === 0) invalid(provider, 'has a model with an empty id')
-@@ -939,6 +1180,8 @@ export function resolveRouteModels(
+@@ -939,6 +1315,10 @@ export function resolveRouteModels(
      // Only a value the profile named is a deployment choice; the catalog's is
      // the model's capability and stays out of request defaults.
      if (entry.maxTokens !== undefined) configuredMaxTokens.set(entry.id, entry.maxTokens)
 +    const effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch
 +    if (effectiveBodyPatch !== undefined) requestBodyPatches.set(entry.id, effectiveBodyPatch)
++    const effectiveSessionIdHeaders = configuredSessionIdHeaders(entry.compat) ?? routeSessionIdHeaders
++    if (effectiveSessionIdHeaders !== undefined) sessionIdHeaders.set(entry.id, effectiveSessionIdHeaders)
      return {
        // The installed entry lays the floor, and the fields below override it.
        // Enumerating instead would silently drop every `Model` field this
-@@ -983,5 +1226,5 @@ export function resolveRouteModels(
+@@ -983,5 +1363,5 @@ export function resolveRouteModels(
      invalid(provider, `sets compat "${field}", but no model on the route speaks a protocol that takes it;`
        + ` it exists on ${takers.join(', ')}`)
    }
 -  return { models: serviceableModels, configuredMaxTokens, modelErrors }
-+  return { models: serviceableModels, configuredMaxTokens, requestBodyPatches, modelErrors }
++  return { models: serviceableModels, configuredMaxTokens, requestBodyPatches, sessionIdHeaders, modelErrors }
  }
 diff --git a/packages/llm/llm-pi-ai/src/config.ts b/packages/llm/llm-pi-ai/src/config.ts
-index 9de6c441..db4e4edd 100644
+index 9de6c44..c7d0133 100644
 --- a/packages/llm/llm-pi-ai/src/config.ts
 +++ b/packages/llm/llm-pi-ai/src/config.ts
 @@ -28,6 +28,7 @@ import {
@@ -416,16 +621,18 @@ index 9de6c441..db4e4edd 100644
    PiAiThinkingFormat,
  } from './catalog.ts'
  
-@@ -245,6 +248,8 @@ export interface ResolvedPiAiProviderProfile
+@@ -245,6 +248,10 @@ export interface ResolvedPiAiProviderProfile
     * own, so a catalog capability must not appear here.
     */
    configuredMaxTokens: ReadonlyMap<string, number>
 +  /** Effective declarative `onPayload` request-body patch rules, by model id. */
 +  requestBodyPatches: ReadonlyMap<string, readonly PiAiRequestBodyPatchRule[]>
++  /** Effective session-id HTTP header names, by model id (absent => defaults, empty => disabled). */
++  sessionIdHeaders: ReadonlyMap<string, readonly string[]>
  }
  
  /** Plugin configuration: the provider routes this instance owns. */
-@@ -284,6 +289,12 @@ const chatTemplateKwarg: z<ChatTemplateKwargValue> = z.union([
+@@ -284,6 +291,12 @@ const chatTemplateKwarg: z<ChatTemplateKwargValue> = z.union([
    }),
  ])
  
@@ -438,19 +645,22 @@ index 9de6c441..db4e4edd 100644
  const compatProfile: z<PiAiCompatProfile> = z.object({
    supportsStore: z.boolean(),
    supportsDeveloperRole: z.boolean(),
-@@ -311,6 +322,7 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
+@@ -311,6 +324,9 @@ const compatProfile: z<PiAiCompatProfile> = z.object({
    forceAdaptiveThinking: z.boolean(),
    allowEmptySignature: z.boolean(),
    supportsStrictTools: z.boolean(),
 +  requestBodyPatch: z.array(requestBodyPatchRule),
++  // Wrap in z.union so schemastery leaves omitted sessionIdHeaders as undefined instead of materializing [].
++  sessionIdHeaders: z.union([z.array(z.string())]),
  })
  
  /**
-@@ -542,6 +554,7 @@ export function resolveProfiles(
+@@ -542,6 +558,8 @@ export function resolveProfiles(
        ...rest.headers === undefined ? {} : { headers: { ...rest.headers } },
        ...rest.thinkingBudgets === undefined ? {} : { thinkingBudgets: { ...rest.thinkingBudgets } },
        configuredMaxTokens: catalog?.configuredMaxTokens ?? new Map(),
 +      requestBodyPatches: catalog?.requestBodyPatches ?? new Map(),
++      sessionIdHeaders: catalog?.sessionIdHeaders ?? new Map(),
        modelErrors: catalog?.modelErrors ?? new Map(),
        ...piProvider === undefined ? {} : { piProvider },
        ...catalogError === undefined ? {} : { catalogError },

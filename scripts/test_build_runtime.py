@@ -300,6 +300,24 @@ function resolveProfiles() {
 \t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),
 \t};
 }
+function requestHeaders(configured, options, baseURL, prepare) {
+\ttry {
+\t\tconst initial = new Headers();
+\t\tfor (const [name, value] of Object.entries(configured ?? {})) initial.set(name, value);
+\t\tconst request = Object.freeze({
+\t\t\tprovider: options.provider,
+\t\t\tmodel: options.model,
+\t\t\tbaseURL,
+\t\t\t...options.sessionId === void 0 ? {} : { sessionId: options.sessionId },
+\t\t\t...options.purpose === void 0 ? {} : { purpose: options.purpose }
+\t\t});
+\t\tconst headers = prepare === void 0 ? initial : prepare(request, initial);
+\t\tfor (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);
+\t\treturn Object.fromEntries(headers);
+\t} catch (error) {
+\t\tthrow new LlmError(`pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`, "REQUEST_HEADERS", { cause: error });
+\t}
+}
 async function run() {
 \t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
 \t\t\t\t\t...profileOptions(profile, reasoning, apiKey),
@@ -307,6 +325,7 @@ async function run() {
 \t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
 \t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },
 \t\t\t\t\tsignal: watchdog.signal,
+\t\t\t\t\theaders: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)
 \t\t\t\t}), 0)[Symbol.asyncIterator]();
 }
 """
@@ -317,12 +336,34 @@ async function run() {
             patched = js_file.read_text(encoding="utf-8")
             self.assertIn("applyRequestBodyPatch", patched)
             self.assertIn("requestBodyPatches", patched)
+            self.assertIn("DEFAULT_SESSION_ID_HEADERS", patched)
+            self.assertIn("injectSessionIdHeaders", patched)
+            self.assertIn("buildPiOptions", patched)
+            self.assertIn("sessionIdHeaders: z.union([z.array(z.string())])", patched)
             self.assertIn("onPayload:", patched)
             self.assertFalse(patch_llm_pi_ai_js(js_file), "second call should be idempotent no-op")
-            # Ensure injected Schemastery fields do NOT carry `.required()` so set-only & delete-only rules pass
+            # Ensure injected Schemastery fields do NOT carry `.required()` or nonexistent `.optional()`
+            self.assertNotIn(".optional()", patched)
             self.assertNotIn("whenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING).required()", patched)
             self.assertNotIn("set: z.dict(chatTemplateKwarg).required()", patched)
             self.assertNotIn("delete: z.array(z.string()).required()", patched)
+
+            # Missing requestHeaders anchor MUST fail hard
+            broken_req_hdr = sample.replace("function requestHeaders(", "function renamedHeaders(")
+            js_file.write_text(broken_req_hdr, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "anchor not found"):
+                patch_llm_pi_ai_js(js_file)
+
+            # Missing streamSimple options anchor MUST fail hard
+            broken_stream = sample.replace("headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)", "headers: {}")
+            js_file.write_text(broken_stream, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "anchor not found"):
+                patch_llm_pi_ai_js(js_file)
+
+            # Partial legacy patch (has applyRequestBodyPatch but missing sessionIdHeaders/buildPiOptions) MUST fail hard, never skip
+            js_file.write_text("const applyRequestBodyPatch = 1; const requestBodyPatches = 1; const x = { onPayload: 1 };\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "anchor not found"):
+                patch_llm_pi_ai_js(js_file)
 
     def test_patch_llm_pi_ai_package_aborts_when_src_patch_fails(self) -> None:
         sample_js = """function configuredCompatEntries(compat) {
@@ -355,6 +396,24 @@ function resolveProfiles() {
 \t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),
 \t};
 }
+function requestHeaders(configured, options, baseURL, prepare) {
+\ttry {
+\t\tconst initial = new Headers();
+\t\tfor (const [name, value] of Object.entries(configured ?? {})) initial.set(name, value);
+\t\tconst request = Object.freeze({
+\t\t\tprovider: options.provider,
+\t\t\tmodel: options.model,
+\t\t\tbaseURL,
+\t\t\t...options.sessionId === void 0 ? {} : { sessionId: options.sessionId },
+\t\t\t...options.purpose === void 0 ? {} : { purpose: options.purpose }
+\t\t});
+\t\tconst headers = prepare === void 0 ? initial : prepare(request, initial);
+\t\tfor (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);
+\t\treturn Object.fromEntries(headers);
+\t} catch (error) {
+\t\tthrow new LlmError(`pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`, "REQUEST_HEADERS", { cause: error });
+\t}
+}
 async function run() {
 \t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {
 \t\t\t\t\t...profileOptions(profile, reasoning, apiKey),
@@ -362,6 +421,7 @@ async function run() {
 \t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },
 \t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },
 \t\t\t\t\tsignal: watchdog.signal,
+\t\t\t\t\theaders: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)
 \t\t\t\t}), 0)[Symbol.asyncIterator]();
 }
 """
@@ -377,6 +437,26 @@ async function run() {
             patch_file = Path(__file__).resolve().parent.parent / "runtime" / "patches" / "0001-llm-pi-ai-request-body-patch.patch"
             with self.assertRaises(RuntimeError):
                 patch_llm_pi_ai_package(pkg_dir, patch_file)
+
+            # Partial src/ carrying only legacy requestBodyPatch symbols (missing sessionIdHeaders/buildPiOptions) -> must NOT treat as already patched!
+            (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
+            (pkg_dir / "src" / "catalog.ts").write_text("export function applyRequestBodyPatch() {}\n", encoding="utf-8")
+            (pkg_dir / "src" / "config.ts").write_text("export const requestBodyPatch = [];\n", encoding="utf-8")
+            (pkg_dir / "src" / "adapter.ts").write_text("export const onPayload = () => {};\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_llm_pi_ai_package(pkg_dir, patch_file)
+
+            # Already-patched src/ carrying every required symbol -> idempotent no-op for src/ while lib/index.js patches once and becomes idempotent!
+            (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
+            (pkg_dir / "src" / "catalog.ts").write_text(
+                "export const DEFAULT_SESSION_ID_HEADERS = []; export function applyRequestBodyPatch() {} "
+                "export function validateSessionIdHeaderName() {} export function injectSessionIdHeaders() {}\n",
+                encoding="utf-8",
+            )
+            (pkg_dir / "src" / "config.ts").write_text("export const requestBodyPatch = []; export const sessionIdHeaders = [];\n", encoding="utf-8")
+            (pkg_dir / "src" / "adapter.ts").write_text("export const onPayload = () => {}; export function buildPiOptions() { return injectSessionIdHeaders({}); }\n", encoding="utf-8")
+            self.assertEqual(patch_llm_pi_ai_package(pkg_dir, patch_file), {"libJsPatched": True, "srcTsPatched": False})
+            self.assertEqual(patch_llm_pi_ai_package(pkg_dir, patch_file), {"libJsPatched": False, "srcTsPatched": False})
 
             # When src/ directory exists, missing ANY of catalog.ts / config.ts / adapter.ts -> RuntimeError!
             for missing_name in ("catalog.ts", "config.ts", "adapter.ts"):
@@ -399,6 +479,8 @@ async function run() {
             (pkg_dir / "lib" / "index.js").write_text(sample_js, encoding="utf-8")
             res = patch_llm_pi_ai_package(pkg_dir, missing_patch)
             self.assertEqual(res, {"libJsPatched": True, "srcTsPatched": False})
+            res2 = patch_llm_pi_ai_package(pkg_dir, missing_patch)
+            self.assertEqual(res2, {"libJsPatched": False, "srcTsPatched": False})
 
     def test_compile_and_install_builtin_plugin_emits_js_files(self) -> None:
         import subprocess

@@ -660,51 +660,214 @@ function validateRequestBodyPatchRules(provider, site, rules) {
 		}
 	}
 }
+const DEFAULT_SESSION_ID_HEADERS = ["x-session-id", "x-deepseek-harness-session-id"];
+const COMPACTION_HEADER_NAME = "x-deepseek-harness-compact";
+const SESSION_ID_HEADER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+const SESSION_ID_CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+function validateSessionIdHeaderName(name) {
+	if (typeof name !== "string" || !SESSION_ID_HEADER_NAME_RE.test(name)) {
+		throw new Error(`sessionIdHeaders entry ${JSON.stringify(name)} must match /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/`);
+	}
+	return name;
+}
+function sanitizeSessionIdHeaderValue(sessionId) {
+	if (typeof sessionId !== "string") return void 0;
+	if (SESSION_ID_CONTROL_CHAR_RE.test(sessionId)) return void 0;
+	const trimmed = sessionId.trim();
+	return trimmed.length === 0 ? void 0 : trimmed;
+}
+function injectSessionIdHeaders(opts) {
+	const headerNames = opts.sessionIdHeaders === void 0 ? DEFAULT_SESSION_ID_HEADERS : opts.sessionIdHeaders;
+	if (!Array.isArray(headerNames)) throw new Error("sessionIdHeaders must be an array of HTTP header names");
+	const validatedNames = headerNames.map(validateSessionIdHeaderName);
+	const out = {};
+	const presentLower = /* @__PURE__ */ new Set();
+	if (opts.existingHeaders !== void 0) {
+		for (const [k, v] of Object.entries(opts.existingHeaders)) {
+			out[k] = v;
+			presentLower.add(k.toLowerCase());
+		}
+	}
+	if (opts.modelHeaders !== void 0) {
+		for (const k of Object.keys(opts.modelHeaders)) presentLower.add(k.toLowerCase());
+	}
+	if (validatedNames.length === 0) return out;
+	const safeSessionId = sanitizeSessionIdHeaderValue(opts.sessionId);
+	if (safeSessionId !== void 0) {
+		for (const name of validatedNames) {
+			const lower = name.toLowerCase();
+			if (presentLower.has(lower)) continue;
+			out[name] = safeSessionId;
+			presentLower.add(lower);
+		}
+	}
+	if (opts.purpose === "compaction" && !presentLower.has(COMPACTION_HEADER_NAME)) {
+		out[COMPACTION_HEADER_NAME] = "1";
+		presentLower.add(COMPACTION_HEADER_NAME);
+	}
+	return out;
+}
+function configuredSessionIdHeaders(compat) {
+	if (compat === void 0 || !Object.prototype.hasOwnProperty.call(compat, "sessionIdHeaders")) return void 0;
+	const headers = compat.sessionIdHeaders;
+	return headers === void 0 ? void 0 : [...headers];
+}
+function validateSessionIdHeaders(provider, site, headers) {
+	if (!Array.isArray(headers)) invalid(provider, `${site} sets compat "sessionIdHeaders", which must be an array of HTTP header names`);
+	for (let i = 0; i < headers.length; i += 1) {
+		try { validateSessionIdHeaderName(headers[i]); } catch (err) { invalid(provider, `${site} compat.sessionIdHeaders[${i}]: ${err.message}`); }
+	}
+}
 """
 
 
 def patch_llm_pi_ai_js(js_path: Path) -> bool:
     """
     Patch `@deepseek-ai/dsh-llm-pi-ai/lib/index.js` in-place so the actual
-    executed JS runtime supports `compat.requestBodyPatch` via pi-ai's `onPayload`
-    hook. Idempotent: returns False if already patched, True when newly patched.
+    executed JS runtime supports `compat.requestBodyPatch` (via pi-ai's `onPayload`
+    hook) AND `compat.sessionIdHeaders` / `buildPiOptions` session-affinity HTTP
+    header injection. Idempotent: returns False if already patched, True when newly patched.
     """
     text = js_path.read_text(encoding="utf-8")
-    if "applyRequestBodyPatch" in text and "requestBodyPatches" in text and "onPayload:" in text:
+    idempotency_markers = (
+        "applyRequestBodyPatch",
+        "requestBodyPatches",
+        "DEFAULT_SESSION_ID_HEADERS",
+        "injectSessionIdHeaders",
+        "buildPiOptions",
+        "sessionIdHeaders: catalog?.sessionIdHeaders",
+    )
+    if all(marker in text for marker in idempotency_markers):
         return False
 
     replacements: list[tuple[str, str]] = [
         (
             "function configuredCompatEntries(compat) {\n\treturn Object.entries(compat ?? {}).flatMap(([field, value]) => {",
             _LLM_PI_AI_HELPERS_JS.strip()
-            + "\nfunction configuredCompatEntries(compat) {\n\treturn Object.entries(compat ?? {}).flatMap(([field, value]) => {\n\t\tif (field === \"requestBodyPatch\") return [];",
+            + "\nfunction configuredCompatEntries(compat) {\n\treturn Object.entries(compat ?? {}).flatMap(([field, value]) => {\n\t\tif (field === \"requestBodyPatch\" || field === \"sessionIdHeaders\") return [];",
         ),
         (
             "function assertOfferedCompatFields(provider, site, compat) {\n\tfor (const [field, value] of Object.entries(compat ?? {})) {",
-            "function assertOfferedCompatFields(provider, site, compat) {\n\tfor (const [field, value] of Object.entries(compat ?? {})) {\n\t\tif (field === \"requestBodyPatch\") {\n\t\t\tif (value == null) invalid(provider, `${site} sets compat \"requestBodyPatch\" with no value; give it an array of patch rules or remove the key`);\n\t\t\tvalidateRequestBodyPatchRules(provider, site, value);\n\t\t\tcontinue;\n\t\t}",
+            "function assertOfferedCompatFields(provider, site, compat) {\n\tfor (const [field, value] of Object.entries(compat ?? {})) {\n"
+            "\t\tif (field === \"requestBodyPatch\") {\n"
+            "\t\t\tif (value == null) invalid(provider, `${site} sets compat \"requestBodyPatch\" with no value; give it an array of patch rules or remove the key`);\n"
+            "\t\t\tvalidateRequestBodyPatchRules(provider, site, value);\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}\n"
+            "\t\tif (field === \"sessionIdHeaders\") {\n"
+            "\t\t\tif (value == null) invalid(provider, `${site} sets compat \"sessionIdHeaders\" with no value; give it an array of HTTP header names (or [] to disable) or remove the key`);\n"
+            "\t\t\tvalidateSessionIdHeaders(provider, site, value);\n"
+            "\t\t\tcontinue;\n"
+            "\t\t}",
         ),
         (
             "\tconst configuredMaxTokens = /* @__PURE__ */ new Map();",
-            "\tconst configuredMaxTokens = /* @__PURE__ */ new Map();\n\tconst requestBodyPatches = /* @__PURE__ */ new Map();\n\tconst routeRequestBodyPatch = configuredRequestBodyPatch(request.compat);",
+            "\tconst configuredMaxTokens = /* @__PURE__ */ new Map();\n"
+            "\tconst requestBodyPatches = /* @__PURE__ */ new Map();\n"
+            "\tconst routeRequestBodyPatch = configuredRequestBodyPatch(request.compat);\n"
+            "\tconst sessionIdHeaders = /* @__PURE__ */ new Map();\n"
+            "\tconst routeSessionIdHeaders = configuredSessionIdHeaders(request.compat);",
         ),
         (
             "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);",
-            "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);\n\t\tconst effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch;\n\t\tif (effectiveBodyPatch !== void 0) requestBodyPatches.set(entry.id, effectiveBodyPatch);",
+            "\t\tif (entry.maxTokens !== void 0) configuredMaxTokens.set(entry.id, entry.maxTokens);\n"
+            "\t\tconst effectiveBodyPatch = configuredRequestBodyPatch(entry.compat) ?? routeRequestBodyPatch;\n"
+            "\t\tif (effectiveBodyPatch !== void 0) requestBodyPatches.set(entry.id, effectiveBodyPatch);\n"
+            "\t\tconst effectiveSessionIdHeaders = configuredSessionIdHeaders(entry.compat) ?? routeSessionIdHeaders;\n"
+            "\t\tif (effectiveSessionIdHeaders !== void 0) sessionIdHeaders.set(entry.id, effectiveSessionIdHeaders);",
         ),
         (
             "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\tmodelErrors\n\t};",
-            "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\trequestBodyPatches,\n\t\tmodelErrors\n\t};",
+            "\treturn {\n\t\tmodels: serviceableModels,\n\t\tconfiguredMaxTokens,\n\t\trequestBodyPatches,\n\t\tsessionIdHeaders,\n\t\tmodelErrors\n\t};",
         ),
         (
             "\tsupportsStrictTools: z.boolean()\n});",
             # Note: `z` in @deepseek-ai/dsh-llm-pi-ai is @deepseek-ai/schemastery, where
-            # object properties are optional by default unless `.required()` is called
-            # (matching runtime/patches/0001-llm-pi-ai-request-body-patch.patch).
-            "\tsupportsStrictTools: z.boolean(),\n\trequestBodyPatch: z.array(z.object({\n\t\twhenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING),\n\t\tset: z.dict(chatTemplateKwarg),\n\t\tdelete: z.array(z.string())\n\t}))\n});",
+            # object properties are optional by default unless `.required()` is called.
+            # `sessionIdHeaders` is wrapped in `z.union([z.array(z.string())])` so
+            # omitted values stay `undefined` instead of schemastery materializing `[]`.
+            "\tsupportsStrictTools: z.boolean(),\n"
+            "\trequestBodyPatch: z.array(z.object({\n"
+            "\t\twhenThinking: z.union(REQUEST_BODY_PATCH_WHEN_THINKING),\n"
+            "\t\tset: z.dict(chatTemplateKwarg),\n"
+            "\t\tdelete: z.array(z.string())\n"
+            "\t})),\n"
+            "\tsessionIdHeaders: z.union([z.array(z.string())])\n"
+            "});",
         ),
         (
             "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),",
-            "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),\n\t\t\trequestBodyPatches: catalog?.requestBodyPatches ?? /* @__PURE__ */ new Map(),",
+            "\t\t\tconfiguredMaxTokens: catalog?.configuredMaxTokens ?? /* @__PURE__ */ new Map(),\n"
+            "\t\t\trequestBodyPatches: catalog?.requestBodyPatches ?? /* @__PURE__ */ new Map(),\n"
+            "\t\t\tsessionIdHeaders: catalog?.sessionIdHeaders ?? /* @__PURE__ */ new Map(),",
+        ),
+        (
+            "function requestHeaders(configured, options, baseURL, prepare) {\n"
+            "\ttry {\n"
+            "\t\tconst initial = new Headers();\n"
+            "\t\tfor (const [name, value] of Object.entries(configured ?? {})) initial.set(name, value);\n"
+            "\t\tconst request = Object.freeze({\n"
+            "\t\t\tprovider: options.provider,\n"
+            "\t\t\tmodel: options.model,\n"
+            "\t\t\tbaseURL,\n"
+            "\t\t\t...options.sessionId === void 0 ? {} : { sessionId: options.sessionId },\n"
+            "\t\t\t...options.purpose === void 0 ? {} : { purpose: options.purpose }\n"
+            "\t\t});\n"
+            "\t\tconst headers = prepare === void 0 ? initial : prepare(request, initial);\n"
+            "\t\tfor (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);\n"
+            "\t\treturn Object.fromEntries(headers);\n"
+            "\t} catch (error) {\n"
+            "\t\tthrow new LlmError(`pi-ai request header preparation failed for provider \"${options.provider}\": ${requestHeaderDiagnostic(error)}`, \"REQUEST_HEADERS\", { cause: error });\n"
+            "\t}\n"
+            "}",
+            "function requestHeaders(configured, options, baseURL, prepare, modelHeaders, sessionIdHeaders) {\n"
+            "\ttry {\n"
+            "\t\tconst initial = new Headers();\n"
+            "\t\tfor (const [name, value] of Object.entries(configured ?? {})) initial.set(name, value);\n"
+            "\t\tconst request = Object.freeze({\n"
+            "\t\t\tprovider: options.provider,\n"
+            "\t\t\tmodel: options.model,\n"
+            "\t\t\tbaseURL,\n"
+            "\t\t\t...options.sessionId === void 0 ? {} : { sessionId: options.sessionId },\n"
+            "\t\t\t...options.purpose === void 0 ? {} : { purpose: options.purpose }\n"
+            "\t\t});\n"
+            "\t\tconst headers = prepare === void 0 ? initial : prepare(request, initial);\n"
+            "\t\tfor (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);\n"
+            "\t\treturn injectSessionIdHeaders({\n"
+            "\t\t\tsessionId: options.sessionId === void 0 ? void 0 : String(options.sessionId),\n"
+            "\t\t\tpurpose: options.purpose,\n"
+            "\t\t\tsessionIdHeaders,\n"
+            "\t\t\tmodelHeaders,\n"
+            "\t\t\texistingHeaders: Object.fromEntries(headers)\n"
+            "\t\t});\n"
+            "\t} catch (error) {\n"
+            "\t\tthrow new LlmError(`pi-ai request header preparation failed for provider \"${options.provider}\": ${requestHeaderDiagnostic(error)}`, \"REQUEST_HEADERS\", { cause: error });\n"
+            "\t}\n"
+            "}\n"
+            "function buildPiOptions(request, profile, model, reasoning, apiKey, signal, prepareHeaders) {\n"
+            "\tconst bodyPatchRules = profile.requestBodyPatches?.get(model.id);\n"
+            "\tconst thinkingEnabled = reasoning !== void 0 && reasoning !== \"off\";\n"
+            "\tconst mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : void 0;\n"
+            "\tconst thinkingEffort = thinkingEnabled ? (typeof mappedEffort === \"string\" && mappedEffort.length > 0 ? mappedEffort : reasoning) : void 0;\n"
+            "\tconst thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== void 0 && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning) ? profile.thinkingBudgets[reasoning] : void 0;\n"
+            "\tconst configuredSessionHeaders = profile.sessionIdHeaders?.get(model.id);\n"
+            "\tconst headers = requestHeaders(profile.headers, request, model.baseUrl, prepareHeaders, model.headers, configuredSessionHeaders);\n"
+            "\treturn {\n"
+            "\t\t...profileOptions(profile, reasoning, apiKey),\n"
+            "\t\t...request.temperature === void 0 ? {} : { temperature: request.temperature },\n"
+            "\t\t...request.maxTokens === void 0 ? {} : { maxTokens: request.maxTokens },\n"
+            "\t\t...request.sessionId === void 0 ? {} : { sessionId: String(request.sessionId) },\n"
+            "\t\t...bodyPatchRules === void 0 || bodyPatchRules.length === 0 ? {} : {\n"
+            "\t\t\tonPayload: (payload) => applyRequestBodyPatch(payload, bodyPatchRules, {\n"
+            "\t\t\t\tenabled: thinkingEnabled,\n"
+            "\t\t\t\t...thinkingEffort === void 0 ? {} : { effort: thinkingEffort },\n"
+            "\t\t\t\t...thinkingBudget === void 0 ? {} : { budget: thinkingBudget }\n"
+            "\t\t\t})\n"
+            "\t\t},\n"
+            "\t\t...signal === void 0 ? {} : { signal },\n"
+            "\t\theaders\n"
+            "\t};\n"
+            "}",
         ),
         (
             "\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {\n"
@@ -712,25 +875,10 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
             "\t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },\n"
             "\t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },\n"
             "\t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },\n"
-            "\t\t\t\t\tsignal: watchdog.signal,",
-            "\t\t\t\tconst bodyPatchRules = profile.requestBodyPatches?.get(model.id);\n"
-            "\t\t\t\tconst thinkingEnabled = reasoning !== void 0 && reasoning !== \"off\";\n"
-            "\t\t\t\tconst mappedEffort = thinkingEnabled ? model.thinkingLevelMap?.[reasoning] : void 0;\n"
-            "\t\t\t\tconst thinkingEffort = thinkingEnabled ? (typeof mappedEffort === \"string\" && mappedEffort.length > 0 ? mappedEffort : reasoning) : void 0;\n"
-            "\t\t\t\tconst thinkingBudget = thinkingEnabled && profile.thinkingBudgets !== void 0 && Object.prototype.hasOwnProperty.call(profile.thinkingBudgets, reasoning) ? profile.thinkingBudgets[reasoning] : void 0;\n"
-            "\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, {\n"
-            "\t\t\t\t\t...profileOptions(profile, reasoning, apiKey),\n"
-            "\t\t\t\t\t...options.temperature === void 0 ? {} : { temperature: options.temperature },\n"
-            "\t\t\t\t\t...options.maxTokens === void 0 ? {} : { maxTokens: options.maxTokens },\n"
-            "\t\t\t\t\t...options.sessionId === void 0 ? {} : { sessionId: String(options.sessionId) },\n"
-            "\t\t\t\t\t...bodyPatchRules === void 0 || bodyPatchRules.length === 0 ? {} : {\n"
-            "\t\t\t\t\t\tonPayload: (payload) => applyRequestBodyPatch(payload, bodyPatchRules, {\n"
-            "\t\t\t\t\t\t\tenabled: thinkingEnabled,\n"
-            "\t\t\t\t\t\t\t...thinkingEffort === void 0 ? {} : { effort: thinkingEffort },\n"
-            "\t\t\t\t\t\t\t...thinkingBudget === void 0 ? {} : { budget: thinkingBudget }\n"
-            "\t\t\t\t\t\t})\n"
-            "\t\t\t\t\t},\n"
-            "\t\t\t\t\tsignal: watchdog.signal,",
+            "\t\t\t\t\tsignal: watchdog.signal,\n"
+            "\t\t\t\t\theaders: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)\n"
+            "\t\t\t\t}),",
+            "\t\t\t\tconst iterator = toStreamChunks(snapshot.models.streamSimple(model, context, buildPiOptions(options, profile, model, reasoning, apiKey, watchdog.signal, this.config.prepareHeaders)),",
         ),
     ]
 
@@ -741,9 +889,13 @@ def patch_llm_pi_ai_js(js_path: Path) -> bool:
             )
         text = text.replace(old, new, 1)
 
-    # Also export applyRequestBodyPatch & parseRequestBodyPatchPath for runtime verification.
-    if "export { applyRequestBodyPatch, parseRequestBodyPatchPath };" not in text:
-        text = text.rstrip() + "\nexport { applyRequestBodyPatch, parseRequestBodyPatchPath };\n"
+    export_line = (
+        "export { applyRequestBodyPatch, parseRequestBodyPatchPath, DEFAULT_SESSION_ID_HEADERS, "
+        "COMPACTION_HEADER_NAME, validateSessionIdHeaderName, sanitizeSessionIdHeaderValue, "
+        "injectSessionIdHeaders, buildPiOptions, resolveProfiles };"
+    )
+    if export_line not in text:
+        text = text.rstrip() + "\n" + export_line + "\n"
 
     js_path.write_text(text, encoding="utf-8")
     return True
@@ -767,19 +919,30 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
         if not patch_file.is_file():
             raise FileNotFoundError(f"Required llm-pi-ai source patch missing: {patch_file}")
 
-        expected_symbols = (
-            (src_dir / "catalog.ts", "applyRequestBodyPatch"),
-            (src_dir / "config.ts", "requestBodyPatch"),
-            (src_dir / "adapter.ts", "onPayload"),
+        expected_symbols: tuple[tuple[Path, tuple[str, ...]], ...] = (
+            (
+                src_dir / "catalog.ts",
+                (
+                    "applyRequestBodyPatch",
+                    "DEFAULT_SESSION_ID_HEADERS",
+                    "validateSessionIdHeaderName",
+                    "injectSessionIdHeaders",
+                ),
+            ),
+            (src_dir / "config.ts", ("requestBodyPatch", "sessionIdHeaders")),
+            (src_dir / "adapter.ts", ("onPayload", "buildPiOptions", "injectSessionIdHeaders")),
         )
-        missing_sources = [str(src_file) for src_file, _sym in expected_symbols if not src_file.is_file()]
+        missing_sources = [str(src_file) for src_file, _syms in expected_symbols if not src_file.is_file()]
         if missing_sources:
             raise RuntimeError(
                 f"Expected llm-pi-ai source file(s) missing under {src_dir}: {', '.join(missing_sources)}"
             )
 
-        catalog_ts = src_dir / "catalog.ts"
-        if "applyRequestBodyPatch" not in catalog_ts.read_text(encoding="utf-8"):
+        already_patched = all(
+            all(sym in src_file.read_text(encoding="utf-8") for sym in syms)
+            for src_file, syms in expected_symbols
+        )
+        if not already_patched:
             patch_bin = shutil.which("patch")
             if not patch_bin:
                 raise RuntimeError(
@@ -798,11 +961,13 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
             src_patched = True
 
         # Verify expected patched symbols exist in src/{catalog,config,adapter}.ts.
-        for src_file, symbol in expected_symbols:
-            if symbol not in src_file.read_text(encoding="utf-8"):
-                raise RuntimeError(
-                    f"Source patch verification failed: expected symbol {symbol!r} in {src_file}"
-                )
+        for src_file, symbols in expected_symbols:
+            content = src_file.read_text(encoding="utf-8")
+            for symbol in symbols:
+                if symbol not in content:
+                    raise RuntimeError(
+                        f"Source patch verification failed: expected symbol {symbol!r} in {src_file}"
+                    )
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
 
