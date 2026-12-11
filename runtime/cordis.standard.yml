@@ -28,7 +28,9 @@
     - id: dsh-mneme
       name: '@modusensus/dsh-mneme'
       config:
-        memoryDir: ~/.dsh/memory
+        # Leave empty so mneme follows the active $DSH_HOME/memory (via MNEME_MEMORY_DIR)
+        # rather than pinning to ~/.dsh/memory when the user relocates their data directory.
+        memoryDir: ''
         autoInject: true
         autoSummarize: true
         maxInjectedItems: 5

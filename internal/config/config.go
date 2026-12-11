@@ -33,14 +33,17 @@ type AppConfig struct {
 	DisableGPU         bool   `json:"disableGpu"`
 
 	// Runtime / CLI resolved settings (not required in embedded defaults).
-	DSHHome    string `json:"dshHome,omitempty"`
-	RuntimeDir string `json:"runtimeDir,omitempty"`
-	NodeBin    string `json:"nodeBin,omitempty"`
-	DSHEntry   string `json:"dshEntry,omitempty"`
-	PatchFile  string `json:"patchFile,omitempty"`
-	Port       int    `json:"port,omitempty"`
-	ProxyPort  int    `json:"proxyPort,omitempty"`
-	OpenSetup  bool   `json:"openSetup,omitempty"`
+	DSHHome          string `json:"dshHome,omitempty"`
+	DSHHomeSource    string `json:"dshHomeSource,omitempty"`
+	DefaultDSHHome   string `json:"defaultDshHome,omitempty"`
+	CanChangeDSHHome bool   `json:"canChangeDshHome"`
+	RuntimeDir       string `json:"runtimeDir,omitempty"`
+	NodeBin          string `json:"nodeBin,omitempty"`
+	DSHEntry         string `json:"dshEntry,omitempty"`
+	PatchFile        string `json:"patchFile,omitempty"`
+	Port             int    `json:"port,omitempty"`
+	ProxyPort        int    `json:"proxyPort,omitempty"`
+	OpenSetup        bool   `json:"openSetup,omitempty"`
 }
 
 // Defaults returns a copy of the build-time embedded configuration.
@@ -67,19 +70,58 @@ func Defaults() (AppConfig, error) {
 	return cfg, nil
 }
 
-// ResolveDSHHome determines the active $DSH_HOME directory.
-func ResolveDSHHome(explicit string) (string, error) {
-	if strings.TrimSpace(explicit) != "" {
-		return filepath.Abs(strings.TrimSpace(explicit))
-	}
-	if env := strings.TrimSpace(os.Getenv("DSH_HOME")); env != "" {
-		return filepath.Abs(env)
-	}
+// DefaultDSHHomePath returns the fallback `~/.dsh` absolute path.
+func DefaultDSHHomePath() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve user home directory: %w", err)
 	}
-	return filepath.Join(home, ".dsh"), nil
+	return filepath.Abs(filepath.Join(home, ".dsh"))
+}
+
+// ResolveDSHHomeWithSource determines the active $DSH_HOME directory and its source
+// using strict precedence:
+//  1. `--dsh-home` CLI flag (`cli`)
+//  2. `DSH_HOME` environment variable (`env`)
+//  3. `shell.json` bootstrap config (`shell-config`)
+//  4. Default `~/.dsh` (`default`)
+func ResolveDSHHomeWithSource(explicit, appID string) (resolved, source, defaultHome string, err error) {
+	defaultHome, err = DefaultDSHHomePath()
+	if err != nil {
+		return "", "", "", err
+	}
+	if strings.TrimSpace(explicit) != "" {
+		abs, absErr := filepath.Abs(strings.TrimSpace(explicit))
+		if absErr != nil {
+			return "", "", "", absErr
+		}
+		return abs, DSHHomeSourceCLI, defaultHome, nil
+	}
+	if env := strings.TrimSpace(os.Getenv("DSH_HOME")); env != "" {
+		abs, absErr := filepath.Abs(env)
+		if absErr != nil {
+			return "", "", "", absErr
+		}
+		return abs, DSHHomeSourceEnv, defaultHome, nil
+	}
+	sc, ok, scErr := LoadShellConfig(appID)
+	if scErr != nil {
+		return "", "", "", fmt.Errorf("load shell.json: %w", scErr)
+	}
+	if ok && strings.TrimSpace(sc.DSHHome) != "" {
+		abs, absErr := filepath.Abs(strings.TrimSpace(sc.DSHHome))
+		if absErr != nil {
+			return "", "", "", absErr
+		}
+		return abs, DSHHomeSourceShellConfig, defaultHome, nil
+	}
+	return defaultHome, DSHHomeSourceDefault, defaultHome, nil
+}
+
+// ResolveDSHHome determines the active $DSH_HOME directory.
+func ResolveDSHHome(explicit string) (string, error) {
+	resolved, _, _, err := ResolveDSHHomeWithSource(explicit, "io.github.dsh-sora.app")
+	return resolved, err
 }
 
 // Load merges embedded defaults -> $DSH_HOME/dsh-sora.json -> CLI flags.
@@ -112,11 +154,14 @@ func Load(args []string) (AppConfig, error) {
 		visited[f.Name] = true
 	})
 
-	dshHome, err := ResolveDSHHome(*flagDSHHome)
+	dshHome, dshHomeSource, defaultHome, err := ResolveDSHHomeWithSource(*flagDSHHome, cfg.AppID)
 	if err != nil {
 		return AppConfig{}, err
 	}
 	cfg.DSHHome = dshHome
+	cfg.DSHHomeSource = dshHomeSource
+	cfg.DefaultDSHHome = defaultHome
+	cfg.CanChangeDSHHome = dshHomeSource != DSHHomeSourceCLI && dshHomeSource != DSHHomeSourceEnv
 
 	// Layer 2: optional runtime JSON file at $DSH_HOME/dsh-sora.json
 	runtimeCfgPath := filepath.Join(dshHome, "dsh-sora.json")
@@ -130,10 +175,11 @@ func Load(args []string) (AppConfig, error) {
 		return AppConfig{}, fmt.Errorf("read %s: %w", runtimeCfgPath, err)
 	}
 
-	// Re-apply DSHHome in case runtime JSON didn't set it or CLI explicitly overrode it.
-	if visited["dsh-home"] || cfg.DSHHome == "" {
-		cfg.DSHHome = dshHome
-	}
+	// Bootstrap DSHHome resolution always owns DSHHome/Source/Default/CanChange.
+	cfg.DSHHome = dshHome
+	cfg.DSHHomeSource = dshHomeSource
+	cfg.DefaultDSHHome = defaultHome
+	cfg.CanChangeDSHHome = dshHomeSource != DSHHomeSourceCLI && dshHomeSource != DSHHomeSourceEnv
 
 	// Layer 3: explicit CLI flags always win.
 	if visited["disable-gpu"] {

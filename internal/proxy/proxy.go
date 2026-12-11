@@ -47,23 +47,31 @@ type Options struct {
 	FixedDrives func() []string
 	// OnConfigSaved is invoked asynchronously after setup writes credentials & provider patch.
 	OnConfigSaved func(providerID, modelID string)
+	// ManageDSHHome executes the stop -> optional migrate -> save shell.json -> relaunch lifecycle.
+	ManageDSHHome func(req DSHHomeApplyRequest) error
+	// DiskFreeBytes overrides free disk space lookup for /__dsh_sora/api/dsh-home/* (tests).
+	DiskFreeBytes func(path string) (uint64, error)
 	// ProbeHTTPClient allows tests to inject a custom HTTP client for gateway probing.
 	ProbeHTTPClient *http.Client
 }
 
 // Server is the loopback-only authenticating HTTP + WebSocket reverse proxy.
 type Server struct {
-	opts        Options
-	backendURL  *url.URL
-	listener    net.Listener
-	httpServer  *http.Server
-	port        int
-	csrfToken   string
-	revProxy    *httputil.ReverseProxy
-	wsUpgrader  websocket.Upgrader
+	opts       Options
+	backendMu  sync.RWMutex
+	backendURL *url.URL
+	listener   net.Listener
+	httpServer *http.Server
+	port       int
+	csrfToken  string
+	revProxy   *httputil.ReverseProxy
+	wsUpgrader websocket.Upgrader
 
 	cookieMu sync.RWMutex
 	cookies  map[string]*http.Cookie
+
+	dshHomeMu       sync.Mutex
+	dshHomeApplying bool
 }
 
 // Start creates and starts the loopback reverse proxy. If opts.TokenURL is
@@ -121,15 +129,16 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 		// FlushInterval: -1 guarantees zero-latency streaming for SSE / chunked output.
 		FlushInterval: -1,
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(s.backendURL)
-			pr.Out.Host = s.backendURL.Host
+			target := s.getBackendURL()
+			pr.SetURL(target)
+			pr.Out.Host = target.Host
 			if pr.In.Header.Get("Origin") != "" {
-				pr.Out.Header.Set("Origin", s.backendURL.Scheme+"://"+s.backendURL.Host)
+				pr.Out.Header.Set("Origin", target.Scheme+"://"+target.Host)
 			}
 			if pr.In.Header.Get("Referer") != "" {
 				if ref, err := url.Parse(pr.In.Header.Get("Referer")); err == nil {
-					ref.Scheme = s.backendURL.Scheme
-					ref.Host = s.backendURL.Host
+					ref.Scheme = target.Scheme
+					ref.Host = target.Host
 					pr.Out.Header.Set("Referer", ref.String())
 				}
 			}
@@ -138,8 +147,9 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 		ModifyResponse: func(resp *http.Response) error {
 			s.captureSetCookies(resp.Cookies())
 			// Rewrite backend loopback redirects back through the proxy authority.
+			target := s.getBackendURL()
 			if loc := resp.Header.Get("Location"); loc != "" {
-				if u, err := url.Parse(loc); err == nil && u.Host == s.backendURL.Host {
+				if u, err := url.Parse(loc); err == nil && u.Host == target.Host {
 					u.Host = fmt.Sprintf("127.0.0.1:%d", s.port)
 					resp.Header.Set("Location", u.String())
 				}
@@ -193,6 +203,36 @@ func (s *Server) HasAuthCookie() bool {
 	return len(s.cookies) > 0
 }
 
+func (s *Server) getBackendURL() *url.URL {
+	s.backendMu.RLock()
+	defer s.backendMu.RUnlock()
+	return s.backendURL
+}
+
+// UpdateBackend switches the upstream loopback target and refreshes its auth cookie,
+// used for self-healing recovery if a DSH_HOME migration fails after stopping the child.
+func (s *Server) UpdateBackend(ctx context.Context, rawBaseURL, tokenURL string) error {
+	parsed, err := url.Parse(rawBaseURL)
+	if err != nil {
+		return fmt.Errorf("proxy: parse updated BackendURL: %w", err)
+	}
+	if !isLoopbackHost(parsed.Hostname()) {
+		return fmt.Errorf("proxy: refusing non-loopback backend host %q", parsed.Hostname())
+	}
+	s.backendMu.Lock()
+	s.backendURL = parsed
+	s.backendMu.Unlock()
+
+	s.cookieMu.Lock()
+	s.cookies = map[string]*http.Cookie{}
+	s.cookieMu.Unlock()
+
+	if strings.TrimSpace(tokenURL) != "" {
+		return s.ExchangeAuthCookie(ctx, tokenURL)
+	}
+	return nil
+}
+
 // ExchangeAuthCookie redeems the DSH launch `?token=...` URL for a signed
 // `dsh-auth-*` cookie and stores it in process memory.
 func (s *Server) ExchangeAuthCookie(ctx context.Context, tokenURL string) error {
@@ -214,7 +254,7 @@ func (s *Server) ExchangeAuthCookie(ctx context.Context, tokenURL string) error 
 	if err != nil {
 		return err
 	}
-	req.Host = s.backendURL.Host
+	req.Host = s.getBackendURL().Host
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -306,11 +346,26 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		if fixedDrives == nil {
 			fixedDrives = []string{}
 		}
+		dshHomeSource := s.opts.AppConfig.DSHHomeSource
+		if dshHomeSource == "" {
+			dshHomeSource = config.DSHHomeSourceDefault
+		}
+		defaultDshHome := s.opts.AppConfig.DefaultDSHHome
+		if defaultDshHome == "" {
+			if def, err := config.DefaultDSHHomePath(); err == nil {
+				defaultDshHome = def
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"csrfToken": s.csrfToken,
+			"ok":               true,
+			"csrfToken":        s.csrfToken,
+			"dshHome":          s.opts.AppConfig.DSHHome,
+			"dshHomeSource":    dshHomeSource,
+			"defaultDshHome":   defaultDshHome,
+			"canChangeDshHome": s.opts.AppConfig.CanChangeDSHHome,
 			"capabilities": map[string]bool{
 				"pickDirectory": s.opts.PickDirectory != nil,
+				"manageDshHome": s.opts.ManageDSHHome != nil,
 			},
 			"fixedDrives": fixedDrives,
 		})
@@ -461,25 +516,145 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 
+	case "/__dsh_sora/api/dsh-home/inspect":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
+		if !s.validateCSRF(r) {
+			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
+		}
+		var body struct {
+			TargetDir string `json:"targetDir"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		diag := InspectDSHHome(s.opts.AppConfig.DSHHome, body.TargetDir, s.opts.DiskFreeBytes)
+		writeJSON(w, http.StatusOK, diag)
+		return
+
+	case "/__dsh_sora/api/dsh-home/apply":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
+			return
+		}
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
+		if !s.validateCSRF(r) {
+			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
+		}
+		if s.opts.ManageDSHHome == nil {
+			writeJSONError(w, http.StatusNotImplemented, "data directory management is not available in this mode")
+			return
+		}
+		if !s.opts.AppConfig.CanChangeDSHHome {
+			writeJSONError(w, http.StatusConflict, "data directory is locked by CLI flag or DSH_HOME environment variable")
+			return
+		}
+		var req DSHHomeApplyRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid JSON payload")
+			return
+		}
+		req.Mode = strings.TrimSpace(req.Mode)
+		if req.Mode != DSHHomeModeSwitch && req.Mode != DSHHomeModeMigrate {
+			writeJSONError(w, http.StatusBadRequest, "mode must be \"switch\" or \"migrate\"")
+			return
+		}
+
+		s.dshHomeMu.Lock()
+		if s.dshHomeApplying {
+			s.dshHomeMu.Unlock()
+			writeJSONError(w, http.StatusConflict, "a data directory change is already in progress")
+			return
+		}
+		s.dshHomeApplying = true
+		s.dshHomeMu.Unlock()
+
+		diag := InspectDSHHome(s.opts.AppConfig.DSHHome, req.TargetDir, s.opts.DiskFreeBytes)
+		if req.Mode == DSHHomeModeSwitch && !diag.CanSwitch {
+			s.dshHomeMu.Lock()
+			s.dshHomeApplying = false
+			s.dshHomeMu.Unlock()
+			reason := diag.BlockedReason
+			if reason == "" {
+				reason = "target directory is not eligible"
+			}
+			writeJSONError(w, http.StatusBadRequest, reason)
+			return
+		}
+		if req.Mode == DSHHomeModeMigrate && !diag.CanMigrate {
+			s.dshHomeMu.Lock()
+			s.dshHomeApplying = false
+			s.dshHomeMu.Unlock()
+			reason := diag.BlockedReason
+			if reason == "" {
+				reason = diag.MigrateBlockedReason
+			}
+			if reason == "" {
+				reason = "target directory is not eligible for migration"
+			}
+			status := http.StatusBadRequest
+			if diag.MigrateBlockedCode == "target_not_empty" || diag.MigrateBlockedCode == "insufficient_space" {
+				status = http.StatusConflict
+			}
+			writeJSONError(w, status, reason)
+			return
+		}
+
+		applyReq := DSHHomeApplyRequest{
+			TargetDir: diag.TargetDir,
+			Mode:      req.Mode,
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{
+			"ok":        true,
+			"accepted":  true,
+			"mode":      applyReq.Mode,
+			"targetDir": applyReq.TargetDir,
+		})
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+
+		go func() {
+			if err := s.opts.ManageDSHHome(applyReq); err != nil {
+				s.dshHomeMu.Lock()
+				s.dshHomeApplying = false
+				s.dshHomeMu.Unlock()
+			}
+		}()
+		return
+
 	default:
 		writeJSONError(w, http.StatusNotFound, "unknown internal endpoint")
 	}
 }
 
 func (s *Server) proxyWebSocket(w http.ResponseWriter, r *http.Request) {
+	target := s.getBackendURL()
 	wsScheme := "ws"
-	if s.backendURL.Scheme == "https" {
+	if target.Scheme == "https" {
 		wsScheme = "wss"
 	}
 	targetURL := url.URL{
 		Scheme:   wsScheme,
-		Host:     s.backendURL.Host,
+		Host:     target.Host,
 		Path:     r.URL.Path,
 		RawQuery: r.URL.RawQuery,
 	}
 
 	dialHeaders := http.Header{}
-	dialHeaders.Set("Origin", s.backendURL.Scheme+"://"+s.backendURL.Host)
+	dialHeaders.Set("Origin", target.Scheme+"://"+target.Host)
 	if cookieHeader := s.mergedCookieHeader(r.Header.Values("Cookie")); cookieHeader != "" {
 		dialHeaders.Set("Cookie", cookieHeader)
 	}

@@ -442,6 +442,9 @@ func buildChildEnv(opts Options, runtimeDir string) []string {
 	env := os.Environ()
 	if opts.DSHHome != "" {
 		env = setEnvVar(env, "DSH_HOME", opts.DSHHome)
+		if !hasNonEmptyEnvVar(env, "MNEME_MEMORY_DIR") && !hasNonEmptyEnvVar(env, "DSH_MNEME_MEMORY_DIR") {
+			env = setEnvVar(env, "MNEME_MEMORY_DIR", filepath.Join(opts.DSHHome, "memory"))
+		}
 	}
 	env = setEnvVar(env, "DSH_TELEMETRY_DISABLED", "1")
 	env = setEnvVar(env, "NO_COLOR", "1")

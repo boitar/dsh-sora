@@ -250,3 +250,24 @@ func TestBuildChildEnvBundledSkillDir(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildChildEnvMnemeMemoryDir(t *testing.T) {
+	t.Setenv("MNEME_MEMORY_DIR", "")
+	t.Setenv("DSH_MNEME_MEMORY_DIR", "")
+	customHome := filepath.Join(t.TempDir(), "custom-dsh")
+	env := buildChildEnv(Options{DSHHome: customHome}, "")
+	got, ok := envValue(env, "MNEME_MEMORY_DIR")
+	want := filepath.Join(customHome, "memory")
+	if !ok || got != want {
+		t.Fatalf("MNEME_MEMORY_DIR = %q (ok=%v), want %q", got, ok, want)
+	}
+
+	// Respect explicit external MNEME_MEMORY_DIR override.
+	explicit := filepath.Join(t.TempDir(), "explicit-mem")
+	t.Setenv("MNEME_MEMORY_DIR", explicit)
+	env2 := buildChildEnv(Options{DSHHome: customHome}, "")
+	got2, ok2 := envValue(env2, "MNEME_MEMORY_DIR")
+	if !ok2 || got2 != explicit {
+		t.Fatalf("MNEME_MEMORY_DIR = %q (ok=%v), want explicit %q", got2, ok2, explicit)
+	}
+}
