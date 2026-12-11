@@ -33,7 +33,7 @@ import {
   setSavedDirEnabled,
   upsertSavedDir,
 } from './core/saved-dirs.ts'
-import { DEFAULT_MAX_FILE_BYTES, withPathLock } from './core/security.ts'
+import { DEFAULT_MAX_FILE_BYTES } from './core/security.ts'
 import {
   isValidIsoUtcString,
   resolveSettledAtIso,
@@ -312,6 +312,43 @@ export function enforceOwnerAdmission(
 }
 
 const TASK_SIDEBAR_STATE_FILENAME = 'task-sidebar-state.json'
+const SHARED_TASK_SIDEBAR_LOCK_SYMBOL = Symbol.for('dsh-sora.task-sidebar-state-lock.v1')
+
+function getSharedTaskSidebarStateLocks(): Map<string, Promise<void>> {
+  const g = globalThis as Record<symbol, Map<string, Promise<void>> | undefined>
+  let map = g[SHARED_TASK_SIDEBAR_LOCK_SYMBOL]
+  if (!(map instanceof Map)) {
+    map = new Map<string, Promise<void>>()
+    g[SHARED_TASK_SIDEBAR_LOCK_SYMBOL] = map
+  }
+  return map
+}
+
+export function normalizeTaskSidebarLockKey(statePath: string): string {
+  const resolved = resolve(statePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+async function withSharedTaskSidebarStateLock<T>(statePath: string, fn: () => Promise<T>): Promise<T> {
+  const locks = getSharedTaskSidebarStateLocks()
+  const key = normalizeTaskSidebarLockKey(statePath)
+  const prev = locks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const next = new Promise<void>((resolveLock) => {
+    release = resolveLock
+  })
+  const tail = prev.then(() => next, () => next)
+  locks.set(key, tail)
+  await prev
+  try {
+    return await fn()
+  } finally {
+    release()
+    if (locks.get(key) === tail) {
+      locks.delete(key)
+    }
+  }
+}
 
 async function assertNoSymlinkStatePath(targetFile: string): Promise<void> {
   const dir = dirname(targetFile)
@@ -333,7 +370,8 @@ async function assertNoSymlinkStatePath(targetFile: string): Promise<void> {
 /**
  * Atomically apply settled targets (with D2 historical `settledAt`) into
  * `$DSH_HOME/task-sidebar-state.json`, preserving all existing prefs/sessions
- * and incrementing `revision` so live `TaskSidebarStateStore` picks it up cleanly.
+ * and incrementing `revision` under the process-wide shared state lock so
+ * concurrent `@dsh-sora/dsh-task-sidebar` updates never lose writes.
  */
 export async function persistSettleTargetsToTaskSidebarState(
   dshHome: string,
@@ -341,7 +379,7 @@ export async function persistSettleTargetsToTaskSidebarState(
 ): Promise<number> {
   if (targets.length === 0) return 0
   const statePath = resolve(dshHome, TASK_SIDEBAR_STATE_FILENAME)
-  return withPathLock(`task-sidebar-state:${statePath}`, async () => {
+  return withSharedTaskSidebarStateLock(statePath, async () => {
     await assertNoSymlinkStatePath(statePath)
 
     let current: Record<string, unknown> = {

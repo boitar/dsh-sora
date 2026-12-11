@@ -70,12 +70,16 @@ import { DesktopShellBridge } from '../src/client/bridge.ts'
 import {
   SETTINGS_PANEL_ID,
   apply as applyClient,
+  buildPostImportSettlementPlan,
+  canExecuteSessionImport,
   evaluatePickDirectoryOutcome,
   getImportSectionErrorBoundary,
+  isCustomDaysInputInvalid,
   safeTrim,
   settleImportedSessionsInTaskSidebar,
 } from '../src/client/index.ts'
 import { SESSION_IMPORT_MESSAGES, resolveLocale, t } from '../src/client/locales.ts'
+import { TaskSidebarStateStore } from '../../task-sidebar/src/state-store.ts'
 
 async function makeTempSandbox() {
   const root = await mkdtemp(join(tmpdir(), 'dsh-sora-session-import-'))
@@ -2697,6 +2701,261 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
       )
     } finally {
       await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('Important 6: shared cross-plugin state lock achieves 20/20 zero-loss concurrent writes and exact +2 revision per round', async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const sidebarStore = new TaskSidebarStateStore(dshHome)
+      const applySidebarWithRetry = async (sid) => {
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const cur = await sidebarStore.getState()
+          const res = await sidebarStore.applyPatch({
+            baseRevision: cur.revision,
+            sessions: { [sid]: { snoozedUntil: 'inf', settledAt: null } },
+          })
+          if (res.status === 'ok') return res.state
+          assert.equal(res.status, 'conflict')
+        }
+        throw new Error(`sidebar patch exhausted retries for ${sid}`)
+      }
+
+      for (let round = 0; round < 20; round += 1) {
+        const before = await sidebarStore.getState()
+        const impSid = `imported-r${round}`
+        const sbSid = `sidebar-r${round}`
+        const settledAt = new Date(Date.UTC(2026, 0, 1 + round, 12, 0, 0)).toISOString()
+
+        // Alternate launch order across rounds to stress both interleavings
+        if (round % 2 === 0) {
+          await Promise.all([
+            persistSettleTargetsToTaskSidebarState(dshHome, [{ sessionId: impSid, settledAt }]),
+            applySidebarWithRetry(sbSid),
+          ])
+        } else {
+          await Promise.all([
+            applySidebarWithRetry(sbSid),
+            persistSettleTargetsToTaskSidebarState(dshHome, [{ sessionId: impSid, settledAt }]),
+          ])
+        }
+
+        const diskState = JSON.parse(await readFile(join(dshHome, 'task-sidebar-state.json'), 'utf8'))
+        assert.equal(
+          diskState.revision,
+          before.revision + 2,
+          `round ${round}: revision must advance by exactly +2 (got ${diskState.revision}, before ${before.revision})`,
+        )
+        assert.equal(diskState.sessions[impSid]?.settledAt, settledAt, `round ${round}: session-import write lost`)
+        assert.equal(diskState.sessions[sbSid]?.snoozedUntil, 'inf', `round ${round}: task-sidebar write lost`)
+      }
+
+      const finalState = JSON.parse(await readFile(join(dshHome, 'task-sidebar-state.json'), 'utf8'))
+      assert.equal(finalState.revision, 40)
+      assert.equal(Object.keys(finalState.sessions).length, 40)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('Important 7: appended sessions obey global activity-window policy and per-row overrides (settling & unsettling)', async () => {
+    const now = Date.UTC(2026, 11, 11, 12, 0, 0)
+    const oldMs = now - 25 * MS_PER_DAY
+    const freshMs = now - 2 * MS_PER_DAY
+    const oldIso = new Date(oldMs).toISOString()
+    const freshIso = new Date(freshMs).toISOString()
+
+    const scannedItems = [
+      { key: 'app-old', status: 'appendable', updatedAt: oldMs },
+      { key: 'app-fresh', status: 'appendable', updatedAt: freshMs },
+      { key: 'imp-old', status: 'new', updatedAt: oldMs },
+    ]
+    const results = [
+      { key: 'app-old', action: 'appended', targetSessionId: 'sid-app-old', lastActivityAt: oldIso },
+      { key: 'app-fresh', action: 'appended', targetSessionId: 'sid-app-fresh', lastActivityAt: freshIso },
+      { key: 'imp-old', action: 'imported', targetSessionId: 'sid-imp-old', lastActivityAt: oldIso },
+    ]
+
+    // 1. Default 7d policy: old appended -> settled with historical lastActivityAt; fresh appended -> kept active & unsettled
+    const defaultPlan = buildPostImportSettlementPlan(
+      results,
+      scannedItems,
+      policyFromPreset('7d'),
+      {},
+      now,
+      now,
+    )
+    assert.deepEqual(defaultPlan.settleTargets, [
+      { sessionId: 'sid-app-old', settledAt: oldIso },
+      { sessionId: 'sid-imp-old', settledAt: oldIso },
+    ])
+    assert.deepEqual(defaultPlan.unsettleSessionIds, ['sid-app-fresh'])
+    assert.equal(defaultPlan.keptActiveCount, 1)
+
+    // 2. Per-row manual overrides flip BOTH appended items cleanly
+    const overridePlan = buildPostImportSettlementPlan(
+      results,
+      scannedItems,
+      policyFromPreset('7d'),
+      { 'app-old': 'active', 'app-fresh': 'settled' },
+      now,
+      now,
+    )
+    assert.deepEqual(overridePlan.settleTargets, [
+      { sessionId: 'sid-app-fresh', settledAt: freshIso },
+      { sessionId: 'sid-imp-old', settledAt: oldIso },
+    ])
+    assert.deepEqual(overridePlan.unsettleSessionIds, ['sid-app-old'])
+    assert.equal(overridePlan.keptActiveCount, 1)
+
+    // 3. settleImportedSessionsInTaskSidebar sends both settled targets and unsettled clears in one PATCH
+    const patches = []
+    const mockFetch = async (_url, init) => {
+      if (init?.method === 'GET') return { ok: true, status: 200, json: async () => ({ revision: 7 }) }
+      patches.push(JSON.parse(init.body))
+      return { ok: true, status: 200, json: async () => ({ revision: 8 }) }
+    }
+    const count = await settleImportedSessionsInTaskSidebar(
+      overridePlan.settleTargets,
+      mockFetch,
+      overridePlan.unsettleSessionIds,
+    )
+    assert.equal(count, 2)
+    assert.deepEqual(patches[0].sessions['sid-app-fresh'], { snoozedUntil: null, settledAt: freshIso })
+    assert.deepEqual(patches[0].sessions['sid-app-old'], { snoozedUntil: null, settledAt: null })
+  })
+
+  it('Important 8: invalid custom settle days ("", "0", "366", "-1", "abc") block import button, guard submission, and hide stale stats', async () => {
+    for (const bad of ['', '0', '366', '-1', 'abc', '7.5']) {
+      assert.equal(isCustomDaysInputInvalid('custom', bad), true, `expected ${JSON.stringify(bad)} invalid in custom mode`)
+      assert.equal(
+        canExecuteSessionImport({ importing: false, selectedCount: 3, settlePreset: 'custom', customDaysInput: bad }),
+        false,
+        `expected import blocked for custom days ${JSON.stringify(bad)}`,
+      )
+      // Non-custom presets are NOT blocked by a stale custom input
+      assert.equal(isCustomDaysInputInvalid('7d', bad), false)
+    }
+    for (const good of ['1', '7', '365']) {
+      assert.equal(isCustomDaysInputInvalid('custom', good), false)
+      assert.equal(
+        canExecuteSessionImport({ importing: false, selectedCount: 3, settlePreset: 'custom', customDaysInput: good }),
+        true,
+      )
+    }
+
+    // Mount the real client settings panel with a minimal React hook harness and verify live UI & guard
+    let registeredPanel = null
+    applyClient({
+      slots: {
+        inject(_name, factory) { factory() },
+        register(spec, comp) {
+          if (spec.name === 'settings.section') registeredPanel = comp
+        },
+      },
+      locale: {
+        getSnapshot: () => ({ active: 'zh' }),
+        register() {},
+      },
+    })
+    assert.ok(registeredPanel)
+
+    const prevReact = globalThis.__DSH_TEST_REACT__
+    const prevFetch = globalThis.fetch
+    const states = []
+    let cursor = 0
+    let fetchCalls = 0
+    const walk = (node, acc = []) => {
+      if (!node || typeof node !== 'object') return acc
+      if (Array.isArray(node)) {
+        for (const item of node) walk(item, acc)
+        return acc
+      }
+      acc.push(node)
+      if (Array.isArray(node.children)) walk(node.children, acc)
+      return acc
+    }
+    globalThis.fetch = async () => {
+      fetchCalls += 1
+      return { ok: true, status: 200, json: async () => ({ ok: true, results: [], summary: {} }) }
+    }
+    globalThis.__DSH_TEST_REACT__ = {
+      createElement(type, props, ...children) {
+        return { type, props: props ?? {}, children: children.flat() }
+      },
+      useState(init) {
+        const idx = cursor++
+        if (idx >= states.length) {
+          states.push(typeof init === 'function' ? init() : init)
+        }
+        return [
+          states[idx],
+          (next) => {
+            states[idx] = typeof next === 'function' ? next(states[idx]) : next
+          },
+        ]
+      },
+      useMemo(fn) { return fn() },
+      useRef(init) {
+        const idx = cursor++
+        if (idx >= states.length) states.push({ current: init })
+        return states[idx]
+      },
+      useEffect() {},
+      useCallback(fn) { return fn },
+    }
+
+    try {
+      const renderPanel = () => {
+        cursor = 0
+        // Unwrap error boundary to render InnerPanel directly
+        const outer = registeredPanel()
+        return outer.props.renderChild(0).type()
+      }
+
+      // First render to initialize hooks, then select a mock item via state & click custom preset
+      let tree = renderPanel()
+      // Seed a scanResult with 1 actionable item and select it (indices: scanResult=1, selectedKeys=5)
+      states[1] = {
+        items: [{ key: 'k1', source: 'pi', title: 'Test', status: 'new', updatedAt: Date.now(), messageCount: 2 }],
+        warnings: [],
+        countsBySource: { pi: 1 },
+        countsByStatus: { new: 1, appendable: 0, imported: 0 },
+      }
+      states[5] = ['k1']
+      tree = renderPanel()
+      let nodes = walk(tree)
+
+      const customPill = nodes.find((n) => n.props?.['data-settle-preset'] === 'custom')
+      assert.ok(customPill)
+      customPill.props.onClick()
+      tree = renderPanel()
+      nodes = walk(tree)
+
+      for (const bad of ['', '0', '366', '-1', 'abc']) {
+        const inputEl = nodes.find((n) => n.props?.['data-settle-custom-days'] === 'true')
+        assert.ok(inputEl)
+        inputEl.props.onChange({ target: { value: bad } })
+        tree = renderPanel()
+        nodes = walk(tree)
+
+        const submitBtn = nodes.find((n) => n.props?.['data-import-submit'] === 'true')
+        assert.ok(submitBtn)
+        assert.equal(submitBtn.props.disabled, true, `submit button must be disabled for ${JSON.stringify(bad)}`)
+        assert.equal(submitBtn.props['data-invalid-custom-days'], 'true')
+
+        const statsEl = nodes.find((n) => n.props?.['data-settle-policy-stats'] === 'true')
+        assert.equal(statsEl.props['data-invalid'], 'true')
+        assert.equal(statsEl.children.join(''), SESSION_IMPORT_MESSAGES.zh['policy.customInvalid'])
+
+        // Directly invoking onClick MUST still be blocked by handleImport hard guard (zero fetch calls)
+        await submitBtn.props.onClick()
+        assert.equal(fetchCalls, 0, `handleImport must block fetch for invalid custom days ${JSON.stringify(bad)}`)
+      }
+    } finally {
+      if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+      else globalThis.__DSH_TEST_REACT__ = prevReact
+      globalThis.fetch = prevFetch
     }
   })
 })

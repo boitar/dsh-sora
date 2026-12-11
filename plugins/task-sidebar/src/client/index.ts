@@ -1479,12 +1479,16 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       shiftGuardRef.current?.recordPositions(tops, Date.now())
 
       // Run lightweight 150ms FLIP animations (and gentle fade across Working)
+      let cancelFlip: (() => void) | undefined
       if (prevBoxesRef.current.size > 0) {
-        animateFlipRows(el, prevBoxesRef.current)
+        cancelFlip = animateFlipRows(el, prevBoxesRef.current)
       }
 
       prevBoxesRef.current = captureRowBoxes(el)
       prevScrollHeightRef.current = el.scrollHeight
+      return () => {
+        cancelFlip?.()
+      }
     }, [wide, rowOrderSignature])
 
     const bindListRef = React.useCallback(

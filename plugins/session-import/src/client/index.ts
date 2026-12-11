@@ -757,8 +757,78 @@ function ImportSectionIcon(props: { readonly size?: number; readonly active?: bo
   )
 }
 
+export function isCustomDaysInputInvalid(
+  preset: SettlePresetId,
+  rawInput: string,
+): boolean {
+  return preset === 'custom' && !parseCustomSettleDays(rawInput).ok
+}
+
+export function canExecuteSessionImport(state: {
+  readonly importing: boolean
+  readonly selectedCount: number
+  readonly settlePreset: SettlePresetId
+  readonly customDaysInput: string
+}): boolean {
+  if (state.importing || state.selectedCount <= 0) return false
+  return !isCustomDaysInputInvalid(state.settlePreset, state.customDaysInput)
+}
+
+export interface PostImportSettlementPlan {
+  readonly settleTargets: readonly SettleTarget[]
+  readonly unsettleSessionIds: readonly string[]
+  readonly keptActiveCount: number
+}
+
 /**
- * Batch-mark newly imported sessions as `settled` via `@dsh-sora/dsh-task-sidebar`'s
+ * Compute post-import settlement & active/unsettle actions for every newly
+ * imported or appended (`action === 'imported' || action === 'appended'`)
+ * session, honoring the active window policy, per-row manual overrides, and
+ * D2 historical `lastActivityAt` timestamps.
+ */
+export function buildPostImportSettlementPlan(
+  results: readonly ImportBatchResult['results'][number][],
+  scannedItems: readonly ScannedSessionItem[],
+  activePolicy: SettlePolicy,
+  rowOverrides: Readonly<Record<string, SettleDisposition>>,
+  policyNowMs: number,
+  importNowMs: number = Date.now(),
+): PostImportSettlementPlan {
+  const itemsByKey = new Map(scannedItems.map((it) => [it.key, it]))
+  const settleTargets: SettleTarget[] = []
+  const unsettleSessionIds: string[] = []
+  let keptActiveCount = 0
+
+  for (const r of results) {
+    if ((r.action !== 'imported' && r.action !== 'appended') || !r.targetSessionId) {
+      continue
+    }
+    const scanned = itemsByKey.get(r.key)
+    const decision = resolveSessionSettleDisposition(
+      scanned ?? { key: r.key },
+      activePolicy,
+      rowOverrides,
+      policyNowMs,
+    )
+    if (decision.disposition === 'settled') {
+      const settledAt = isValidIsoUtcString(r.lastActivityAt)
+        ? r.lastActivityAt
+        : resolveSettledAtIso(scanned ? resolveActivityMs(scanned) : null, importNowMs)
+      settleTargets.push({ sessionId: r.targetSessionId, settledAt })
+    } else {
+      keptActiveCount += 1
+      if (r.action === 'appended') {
+        unsettleSessionIds.push(r.targetSessionId)
+      }
+    }
+  }
+
+  return { settleTargets, unsettleSessionIds, keptActiveCount }
+}
+
+/**
+ * Batch-mark newly imported or appended sessions as `settled` (or clear prior
+ * `settledAt` for appended sessions kept active) via `@dsh-sora/dsh-task-sidebar`'s
  * Host state route (best-effort with 409 retry; silently skipped if task-sidebar is disabled).
  *
  * Accepts either legacy `readonly string[]` session IDs (settled at current time)
@@ -768,8 +838,9 @@ function ImportSectionIcon(props: { readonly size?: number; readonly active?: bo
 export async function settleImportedSessionsInTaskSidebar(
   targets: ReadonlyArray<string | SettleTarget>,
   fetchImpl: typeof fetch = fetch,
+  unsettleSessionIds: readonly string[] = [],
 ): Promise<number> {
-  if (targets.length === 0 || typeof fetchImpl !== 'function') return 0
+  if (typeof fetchImpl !== 'function') return 0
   const fallbackIso = new Date().toISOString()
   const normalized: SettleTarget[] = []
   for (const entry of targets) {
@@ -783,7 +854,10 @@ export async function settleImportedSessionsInTaskSidebar(
       })
     }
   }
-  if (normalized.length === 0) return 0
+  const normalizedUnsettle = unsettleSessionIds
+    .map((sid) => (typeof sid === 'string' ? sid.trim() : ''))
+    .filter((sid) => sid.length > 0)
+  if (normalized.length === 0 && normalizedUnsettle.length === 0) return 0
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
@@ -795,7 +869,10 @@ export async function settleImportedSessionsInTaskSidebar(
       if (!getRes.ok) return 0
       const current = (await getRes.json()) as { revision?: number }
       if (typeof current?.revision !== 'number') return 0
-      const sessionsPatch: Record<string, { snoozedUntil: null; settledAt: string }> = {}
+      const sessionsPatch: Record<string, { snoozedUntil: null; settledAt: string | null }> = {}
+      for (const sid of normalizedUnsettle) {
+        sessionsPatch[sid] = { snoozedUntil: null, settledAt: null }
+      }
       for (const item of normalized) {
         sessionsPatch[item.sessionId] = { snoozedUntil: null, settledAt: item.settledAt }
       }
@@ -1156,13 +1233,16 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       }
     }
 
+    const hasInvalidCustomDays = isCustomDaysInputInvalid(settlePreset, customDaysInput)
+
     const activePolicy: SettlePolicy = React.useMemo(
       () => policyFromPreset(settlePreset, customDaysValue),
       [settlePreset, customDaysValue],
     )
 
     const handleImport = async () => {
-      if (selectedKeys.length === 0) return
+      if (hasInvalidCustomDays) return
+      if (!canExecuteSessionImport({ importing, selectedCount: selectedKeys.length, settlePreset, customDaysInput })) return
       setImporting(true)
       setErrorMsg(null)
       setSettledCount(0)
@@ -1180,33 +1260,23 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         }
         setImportResult(data)
 
-        // D2: Only settle the subset classified as 'settled' (global policy + per-row override),
-        // preserving each session's historical lastActivityAt ISO timestamp as settledAt.
-        const importNowMs = Date.now()
-        const itemsByKey = new Map((scanResult?.items ?? []).map((it) => [it.key, it]))
-        const settleTargets: SettleTarget[] = []
-        let keptActive = 0
-        for (const r of data.results) {
-          if (r.action !== 'imported' || !r.targetSessionId) continue
-          const scanned = itemsByKey.get(r.key)
-          const decision = resolveSessionSettleDisposition(
-            scanned ?? { key: r.key },
-            activePolicy,
-            rowOverrides,
-            policyNowMs,
+        // D2: Apply global policy + per-row overrides to BOTH newly imported AND appended sessions,
+        // preserving historical lastActivityAt ISO timestamps and unsettling appended active sessions.
+        const plan = buildPostImportSettlementPlan(
+          data.results,
+          scanResult?.items ?? [],
+          activePolicy,
+          rowOverrides,
+          policyNowMs,
+          Date.now(),
+        )
+        setActiveImportedCount(plan.keptActiveCount)
+        if (plan.settleTargets.length > 0 || plan.unsettleSessionIds.length > 0) {
+          const count = await settleImportedSessionsInTaskSidebar(
+            plan.settleTargets,
+            fetch,
+            plan.unsettleSessionIds,
           )
-          if (decision.disposition === 'settled') {
-            const settledAt = isValidIsoUtcString(r.lastActivityAt)
-              ? r.lastActivityAt
-              : resolveSettledAtIso(scanned ? resolveActivityMs(scanned) : null, importNowMs)
-            settleTargets.push({ sessionId: r.targetSessionId, settledAt })
-          } else {
-            keptActive += 1
-          }
-        }
-        setActiveImportedCount(keptActive)
-        if (settleTargets.length > 0) {
-          const count = await settleImportedSessionsInTaskSidebar(settleTargets)
           setSettledCount(count)
         }
 
@@ -2087,11 +2157,18 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   React.createElement('span', { className: 'dsh-si-policy-title' }, t(locale, 'policy.title')),
                   React.createElement(
                     'span',
-                    { className: 'dsh-si-policy-stats', 'data-settle-policy-stats': 'true' },
-                    t(locale, 'policy.stats', {
-                      activeCount: selectedStats.activeCount,
-                      settledCount: selectedStats.settledCount,
-                    }),
+                    {
+                      className: 'dsh-si-policy-stats',
+                      'data-settle-policy-stats': 'true',
+                      'data-invalid': hasInvalidCustomDays ? 'true' : undefined,
+                      style: hasInvalidCustomDays ? { color: '#dc2626', fontWeight: 550 } : undefined,
+                    },
+                    hasInvalidCustomDays
+                      ? t(locale, 'policy.customInvalid')
+                      : t(locale, 'policy.stats', {
+                          activeCount: selectedStats.activeCount,
+                          settledCount: selectedStats.settledCount,
+                        }),
                   ),
                 ),
                 React.createElement(
@@ -2345,14 +2422,22 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   React.createElement(
                     'span',
                     {
-                      style: { fontSize: '12px', fontWeight: 550, fontVariantNumeric: 'tabular-nums' },
+                      style: {
+                        fontSize: '12px',
+                        fontWeight: 550,
+                        fontVariantNumeric: 'tabular-nums',
+                        ...(hasInvalidCustomDays ? { color: '#dc2626' } : {}),
+                      },
                       'data-sticky-settle-summary': 'true',
+                      'data-invalid': hasInvalidCustomDays ? 'true' : undefined,
                     },
-                    t(locale, 'sticky.selectionSummaryV2', {
-                      count: selectedStats.total,
-                      activeCount: selectedStats.activeCount,
-                      settledCount: selectedStats.settledCount,
-                    }),
+                    hasInvalidCustomDays
+                      ? t(locale, 'policy.customInvalid')
+                      : t(locale, 'sticky.selectionSummaryV2', {
+                          count: selectedStats.total,
+                          activeCount: selectedStats.activeCount,
+                          settledCount: selectedStats.settledCount,
+                        }),
                   ),
                   React.createElement(
                     'span',
@@ -2369,7 +2454,14 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   {
                     type: 'button',
                     className: 'dsh-si-btn dsh-si-btn-primary',
-                    disabled: importing || selectedStats.total === 0,
+                    'data-import-submit': 'true',
+                    'data-invalid-custom-days': hasInvalidCustomDays ? 'true' : undefined,
+                    disabled: !canExecuteSessionImport({
+                      importing,
+                      selectedCount: selectedStats.total,
+                      settlePreset,
+                      customDaysInput,
+                    }),
                     onClick: () => void handleImport(),
                   },
                   importing

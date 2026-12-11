@@ -24,15 +24,32 @@ import {
 
 export const STATE_FILENAME = 'task-sidebar-state.json'
 
-const pathLocks = new Map<string, Promise<void>>()
+const SHARED_TASK_SIDEBAR_LOCK_SYMBOL = Symbol.for('dsh-sora.task-sidebar-state-lock.v1')
 
-async function withPathLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+function getSharedTaskSidebarStateLocks(): Map<string, Promise<void>> {
+  const g = globalThis as Record<symbol, Map<string, Promise<void>> | undefined>
+  let map = g[SHARED_TASK_SIDEBAR_LOCK_SYMBOL]
+  if (!(map instanceof Map)) {
+    map = new Map<string, Promise<void>>()
+    g[SHARED_TASK_SIDEBAR_LOCK_SYMBOL] = map
+  }
+  return map
+}
+
+export function normalizeTaskSidebarLockKey(statePath: string): string {
+  const resolved = resolve(statePath)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+async function withSharedStateLock<T>(statePath: string, fn: () => Promise<T>): Promise<T> {
+  const pathLocks = getSharedTaskSidebarStateLocks()
+  const key = normalizeTaskSidebarLockKey(statePath)
   const prev = pathLocks.get(key) ?? Promise.resolve()
   let release!: () => void
   const next = new Promise<void>((resolveLock) => {
     release = resolveLock
   })
-  const tail = prev.then(() => next)
+  const tail = prev.then(() => next, () => next)
   pathLocks.set(key, tail)
   await prev
   try {
@@ -183,10 +200,10 @@ export class TaskSidebarStateStore {
     }
   }
 
-  private async readFromDiskUnlocked(): Promise<TaskSidebarState> {
+  private async readFromDiskUnlocked(forceFresh: boolean = false): Promise<TaskSidebarState> {
     const sig = await this.readFileSig()
-    if (this.cached && sig !== null && sig === this.cachedSig) return this.cached
-    if (this.cached && sig === null && this.cachedSig === null) return this.cached
+    if (!forceFresh && this.cached && sig !== null && sig === this.cachedSig) return this.cached
+    if (!forceFresh && this.cached && sig === null && this.cachedSig === null) return this.cached
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
@@ -204,12 +221,12 @@ export class TaskSidebarStateStore {
   }
 
   async getState(): Promise<TaskSidebarState> {
-    return withPathLock(this.filePath, () => this.readFromDiskUnlocked())
+    return withSharedStateLock(this.filePath, () => this.readFromDiskUnlocked())
   }
 
   async applyPatch(patch: TaskSidebarPatchPayload): Promise<ApplyPatchOutcome> {
-    return withPathLock(this.filePath, async () => {
-      const current = await this.readFromDiskUnlocked()
+    return withSharedStateLock(this.filePath, async () => {
+      const current = await this.readFromDiskUnlocked(true)
       if (patch.baseRevision !== current.revision) {
         return { status: 'conflict', current }
       }

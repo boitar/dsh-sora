@@ -73,13 +73,16 @@ export function computeReleasePadding(
 /**
  * Run lightweight 150ms FLIP animations on moved `[data-row-key]` rows.
  * Rows moving into or out of `working` use a gentle fade instead of a large jump.
+ * Returns a cleanup callback that cancels any pending rAF/timer and releases
+ * DOM references if the sidebar unmounts or re-renders mid-transition.
  */
 export function animateFlipRows(
   container: HTMLElement | null,
   prevBoxes: ReadonlyMap<string, CapturedRowBox>,
-): void {
-  if (!container || prevBoxes.size === 0 || prefersReducedMotion()) return
-  if (typeof container.querySelectorAll !== 'function') return
+): () => void {
+  const noop = (): void => {}
+  if (!container || prevBoxes.size === 0 || prefersReducedMotion()) return noop
+  if (typeof container.querySelectorAll !== 'function') return noop
 
   const containerRect = container.getBoundingClientRect()
   const scrollTop = container.scrollTop || 0
@@ -111,13 +114,29 @@ export function animateFlipRows(
     }
   }
 
-  if (animated.length === 0) return
+  if (animated.length === 0) return noop
 
   // Force single layout reflow before playing transitions
   void container.offsetHeight
 
-  const startPlay = () => {
+  let cancelled = false
+  let rafId: number | null = null
+  let timerId: ReturnType<typeof setTimeout> | null = null
+
+  const clearInlineStyles = (): void => {
     for (const item of animated) {
+      if (item.el.isConnected === false) continue
+      item.el.style.transition = ''
+      item.el.style.transform = ''
+      item.el.style.opacity = ''
+    }
+  }
+
+  const startPlay = (): void => {
+    rafId = null
+    if (cancelled) return
+    for (const item of animated) {
+      if (item.el.isConnected === false) continue
       if (item.mode === 'fade') {
         item.el.style.transition = `opacity ${FLIP_DURATION_MS}ms ${FLIP_EASING}`
         item.el.style.opacity = '1'
@@ -129,18 +148,33 @@ export function animateFlipRows(
   }
 
   if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(startPlay)
+    rafId = requestAnimationFrame(startPlay)
   } else {
     startPlay()
   }
 
-  setTimeout(() => {
-    for (const item of animated) {
-      item.el.style.transition = ''
-      item.el.style.transform = ''
-      item.el.style.opacity = ''
+  timerId = setTimeout(() => {
+    timerId = null
+    if (!cancelled) {
+      clearInlineStyles()
     }
+    animated.length = 0
   }, FLIP_DURATION_MS + 40)
+
+  return () => {
+    if (cancelled) return
+    cancelled = true
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(rafId)
+      rafId = null
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId)
+      timerId = null
+    }
+    clearInlineStyles()
+    animated.length = 0
+  }
 }
 
 interface WorkingTrackerRecord {

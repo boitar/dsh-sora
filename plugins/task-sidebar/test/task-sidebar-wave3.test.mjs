@@ -878,3 +878,68 @@ test('#11 Collapse state persistence in localStorage (safe try/catch) and Settle
   assert.doesNotThrow(() => saveCollapseState(custom, throwingStorage))
   assert.deepEqual(loadCollapseState(throwingStorage), DEFAULT_COLLAPSE_STATE)
 })
+
+test('Nit 12: animateFlipRows returns cleanup that cancels rAF/timeout and skips detached DOM nodes', async () => {
+  const { animateFlipRows } = await import('../src/client/motion.ts')
+
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  let scheduledRafId = 0
+  let cancelledRafId = null
+  let rafCallback = null
+
+  globalThis.requestAnimationFrame = (cb) => {
+    scheduledRafId += 1
+    rafCallback = cb
+    return scheduledRafId
+  }
+  globalThis.cancelAnimationFrame = (id) => {
+    cancelledRafId = id
+  }
+
+  try {
+    const rowEl = {
+      isConnected: true,
+      style: { transition: '', transform: '', opacity: '' },
+      getAttribute(name) {
+        if (name === 'data-row-key') return 'row-1'
+        if (name === 'data-row-section') return 'active'
+        return null
+      },
+      getBoundingClientRect() {
+        return { top: 100, height: 32 }
+      },
+    }
+    const container = {
+      scrollTop: 0,
+      offsetHeight: 300,
+      getBoundingClientRect() {
+        return { top: 0, height: 300 }
+      },
+      querySelectorAll() {
+        return [rowEl]
+      },
+    }
+
+    const prevBoxes = new Map([['row-1', { top: 20, height: 32, section: 'active' }]])
+    const cleanup = animateFlipRows(container, prevBoxes)
+    assert.equal(typeof cleanup, 'function')
+    assert.equal(scheduledRafId, 1)
+    assert.equal(rowEl.style.transform, 'translateY(-80px)')
+
+    // Simulate component unmount: detach node & call cleanup
+    rowEl.isConnected = false
+    cleanup()
+    assert.equal(cancelledRafId, 1, 'cleanup must call cancelAnimationFrame')
+
+    // Even if a stale rAF callback fires afterwards, it must be a no-op
+    rowEl.style.transition = 'sentinel'
+    rafCallback?.()
+    assert.equal(rowEl.style.transition, 'sentinel')
+  } finally {
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame
+    else globalThis.requestAnimationFrame = prevRaf
+    if (prevCancelRaf === undefined) delete globalThis.cancelAnimationFrame
+    else globalThis.cancelAnimationFrame = prevCancelRaf
+  }
+})

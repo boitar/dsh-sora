@@ -864,7 +864,7 @@ describe('Host routes single-arg Node HTTP contract, fail-closed owner admission
           admit: () => ({ peer: { principal: { kind: 'owner' } } }),
         },
       }
-      applyHost(mockCtx, { dshHome: dir, bodyReadTimeoutMs: 70 })
+      applyHost(mockCtx, { dshHome: dir, bodyReadTimeoutMs: 250 })
 
       server = http.createServer((req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
