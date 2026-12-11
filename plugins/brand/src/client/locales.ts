@@ -1,7 +1,7 @@
 /**
- * Bilingual (zh / en) UI copy for `@dsh-mygo/dsh-brand` About settings page.
+ * Bilingual (zh / en) UI copy for `@dsh-sora/dsh-brand` About settings page.
  * Strictly zero bare text literals allowed.
- * @module @dsh-mygo/dsh-brand/client/locales
+ * @module @dsh-sora/dsh-brand/client/locales
  */
 
 export type SupportedLocale = 'zh' | 'en'

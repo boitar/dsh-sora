@@ -29,12 +29,12 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 		return nil, fmt.Errorf("singleinstance: create lock dir: %w", err)
 	}
 
-	mutexName, err := windows.UTF16PtrFromString(`Local\DSHMyGo_` + key)
+	mutexName, err := windows.UTF16PtrFromString(`Local\DSHSora_` + key)
 	if err != nil {
 		return nil, fmt.Errorf("singleinstance: utf16 mutex name: %w", err)
 	}
 
-	wakePath := filepath.Join(lockDir, ".dsh-mygo-"+key+".wake.json")
+	wakePath := filepath.Join(lockDir, ".dsh-sora-"+key+".wake.json")
 
 	handle, err := windows.CreateMutex(nil, false, mutexName)
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {

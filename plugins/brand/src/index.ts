@@ -1,19 +1,19 @@
 /**
- * Cordis host plugin entrypoint for `@dsh-mygo/dsh-brand`.
+ * Cordis host plugin entrypoint for `@dsh-sora/dsh-brand`.
  *
- * Injects brand metadata (`window.__DSH_MYGO_BRAND__`) and favicon markup into
+ * Injects brand metadata (`window.__DSH_SORA_BRAND__`) and favicon markup into
  * DSH's `index.html` via `webserver/index-inject`, and serves a static SVG
- * favicon route at `/api/dsh-mygo/brand/favicon.svg`.
- * @module @dsh-mygo/dsh-brand
+ * favicon route at `/api/dsh-sora/brand/favicon.svg`.
+ * @module @dsh-sora/dsh-brand
  */
 
 import { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri } from './logo.ts'
 
 export { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri }
 
-export const name = 'dsh-mygo-brand'
+export const name = 'dsh-sora-brand'
 export const BRAND_RELEASE_VERSION = 'v0.2.1'
-export const FAVICON_ROUTE_PATH = '/api/dsh-mygo/brand/favicon.svg'
+export const FAVICON_ROUTE_PATH = '/api/dsh-sora/brand/favicon.svg'
 
 export interface BrandPluginConfig {
   readonly brandName?: string
@@ -98,7 +98,7 @@ export function buildBrandHeadBootstrapScript(payload: {
   return (
     '(function(){'
     + `var b=${payloadJson};`
-    + 'globalThis.__DSH_MYGO_BRAND__=b;'
+    + 'globalThis.__DSH_SORA_BRAND__=b;'
     + `if(typeof document!=="undefined"){document.title=${nameJson};}`
     + '})();'
   )
@@ -157,7 +157,7 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
         }
         table.push({
           kind: 'global',
-          name: '__DSH_MYGO_BRAND__',
+          name: '__DSH_SORA_BRAND__',
           value: brandPayload,
         })
         table.push({
@@ -199,7 +199,7 @@ export function apply(ctx: BrandHostContext, config: BrandPluginConfig = {}): ()
       })
 
       if (typeof hostCtx.effect === 'function') {
-        hostCtx.effect(registerRoute, 'dsh-mygo-brand: favicon route')
+        hostCtx.effect(registerRoute, 'dsh-sora-brand: favicon route')
       } else {
         const off = registerRoute()
         if (typeof off === 'function') disposers.push(off)

@@ -12,7 +12,7 @@
  *   platforms without `O_NOFOLLOW`), handle `stat()` pre-read size validation,
  *   and chunked bounded reading (`<= MAX_LOCAL_JSON_SKIN_BYTES + 1`).
  *
- * @module @dsh-mygo/dsh-offline-skins/skin-loader
+ * @module @dsh-sora/dsh-offline-skins/skin-loader
  */
 
 import { constants as fsConstants } from 'node:fs'

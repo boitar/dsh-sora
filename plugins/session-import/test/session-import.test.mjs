@@ -68,7 +68,7 @@ import {
 import { SESSION_IMPORT_MESSAGES, resolveLocale, t } from '../src/client/locales.ts'
 
 async function makeTempSandbox() {
-  const root = await mkdtemp(join(tmpdir(), 'dsh-mygo-session-import-'))
+  const root = await mkdtemp(join(tmpdir(), 'dsh-sora-session-import-'))
   const homeDir = join(root, 'home')
   const dshHome = join(root, 'dsh-home')
   await mkdir(homeDir, { recursive: true })
@@ -76,7 +76,7 @@ async function makeTempSandbox() {
   return { root, homeDir, dshHome }
 }
 
-describe('@dsh-mygo/dsh-session-import', () => {
+describe('@dsh-sora/dsh-session-import', () => {
   it('parses all 6 providers from real JSONL, SQLite, and Zstd fixtures', async () => {
     const { root, homeDir, dshHome } = await makeTempSandbox()
     try {
@@ -412,12 +412,12 @@ describe('@dsh-mygo/dsh-session-import', () => {
     const calls = []
     const okBridge = new DesktopShellBridge(async (url, init) => {
       calls.push({ url, headers: init?.headers })
-      if (url === '/__dsh_mygo/api/bridge-config') {
-        assert.equal(init.headers['X-DSH-MyGo-Bridge'], '1')
+      if (url === '/__dsh_sora/api/bridge-config') {
+        assert.equal(init.headers['X-DSH-Sora-Bridge'], '1')
         return new Response(JSON.stringify({ ok: true, csrfToken: 'tok-xyz', capabilities: { pickDirectory: true } }), { status: 200 })
       }
-      if (url === '/__dsh_mygo/api/pick-directory') {
-        assert.equal(init.headers['X-DSH-MyGo-CSRF'], 'tok-xyz')
+      if (url === '/__dsh_sora/api/pick-directory') {
+        assert.equal(init.headers['X-DSH-Sora-CSRF'], 'tok-xyz')
         return new Response(JSON.stringify({ ok: true, canceled: false, path: '/tmp/picked' }), { status: 200 })
       }
       return new Response('not found', { status: 404 })
@@ -737,23 +737,23 @@ describe('@dsh-mygo/dsh-session-import', () => {
       }
 
       // Case 1: missing connection service -> fail-closed 503
-      const c1 = await invokeRoute(undefined, 'POST', '/api/dsh-mygo/session-import/scan', { sources: ['pi'] })
+      const c1 = await invokeRoute(undefined, 'POST', '/api/dsh-sora/session-import/scan', { sources: ['pi'] })
       assert.equal(c1.statusCode, 503)
       assert.equal(c1.body.ok, false)
 
       // Case 2: admit() rejects with 401 -> 401
-      const c2 = await invokeRoute({ admit: () => ({ rejection: 401 }) }, 'POST', '/api/dsh-mygo/session-import/scan', { sources: ['pi'] })
+      const c2 = await invokeRoute({ admit: () => ({ rejection: 401 }) }, 'POST', '/api/dsh-sora/session-import/scan', { sources: ['pi'] })
       assert.equal(c2.statusCode, 401)
 
       // Case 3: admit() rejects with 403 -> 403
-      const c3 = await invokeRoute({ admit: () => ({ rejection: 403 }) }, 'POST', '/api/dsh-mygo/session-import/import', {})
+      const c3 = await invokeRoute({ admit: () => ({ rejection: 403 }) }, 'POST', '/api/dsh-sora/session-import/import', {})
       assert.equal(c3.statusCode, 403)
 
       // Case 4a: principal.kind === 'guest' -> 403
       const c4a = await invokeRoute(
         { admit: () => ({ peer: { principal: { kind: 'guest' } } }) },
         'POST',
-        '/api/dsh-mygo/session-import/import',
+        '/api/dsh-sora/session-import/import',
         {},
       )
       assert.equal(c4a.statusCode, 403)
@@ -762,7 +762,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
       const c4b = await invokeRoute(
         { admit: () => ({ peer: { principal: {} } }) },
         'POST',
-        '/api/dsh-mygo/session-import/scan',
+        '/api/dsh-sora/session-import/scan',
         { sources: ['pi'] },
       )
       assert.equal(c4b.statusCode, 403)
@@ -771,7 +771,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
       const c5 = await invokeRoute(
         { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
         'GET',
-        '/api/dsh-mygo/session-import/health',
+        '/api/dsh-sora/session-import/health',
       )
       assert.equal(c5.statusCode, 200)
       assert.equal(c5.body.ok, true)
@@ -889,13 +889,13 @@ describe('@dsh-mygo/dsh-session-import', () => {
       }
 
       try {
-        const scanResp = await postJson('/api/dsh-mygo/session-import/scan', { sources: ['codex'], customDir: codexDir })
+        const scanResp = await postJson('/api/dsh-sora/session-import/scan', { sources: ['codex'], customDir: codexDir })
         assert.equal(scanResp.code, 200)
         assert.equal(scanResp.body.items.length, 1)
         // P1-4: Codex title must skip <environment_context> & # AGENTS.md and use the real human prompt!
         assert.equal(scanResp.body.items[0].title, 'Real human question about Go proxy')
 
-        const impResp = await postJson('/api/dsh-mygo/session-import/import', { keys: [scanResp.body.items[0].key] })
+        const impResp = await postJson('/api/dsh-sora/session-import/import', { keys: [scanResp.body.items[0].key] })
         assert.equal(impResp.code, 200)
         assert.equal(impResp.body.summary.imported, 1)
         assert.equal(createdHeaders.length, 1)
@@ -921,7 +921,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
   it('parses OMP (oh-my-pi) tree JSONL with branch traceback & tool calls without modifying source dir', async () => {
     const { root, homeDir, dshHome } = await makeTempSandbox()
     try {
-      const repoDir = join(root, 'code', 'dsh-mygo')
+      const repoDir = join(root, 'code', 'dsh-sora')
       await mkdir(repoDir, { recursive: true })
       const ompDir = join(homeDir, '.omp', 'agent', 'sessions', '--tmp-omp-proj--')
       await mkdir(ompDir, { recursive: true })
@@ -978,8 +978,8 @@ describe('@dsh-mygo/dsh-session-import', () => {
   it('preserves hyphenated directory names, folds Git worktrees to main repo, and never mis-assigns missing dirs', async () => {
     const { root, homeDir, dshHome } = await makeTempSandbox()
     try {
-      // 1. Hyphenated directory name reconstruction (e.g. dsh-mygo MUST NOT split into dsh/mygo)
-      const hyphenRepo = join(root, 'workspace-root', 'dsh-mygo')
+      // 1. Hyphenated directory name reconstruction (e.g. dsh-sora MUST NOT split into dsh/sora)
+      const hyphenRepo = join(root, 'workspace-root', 'dsh-sora')
       await mkdir(hyphenRepo, { recursive: true })
       const realHyphenRepo = await realpath(hyphenRepo)
       const encodedSlug = realHyphenRepo.replace(/^\/+/, '').replace(/\//g, '-')
@@ -1083,7 +1083,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
       }
 
       try {
-        const scanResp = await postJson('/api/dsh-mygo/session-import/scan', {
+        const scanResp = await postJson('/api/dsh-sora/session-import/scan', {
           sources: ['claude-code'],
           customDir: claudeDir,
         })
@@ -1091,7 +1091,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
         assert.equal(scanResp.body.items[0].workspace.status, 'missing')
         assert.equal(scanResp.body.items[0].workspace.projectLabel, 'legacy-project')
 
-        const impResp = await postJson('/api/dsh-mygo/session-import/import', {
+        const impResp = await postJson('/api/dsh-sora/session-import/import', {
           keys: [scanResp.body.items[0].key],
         })
         assert.equal(impResp.code, 200)
@@ -1111,7 +1111,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
     const { root, homeDir, dshHome } = await makeTempSandbox()
     try {
       // Cross-platform Windows path recognition on POSIX host
-      const winPath = 'C:\\Users\\alice\\dsh-mygo'
+      const winPath = 'C:\\Users\\alice\\dsh-sora'
       assert.equal(isCrossPlatformAbsolutePath(winPath), true)
       const header = buildV4Header('win-sess-1', {
         source: 'codex',
@@ -1125,7 +1125,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
       })
       assert.equal(header.cwd, winPath)
       const artPath = sessionArtifactPath(dshHome, 'win-sess-1', 'zstd', winPath)
-      assert.ok(artPath.includes('--C-Users-alice-dsh-mygo--'), `unexpected artifact path: ${artPath}`)
+      assert.ok(artPath.includes('--C-Users-alice-dsh-sora--'), `unexpected artifact path: ${artPath}`)
       assert.equal(artPath.includes('_no-cwd'), false)
 
       // Codex `turn_context.cwd` fallback when `session_meta.cwd` is absent
@@ -1241,7 +1241,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
   it('fixes P0 directory picker contract: 4-state outcome, probe fixedDrives, safeTrim, and local ErrorBoundary', async () => {
     // 1. DesktopShellBridge.probe returns { available, pickDirectory, csrfToken, fixedDrives }
     const bridge = new DesktopShellBridge(async (url, init) => {
-      if (url === '/__dsh_mygo/api/bridge-config') {
+      if (url === '/__dsh_sora/api/bridge-config') {
         assert.equal(init?.method, 'GET')
         return new Response(JSON.stringify({
           ok: true,
@@ -1250,7 +1250,7 @@ describe('@dsh-mygo/dsh-session-import', () => {
           fixedDrives: ['C:\\', 'D:\\', 'D:\\', ''],
         }), { status: 200 })
       }
-      if (url === '/__dsh_mygo/api/pick-directory') {
+      if (url === '/__dsh_sora/api/pick-directory') {
         return new Response(JSON.stringify({ ok: true, canceled: false, path: '  /tmp/my-dir  ' }), { status: 200 })
       }
       return new Response('not found', { status: 404 })

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Out-of-repo overlay merger for DSH MyGo.
+Out-of-repo overlay merger for DSH Sora.
 
 Reads an external overlay directory (`--overlay <dir>`) and merges branding,
 default provider settings, and plugin selections into an isolated build staging
@@ -232,7 +232,7 @@ def apply_overlay(
         bundle_parts.append(standard_cordis_text.strip())
         inserted_ids |= _collect_inserted_ids(standard_cordis_text)
 
-    # Apply brand overrides (appName and optional brand.brandLogoPath / icon.svg) to @dsh-mygo/dsh-brand
+    # Apply brand overrides (appName and optional brand.brandLogoPath / icon.svg) to @dsh-sora/dsh-brand
     overlay_icon_svg: Path | None = None
     logo_raw = brand.get("brandLogoPath")
     if isinstance(logo_raw, str) and logo_raw.strip():
@@ -255,8 +255,8 @@ def apply_overlay(
             brand_override_lines.append(f"    svgIcon: {json.dumps(svg_text, ensure_ascii=False)}")
     if brand_override_lines:
         bundle_parts.append(
-            "# ── Overlay brand override (@dsh-mygo/dsh-brand) ─────────────────────────────\n"
-            "- id: dsh-mygo-brand\n"
+            "# ── Overlay brand override (@dsh-sora/dsh-brand) ─────────────────────────────\n"
+            "- id: dsh-sora-brand\n"
             "  config:\n"
             + "\n".join(brand_override_lines)
         )
@@ -285,7 +285,7 @@ def apply_overlay(
             enforced_parts.append("\n# ── Overlay enforcedCordisPath ───────────────────────────────────────────────")
             enforced_parts.append(enforced_extra_text)
 
-    # Overlay `extra.cordis.yml` routes into editable `@dsh-mygo/dsh-deployment-bundle`
+    # Overlay `extra.cordis.yml` routes into editable `@dsh-sora/dsh-deployment-bundle`
     extra_cordis_path = overlay_dir / "extra.cordis.yml"
     if extra_cordis_path.is_file():
         extra_text = extra_cordis_path.read_text(encoding="utf-8")
@@ -330,8 +330,8 @@ def apply_overlay(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Merge an external overlay into a DSH MyGo build staging directory.")
-    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Path to dsh-mygo repository")
+    parser = argparse.ArgumentParser(description="Merge an external overlay into a DSH Sora build staging directory.")
+    parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Path to dsh-sora repository")
     parser.add_argument("--overlay", type=Path, required=True, help="Path to external overlay directory")
     parser.add_argument("--out", type=Path, required=True, help="Output staging directory (outside tracked source tree)")
     args = parser.parse_args(argv)

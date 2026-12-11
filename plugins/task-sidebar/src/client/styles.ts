@@ -1,5 +1,5 @@
 /**
- * Restrained macOS-inspired minimalist CSS for `@dsh-mygo/dsh-task-sidebar`.
+ * Restrained macOS-inspired minimalist CSS for `@dsh-sora/dsh-task-sidebar`.
  *
  * Design principles:
  * - 90%+ pure neutral gray scale derived from DSH `--dsw-alias-*` tokens
@@ -8,10 +8,10 @@
  * - Hover-only 1.55px fine-stroke action icons
  * - `tabular-nums` for counts & timestamps
  *
- * @module @dsh-mygo/dsh-task-sidebar/client/styles
+ * @module @dsh-sora/dsh-task-sidebar/client/styles
  */
 
-export const TASK_SIDEBAR_STYLE_ID = 'dsh-mygo-task-sidebar-styles'
+export const TASK_SIDEBAR_STYLE_ID = 'dsh-sora-task-sidebar-styles'
 
 export const TASK_SIDEBAR_CSS = `
 .dsh-ts-root {

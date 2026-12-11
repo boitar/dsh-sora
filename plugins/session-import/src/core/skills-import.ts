@@ -16,7 +16,7 @@
  *   for `overwrite` conflicts.
  * - Detects `~/.agents/skills` and `$DSH_AGENTS_HOME/skills` as `already_loaded`.
  *
- * @module @dsh-mygo/dsh-session-import/core/skills-import
+ * @module @dsh-sora/dsh-session-import/core/skills-import
  */
 
 import { createHash, randomUUID } from 'node:crypto'

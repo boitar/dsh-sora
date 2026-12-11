@@ -718,7 +718,7 @@ async function run() {
             res1 = patch_dsh_annotation_fail_closed(pkg)
             self.assertEqual(res1, {"libJsPatched": True})
             patched_text = lib_js.read_text(encoding="utf-8")
-            self.assertIn("/* dsh-mygo-annotation-fail-closed */", patched_text)
+            self.assertIn("/* dsh-sora-annotation-fail-closed */", patched_text)
             self.assertIn("auth_service_unavailable", patched_text)
 
             # 2. Idempotent second call
@@ -994,7 +994,7 @@ async function run() {
             self.assertNotIn("<title>DeepSeek Harness</title>", html_after)
 
             js_after = (layout / "lib" / "client.js").read_text(encoding="utf-8")
-            self.assertIn("globalThis.__DSH_MYGO_BRAND__?.name||", js_after)
+            self.assertIn("globalThis.__DSH_SORA_BRAND__?.name||", js_after)
             self.assertIn(json.dumps(tricky_brand, ensure_ascii=False), js_after)
             self.assertNotIn("const productTitle=`DeepSeek Harness`;", js_after)
 
@@ -1005,7 +1005,7 @@ async function run() {
             # Missing anchor must raise RuntimeError
             (layout / "lib" / "client.js").write_text("const productTitle = 'other';\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
-                patch_brand_document_title(nm, brand_name="DSH MyGo")
+                patch_brand_document_title(nm, brand_name="DSH Sora")
 
     def test_patch_dsh_artifact_idempotent_strict_and_runtime_verified(self) -> None:
         import subprocess
@@ -1174,10 +1174,10 @@ async function run() {
             r1 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r1, {"clientJsPatched": True})
             patched = client_js.read_text(encoding="utf-8")
-            self.assertIn("dsh-mygo.sidebar-panels.v1", patched)
-            self.assertIn("dsh-mygo-whisper-btn", patched)
+            self.assertIn("dsh-sora.sidebar-panels.v1", patched)
+            self.assertIn("dsh-sora-whisper-btn", patched)
             self.assertIn("sidebarPanelPrefs", patched)
-            self.assertIn("__DSH_MYGO_SIDEBAR_PREFS__", patched)
+            self.assertIn("__DSH_SORA_SIDEBAR_PREFS__", patched)
             self.assertIn("收起上方导航", patched)
             self.assertIn("Collapse navigation", patched)
             self.assertNotIn("FIXED_PANEL_ID=`plugins`", patched)
@@ -1193,30 +1193,30 @@ async function run() {
 
             verify_js = (
                 f"import {{ apply, sortSidebarPanels }} from {json.dumps(client_js.as_uri())};"
-                "const storeMap = new Map([['dsh-mygo.sidebar-panels.v1', '{broken']]);"
+                "const storeMap = new Map([['dsh-sora.sidebar-panels.v1', '{broken']]);"
                 "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
                 "const listeners = [];"
                 "globalThis.window = { addEventListener: (_e, fn) => listeners.push(fn), removeEventListener: (_e, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } };"
                 "const cleanups = []; let provided = null;"
                 "const ctx = { get: () => ({}), effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); }, provide: (n, s) => { provided = { n, s }; return () => { provided = null; }; }, layout: { toggleSidebar(){}, selectPanel(){} }, shortcuts: { catalog: {} }, slots: { entriesOfSlot: () => [], subscribe: () => () => {} } };"
                 "apply(ctx);"
-                "const svc = globalThis.__DSH_MYGO_SIDEBAR_PREFS__;"
+                "const svc = globalThis.__DSH_SORA_SIDEBAR_PREFS__;"
                 "if (!svc || provided?.n !== 'sidebarPanelPrefs') process.exit(31);"
                 "if (svc.getSnapshot().unpinned.length !== 0 || svc.getSnapshot().navCollapsed !== false) process.exit(32);"
                 "svc.setPinned('plugins', false);"
                 "svc.setOrder(['memory', 'plugins']);"
                 "svc.setNavCollapsed(true);"
-                "const saved = JSON.parse(storeMap.get('dsh-mygo.sidebar-panels.v1'));"
+                "const saved = JSON.parse(storeMap.get('dsh-sora.sidebar-panels.v1'));"
                 "if (saved.unpinned[0] !== 'plugins' || saved.navCollapsed !== true) process.exit(33);"
                 "const sorted = sortSidebarPanels([{id:'plugins'},{id:'artifacts'},{id:'memory'}], saved.order).map(p => p.id);"
                 "if (JSON.stringify(sorted) !== JSON.stringify(['memory', 'plugins', 'artifacts'])) process.exit(34);"
-                "storeMap.set('dsh-mygo.sidebar-panels.v1', JSON.stringify({ unpinned: ['artifacts'], order: [], navCollapsed: false }));"
-                "for (const fn of [...listeners]) fn({ key: 'dsh-mygo.sidebar-panels.v1' });"
+                "storeMap.set('dsh-sora.sidebar-panels.v1', JSON.stringify({ unpinned: ['artifacts'], order: [], navCollapsed: false }));"
+                "for (const fn of [...listeners]) fn({ key: 'dsh-sora.sidebar-panels.v1' });"
                 "if (svc.getSnapshot().unpinned[0] !== 'artifacts' || svc.getSnapshot().navCollapsed !== false) process.exit(35);"
                 "svc.reset();"
                 "if (svc.getSnapshot().unpinned.length !== 0) process.exit(36);"
                 "for (const c of cleanups) c();"
-                "if (listeners.length !== 0 || globalThis.__DSH_MYGO_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
+                "if (listeners.length !== 0 || globalThis.__DSH_SORA_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 

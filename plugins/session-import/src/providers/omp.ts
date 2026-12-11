@@ -6,7 +6,7 @@
  * toolCall/toolResult linking, header/entry `cwd` extraction, and hyphen-safe directory decoding).
  * Strictly read-only — never writes to source directories.
  *
- * @module @dsh-mygo/dsh-session-import/providers/omp
+ * @module @dsh-sora/dsh-session-import/providers/omp
  */
 
 import { basename, dirname, join } from 'node:path'

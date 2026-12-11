@@ -1,9 +1,9 @@
 /**
- * Atomic, serialized, owner-scoped JSON state store for `@dsh-mygo/dsh-task-sidebar`.
+ * Atomic, serialized, owner-scoped JSON state store for `@dsh-sora/dsh-task-sidebar`.
  * Persists to `$DSH_HOME/task-sidebar-state.json` with mode `0600` (POSIX),
  * same-directory temp file + `fsync` + `rename`, and optimistic locking (`revision`).
  *
- * @module @dsh-mygo/dsh-task-sidebar/state-store
+ * @module @dsh-sora/dsh-task-sidebar/state-store
  */
 
 import { randomBytes } from 'node:crypto'

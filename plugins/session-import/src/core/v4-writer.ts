@@ -10,7 +10,7 @@
  * with zero external native dependencies, emitting an independent Zstd header frame
  * matching `assertZstdHeaderFrame()`. When running inside a DSH host context,
  * delegates to `hostPersistence` (`ctx.sessionPersistence` + `ctx.workspaceRegistry`).
- * @module @dsh-mygo/dsh-session-import/core/v4-writer
+ * @module @dsh-sora/dsh-session-import/core/v4-writer
  */
 
 import { randomUUID } from 'node:crypto'

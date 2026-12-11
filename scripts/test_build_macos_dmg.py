@@ -19,18 +19,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class BuildMacosDmgTests(unittest.TestCase):
     def test_render_info_plist_valid_arm64(self) -> None:
-        raw = render_info_plist(app_name="DSH MyGo", app_id="io.github.dsh-mygo.app", executable_name="DSH-MyGo")
+        raw = render_info_plist(app_name="DSH Sora", app_id="io.github.dsh-sora.app", executable_name="DSH-Sora")
         parsed = plistlib.loads(raw)
-        self.assertEqual(parsed["CFBundleExecutable"], "DSH-MyGo")
-        self.assertEqual(parsed["CFBundleIdentifier"], "io.github.dsh-mygo.app")
+        self.assertEqual(parsed["CFBundleExecutable"], "DSH-Sora")
+        self.assertEqual(parsed["CFBundleIdentifier"], "io.github.dsh-sora.app")
         self.assertEqual(parsed["LSArchitecturePriority"], ["arm64"])
         self.assertTrue(parsed["NSHighResolutionCapable"])
 
     def test_collect_signable_targets_strict_bottom_up_order(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            app = Path(tmp) / "DSH MyGo.app"
+            app = Path(tmp) / "DSH Sora.app"
             (app / "Contents" / "MacOS").mkdir(parents=True)
-            (app / "Contents" / "MacOS" / "DSH-MyGo").write_bytes(make_macho64_bytes())
+            (app / "Contents" / "MacOS" / "DSH-Sora").write_bytes(make_macho64_bytes())
             nested_dir = app / "Contents" / "Resources" / "runtime" / "dsh" / "node_modules" / "koffi"
             nested_dir.mkdir(parents=True)
             (nested_dir / "koffi.node").write_bytes(make_macho64_bytes())
@@ -39,7 +39,7 @@ class BuildMacosDmgTests(unittest.TestCase):
 
             targets = collect_signable_targets(app)
             self.assertEqual(targets[0].name, "koffi.node")
-            self.assertEqual(targets[-2].name, "DSH-MyGo")
+            self.assertEqual(targets[-2].name, "DSH-Sora")
             self.assertEqual(targets[-1], app)
 
     @unittest.skipUnless(sys.platform == "darwin", "DMG creation and codesign require macOS")

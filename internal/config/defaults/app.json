@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "appName": "DSH MyGo",
-  "appId": "io.github.dsh-mygo.app",
-  "windowTitle": "DSH MyGo",
+  "appName": "DSH Sora",
+  "appId": "io.github.dsh-sora.app",
+  "windowTitle": "DSH Sora",
   "windowWidth": 1280,
   "windowHeight": 820,
   "defaultPreset": "openai-standard",
@@ -10,7 +10,7 @@
   "defaultDisplayName": "Custom Gateway",
   "defaultBaseURL": "http://127.0.0.1:8000/v1",
   "defaultModel": "qwen4-35b",
-  "defaultApiKeyEnv": "DSH_MYGO_API_KEY",
+  "defaultApiKeyEnv": "DSH_SORA_API_KEY",
   "defaultReasoning": "low",
   "disableGpu": false
 }

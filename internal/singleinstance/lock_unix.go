@@ -21,7 +21,7 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 		return nil, fmt.Errorf("singleinstance: create lock dir: %w", err)
 	}
 
-	lockPath := filepath.Join(lockDir, ".dsh-mygo-"+key+".lock")
+	lockPath := filepath.Join(lockDir, ".dsh-sora-"+key+".lock")
 	sockPath := unixSocketPath(key, lockDir)
 
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
@@ -83,11 +83,11 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 
 // unixSocketPath keeps the socket path well below macOS/BSD's 104-byte sun_path limit.
 func unixSocketPath(key, lockDir string) string {
-	candidate := filepath.Join(lockDir, ".dsh-mygo-"+key+".sock")
+	candidate := filepath.Join(lockDir, ".dsh-sora-"+key+".sock")
 	if len(candidate) < 96 {
 		return candidate
 	}
-	return filepath.Join(os.TempDir(), "dsh-mygo-"+key+".sock")
+	return filepath.Join(os.TempDir(), "dsh-sora-"+key+".sock")
 }
 
 func serveUnixWake(ln net.Listener, stopCh <-chan struct{}, onWake func()) {

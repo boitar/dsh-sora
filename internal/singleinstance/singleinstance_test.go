@@ -16,7 +16,7 @@ func TestSingleInstanceLockAndWakeSignal(t *testing.T) {
 	woke := make(chan struct{}, 1)
 	var wakeCount atomic.Int32
 
-	primary, err := Acquire("io.github.dsh-mygo.test", dir, func() {
+	primary, err := Acquire("io.github.dsh-sora.test", dir, func() {
 		wakeCount.Add(1)
 		select {
 		case woke <- struct{}{}:
@@ -29,7 +29,7 @@ func TestSingleInstanceLockAndWakeSignal(t *testing.T) {
 	defer primary.Close()
 
 	// Secondary launch must fail with ErrAlreadyRunning and trigger primary's wake callback.
-	second, err := Acquire("io.github.dsh-mygo.test", dir, nil)
+	second, err := Acquire("io.github.dsh-sora.test", dir, nil)
 	if !errors.Is(err, ErrAlreadyRunning) {
 		if second != nil {
 			_ = second.Close()
@@ -51,7 +51,7 @@ func TestSingleInstanceLockAndWakeSignal(t *testing.T) {
 		t.Fatalf("primary.Close() error = %v", err)
 	}
 
-	third, err := Acquire("io.github.dsh-mygo.test", dir, nil)
+	third, err := Acquire("io.github.dsh-sora.test", dir, nil)
 	if err != nil {
 		t.Fatalf("Acquire after close error = %v", err)
 	}
@@ -66,7 +66,7 @@ func TestSingleInstanceLockAndWakeSignal(t *testing.T) {
 
 func TestSingleInstanceConcurrentContendersAndStableLockInode(t *testing.T) {
 	dir := t.TempDir()
-	const appID = "io.github.dsh-mygo.race"
+	const appID = "io.github.dsh-sora.race"
 
 	// Acquire and release once to capture lock file inode on Unix.
 	first, err := Acquire(appID, dir, nil)
@@ -77,7 +77,7 @@ func TestSingleInstanceConcurrentContendersAndStableLockInode(t *testing.T) {
 	var initialStat os.FileInfo
 	if runtime.GOOS != "windows" {
 		absDir, _ := filepath.Abs(dir)
-		lockFilePath = filepath.Join(dir, ".dsh-mygo-"+instanceKey(appID, absDir)+".lock")
+		lockFilePath = filepath.Join(dir, ".dsh-sora-"+instanceKey(appID, absDir)+".lock")
 		initialStat, err = os.Stat(lockFilePath)
 		if err != nil {
 			t.Fatalf("stat lock file: %v", err)

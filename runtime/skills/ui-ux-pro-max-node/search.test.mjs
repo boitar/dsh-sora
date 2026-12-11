@@ -21,7 +21,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const SEARCH_SCRIPT = resolve(__dirname, 'search.mjs')
 
 function createFixtureDataDir() {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-mygo-uipro-test-'))
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-sora-uipro-test-'))
   mkdirSync(join(dir, 'stacks'), { recursive: true })
 
   writeFileSync(
@@ -164,7 +164,7 @@ describe('ui-ux-pro-max Node 24 search.mjs', () => {
 
   it('generates design systems with dials, dark mode derivation, tokens, and persistence', () => {
     const dataDir = createFixtureDataDir()
-    const outRoot = mkdtempSync(join(tmpdir(), 'dsh-mygo-uipro-out-'))
+    const outRoot = mkdtempSync(join(tmpdir(), 'dsh-sora-uipro-out-'))
     try {
       const ds = generateDesignSystem('saas analytics dark mode dashboard', {
         projectName: 'Ops Console',

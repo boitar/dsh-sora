@@ -17,9 +17,9 @@ import (
 const (
 	// DeploymentBundleName is the native DSH profile bundle carrying editable
 	// defaults and preinstalled plugins below the user patch layer.
-	DeploymentBundleName = "@dsh-mygo/dsh-deployment-bundle"
+	DeploymentBundleName = "@dsh-sora/dsh-deployment-bundle"
 	// MigrationsStateFilename records one-time profile upgrades under $DSH_HOME.
-	MigrationsStateFilename = ".dsh-mygo-migrations.json"
+	MigrationsStateFilename = ".dsh-sora-migrations.json"
 	// MigrationKeyDeploymentBundleModelsV1 marks the v0.2.0 -> two-layer bundle
 	// provider patch migration as completed.
 	MigrationKeyDeploymentBundleModelsV1 = "deployment_bundle_models_v1"
@@ -34,7 +34,7 @@ type MigrationOutcome struct {
 }
 
 // BundleProviderPreset captures a preconfigured `llm-pi-ai` provider declared
-// in `@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml`.
+// in `@dsh-sora/dsh-deployment-bundle/cordis.bundle.yml`.
 type BundleProviderPreset struct {
 	ProviderID  string
 	DisplayName string
@@ -50,7 +50,7 @@ type BundleProviderPreset struct {
 }
 
 // DeploymentBundleDefaults summarizes editable `llm-pi-ai` and
-// `agent-default-model` presets shipped inside `@dsh-mygo/dsh-deployment-bundle`.
+// `agent-default-model` presets shipped inside `@dsh-sora/dsh-deployment-bundle`.
 type DeploymentBundleDefaults struct {
 	Providers       map[string]BundleProviderPreset
 	DefaultProvider string
@@ -68,7 +68,7 @@ type migrationsFile struct {
 }
 
 // DeploymentBundlePatchPath returns
-// `<runtimeDir>/dsh/node_modules/@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml`.
+// `<runtimeDir>/dsh/node_modules/@dsh-sora/dsh-deployment-bundle/cordis.bundle.yml`.
 func DeploymentBundlePatchPath(runtimeDir string) string {
 	if strings.TrimSpace(runtimeDir) == "" {
 		return ""
@@ -77,7 +77,7 @@ func DeploymentBundlePatchPath(runtimeDir string) string {
 		runtimeDir,
 		"dsh",
 		"node_modules",
-		"@dsh-mygo",
+		"@dsh-sora",
 		"dsh-deployment-bundle",
 		"cordis.bundle.yml",
 	)
@@ -85,9 +85,9 @@ func DeploymentBundlePatchPath(runtimeDir string) string {
 
 // PrepareProfileAndMigrate runs the startup preflight before launching DSH:
 //  1. Idempotently ensures existing `$DSH_HOME/profiles/web/package.json` lists
-//     `@dsh-mygo/dsh-deployment-bundle` after upstream default bundles.
+//     `@dsh-sora/dsh-deployment-bundle` after upstream default bundles.
 //  2. Executes the one-time v0.2.0 legacy `cordis.patch.yml` provider migration
-//     guarded by `$DSH_HOME/.dsh-mygo-migrations.json`.
+//     guarded by `$DSH_HOME/.dsh-sora-migrations.json`.
 func PrepareProfileAndMigrate(dshHome, runtimeDir string) (MigrationOutcome, error) {
 	var out MigrationOutcome
 	if strings.TrimSpace(dshHome) == "" {
@@ -106,7 +106,7 @@ func PrepareProfileAndMigrate(dshHome, runtimeDir string) (MigrationOutcome, err
 }
 
 // EnsureProfileDeploymentBundle idempotently ensures that an existing
-// `$DSH_HOME/profiles/web/package.json` includes `@dsh-mygo/dsh-deployment-bundle`
+// `$DSH_HOME/profiles/web/package.json` includes `@dsh-sora/dsh-deployment-bundle`
 // in `dsh.profile.bundles` (ordered after upstream default bundles).
 // Returns (false, nil) when the profile has not been initialized yet or already
 // includes the bundle.
@@ -184,7 +184,7 @@ func EnsureProfileDeploymentBundle(dshHome string) (bool, error) {
 }
 
 // LoadDeploymentBundleDefaults parses `llm-pi-ai` providers and
-// `agent-default-model` from `<runtimeDir>/dsh/node_modules/@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml`.
+// `agent-default-model` from `<runtimeDir>/dsh/node_modules/@dsh-sora/dsh-deployment-bundle/cordis.bundle.yml`.
 func LoadDeploymentBundleDefaults(runtimeDir string) (*DeploymentBundleDefaults, error) {
 	bundlePath := DeploymentBundlePatchPath(runtimeDir)
 	if bundlePath == "" {
@@ -711,7 +711,7 @@ func atomicWriteFileSecure(baseDir, targetPath string, data []byte, mode os.File
 	if err := verifyNoSymlinksFromBase(baseDir, targetPath); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".dsh-mygo-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".dsh-sora-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}

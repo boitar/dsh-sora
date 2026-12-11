@@ -24,9 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class BuildWindowsTests(unittest.TestCase):
     def test_nsis_script_uses_non_uac_localappdata(self) -> None:
-        script = render_nsis_script("DSH MyGo", "DSH-MyGo.exe", Path("/tmp/src"), Path("/tmp/out.exe"))
+        script = render_nsis_script("DSH Sora", "DSH-Sora.exe", Path("/tmp/src"), Path("/tmp/out.exe"))
         self.assertIn("RequestExecutionLevel user", script)
-        self.assertIn("$LOCALAPPDATA\\DSH MyGo", script)
+        self.assertIn("$LOCALAPPDATA\\DSH Sora", script)
         self.assertIn("Unicode True", script)
 
     def test_nsis_brand_validation_blocks_directive_injection(self) -> None:
@@ -42,10 +42,10 @@ class BuildWindowsTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected rejection for {evil!r}"):
                 validate_nsis_brand_string(evil, "appName")
             with self.assertRaises(ValueError, msg=f"render_nsis_script must reject {evil!r}"):
-                render_nsis_script(evil, "DSH-MyGo.exe", Path("/tmp/src"), Path("/tmp/out.exe"))
+                render_nsis_script(evil, "DSH-Sora.exe", Path("/tmp/src"), Path("/tmp/out.exe"))
 
     def test_slugify_app_name(self) -> None:
-        self.assertEqual(slugify_app_name("DSH MyGo"), "DSH-MyGo")
+        self.assertEqual(slugify_app_name("DSH Sora"), "DSH-Sora")
         self.assertEqual(slugify_app_name("  Acme AI Studio  "), "Acme-AI-Studio")
 
     def test_build_windows_package_with_prebuilt_runtime_and_overlay(self) -> None:

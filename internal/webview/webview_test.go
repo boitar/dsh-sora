@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dsh-mygo/dsh-mygo/internal/config"
+	"github.com/boitar/dsh-sora/internal/config"
 )
 
 func TestAppendBrowserArgPreservesExistingAndDeduplicates(t *testing.T) {
@@ -39,7 +39,7 @@ func TestPrepareEnvironmentRespectsExternalUDFAndAppendsDisableGPU(t *testing.T)
 	if err != nil {
 		t.Fatalf("prepareEnvironmentWithIO error = %v", err)
 	}
-	if !strings.Contains(summary.UserDataFolder, "DSH MyGo") || !strings.Contains(summary.UserDataFolder, "WebView2") {
+	if !strings.Contains(summary.UserDataFolder, "DSH Sora") || !strings.Contains(summary.UserDataFolder, "WebView2") {
 		t.Errorf("unexpected UserDataFolder: %q", summary.UserDataFolder)
 	}
 	if !summary.GPUDisabled || env[EnvWebView2AdditionalBrowserArgs] != "--lang=zh-CN --disable-gpu" {

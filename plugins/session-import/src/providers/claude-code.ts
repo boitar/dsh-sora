@@ -4,7 +4,7 @@
  * Decodes encoded project directory names, maps entries by `sessionId`,
  * filters sidechain/meta noise, and deduplicates resumed/duplicate transcripts
  * via first-message time-window matching.
- * @module @dsh-mygo/dsh-session-import/providers/claude-code
+ * @module @dsh-sora/dsh-session-import/providers/claude-code
  */
 
 import { basename, dirname, join } from 'node:path'

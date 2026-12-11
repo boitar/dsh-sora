@@ -1,5 +1,5 @@
-# DSH MyGo `standard` preset community plugins layer.
-# Merged into `@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml` after
+# DSH Sora `standard` preset community plugins layer.
+# Merged into `@dsh-sora/dsh-deployment-bundle/cordis.bundle.yml` after
 # `runtime/cordis.bundle-base.yml` (and before any private overlay `extra.cordis.yml`)
 # when building `--preset standard`, so users can edit or toggle plugins in the UI.
 #

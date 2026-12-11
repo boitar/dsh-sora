@@ -8,7 +8,7 @@
  *   `.env_http_headers`), inline tables `{ k = "v" }`, single-quoted Windows literal
  *   strings `'C:\path'`, multiline arrays, and `#` inside strings.
  *
- * @module @dsh-mygo/dsh-session-import/core/parsers
+ * @module @dsh-sora/dsh-session-import/core/parsers
  */
 
 /** Strip UTF-8 BOM, JSONC comments, and trailing commas safely via character-level state machine. */

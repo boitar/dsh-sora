@@ -1,4 +1,4 @@
-# DSH MyGo editable deployment bundle baseline (`@dsh-mygo/dsh-deployment-bundle`).
+# DSH Sora editable deployment bundle baseline (`@dsh-sora/dsh-deployment-bundle`).
 #
 # Mounted as a native DSH profile bundle layer (`dsh.profile.bundles`) BEFORE
 # `$DSH_HOME/profiles/web/cordis.patch.yml`, so every row declared here can be
@@ -30,24 +30,24 @@
     maxOverflowRetries: 1
     auto: true
 
-# ── 2. Built-in DSH MyGo core plugins (minimal & standard editable defaults) ─
+# ── 2. Built-in DSH Sora core plugins (minimal & standard editable defaults) ─
 # Cordis patches MUST use `- insert:` to add new host/client plugin rows.
 - insert:
-    - id: dsh-mygo-brand
-      name: '@dsh-mygo/dsh-brand'
+    - id: dsh-sora-brand
+      name: '@dsh-sora/dsh-brand'
       config:
-        brandName: DSH MyGo
-    - id: dsh-mygo-task-sidebar
-      name: '@dsh-mygo/dsh-task-sidebar'
+        brandName: DSH Sora
+    - id: dsh-sora-task-sidebar
+      name: '@dsh-sora/dsh-task-sidebar'
       config:
         defaultViewMode: status
-    - id: dsh-mygo-session-import
-      name: '@dsh-mygo/dsh-session-import'
+    - id: dsh-sora-session-import
+      name: '@dsh-sora/dsh-session-import'
       config:
         compression: zstd
         maxFileBytes: 67108864
-    - id: dsh-mygo-offline-skins
-      name: '@dsh-mygo/dsh-offline-skins'
+    - id: dsh-sora-offline-skins
+      name: '@dsh-sora/dsh-offline-skins'
       config:
         offlineOnly: true
         defaultTheme: dark-default

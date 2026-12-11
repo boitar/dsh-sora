@@ -1,5 +1,5 @@
 /**
- * Optimistic PATCH flush & 409 conflict-retry state machine for `@dsh-mygo/dsh-task-sidebar`.
+ * Optimistic PATCH flush & 409 conflict-retry state machine for `@dsh-sora/dsh-task-sidebar`.
  *
  * Guarantees that exhausted 409 conflicts never silently leave unpersisted
  * optimistic state in the UI:
@@ -13,7 +13,7 @@
  *    surfaces an explicit `'error'` state with the failed patch available for
  *    user-triggered manual retry.
  *
- * @module @dsh-mygo/dsh-task-sidebar/client/sync-controller
+ * @module @dsh-sora/dsh-task-sidebar/client/sync-controller
  */
 
 import {

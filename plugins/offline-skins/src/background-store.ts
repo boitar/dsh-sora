@@ -1,6 +1,6 @@
 /**
  * Secure offline custom background image storage and magic-byte validation
- * for `@dsh-mygo/dsh-offline-skins`.
+ * for `@dsh-sora/dsh-offline-skins`.
  *
  * Security invariants:
  * - Single active file under `$DSH_HOME/skins/backgrounds/custom-bg.<ext>`,
@@ -14,7 +14,7 @@
  * - Reads reuse `O_RDONLY | O_NOFOLLOW` + `realpath` containment + `bigint`
  *   `(dev, ino)` identity verification + 16 MiB bounded chunked reading.
  *
- * @module @dsh-mygo/dsh-offline-skins/background-store
+ * @module @dsh-sora/dsh-offline-skins/background-store
  */
 
 import { randomBytes, randomUUID } from 'node:crypto'

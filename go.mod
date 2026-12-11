@@ -1,4 +1,4 @@
-module github.com/dsh-mygo/dsh-mygo
+module github.com/boitar/dsh-sora
 
 go 1.27.3
 

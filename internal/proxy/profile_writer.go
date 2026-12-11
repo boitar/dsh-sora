@@ -8,8 +8,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/dsh-mygo/dsh-mygo/internal/harness"
-	"github.com/dsh-mygo/dsh-mygo/runtime/presets"
+	"github.com/boitar/dsh-sora/internal/harness"
+	"github.com/boitar/dsh-sora/runtime/presets"
 	"gopkg.in/yaml.v3"
 )
 
@@ -90,7 +90,7 @@ func WriteUserProviderPatch(dshHome string, preset presets.GatewayPreset, in Pro
 }
 
 // WriteUserProviderPatchWithBundle updates `$DSH_HOME/profiles/web/cordis.patch.yml`
-// while respecting preinstalled providers in `@dsh-mygo/dsh-deployment-bundle`:
+// while respecting preinstalled providers in `@dsh-sora/dsh-deployment-bundle`:
 //   - If `providerID` is preset in the deployment bundle and the user kept the
 //     preset `baseURL` & `apiKeyEnv` (only supplying the API key), skip writing a
 //     single-model `llm-pi-ai` override so all bundle-preset models remain visible.
@@ -233,7 +233,7 @@ func writePatchedRows(patchPath string, rows []map[string]any) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("marshal cordis.patch.yml: %w", err)
 	}
-	header := "# Managed by DSH MyGo first-run setup (safe to edit; hot-reloaded by DSH).\n"
+	header := "# Managed by DSH Sora first-run setup (safe to edit; hot-reloaded by DSH).\n"
 	content := append([]byte(header), encoded...)
 
 	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {

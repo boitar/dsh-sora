@@ -1,6 +1,6 @@
 /**
  * Shared parsing utilities for session import providers.
- * @module @dsh-mygo/dsh-session-import/providers/helpers
+ * @module @dsh-sora/dsh-session-import/providers/helpers
  */
 
 import { DEFAULT_MAX_JSONL_RECORDS, SecurityError } from '../core/security.ts'

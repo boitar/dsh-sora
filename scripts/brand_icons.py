@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Cross-platform native brand icon generator for DSH MyGo (zero CGO).
+Cross-platform native brand icon generator for DSH Sora (zero CGO).
 
-From a single vector SVG (`assets/brand/dsh-mygo-logo.svg` or overlay override):
+From a single vector SVG (`assets/brand/dsh-sora-logo.svg` or overlay override):
   1. Renders a crisp 1024x1024 RGBA PNG using macOS Quick Look (`qlmanage`) with
      explicit 1024x1024 SVG root dimensions (or `rsvg-convert` / `magick` when
      running on Linux).
@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 from typing import Iterable
 
-DEFAULT_SVG_REL = Path("assets") / "brand" / "dsh-mygo-logo.svg"
+DEFAULT_SVG_REL = Path("assets") / "brand" / "dsh-sora-logo.svg"
 ICONSET_SIZES: tuple[tuple[str, int], ...] = (
     ("icon_16x16.png", 16),
     ("icon_16x16@2x.png", 32),
@@ -81,7 +81,7 @@ def resolve_brand_svg(repo_dir: Path, overlay_dir: Path | None = None) -> Path:
     Resolve brand SVG with priority:
       1. `brand.brandLogoPath` inside `<overlay>/overlay.json` (must be relative & contained inside overlay_dir)
       2. `<overlay>/icon.svg` (must be contained inside overlay_dir)
-      3. Open-source default `assets/brand/dsh-mygo-logo.svg`
+      3. Open-source default `assets/brand/dsh-sora-logo.svg`
     """
     if overlay_dir is not None:
         ov_root = overlay_dir.resolve()
@@ -126,7 +126,7 @@ def render_svg_to_png(svg_path: Path, out_png: Path, size: int = 1024) -> Path:
     scaled_svg = _scale_svg_dimensions(svg_text, size)
     out_png.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-svg-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-svg-") as tmp:
         tmp_dir = Path(tmp)
         tmp_svg = tmp_dir / "logo.svg"
         tmp_svg.write_text(scaled_svg, encoding="utf-8")
@@ -202,7 +202,7 @@ def build_macos_icns(svg_path: Path, out_icns: Path, cache_dir: Path | None = No
         shutil.copy2(cached_icns, out_icns)
         return out_icns
 
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-icns-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-icns-") as tmp:
         tmp_dir = Path(tmp)
         master_png = render_svg_to_png(svg_path, tmp_dir / "master-1024.png", size=1024)
         iconset_dir = tmp_dir / "AppIcon.iconset"
@@ -290,7 +290,7 @@ def build_windows_ico(
         shutil.copy2(cached_ico, out_ico)
         return out_ico
 
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-ico-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-ico-") as tmp:
         master_png = render_svg_to_png(svg_path, Path(tmp) / "master-1024.png", size=1024)
         frames: list[tuple[int, bytes]] = []
         for sz in size_list:
@@ -477,6 +477,6 @@ def build_windows_icon_syso(ico_path: Path, out_syso: Path) -> Path:
 
 def build_windows_syso_from_svg(svg_path: Path, out_syso: Path, cache_dir: Path | None = None) -> Path:
     """Convenience helper: SVG -> multi-size ICO -> Windows amd64 COFF `.syso`."""
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-syso-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-syso-") as tmp:
         ico_path = build_windows_ico(svg_path, Path(tmp) / "AppIcon.ico", cache_dir=cache_dir)
         return build_windows_icon_syso(ico_path, out_syso)

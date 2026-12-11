@@ -6,7 +6,7 @@
  * - Bounded file reads to mitigate DoS from oversized files
  * - Safe session ID encoding for target directory names
  * - SQLite header verification before read-only database inspection
- * @module @dsh-mygo/dsh-session-import/core/security
+ * @module @dsh-sora/dsh-session-import/core/security
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'

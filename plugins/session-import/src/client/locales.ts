@@ -1,7 +1,7 @@
 /**
- * Bilingual (zh / en) UI copy for `@dsh-mygo/dsh-session-import`.
+ * Bilingual (zh / en) UI copy for `@dsh-sora/dsh-session-import`.
  * All visible UI strings MUST be resolved through this module (zero bare text).
- * @module @dsh-mygo/dsh-session-import/client/locales
+ * @module @dsh-sora/dsh-session-import/client/locales
  */
 
 export type SupportedLocale = 'zh' | 'en'

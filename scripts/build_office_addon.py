@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Form-B Optional Office & Portable Python Add-on Packager for DSH MyGo.
+Form-B Optional Office & Portable Python Add-on Packager for DSH Sora.
 
 Packages heavy document/office capabilities (`libreoffice-kit-<platform>` +
 portable Python runtime coordinates and `DSH_PRIMARY_RUNTIME` mount scripts)
@@ -59,7 +59,7 @@ OFFICE_ADDON_SPECS: dict[str, dict[str, Any]] = {
 
 
 def _render_mount_ps1() -> str:
-    return r"""# Mount DSH MyGo Optional Office & Python Add-on (Windows PowerShell, no UAC)
+    return r"""# Mount DSH Sora Optional Office & Python Add-on (Windows PowerShell, no UAC)
 param(
     [string]$PrimaryRuntime = $env:DSH_PRIMARY_RUNTIME
 )
@@ -83,7 +83,7 @@ if (Test-Path $AddonModules) {
     $env:NODE_PATH = if ($env:NODE_PATH) { "$AddonModules;$env:NODE_PATH" } else { $AddonModules }
 }
 
-Write-Host "DSH MyGo Office Add-on mounted:"
+Write-Host "DSH Sora Office Add-on mounted:"
 Write-Host "  DSH_PRIMARY_RUNTIME = $env:DSH_PRIMARY_RUNTIME"
 Write-Host "  DSH_OFFICE_ADDON_DIR = $env:DSH_OFFICE_ADDON_DIR"
 """
@@ -91,7 +91,7 @@ Write-Host "  DSH_OFFICE_ADDON_DIR = $env:DSH_OFFICE_ADDON_DIR"
 
 def _render_mount_sh() -> str:
     return """#!/usr/bin/env bash
-# Mount DSH MyGo Optional Office & Python Add-on (macOS / POSIX)
+# Mount DSH Sora Optional Office & Python Add-on (macOS / POSIX)
 # Usage: source ./mount-addon.sh [path-to-main-runtime]
 
 ADDON_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -108,7 +108,7 @@ if [ -d "${ADDON_ROOT}/office-runtime/node_modules" ]; then
   export NODE_PATH="${ADDON_ROOT}/office-runtime/node_modules${NODE_PATH:+:${NODE_PATH}}"
 fi
 
-echo "DSH MyGo Office Add-on mounted:"
+echo "DSH Sora Office Add-on mounted:"
 echo "  DSH_PRIMARY_RUNTIME=${DSH_PRIMARY_RUNTIME}"
 echo "  DSH_OFFICE_ADDON_DIR=${DSH_OFFICE_ADDON_DIR}"
 """
@@ -116,22 +116,22 @@ echo "  DSH_OFFICE_ADDON_DIR=${DSH_OFFICE_ADDON_DIR}"
 
 def _render_addon_readme(platform: str, spec: dict[str, Any]) -> str:
     mount_cmd = (
-        r".\mount-addon.ps1 -PrimaryRuntime C:\path\to\DSH-MyGo\runtime"
+        r".\mount-addon.ps1 -PrimaryRuntime C:\path\to\DSH-Sora\runtime"
         if platform == "win32-x64"
-        else "source ./mount-addon.sh /Applications/DSH\\ MyGo.app/Contents/Resources/runtime"
+        else "source ./mount-addon.sh /Applications/DSH\\ Sora.app/Contents/Resources/runtime"
     )
-    return f"""# DSH MyGo Optional Office & Python Add-on ({platform})
+    return f"""# DSH Sora Optional Office & Python Add-on ({platform})
 
 This optional Form-B extension package provides offline document conversion
 (`{spec['libreofficePlatformHint']}`) and portable Python runtime metadata
 (`Python {spec['portablePython']['version']}` / `{spec['portablePython']['targetTriple']}`)
-without increasing the size of the primary DSH MyGo desktop package.
+without increasing the size of the primary DSH Sora desktop package.
 
 ## Mounting Against Primary Runtime (`DSH_PRIMARY_RUNTIME`)
 
-1. Extract this archive next to your DSH MyGo installation (or any user-writable directory).
+1. Extract this archive next to your DSH Sora installation (or any user-writable directory).
 2. Optional: place a standalone Python runtime under `./python/` (`{spec['portablePython']['binRelative']}`).
-3. Mount the extension into your shell session before launching DSH MyGo:
+3. Mount the extension into your shell session before launching DSH Sora:
 
 ```text
 {mount_cmd}
@@ -162,7 +162,7 @@ def build_office_addon(
     spec = OFFICE_ADDON_SPECS[platform]
     pinfo = PLATFORM_MAP[platform]
 
-    bundle_name = f"dsh-mygo-office-addon-{platform}"
+    bundle_name = f"dsh-sora-office-addon-{platform}"
     stage_dir = assert_safe_cleanable_dir(out_dir / bundle_name, repo_dir, label="office-addon stageDir")
     if stage_dir.exists():
         shutil.rmtree(stage_dir)
@@ -181,7 +181,7 @@ def build_office_addon(
             (office_dir / "package.json").write_text(
                 json.dumps(
                     {
-                        "name": f"dsh-mygo-office-addon-{platform}",
+                        "name": f"dsh-sora-office-addon-{platform}",
                         "private": True,
                         "version": dsh_version,
                         "dependencies": {spec["libreofficePackage"]: dsh_version},
@@ -281,7 +281,7 @@ def build_office_addon(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build optional Form-B Office/Python add-on pack for DSH MyGo.")
+    parser = argparse.ArgumentParser(description="Build optional Form-B Office/Python add-on pack for DSH Sora.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--platform", choices=("win32-x64", "darwin-arm64"), required=True)
     parser.add_argument("--out-dir", type=Path, required=True)

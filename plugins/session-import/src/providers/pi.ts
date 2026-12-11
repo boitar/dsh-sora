@@ -4,7 +4,7 @@
  * Scans `PI_CODING_AGENT_SESSION_DIR` or `~/.pi/agent/sessions/--<path>--/*.jsonl`,
  * reconstructs the active leaf-to-root main chain via `id`/`parentId`, and links
  * tool results via `toolCallId`.
- * @module @dsh-mygo/dsh-session-import/providers/pi
+ * @module @dsh-sora/dsh-session-import/providers/pi
  */
 
 import { basename, dirname, join } from 'node:path'

@@ -1,14 +1,14 @@
 /**
- * `@dsh-mygo/dsh-task-sidebar` — DSH v0.2.2-rc.5 Host plugin.
+ * `@dsh-sora/dsh-task-sidebar` — DSH v0.2.2-rc.5 Host plugin.
  *
- * Exposes `/api/dsh-mygo/task-sidebar/state` (`GET` / `HEAD` / `PATCH`) via the
+ * Exposes `/api/dsh-sora/task-sidebar/state` (`GET` / `HEAD` / `PATCH`) via the
  * upstream single-argument `webServer.register({ kind, path, handler })` Node
  * HTTP (`IncomingMessage`, `ServerResponse`) contract, with strict fail-closed
  * `owner` admission, optimistic locking (`409 { current }`), bounded 1 MiB JSON
  * payloads, schema validation, and atomic `0600` persistence to
  * `$DSH_HOME/task-sidebar-state.json`.
  *
- * @module @dsh-mygo/dsh-task-sidebar
+ * @module @dsh-sora/dsh-task-sidebar
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -24,8 +24,8 @@ import { TaskSidebarStateStore } from './state-store.ts'
 export * from './core/rules.ts'
 export * from './state-store.ts'
 
-export const name = 'dsh-mygo-task-sidebar'
-export const API_STATE_PATH = '/api/dsh-mygo/task-sidebar/state'
+export const name = 'dsh-sora-task-sidebar'
+export const API_STATE_PATH = '/api/dsh-sora/task-sidebar/state'
 export const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
 
 export interface TaskSidebarPluginConfig {
@@ -403,7 +403,7 @@ export function apply(
       })
 
     if (typeof wsCtx.effect === 'function') {
-      wsCtx.effect(registerRoute, 'dsh-mygo-task-sidebar:state-route')
+      wsCtx.effect(registerRoute, 'dsh-sora-task-sidebar:state-route')
     } else {
       registerRoute()
     }

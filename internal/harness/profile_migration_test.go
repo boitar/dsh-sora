@@ -57,7 +57,7 @@ func TestEnsureProfileDeploymentBundle(t *testing.T) {
 		t.Fatalf("expected changed=false when profile package.json does not exist")
 	}
 
-	// 2. Legacy v0.2.0 package.json -> appends @dsh-mygo/dsh-deployment-bundle after upstream bundles.
+	// 2. Legacy v0.2.0 package.json -> appends @dsh-sora/dsh-deployment-bundle after upstream bundles.
 	pkgPath := filepath.Join(dshHome, "profiles", "web", "package.json")
 	if err := os.MkdirAll(filepath.Dir(pkgPath), 0o700); err != nil {
 		t.Fatal(err)
@@ -142,7 +142,7 @@ func TestMigrateLegacyProviderPatchRemovesSetupStub(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(patchPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	stubPatch := `# Managed by DSH MyGo first-run setup
+	stubPatch := `# Managed by DSH Sora first-run setup
 - id: llm-pi-ai
   config:
     providers:

@@ -1,10 +1,10 @@
 /**
- * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-mygo/dsh-brand`.
+ * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-brand`.
  *
  * Replaces official sidebar & hero brand artwork with the customizable emblem,
  * updates document title & favicon, and registers a bilingual "About / 关于"
  * settings section with release metadata and highlights.
- * @module @dsh-mygo/dsh-brand/client
+ * @module @dsh-sora/dsh-brand/client
  */
 
 import { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri } from '../logo.ts'
@@ -21,8 +21,8 @@ export { BRAND_ABOUT_MESSAGES, resolveLocale, t } from './locales.ts'
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
-export const LOCALE_NAMESPACE = 'dshMyGoAbout'
-export const ABOUT_SECTION_ID = 'dsh-mygo-about'
+export const LOCALE_NAMESPACE = 'dshSoraAbout'
+export const ABOUT_SECTION_ID = 'dsh-sora-about'
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -84,8 +84,8 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
 }
 
 export function readBrandRuntime(): { readonly name: string; readonly svgDataUri: string } {
-  const g = globalThis as { __DSH_MYGO_BRAND__?: BrandRuntimePayload }
-  const payload = g.__DSH_MYGO_BRAND__
+  const g = globalThis as { __DSH_SORA_BRAND__?: BrandRuntimePayload }
+  const payload = g.__DSH_SORA_BRAND__
   const name = typeof payload?.name === 'string' && payload.name.trim()
     ? payload.name.trim()
     : DEFAULT_BRAND_NAME
@@ -161,9 +161,9 @@ export function BrandName() {
   )
 }
 
-const ABOUT_STYLE_ID = 'dsh-mygo-about-styles'
+const ABOUT_STYLE_ID = 'dsh-sora-about-styles'
 const ABOUT_CSS = `
-.dsh-mygo-about {
+.dsh-sora-about {
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -171,7 +171,7 @@ const ABOUT_CSS = `
   font-size: 13px;
   line-height: 1.6;
 }
-.dsh-mygo-about__hero {
+.dsh-sora-about__hero {
   display: flex;
   align-items: center;
   gap: 16px;
@@ -180,50 +180,50 @@ const ABOUT_CSS = `
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
   background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
 }
-.dsh-mygo-about__title {
+.dsh-sora-about__title {
   margin: 0;
   font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
-.dsh-mygo-about__sub {
+.dsh-sora-about__sub {
   margin: 4px 0 0;
   font-size: 12.5px;
   color: var(--dsw-alias-label-secondary, #94a3b8);
 }
-.dsh-mygo-about__meta {
+.dsh-sora-about__meta {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px;
 }
-.dsh-mygo-about__meta-card {
+.dsh-sora-about__meta-card {
   padding: 11px 14px;
   border-radius: 10px;
   border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
   background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
 }
-.dsh-mygo-about__meta-label {
+.dsh-sora-about__meta-label {
   font-size: 11.5px;
   color: var(--dsw-alias-label-secondary, #94a3b8);
   margin-bottom: 3px;
 }
-.dsh-mygo-about__meta-val {
+.dsh-sora-about__meta-val {
   font-size: 13px;
   font-weight: 600;
   word-break: break-word;
 }
-.dsh-mygo-about__card {
+.dsh-sora-about__card {
   padding: 15px 18px;
   border-radius: 12px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
   background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
 }
-.dsh-mygo-about__card h3 {
+.dsh-sora-about__card h3 {
   margin: 0 0 10px;
   font-size: 14px;
   font-weight: 600;
 }
-.dsh-mygo-about__list {
+.dsh-sora-about__list {
   margin: 0;
   padding-left: 18px;
   display: flex;
@@ -275,37 +275,37 @@ function createAboutSection(localeSvc?: LocaleServiceLike) {
 
     return h(
       'section',
-      { className: 'dsh-mygo-about', 'aria-label': t(locale, 'about.nav') },
+      { className: 'dsh-sora-about', 'aria-label': t(locale, 'about.nav') },
       h(
         'header',
-        { className: 'dsh-mygo-about__hero' },
+        { className: 'dsh-sora-about__hero' },
         h(BrandMark, { size: 56 }),
         h(
           'div',
           null,
-          h('h2', { className: 'dsh-mygo-about__title' }, brand.name),
-          h('p', { className: 'dsh-mygo-about__sub' }, t(locale, 'about.subtitle')),
+          h('h2', { className: 'dsh-sora-about__title' }, brand.name),
+          h('p', { className: 'dsh-sora-about__sub' }, t(locale, 'about.subtitle')),
         ),
       ),
       h(
         'div',
-        { className: 'dsh-mygo-about__meta' },
+        { className: 'dsh-sora-about__meta' },
         ...metaRows.map(([labelKey, valKey]) =>
           h(
             'div',
-            { key: labelKey, className: 'dsh-mygo-about__meta-card' },
-            h('div', { className: 'dsh-mygo-about__meta-label' }, t(locale, labelKey)),
-            h('div', { className: 'dsh-mygo-about__meta-val' }, t(locale, valKey)),
+            { key: labelKey, className: 'dsh-sora-about__meta-card' },
+            h('div', { className: 'dsh-sora-about__meta-label' }, t(locale, labelKey)),
+            h('div', { className: 'dsh-sora-about__meta-val' }, t(locale, valKey)),
           ),
         ),
       ),
       h(
         'div',
-        { className: 'dsh-mygo-about__card' },
+        { className: 'dsh-sora-about__card' },
         h('h3', null, t(locale, 'about.highlightsTitle')),
         h(
           'ul',
-          { className: 'dsh-mygo-about__list' },
+          { className: 'dsh-sora-about__list' },
           ...HIGHLIGHT_KEYS.map((key) => h('li', { key }, t(locale, key))),
         ),
       ),
@@ -327,7 +327,7 @@ export function apply(ctx: BrandClientContext): void {
       }
     }
     if (typeof ctx.effect === 'function') {
-      ctx.effect(registerDicts, 'dsh-mygo-brand: about dictionaries')
+      ctx.effect(registerDicts, 'dsh-sora-brand: about dictionaries')
     } else {
       registerDicts()
     }
@@ -335,13 +335,13 @@ export function apply(ctx: BrandClientContext): void {
 
   ctx.slots.inject('sidebar.brand.mark', () =>
     ctx.slots.inject('sidebar.brand.name', function* () {
-      yield ctx.slots.register({ name: 'sidebar.brand.mark', id: 'dsh-mygo-brand-mark' }, BrandMark)
-      yield ctx.slots.register({ name: 'sidebar.brand.name', id: 'dsh-mygo-brand-name' }, BrandName)
+      yield ctx.slots.register({ name: 'sidebar.brand.mark', id: 'dsh-sora-brand-mark' }, BrandMark)
+      yield ctx.slots.register({ name: 'sidebar.brand.name', id: 'dsh-sora-brand-name' }, BrandName)
     }),
   )
 
   ctx.slots.inject('conversation.hero.brand.mark', () =>
-    ctx.slots.register({ name: 'conversation.hero.brand.mark', id: 'dsh-mygo-hero-mark' }, BrandMark),
+    ctx.slots.register({ name: 'conversation.hero.brand.mark', id: 'dsh-sora-hero-mark' }, BrandMark),
   )
 
   const AboutSection = createAboutSection(ctx.locale)

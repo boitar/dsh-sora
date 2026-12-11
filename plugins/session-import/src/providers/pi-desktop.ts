@@ -4,7 +4,7 @@
  * Zero external native dependencies. Filters `task_type != 'subagent_child'` to import
  * only top-level main sessions and degrades gracefully on missing tables, empty DBs,
  * or read-only lock errors.
- * @module @dsh-mygo/dsh-session-import/providers/pi-desktop
+ * @module @dsh-sora/dsh-session-import/providers/pi-desktop
  */
 
 import { join } from 'node:path'

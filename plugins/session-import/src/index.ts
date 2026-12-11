@@ -1,13 +1,13 @@
 /**
- * Cordis host plugin entrypoint for `@dsh-mygo/dsh-session-import`.
+ * Cordis host plugin entrypoint for `@dsh-sora/dsh-session-import`.
  *
  * Exposes strictly fail-closed, owner-authenticated loopback HTTP endpoints on
- * DSH's `webServer` (`/api/dsh-mygo/session-import/scan` and `/import`) and
+ * DSH's `webServer` (`/api/dsh-sora/session-import/scan` and `/import`) and
  * integrates directly with DSH v0.2.2-rc.5 `sessionPersistence` (`create`/`open`),
  * `workspaceRegistry` (`resolveByPath`/`create`/`attachSession`), and optional
  * `projectionCache` (`coldSnapshot`) so imported sessions appear immediately in
  * the sidebar and survive restarts cleanly.
- * @module @dsh-mygo/dsh-session-import
+ * @module @dsh-sora/dsh-session-import
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -70,7 +70,7 @@ export * from './core/v4-writer.ts'
 export * from './core/engine.ts'
 export * from './providers/index.ts'
 
-export const name = 'dsh-mygo-session-import'
+export const name = 'dsh-sora-session-import'
 
 export interface SessionImportPluginConfig {
   readonly compression?: 'zstd' | 'none'
@@ -168,7 +168,7 @@ export interface CordisHostContext {
   readonly on?: (event: string, listener: () => void) => void
 }
 
-export const API_PREFIX_PATH = '/api/dsh-mygo/session-import'
+export const API_PREFIX_PATH = '/api/dsh-sora/session-import'
 export const API_SCAN_PATH = `${API_PREFIX_PATH}/scan`
 export const API_IMPORT_PATH = `${API_PREFIX_PATH}/import`
 export const API_SAVED_DIRS_PATH = `${API_PREFIX_PATH}/saved-dirs`
@@ -719,7 +719,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     })
 
     if (typeof wsCtx.effect === 'function') {
-      wsCtx.effect(registerRoutes, 'dsh-mygo-session-import: http routes')
+      wsCtx.effect(registerRoutes, 'dsh-sora-session-import: http routes')
     } else {
       const off = registerRoutes()
       if (typeof off === 'function') disposers.push(off)

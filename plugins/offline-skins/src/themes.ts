@@ -1,6 +1,6 @@
 /**
- * 10 WCAG-verified pure CSS themes + minimalist full-shell CSS (`dsh-mygo-minimal-shell.css`)
- * + legacy removed-skin fallback migration for `@dsh-mygo/dsh-offline-skins`.
+ * 10 WCAG-verified pure CSS themes + minimalist full-shell CSS (`dsh-sora-minimal-shell.css`)
+ * + legacy removed-skin fallback migration for `@dsh-sora/dsh-offline-skins`.
  *
  * CRITICAL INVARIANT:
  * The minimalist shell stylesheet MUST NEVER hide, clip, transform, or obstruct
@@ -8,7 +8,7 @@
  * (model & reasoning_effort selector), `[data-slot="conversation.input.permission"]`,
  * and `[data-slot="conversation.input.plan"]`.
  *
- * @module @dsh-mygo/dsh-offline-skins/themes
+ * @module @dsh-sora/dsh-offline-skins/themes
  */
 
 import {
@@ -370,14 +370,14 @@ export function renderPaletteVariablesCss(
 }
 
 /**
- * Minimalist full-application shell stylesheet (`dsh-mygo-minimal-shell.css`).
+ * Minimalist full-application shell stylesheet (`dsh-sora-minimal-shell.css`).
  *
  * Strictly preserves all native Composer controls (`conversation.input.model`,
  * `conversation.input.permission`, `conversation.input.plan`) without applying
  * `transform`, `contain: paint`, or `overflow: hidden` on `[data-composer-card]`.
  */
 export const MINIMAL_SHELL_CSS = `
-/* dsh-mygo-minimal-shell.css — Restrained macOS minimalist shell for DSH v0.2.2-rc.5 */
+/* dsh-sora-minimal-shell.css — Restrained macOS minimalist shell for DSH v0.2.2-rc.5 */
 html[data-dsh-theme] {
   --dsh-chat-content-width: min(740px, 68ch, calc(100% - 48px));
   --dsh-composer-card-max-width: calc(var(--dsh-chat-content-width) + 28px);

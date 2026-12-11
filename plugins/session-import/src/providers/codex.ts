@@ -4,7 +4,7 @@
  * Groups multi-turn and subagent rollout files by their genealogy root
  * (`parent_id` / `parentSessionId` / `forked_from` / `root_id`) and merges
  * them chronologically into one complete session per root.
- * @module @dsh-mygo/dsh-session-import/providers/codex
+ * @module @dsh-sora/dsh-session-import/providers/codex
  */
 
 import { basename, join } from 'node:path'

@@ -50,10 +50,10 @@ func Defaults() (AppConfig, error) {
 		return AppConfig{}, fmt.Errorf("parse embedded defaults/app.json: %w", err)
 	}
 	if cfg.AppName == "" {
-		cfg.AppName = "DSH MyGo"
+		cfg.AppName = "DSH Sora"
 	}
 	if cfg.AppID == "" {
-		cfg.AppID = "io.github.dsh-mygo.app"
+		cfg.AppID = "io.github.dsh-sora.app"
 	}
 	if cfg.WindowTitle == "" {
 		cfg.WindowTitle = cfg.AppName
@@ -82,14 +82,14 @@ func ResolveDSHHome(explicit string) (string, error) {
 	return filepath.Join(home, ".dsh"), nil
 }
 
-// Load merges embedded defaults -> $DSH_HOME/dsh-mygo.json -> CLI flags.
+// Load merges embedded defaults -> $DSH_HOME/dsh-sora.json -> CLI flags.
 func Load(args []string) (AppConfig, error) {
 	cfg, err := Defaults()
 	if err != nil {
 		return AppConfig{}, err
 	}
 
-	fs := flag.NewFlagSet("dsh-mygo", flag.ContinueOnError)
+	fs := flag.NewFlagSet("dsh-sora", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 
 	var (
@@ -118,8 +118,8 @@ func Load(args []string) (AppConfig, error) {
 	}
 	cfg.DSHHome = dshHome
 
-	// Layer 2: optional runtime JSON file at $DSH_HOME/dsh-mygo.json
-	runtimeCfgPath := filepath.Join(dshHome, "dsh-mygo.json")
+	// Layer 2: optional runtime JSON file at $DSH_HOME/dsh-sora.json
+	runtimeCfgPath := filepath.Join(dshHome, "dsh-sora.json")
 	if raw, err := os.ReadFile(runtimeCfgPath); err == nil {
 		var fileCfg AppConfig
 		if err := json.Unmarshal(raw, &fileCfg); err != nil {

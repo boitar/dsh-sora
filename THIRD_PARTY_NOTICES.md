@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-DSH MyGo builds upon and draws architectural inspiration from the following open-source projects.
+DSH Sora builds upon and draws architectural inspiration from the following open-source projects.
 All dependencies, bundled skills, and referenced designs are used in strict accordance with their respective licenses.
 
 ## Runtime & Desktop Shell
@@ -25,12 +25,12 @@ All dependencies, bundled skills, and referenced designs are used in strict acco
 ### double-coding-lab/dsh-session-import
 - Repository: https://github.com/double-coding-lab/dsh-session-import
 - License: MIT
-- Usage: Architectural inspiration for separating data-driven session providers, core normalization/deduplication, and client settings UI in `@dsh-mygo/dsh-session-import`; implemented cleanly from scratch targeting DSH v4 JSONL/Zstd persistence and Node 24 native `node:sqlite` + `node:zlib`.
+- Usage: Architectural inspiration for separating data-driven session providers, core normalization/deduplication, and client settings UI in `@dsh-sora/dsh-session-import`; implemented cleanly from scratch targeting DSH v4 JSONL/Zstd persistence and Node 24 native `node:sqlite` + `node:zlib`.
 
 ### orxz/deepseek-harness-themes
 - Repository: https://github.com/orxz/deepseek-harness-themes
 - License: MIT
-- Usage: Inspiration for curated pure CSS-token color schemes in `@dsh-mygo/dsh-offline-skins`; authored cleanly with zero dependency on removed `@deepseek-ai/dsh-client-runtime`.
+- Usage: Inspiration for curated pure CSS-token color schemes in `@dsh-sora/dsh-offline-skins`; authored cleanly with zero dependency on removed `@deepseek-ai/dsh-client-runtime`.
 
 ## Go Dependencies
 
@@ -109,6 +109,6 @@ The following 10 zero-network skills are bundled into `<runtime>/skills/` and au
    - Copyright: Anthropic
 
 10. **`security-code-review`**
-    - Source: First-party DSH MyGo skill (`runtime/skills/security-code-review/SKILL.md`)
+    - Source: First-party DSH Sora skill (`runtime/skills/security-code-review/SKILL.md`)
     - License: MIT
-    - Copyright: DSH MyGo Contributors
+    - Copyright: DSH Sora Contributors

@@ -28,7 +28,7 @@ class BrandIconsTests(unittest.TestCase):
     def test_resolve_brand_svg_defaults_and_overlay(self) -> None:
         default_svg = resolve_brand_svg(REPO_ROOT)
         self.assertTrue(default_svg.is_file())
-        self.assertEqual(default_svg.name, "dsh-mygo-logo.svg")
+        self.assertEqual(default_svg.name, "dsh-sora-logo.svg")
 
         with tempfile.TemporaryDirectory() as tmp:
             ov = Path(tmp)

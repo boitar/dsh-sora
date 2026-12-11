@@ -1,7 +1,7 @@
-# Cordis patch snippet for @dsh-mygo/dsh-offline-skins
+# Cordis patch snippet for @dsh-sora/dsh-offline-skins
 - insert:
-    - id: dsh-mygo-offline-skins
-      name: '@dsh-mygo/dsh-offline-skins'
+    - id: dsh-sora-offline-skins
+      name: '@dsh-sora/dsh-offline-skins'
       config:
         offlineOnly: true
         defaultTheme: dark-default

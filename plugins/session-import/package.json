@@ -1,5 +1,5 @@
 {
-  "name": "@dsh-mygo/dsh-session-import",
+  "name": "@dsh-sora/dsh-session-import",
   "version": "0.2.1",
   "description": "Multi-source read-only session importer (Pi, OMP, Pi Desktop, OpenCode, Claude Code, Codex, DSH) targeting DSH v4 JSONL/Zstd persistence with worktree folding and workspace assignment.",
   "license": "MIT",

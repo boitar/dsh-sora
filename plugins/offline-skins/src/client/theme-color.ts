@@ -1,12 +1,12 @@
 /**
  * Zero-flicker DOM theme injector, custom offline background CSS variable
  * controller, & `<meta name="theme-color">` synchronizer for
- * `@dsh-mygo/dsh-offline-skins`.
+ * `@dsh-sora/dsh-offline-skins`.
  *
- * Updates `<style id="dsh-mygo-offline-theme-css">` in-place so live slider
+ * Updates `<style id="dsh-sora-offline-theme-css">` in-place so live slider
  * dragging never detaches DOM nodes or interrupts pointer capture.
  *
- * @module @dsh-mygo/dsh-offline-skins/client/theme-color
+ * @module @dsh-sora/dsh-offline-skins/client/theme-color
  */
 
 import {
@@ -23,9 +23,9 @@ import {
   resolveMigratedThemeId,
 } from '../themes.ts'
 
-export const THEME_STYLE_ELEMENT_ID = 'dsh-mygo-offline-theme-css'
-export const SHELL_STYLE_ELEMENT_ID = 'dsh-mygo-minimal-shell-css'
-export const API_BACKGROUND_CURRENT_URL = './api/dsh-mygo/offline-skins/background/current'
+export const THEME_STYLE_ELEMENT_ID = 'dsh-sora-offline-theme-css'
+export const SHELL_STYLE_ELEMENT_ID = 'dsh-sora-minimal-shell-css'
+export const API_BACKGROUND_CURRENT_URL = './api/dsh-sora/offline-skins/background/current'
 
 export interface ClientCustomBackground {
   readonly fileName: string

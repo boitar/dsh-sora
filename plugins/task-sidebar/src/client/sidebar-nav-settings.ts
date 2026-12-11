@@ -8,16 +8,16 @@
  * `@deepseek-ai/dsh-client-ui-sidebar` so every change applies on the next frame
  * with zero refresh.
  *
- * @module @dsh-mygo/dsh-task-sidebar/client/sidebar-nav-settings
+ * @module @dsh-sora/dsh-task-sidebar/client/sidebar-nav-settings
  */
 
 import { resolveLocale, t, type SupportedLocale } from './locales.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
-export const SIDEBAR_NAV_SETTINGS_SECTION_ID = 'dsh-mygo-sidebar-nav'
+export const SIDEBAR_NAV_SETTINGS_SECTION_ID = 'dsh-sora-sidebar-nav'
 export const SIDEBAR_NAV_SETTINGS_ORDER = 105
-export const SIDEBAR_NAV_SETTINGS_STYLE_ID = 'dsh-mygo-sidebar-nav-settings-styles'
+export const SIDEBAR_NAV_SETTINGS_STYLE_ID = 'dsh-sora-sidebar-nav-settings-styles'
 
 export interface SidebarPanelEntry {
   readonly id: string
@@ -131,8 +131,8 @@ export function resolveSidebarPanelPrefsService(
   } catch {
     // Ignore isolated Cordis scope access errors
   }
-  const viaGlobal = (globalThis as { __DSH_MYGO_SIDEBAR_PREFS__?: unknown })
-    .__DSH_MYGO_SIDEBAR_PREFS__
+  const viaGlobal = (globalThis as { __DSH_SORA_SIDEBAR_PREFS__?: unknown })
+    .__DSH_SORA_SIDEBAR_PREFS__
   if (isSidebarPanelPrefsService(viaGlobal)) return viaGlobal
   return null
 }
@@ -554,7 +554,7 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
       {
         className: 'dsh-ts-navset',
         'aria-label': t(locale, 'navSettings.nav'),
-        'data-dsh-mygo-sidebar-nav-settings': 'true',
+        'data-dsh-sora-sidebar-nav-settings': 'true',
       },
       h(
         'header',

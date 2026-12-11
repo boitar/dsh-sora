@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Ultra-lean cross-platform runtime builder for DSH MyGo.
+Ultra-lean cross-platform runtime builder for DSH Sora.
 
 Builds a self-contained, zero-symlink, zero-telemetry runtime directory for
 `win32-x64` or `darwin-arm64` (`minimal` or `standard` preset):
   1. Verifies/caches official Node 24.24.0 single binary via SHASUMS256.txt.
   2. Installs pinned `dsh-v0.2.2-rc.5` closure from https://registry.npmjs.org/
      targeting the exact target OS/CPU, plus preset community plugins (standard)
-     and local built-in plugins (`@dsh-mygo/dsh-brand`,
-     `@dsh-mygo/dsh-task-sidebar`, `@dsh-mygo/dsh-session-import`,
-     `@dsh-mygo/dsh-offline-skins`) compiled with Node 24's built-in TS stripper.
+     and local built-in plugins (`@dsh-sora/dsh-brand`,
+     `@dsh-sora/dsh-task-sidebar`, `@dsh-sora/dsh-session-import`,
+     `@dsh-sora/dsh-offline-skins`) compiled with Node 24's built-in TS stripper.
   3. Patches `@deepseek-ai/dsh-llm-pi-ai` (`lib/index.js` + `src/`) with
      `0001-llm-pi-ai-request-body-patch.patch` so `onPayload` runs at runtime.
   4. Merges `runtime/cordis.base-clean.yml` + optional `--overlay` (all pure-CSS
-     themes and the OKLab editor are bundled inside `@dsh-mygo/dsh-offline-skins`).
+     themes and the OKLab editor are bundled inside `@dsh-sora/dsh-offline-skins`).
   5. Prunes bloat (`libreoffice-kit-*`, `sherpa-onnx-*`, `@img/sharp-wasm32`,
      `.map`, `.d.ts`, `*.tsbuildinfo`, tests/docs, foreign-platform binaries).
   6. Dereferences all symlinks (hard 0-symlink assertion) and validates native
@@ -340,7 +340,7 @@ def _download_skill_tarball(repo: str, commit: str, expected_sha256: str, cache_
 
     url = f"https://codeload.github.com/{repo}/tar.gz/{commit}"
     tmp = tgz_path.with_suffix(tgz_path.suffix + f".tmp-{os.getpid()}")
-    req = urllib.request.Request(url, headers={"User-Agent": "dsh-mygo-builder/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "dsh-sora-builder/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
             shutil.copyfileobj(resp, out, length=1024 * 1024)
@@ -633,7 +633,7 @@ def compile_and_install_builtin_plugin(
     dest_node_modules: Path,
     host_node: Path,
 ) -> Path:
-    """Copy a local `@dsh-mygo/*` plugin and emit Node-24-runnable `lib/*.js` from `src/*.ts`."""
+    """Copy a local `@dsh-sora/*` plugin and emit Node-24-runnable `lib/*.js` from `src/*.ts`."""
     pkg = json.loads((plugin_src_dir / "package.json").read_text(encoding="utf-8"))
     pkg_name: str = pkg["name"]
     dest_dir = dest_node_modules / Path(*pkg_name.split("/"))
@@ -970,7 +970,7 @@ def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[
                 else:
                     pkg_id = parts[2]
                 package_sizes[pkg_id] = package_sizes.get(pkg_id, 0) + sz
-                if pkg_id.startswith("@dsh-mygo/"):
+                if pkg_id.startswith("@dsh-sora/"):
                     categories["builtin_plugins"] += sz
                 elif pkg_id in community_names:
                     categories["community_plugins"] += sz
@@ -1051,7 +1051,7 @@ def build_runtime(
     if platform == "darwin-arm64":
         target_node_dst.chmod(0o755)
 
-    # 3. Resolve plugins & split Cordis layers (enforced `--patch` vs editable `@dsh-mygo/dsh-deployment-bundle`).
+    # 3. Resolve plugins & split Cordis layers (enforced `--patch` vs editable `@dsh-sora/dsh-deployment-bundle`).
     community_plugins: list[dict[str, Any]] = list(
         lock_data["profiles"][preset].get("communityPlugins", [])
     )
@@ -1063,7 +1063,7 @@ def build_runtime(
             bundle_cordis_text.rstrip() + "\n\n" + standard_cordis_path.read_text(encoding="utf-8").strip() + "\n"
         )
 
-    overlay_brand_name = "DSH MyGo"
+    overlay_brand_name = "DSH Sora"
     overlay_stage: Path | None = None
     if overlay_dir is not None:
         overlay_stage = out_dir / ".overlay-stage"
@@ -1112,7 +1112,7 @@ def build_runtime(
         deps[plug["name"]] = plug["version"]
 
     runtime_pkg = {
-        "name": "dsh-mygo-runtime",
+        "name": "dsh-sora-runtime",
         "private": True,
         "version": dsh_version,
         "type": "module",
@@ -1163,8 +1163,8 @@ def build_runtime(
     ]
     subprocess.run(npm_cmd, cwd=str(dsh_dir), env=npm_env, check=True)
 
-    # 5. Assemble built-in local plugins (@dsh-mygo/dsh-brand, @dsh-mygo/dsh-session-import, @dsh-mygo/dsh-offline-skins)
-    # and the native editable deployment bundle (@dsh-mygo/dsh-deployment-bundle).
+    # 5. Assemble built-in local plugins (@dsh-sora/dsh-brand, @dsh-sora/dsh-session-import, @dsh-sora/dsh-offline-skins)
+    # and the native editable deployment bundle (@dsh-sora/dsh-deployment-bundle).
     dsh_nm = dsh_dir / "node_modules"
     builtin_names: list[str] = []
     for builtin in lock_data["profiles"][preset].get("builtinPlugins", []):
@@ -1218,7 +1218,7 @@ def build_runtime(
     patch_results = [patch_llm_pi_ai_package(p, patch_file) for p in llm_pi_ai_dirs]
 
     # 6a. Patch @deepseek-ai/dsh-official-bundles PROFILE_TEMPLATES.web.bundles
-    # so newly initialized `web` profiles automatically mount `@dsh-mygo/dsh-deployment-bundle`.
+    # so newly initialized `web` profiles automatically mount `@dsh-sora/dsh-deployment-bundle`.
     official_bundles_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-official-bundles") if (p / "lib" / "index.js").is_file()
     ]
@@ -1439,7 +1439,7 @@ def build_runtime(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build ultra-lean DSH MyGo runtime directory.")
+    parser = argparse.ArgumentParser(description="Build ultra-lean DSH Sora runtime directory.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root")
     parser.add_argument("--platform", choices=("win32-x64", "darwin-arm64"), required=True)
     parser.add_argument("--preset", choices=("minimal", "standard"), default="minimal")

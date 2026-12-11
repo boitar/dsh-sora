@@ -19,7 +19,7 @@ import (
 	"sync"
 	"time"
 
-	runtimeassets "github.com/dsh-mygo/dsh-mygo/runtime"
+	runtimeassets "github.com/boitar/dsh-sora/runtime"
 )
 
 // Options controls how the local DSH web backend is located and started.
@@ -181,7 +181,7 @@ func DiscoverRuntime(opts Options) (Discovery, error) {
 		}
 	}
 	if d.PatchFile == "" && opts.DSHHome != "" && len(runtimeassets.BaseCleanPatchYAML) > 0 {
-		materialized := filepath.Join(opts.DSHHome, ".dsh-mygo-base-clean.yml")
+		materialized := filepath.Join(opts.DSHHome, ".dsh-sora-base-clean.yml")
 		if err := os.MkdirAll(opts.DSHHome, 0o700); err == nil {
 			if err := os.WriteFile(materialized, runtimeassets.BaseCleanPatchYAML, 0o600); err == nil {
 				d.PatchFile = materialized

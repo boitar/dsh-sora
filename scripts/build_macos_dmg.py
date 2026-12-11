@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-macOS Apple Silicon (`darwin-arm64`) `.app` & compressed `.dmg` packager for DSH MyGo.
+macOS Apple Silicon (`darwin-arm64`) `.app` & compressed `.dmg` packager for DSH Sora.
 
 Builds:
   - Pure-Go (`CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 -ldflags="-s -w"`) binary.
@@ -35,7 +35,7 @@ from build_runtime import build_runtime
 
 def slugify_app_name(app_name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", app_name.strip()).strip("-")
-    return slug or "DSH-MyGo"
+    return slug or "DSH-Sora"
 
 
 def render_info_plist(
@@ -129,8 +129,8 @@ def build_macos_dmg(
             overlay_app_json = overlay_stage / "app.json"
             app_cfg = json.loads(overlay_app_json.read_text(encoding="utf-8"))
 
-        app_name = app_cfg.get("appName", "DSH MyGo")
-        app_id = app_cfg.get("appId", "io.github.dsh-mygo.app")
+        app_name = app_cfg.get("appName", "DSH Sora")
+        app_id = app_cfg.get("appId", "io.github.dsh-sora.app")
         slug = slugify_app_name(app_name)
 
         app_bundle = assert_safe_cleanable_dir(out_dir / f"{app_name}.app", repo_dir, label="macos appBundle")
@@ -199,7 +199,7 @@ def build_macos_dmg(
 
         dmg_audit = None
         if sys.platform == "darwin":
-            with tempfile.TemporaryDirectory(prefix="dsh-mygo-dmg-stage-") as stage_str:
+            with tempfile.TemporaryDirectory(prefix="dsh-sora-dmg-stage-") as stage_str:
                 stage_dir = Path(stage_str)
                 shutil.copytree(app_bundle, stage_dir / app_bundle.name, symlinks=False)
                 os.symlink("/Applications", stage_dir / "Applications")
@@ -243,7 +243,7 @@ def build_macos_dmg(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build macOS arm64 .app and .dmg for DSH MyGo.")
+    parser = argparse.ArgumentParser(description="Build macOS arm64 .app and .dmg for DSH Sora.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--preset", choices=("minimal", "standard"), default="minimal")
     parser.add_argument("--overlay", type=Path, default=None)

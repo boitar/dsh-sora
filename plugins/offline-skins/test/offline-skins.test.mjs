@@ -915,15 +915,15 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   assert.equal('panel.subtitle' in OFFLINE_SKINS_MESSAGES.en, false)
 
   // Brand name reading for mini preview card
-  const prevBrand = globalThis.__DSH_MYGO_BRAND__
+  const prevBrand = globalThis.__DSH_SORA_BRAND__
   try {
-    delete globalThis.__DSH_MYGO_BRAND__
-    assert.equal(readActiveBrandName(), 'DSH MyGo')
-    globalThis.__DSH_MYGO_BRAND__ = { name: 'Custom Studio' }
+    delete globalThis.__DSH_SORA_BRAND__
+    assert.equal(readActiveBrandName(), 'DSH Sora')
+    globalThis.__DSH_SORA_BRAND__ = { name: 'Custom Studio' }
     assert.equal(readActiveBrandName(), 'Custom Studio')
   } finally {
-    if (prevBrand === undefined) delete globalThis.__DSH_MYGO_BRAND__
-    else globalThis.__DSH_MYGO_BRAND__ = prevBrand
+    if (prevBrand === undefined) delete globalThis.__DSH_SORA_BRAND__
+    else globalThis.__DSH_SORA_BRAND__ = prevBrand
   }
 
   // Custom background DOM application: VDI zero-filter default when blurPx === 0

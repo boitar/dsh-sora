@@ -22,7 +22,7 @@
  *   with up to 2 conflict retries (409 / `SETTINGS_CONFLICT`) -> automatic credential
  *   rollback (`credentials.unset`) on final failure.
  *
- * @module @dsh-mygo/dsh-session-import/core/mcp-import
+ * @module @dsh-sora/dsh-session-import/core/mcp-import
  */
 
 import { createHash, randomUUID } from 'node:crypto'

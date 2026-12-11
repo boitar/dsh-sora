@@ -52,7 +52,7 @@ function loadPatchedRuntime() {
 }
 
 /**
- * Provision (and cache under ~/.cache/dsh-mygo/test-pi-ai-harness) a pristine
+ * Provision (and cache under ~/.cache/dsh-sora/test-pi-ai-harness) a pristine
  * `@deepseek-ai/dsh-llm-pi-ai` + `@earendil-works/pi-ai` install from the local
  * npm cache, copy it into a disposable temp sandbox, and apply the current
  * `scripts/build_common.py::patch_llm_pi_ai_package` so the wire-level HTTP
@@ -62,7 +62,7 @@ function preparePatchedLivePiAiSandbox() {
   const lock = JSON.parse(readFileSync(LOCK_PATH, 'utf8'))
   const rawTag = lock.upstream?.deepseekHarness?.tag ?? 'dsh-v0.2.2-rc.5'
   const dshVersion = rawTag.replace(/^dsh-v/, '')
-  const cacheRoot = join(homedir(), '.cache', 'dsh-mygo')
+  const cacheRoot = join(homedir(), '.cache', 'dsh-sora')
   const npmCache = join(cacheRoot, 'npm')
   const harnessDir = join(cacheRoot, `test-pi-ai-harness-${dshVersion}`)
   const harnessNm = join(harnessDir, 'node_modules')
@@ -71,7 +71,7 @@ function preparePatchedLivePiAiSandbox() {
   if (!existsSync(join(pristinePkg, 'lib', 'index.js'))) {
     mkdirSync(harnessDir, { recursive: true })
     const pkgJson = {
-      name: 'dsh-mygo-pi-ai-wire-test',
+      name: 'dsh-sora-pi-ai-wire-test',
       private: true,
       type: 'module',
       dependencies: {
@@ -97,7 +97,7 @@ function preparePatchedLivePiAiSandbox() {
     )
   }
 
-  const sandboxDir = mkdtempSync(join(tmpdir(), 'dsh-mygo-pi-ai-wire-'))
+  const sandboxDir = mkdtempSync(join(tmpdir(), 'dsh-sora-pi-ai-wire-'))
   const sandboxNm = join(sandboxDir, 'node_modules')
   const sandboxDeepseek = join(sandboxNm, '@deepseek-ai')
   mkdirSync(sandboxDeepseek, { recursive: true })

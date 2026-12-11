@@ -1,9 +1,9 @@
 /**
- * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-mygo/dsh-offline-skins`.
+ * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-offline-skins`.
  *
  * - Removed from left sidebar (`sidebar.footer.action` removed completely).
- * - Registered in `settings.section` (`id: 'dsh-mygo-offline-skins'`, `order: 220`)
- *   together with `settings.section.icon` (`id: 'dsh-mygo-offline-skins'`).
+ * - Registered in `settings.section` (`id: 'dsh-sora-offline-skins'`, `order: 220`)
+ *   together with `settings.section.icon` (`id: 'dsh-sora-offline-skins'`).
  * - First-frame synchronous restore from `localStorage` prevents flash-of-white.
  * - Legacy removed image skins migrate smoothly to `light-default` / `dark-default`
  *   with a one-time notice.
@@ -11,7 +11,7 @@
  *   WCAG contrast readout, "Hold to peek entire UI", Save/Reset, and automatic
  *   unsaved-draft rollback + toast on close.
  *
- * @module @dsh-mygo/dsh-offline-skins/client
+ * @module @dsh-sora/dsh-offline-skins/client
  */
 
 import {
@@ -61,15 +61,15 @@ export * from './theme-color.ts'
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
-export const LOCALE_NAMESPACE = 'dshMyGoOfflineSkins'
-export const SETTINGS_SECTION_ID = 'dsh-mygo-offline-skins'
-export const STORAGE_KEY_V2 = 'dsh-mygo:offline-skins:state:v2'
-export const LEGACY_STORAGE_KEY_V1 = 'dsh-mygo:offline-skins:selection:v1'
-export const API_CATALOG_URL = './api/dsh-mygo/offline-skins/catalog'
-export const API_STATE_URL = './api/dsh-mygo/offline-skins/state'
-export const API_BACKGROUND_URL = './api/dsh-mygo/offline-skins/background'
+export const LOCALE_NAMESPACE = 'dshSoraOfflineSkins'
+export const SETTINGS_SECTION_ID = 'dsh-sora-offline-skins'
+export const STORAGE_KEY_V2 = 'dsh-sora:offline-skins:state:v2'
+export const LEGACY_STORAGE_KEY_V1 = 'dsh-sora:offline-skins:selection:v1'
+export const API_CATALOG_URL = './api/dsh-sora/offline-skins/catalog'
+export const API_STATE_URL = './api/dsh-sora/offline-skins/state'
+export const API_BACKGROUND_URL = './api/dsh-sora/offline-skins/background'
 export const MAX_CLIENT_BACKGROUND_BYTES = 16 * 1024 * 1024
-export const UI_STYLE_ELEMENT_ID = 'dsh-mygo-offline-skins-ui-styles'
+export const UI_STYLE_ELEMENT_ID = 'dsh-sora-offline-skins-ui-styles'
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -119,9 +119,9 @@ export interface StoredClientAppearance {
 }
 
 export function readActiveBrandName(): string {
-  const g = globalThis as { __DSH_MYGO_BRAND__?: { readonly name?: string } }
-  const raw = g.__DSH_MYGO_BRAND__?.name
-  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'DSH MyGo'
+  const g = globalThis as { __DSH_SORA_BRAND__?: { readonly name?: string } }
+  const raw = g.__DSH_SORA_BRAND__?.name
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'DSH Sora'
 }
 
 function parseClientBackground(raw: unknown): ClientCustomBackground | null {
@@ -1982,7 +1982,7 @@ export function apply(ctx: OfflineSkinsClientContext): void {
   }
 
   if (typeof ctx.effect === 'function') {
-    ctx.effect(registerLocales, 'dsh-mygo-offline-skins:locales')
+    ctx.effect(registerLocales, 'dsh-sora-offline-skins:locales')
   } else {
     registerLocales()
   }

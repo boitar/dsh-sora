@@ -2,7 +2,7 @@
  * Multi-source session import engine: orchestrates read-only scanning across
  * all 6 providers, SHA-256 prefix deduplication, incremental appending, and
  * DSH v4 `.jsonl.zstd` / host persistence commits.
- * @module @dsh-mygo/dsh-session-import/core/engine
+ * @module @dsh-sora/dsh-session-import/core/engine
  */
 
 import { homedir } from 'node:os'

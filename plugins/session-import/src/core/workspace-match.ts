@@ -5,7 +5,7 @@
  * Strictly read-only — never writes to user source directories or creates
  * fallback workspaces for missing/foreign paths.
  *
- * @module @dsh-mygo/dsh-session-import/core/workspace-match
+ * @module @dsh-sora/dsh-session-import/core/workspace-match
  */
 
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
@@ -61,9 +61,9 @@ export function extractProjectBasename(rawCwd: string | undefined): string | und
 }
 
 /**
- * Reconstruct a hyphen-encoded directory slug (`Users-alice-code-dsh-mygo`) into a real
+ * Reconstruct a hyphen-encoded directory slug (`Users-alice-code-dsh-sora`) into a real
  * filesystem path by greedily probing existing directory entries on disk so hyphenated
- * directory names (like `dsh-mygo` or `my-app`) are NOT split into `dsh/mygo`.
+ * directory names (like `dsh-sora` or `my-app`) are NOT split into `dsh/sora`.
  *
  * Falls back to naive `-` -> `/` splitting only for segments that do not exist on disk.
  */
@@ -94,7 +94,7 @@ export function reconstructHyphenEncodedPath(
     const cacheKey = `${baseDir}|${startIdx}`
     if (memo.has(cacheKey)) return memo.get(cacheKey)!
 
-    // Try longest hyphen-joined segment first (e.g. "dsh-mygo" before "dsh")
+    // Try longest hyphen-joined segment first (e.g. "dsh-sora" before "dsh")
     for (let end = tokens.length; end > startIdx; end -= 1) {
       const seg = tokens.slice(startIdx, end).join('-')
       const candidate = baseDir === '/' ? `/${seg}` : join(baseDir, seg)

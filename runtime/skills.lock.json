@@ -162,7 +162,7 @@
       "source": "local",
       "path": "runtime/skills/security-code-review",
       "license": "MIT",
-      "copyright": "DSH MyGo Contributors"
+      "copyright": "DSH Sora Contributors"
     }
   ]
 }

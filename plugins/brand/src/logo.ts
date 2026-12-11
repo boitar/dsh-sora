@@ -1,9 +1,9 @@
 /**
- * Default monochrome minimalist fish + MyGO!!!!! five-color exclamation marks brand SVG.
- * @module @dsh-mygo/dsh-brand/logo
+ * Default monochrome minimalist fish + five-color exclamation marks DSH Sora brand SVG.
+ * @module @dsh-sora/dsh-brand/logo
  */
 
-export const DEFAULT_BRAND_NAME = 'DSH MyGo'
+export const DEFAULT_BRAND_NAME = 'DSH Sora'
 
 export const DEFAULT_BRAND_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>

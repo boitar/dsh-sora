@@ -2,17 +2,17 @@
  * Desktop shell bridge client for native directory selection.
  *
  * Obtains the session CSRF token via the same-origin-guarded
- * `GET /__dsh_mygo/api/bridge-config` endpoint (`X-DSH-MyGo-Bridge: 1`), then
- * invokes `POST /__dsh_mygo/api/pick-directory` with `X-DSH-MyGo-CSRF`.
- * Outside the DSH MyGo desktop shell, reports `available: false` so the UI
+ * `GET /__dsh_sora/api/bridge-config` endpoint (`X-DSH-Sora-Bridge: 1`), then
+ * invokes `POST /__dsh_sora/api/pick-directory` with `X-DSH-Sora-CSRF`.
+ * Outside the DSH Sora desktop shell, reports `available: false` so the UI
  * gracefully degrades to manual path input.
- * @module @dsh-mygo/dsh-session-import/client/bridge
+ * @module @dsh-sora/dsh-session-import/client/bridge
  */
 
-export const BRIDGE_CONFIG_PATH = '/__dsh_mygo/api/bridge-config'
-export const PICK_DIRECTORY_PATH = '/__dsh_mygo/api/pick-directory'
-export const BRIDGE_HEADER_NAME = 'X-DSH-MyGo-Bridge'
-export const CSRF_HEADER_NAME = 'X-DSH-MyGo-CSRF'
+export const BRIDGE_CONFIG_PATH = '/__dsh_sora/api/bridge-config'
+export const PICK_DIRECTORY_PATH = '/__dsh_sora/api/pick-directory'
+export const BRIDGE_HEADER_NAME = 'X-DSH-Sora-Bridge'
+export const CSRF_HEADER_NAME = 'X-DSH-Sora-CSRF'
 
 export interface BridgeProbeResult {
   readonly available: boolean

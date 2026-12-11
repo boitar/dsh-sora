@@ -1,6 +1,6 @@
 /**
  * Registry of all 7 built-in read-only session import providers.
- * @module @dsh-mygo/dsh-session-import/providers
+ * @module @dsh-sora/dsh-session-import/providers
  */
 
 import type { ImportSourceId, SessionProvider } from '../core/types.ts'

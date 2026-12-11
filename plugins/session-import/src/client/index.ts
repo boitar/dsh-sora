@@ -1,16 +1,16 @@
 /**
- * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-mygo/dsh-session-import`.
+ * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-session-import`.
  *
  * - Withdrawn from left sidebar (`sidebar.footer.action` removed).
- * - Registered exclusively in `settings.section` (`id: 'dsh-mygo-session-import'`,
- *   `order: 210`) + `settings.section.icon` (`id: 'dsh-mygo-session-import'`).
+ * - Registered exclusively in `settings.section` (`id: 'dsh-sora-session-import'`,
+ *   `order: 210`) + `settings.section.icon` (`id: 'dsh-sora-session-import'`).
  * - Features 7 read-only sources (incl. OMP), Project / Workspace assignment badges
  *   (5 states incl. worktree folding), grouped/flat toggle with tri-state group
  *   checkboxes, `imported`/`similar` dedup badges, sticky bottom summary bar,
  *   default-checked "Place into Settled" integration with `task-sidebar`, and
  *   immediate `ctx.sessions.refresh()` upon import completion.
  *
- * @module @dsh-mygo/dsh-session-import/client
+ * @module @dsh-sora/dsh-session-import/client
  */
 
 import type {
@@ -56,9 +56,9 @@ export {
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
-export const SETTINGS_PANEL_ID = 'dsh-mygo-session-import'
+export const SETTINGS_PANEL_ID = 'dsh-sora-session-import'
 export const LOCALE_NAMESPACE = 'sessionImport'
-export const TASK_SIDEBAR_STATE_URL = './api/dsh-mygo/task-sidebar/state'
+export const TASK_SIDEBAR_STATE_URL = './api/dsh-sora/task-sidebar/state'
 
 interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
@@ -285,7 +285,7 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   return resolveLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-CN')
 }
 
-const UI_STYLE_ID = 'dsh-mygo-session-import-ui-styles'
+const UI_STYLE_ID = 'dsh-sora-session-import-ui-styles'
 const UI_CSS = `
 .dsh-si-wrap {
   display: flex;
@@ -612,7 +612,7 @@ function ImportSectionIcon(props: { readonly size?: number; readonly active?: bo
 }
 
 /**
- * Batch-mark newly imported sessions as `settled` via `@dsh-mygo/dsh-task-sidebar`'s
+ * Batch-mark newly imported sessions as `settled` via `@dsh-sora/dsh-task-sidebar`'s
  * Host state route (best-effort with 409 retry; silently skipped if task-sidebar is disabled).
  */
 export async function settleImportedSessionsInTaskSidebar(
@@ -707,7 +707,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
 
     const refreshSavedDirs = async () => {
       try {
-        const resp = await fetch('./api/dsh-mygo/session-import/saved-dirs', {
+        const resp = await fetch('./api/dsh-sora/session-import/saved-dirs', {
           method: 'GET',
           credentials: 'same-origin',
           headers: { accept: 'application/json' },
@@ -724,7 +724,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
 
     const mutateSavedDir = async (action: 'add' | 'remove' | 'toggle', path: string, enabled?: boolean) => {
       try {
-        const resp = await fetch('./api/dsh-mygo/session-import/saved-dirs', {
+        const resp = await fetch('./api/dsh-sora/session-import/saved-dirs', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -763,7 +763,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         const payload: Record<string, unknown> = {}
         if (dirToUse) payload.customDir = dirToUse
         if (fixedDrives.length > 0) payload.fixedDrives = fixedDrives
-        const resp = await fetch('./api/dsh-mygo/session-import/scan', {
+        const resp = await fetch('./api/dsh-sora/session-import/scan', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -813,7 +813,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setErrorMsg(null)
       try {
         const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
-        const resp = await fetch('./api/dsh-mygo/session-import/skills/scan', {
+        const resp = await fetch('./api/dsh-sora/session-import/skills/scan', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -846,7 +846,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           itemId,
           conflictAction: skillConflictActions[itemId] ?? 'skip',
         }))
-        const resp = await fetch('./api/dsh-mygo/session-import/skills/import', {
+        const resp = await fetch('./api/dsh-sora/session-import/skills/import', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -871,7 +871,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setProbeBanner(null)
       try {
         const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
-        const resp = await fetch('./api/dsh-mygo/session-import/mcp/scan', {
+        const resp = await fetch('./api/dsh-sora/session-import/mcp/scan', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -912,7 +912,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
             ...(item?.legacySse ? { allowLegacySseAsHttp: Boolean(mcpLegacySseOptIn[itemId]) } : {}),
           }
         })
-        const resp = await fetch('./api/dsh-mygo/session-import/mcp/import', {
+        const resp = await fetch('./api/dsh-sora/session-import/mcp/import', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -936,7 +936,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setProbeBanner(null)
       setErrorMsg(null)
       try {
-        const resp = await fetch('./api/dsh-mygo/session-import/mcp/probe', {
+        const resp = await fetch('./api/dsh-sora/session-import/mcp/probe', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -960,7 +960,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setErrorMsg(null)
       setSettledCount(0)
       try {
-        const resp = await fetch('./api/dsh-mygo/session-import/import', {
+        const resp = await fetch('./api/dsh-sora/session-import/import', {
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
@@ -2018,7 +2018,7 @@ export function apply(ctx: ClientPluginContext): void {
   }
 
   if (typeof ctx.effect === 'function') {
-    ctx.effect(registerLocales, 'dsh-mygo-session-import:locales')
+    ctx.effect(registerLocales, 'dsh-sora-session-import:locales')
   } else {
     registerLocales()
   }

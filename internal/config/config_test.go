@@ -11,7 +11,7 @@ func TestDefaultsAndLayerPrecedence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Defaults() error = %v", err)
 	}
-	if def.AppName != "DSH MyGo" || def.AppID != "io.github.dsh-mygo.app" {
+	if def.AppName != "DSH Sora" || def.AppID != "io.github.dsh-sora.app" {
 		t.Fatalf("unexpected defaults: %+v", def)
 	}
 
@@ -22,7 +22,7 @@ func TestDefaultsAndLayerPrecedence(t *testing.T) {
   "port": 4123,
   "defaultPreset": "vllm-qwen4"
 }`
-	if err := os.WriteFile(filepath.Join(tmp, "dsh-mygo.json"), []byte(runtimeJSON), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmp, "dsh-sora.json"), []byte(runtimeJSON), 0o600); err != nil {
 		t.Fatalf("write runtime json: %v", err)
 	}
 

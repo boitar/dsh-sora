@@ -1,21 +1,21 @@
 /**
- * `@dsh-mygo/dsh-offline-skins` — DSH v0.2.2-rc.5 Host plugin.
+ * `@dsh-sora/dsh-offline-skins` — DSH v0.2.2-rc.5 Host plugin.
  *
  * Exposes four strict fail-closed owner-authenticated endpoints via the upstream
  * single-argument `webServer.register({ kind, path, handler })` Node HTTP
  * (`IncomingMessage`, `ServerResponse`) contract:
- * - `GET/HEAD /api/dsh-mygo/offline-skins/catalog`: 10 WCAG builtin themes +
+ * - `GET/HEAD /api/dsh-sora/offline-skins/catalog`: 10 WCAG builtin themes +
  *   validated pure-JSON `$DSH_HOME/skins/*.json` extensions + `skippedFiles`.
- * - `GET/HEAD/PUT /api/dsh-mygo/offline-skins/state`: persisted active theme,
+ * - `GET/HEAD/PUT /api/dsh-sora/offline-skins/state`: persisted active theme,
  *   custom 4-color OKLab palette, and custom background display parameters
  *   stored atomically (`0600`) at `$DSH_HOME/offline-skins-state.json`.
- * - `PUT/DELETE /api/dsh-mygo/offline-skins/background`: upload/clear local
+ * - `PUT/DELETE /api/dsh-sora/offline-skins/background`: upload/clear local
  *   custom background image (`$DSH_HOME/skins/backgrounds/custom-bg.<ext>`),
  *   magic-byte verified (PNG/JPEG/WebP/GIF) and bounded to 16 MiB.
- * - `GET/HEAD /api/dsh-mygo/offline-skins/background/current`: serve the active
+ * - `GET/HEAD /api/dsh-sora/offline-skins/background/current`: serve the active
  *   custom background with `ETag`, `304`, sandbox CSP, and revision-gated cache.
  *
- * @module @dsh-mygo/dsh-offline-skins
+ * @module @dsh-sora/dsh-offline-skins
  */
 
 import { randomBytes } from 'node:crypto'
@@ -66,11 +66,11 @@ export * from './color-engine.ts'
 export * from './skin-loader.ts'
 export * from './themes.ts'
 
-export const name = 'dsh-mygo-offline-skins'
-export const API_CATALOG_PATH = '/api/dsh-mygo/offline-skins/catalog'
-export const API_STATE_PATH = '/api/dsh-mygo/offline-skins/state'
-export const API_BACKGROUND_PATH = '/api/dsh-mygo/offline-skins/background'
-export const API_BACKGROUND_CURRENT_PATH = '/api/dsh-mygo/offline-skins/background/current'
+export const name = 'dsh-sora-offline-skins'
+export const API_CATALOG_PATH = '/api/dsh-sora/offline-skins/catalog'
+export const API_STATE_PATH = '/api/dsh-sora/offline-skins/state'
+export const API_BACKGROUND_PATH = '/api/dsh-sora/offline-skins/background'
+export const API_BACKGROUND_CURRENT_PATH = '/api/dsh-sora/offline-skins/background/current'
 export const STATE_FILENAME = 'offline-skins-state.json'
 export const MAX_STATE_BODY_BYTES = 64 * 1024 // 64 KiB
 export const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
@@ -936,7 +936,7 @@ export function apply(
     }
 
     if (typeof wsCtx.effect === 'function') {
-      wsCtx.effect(registerRoutes, 'dsh-mygo-offline-skins:routes')
+      wsCtx.effect(registerRoutes, 'dsh-sora-offline-skins:routes')
     } else {
       registerRoutes()
     }

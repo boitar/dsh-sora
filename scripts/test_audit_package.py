@@ -34,12 +34,12 @@ def _make_clean_bundle(bundle_dir: Path, platform: str) -> None:
         encoding="utf-8",
     )
     if platform == "win32-x64":
-        (bundle_dir / "DSH-MyGo.exe").write_bytes(make_pe_bytes())
+        (bundle_dir / "DSH-Sora.exe").write_bytes(make_pe_bytes())
         (rt / "node" / "node.exe").write_bytes(make_pe_bytes())
         (rt / "addon.node").write_bytes(make_pe_bytes())
     else:
         (bundle_dir / "Contents" / "MacOS").mkdir(parents=True)
-        (bundle_dir / "Contents" / "MacOS" / "DSH-MyGo").write_bytes(make_macho64_bytes())
+        (bundle_dir / "Contents" / "MacOS" / "DSH-Sora").write_bytes(make_macho64_bytes())
         (rt / "node" / "node").write_bytes(make_macho64_bytes())
         (rt / "addon.node").write_bytes(make_macho64_bytes())
 
@@ -47,7 +47,7 @@ def _make_clean_bundle(bundle_dir: Path, platform: str) -> None:
 class AuditPackageTests(unittest.TestCase):
     def test_clean_windows_dir_and_zip_pass(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp) / "DSH-MyGo-win32-x64-minimal"
+            bundle = Path(tmp) / "DSH-Sora-win32-x64-minimal"
             _make_clean_bundle(bundle, "win32-x64")
             rep = audit_target(bundle, "win32-x64")
             self.assertTrue(rep["ok"], rep["errors"])
@@ -115,7 +115,7 @@ class AuditPackageTests(unittest.TestCase):
 
     def test_addon_package_type_validates_manifest_and_mount_without_cordis(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            addon = Path(tmp) / "dsh-mygo-office-addon-darwin-arm64"
+            addon = Path(tmp) / "dsh-sora-office-addon-darwin-arm64"
             addon.mkdir()
             (addon / "LICENSE").write_text((REPO_ROOT / "LICENSE").read_text(encoding="utf-8"), encoding="utf-8")
             (addon / "THIRD_PARTY_NOTICES.md").write_text(
@@ -168,7 +168,7 @@ class AuditPackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "bundle-ok"
             _make_clean_bundle(bundle, "darwin-arm64")
-            b_dir = bundle / "runtime" / "dsh" / "node_modules" / "@dsh-mygo" / "dsh-deployment-bundle"
+            b_dir = bundle / "runtime" / "dsh" / "node_modules" / "@dsh-sora" / "dsh-deployment-bundle"
             b_dir.mkdir(parents=True)
             (b_dir / "cordis.bundle.yml").write_text(
                 (REPO_ROOT / "runtime" / "cordis.bundle-base.yml").read_text(encoding="utf-8"),

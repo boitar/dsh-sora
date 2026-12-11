@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "project": {
-    "name": "DSH MyGo",
-    "appId": "io.github.dsh-mygo.app",
-    "module": "github.com/dsh-mygo/dsh-mygo"
+    "name": "DSH Sora",
+    "appId": "io.github.dsh-sora.app",
+    "module": "github.com/boitar/dsh-sora"
   },
   "upstream": {
     "deepseekHarness": {
@@ -49,22 +49,22 @@
       ],
       "builtinPlugins": [
         {
-          "name": "@dsh-mygo/dsh-brand",
+          "name": "@dsh-sora/dsh-brand",
           "path": "plugins/brand",
           "license": "MIT"
         },
         {
-          "name": "@dsh-mygo/dsh-task-sidebar",
+          "name": "@dsh-sora/dsh-task-sidebar",
           "path": "plugins/task-sidebar",
           "license": "MIT"
         },
         {
-          "name": "@dsh-mygo/dsh-session-import",
+          "name": "@dsh-sora/dsh-session-import",
           "path": "plugins/session-import",
           "license": "MIT"
         },
         {
-          "name": "@dsh-mygo/dsh-offline-skins",
+          "name": "@dsh-sora/dsh-offline-skins",
           "path": "plugins/offline-skins",
           "license": "MIT"
         }
@@ -78,22 +78,22 @@
       "standardPatch": "runtime/cordis.standard.yml",
       "builtinPlugins": [
         {
-          "name": "@dsh-mygo/dsh-brand",
+          "name": "@dsh-sora/dsh-brand",
           "path": "plugins/brand",
           "license": "MIT"
         },
         {
-          "name": "@dsh-mygo/dsh-task-sidebar",
+          "name": "@dsh-sora/dsh-task-sidebar",
           "path": "plugins/task-sidebar",
           "license": "MIT"
         },
         {
-          "name": "@dsh-mygo/dsh-session-import",
+          "name": "@dsh-sora/dsh-session-import",
           "path": "plugins/session-import",
           "license": "MIT"
         },
         {
-          "name": "@dsh-mygo/dsh-offline-skins",
+          "name": "@dsh-sora/dsh-offline-skins",
           "path": "plugins/offline-skins",
           "license": "MIT"
         }

@@ -1,6 +1,6 @@
 /**
- * Core types and validation constants for `@dsh-mygo/dsh-task-sidebar`.
- * @module @dsh-mygo/dsh-task-sidebar/core/types
+ * Core types and validation constants for `@dsh-sora/dsh-task-sidebar`.
+ * @module @dsh-sora/dsh-task-sidebar/core/types
  */
 
 export const TASK_SIDEBAR_STATE_VERSION = 1 as const

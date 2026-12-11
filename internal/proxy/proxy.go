@@ -18,21 +18,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dsh-mygo/dsh-mygo/internal/config"
-	"github.com/dsh-mygo/dsh-mygo/internal/credentials"
-	"github.com/dsh-mygo/dsh-mygo/internal/probe"
-	"github.com/dsh-mygo/dsh-mygo/runtime/presets"
+	"github.com/boitar/dsh-sora/internal/config"
+	"github.com/boitar/dsh-sora/internal/credentials"
+	"github.com/boitar/dsh-sora/internal/probe"
+	"github.com/boitar/dsh-sora/runtime/presets"
 	"github.com/gorilla/websocket"
 )
 
 const (
 	// SetupPath is the local onboarding UI route.
-	SetupPath = "/__dsh_mygo/setup"
-	// CSRFHeaderName is required on all mutating /__dsh_mygo/api/* endpoints.
-	CSRFHeaderName = "X-DSH-MyGo-CSRF"
+	SetupPath = "/__dsh_sora/setup"
+	// CSRFHeaderName is required on all mutating /__dsh_sora/api/* endpoints.
+	CSRFHeaderName = "X-DSH-Sora-CSRF"
 	// BridgeHeaderName is a non-simple custom header required by same-origin DSH
 	// frontend plugins when bootstrapping the desktop shell CSRF token.
-	BridgeHeaderName = "X-DSH-MyGo-Bridge"
+	BridgeHeaderName = "X-DSH-Sora-Bridge"
 )
 
 // Options configures the local authenticating loopback proxy.
@@ -41,9 +41,9 @@ type Options struct {
 	BackendURL    string // e.g. http://127.0.0.1:41234
 	TokenURL      string // optional http://127.0.0.1:41234/?token=...
 	PreferredPort int
-	// PickDirectory bridges /__dsh_mygo/api/pick-directory to a native folder dialog.
+	// PickDirectory bridges /__dsh_sora/api/pick-directory to a native folder dialog.
 	PickDirectory func(ctx context.Context, title string) (string, error)
-	// FixedDrives overrides fixed-drive probing for /__dsh_mygo/api/bridge-config (tests).
+	// FixedDrives overrides fixed-drive probing for /__dsh_sora/api/bridge-config (tests).
 	FixedDrives func() []string
 	// OnConfigSaved is invoked asynchronously after setup writes credentials & provider patch.
 	OnConfigSaved func(providerID, modelID string)
@@ -181,7 +181,7 @@ func (s *Server) Port() int {
 	return s.port
 }
 
-// CSRFToken returns the process-local CSRF token required for /__dsh_mygo/api/* writes.
+// CSRFToken returns the process-local CSRF token required for /__dsh_sora/api/* writes.
 func (s *Server) CSRFToken() string {
 	return s.csrfToken
 }
@@ -270,7 +270,7 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.HasPrefix(r.URL.Path, "/__dsh_mygo/api/") {
+	if strings.HasPrefix(r.URL.Path, "/__dsh_sora/api/") {
 		s.handleInternalAPI(w, r)
 		return
 	}
@@ -289,7 +289,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	switch r.URL.Path {
-	case "/__dsh_mygo/api/bridge-config":
+	case "/__dsh_sora/api/bridge-config":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
@@ -316,7 +316,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 
-	case "/__dsh_mygo/api/state":
+	case "/__dsh_sora/api/state":
 		if r.Method != http.MethodGet {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
@@ -344,7 +344,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, state)
 		return
 
-	case "/__dsh_mygo/api/probe":
+	case "/__dsh_sora/api/probe":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
@@ -366,7 +366,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, report)
 		return
 
-	case "/__dsh_mygo/api/save":
+	case "/__dsh_sora/api/save":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
@@ -432,7 +432,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 
-	case "/__dsh_mygo/api/pick-directory":
+	case "/__dsh_sora/api/pick-directory":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return

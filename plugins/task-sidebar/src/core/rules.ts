@@ -1,12 +1,12 @@
 /**
- * Pure domain rules for `@dsh-mygo/dsh-task-sidebar`:
+ * Pure domain rules for `@dsh-sora/dsh-task-sidebar`:
  * - Strict section precedence (`sectionOf`)
  * - Normalization rules R1–R7
  * - Deterministic sorting for active / snoozed / settled sections
  * - Snooze time preset computation
  * - State patch validation & optimistic replay merge
  *
- * @module @dsh-mygo/dsh-task-sidebar/core/rules
+ * @module @dsh-sora/dsh-task-sidebar/core/rules
  */
 
 import {
@@ -351,7 +351,7 @@ export function pickAutoNextSessionId(
 }
 
 /**
- * Validate a `PATCH /api/dsh-mygo/task-sidebar/state` request body.
+ * Validate a `PATCH /api/dsh-sora/task-sidebar/state` request body.
  */
 export function validateStatePatch(
   raw: unknown,

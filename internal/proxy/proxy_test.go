@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dsh-mygo/dsh-mygo/internal/config"
-	"github.com/dsh-mygo/dsh-mygo/internal/credentials"
-	"github.com/dsh-mygo/dsh-mygo/runtime/presets"
+	"github.com/boitar/dsh-sora/internal/config"
+	"github.com/boitar/dsh-sora/internal/credentials"
+	"github.com/boitar/dsh-sora/runtime/presets"
 	"github.com/gorilla/websocket"
 	"gopkg.in/yaml.v3"
 )
@@ -182,7 +182,7 @@ func TestProxyCookieExchangeSSEWebSocketAndSecurityGuards(t *testing.T) {
 	}
 
 	// 5. Mutating internal API requires valid CSRF token.
-	noCSRFResp, err := http.Post(srv.BaseURL()+"/__dsh_mygo/api/pick-directory", "application/json", strings.NewReader(`{}`))
+	noCSRFResp, err := http.Post(srv.BaseURL()+"/__dsh_sora/api/pick-directory", "application/json", strings.NewReader(`{}`))
 	if err != nil {
 		t.Fatalf("pick-directory without CSRF error = %v", err)
 	}
@@ -191,7 +191,7 @@ func TestProxyCookieExchangeSSEWebSocketAndSecurityGuards(t *testing.T) {
 		t.Fatalf("missing CSRF status = %d, want 403", noCSRFResp.StatusCode)
 	}
 
-	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_mygo/api/pick-directory", strings.NewReader(`{"title":"Select"}`))
+	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/pick-directory", strings.NewReader(`{"title":"Select"}`))
 	pickReq.Header.Set("Content-Type", "application/json")
 	pickReq.Header.Set(CSRFHeaderName, srv.CSRFToken())
 	pickResp, err := http.DefaultClient.Do(pickReq)
@@ -218,7 +218,7 @@ func TestProxyCookieExchangeSSEWebSocketAndSecurityGuards(t *testing.T) {
 		"apiKey":     "local-demo-token-9999",
 	}
 	saveBytes, _ := json.Marshal(savePayload)
-	saveReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_mygo/api/save", bytes.NewReader(saveBytes))
+	saveReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/save", bytes.NewReader(saveBytes))
 	saveReq.Header.Set("Content-Type", "application/json")
 	saveReq.Header.Set(CSRFHeaderName, srv.CSRFToken())
 	saveResp, err := http.DefaultClient.Do(saveReq)
@@ -471,9 +471,9 @@ func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
 	}
 	defer srv.Close(context.Background())
 
-	bridgeURL := srv.BaseURL() + "/__dsh_mygo/api/bridge-config"
+	bridgeURL := srv.BaseURL() + "/__dsh_sora/api/bridge-config"
 
-	// 1. Missing X-DSH-MyGo-Bridge custom header -> 403.
+	// 1. Missing X-DSH-Sora-Bridge custom header -> 403.
 	resp, err := http.Get(bridgeURL)
 	if err != nil {
 		t.Fatalf("GET bridge-config without header: %v", err)
@@ -547,8 +547,8 @@ func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
 		t.Fatalf("unexpected bridge-config response: status=%d body=%+v", okResp.StatusCode, cfgBody)
 	}
 
-	// 6. Bootstrapped CSRF token unlocks POST /__dsh_mygo/api/pick-directory.
-	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_mygo/api/pick-directory", strings.NewReader(`{"title":"Import"}`))
+	// 6. Bootstrapped CSRF token unlocks POST /__dsh_sora/api/pick-directory.
+	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/pick-directory", strings.NewReader(`{"title":"Import"}`))
 	pickReq.Header.Set("Content-Type", "application/json")
 	pickReq.Header.Set(CSRFHeaderName, cfgBody.CSRFToken)
 	pickResp, err := http.DefaultClient.Do(pickReq)
@@ -565,7 +565,7 @@ func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
 		t.Fatalf("pick-directory mismatch: status=%d body=%+v", pickResp.StatusCode, pickBody)
 	}
 
-	// 7. Regression: valid loopback Host + X-DSH-MyGo-Bridge: 1 without Sec-Fetch-Site/Referer
+	// 7. Regression: valid loopback Host + X-DSH-Sora-Bridge: 1 without Sec-Fetch-Site/Referer
 	//    (e.g. older WebView / non-Fetch-Metadata clients) succeeds because non-simple custom
 	//    header triggers CORS preflight which the proxy never allows cross-origin, while a
 	//    cross-origin Origin header is still strictly rejected with 403.
@@ -653,7 +653,7 @@ func TestWriteUserProviderPatchWithBundlePreservesPresetModels(t *testing.T) {
 	}
 
 	runtimeDir := t.TempDir()
-	bundlePath := filepath.Join(runtimeDir, "dsh", "node_modules", "@dsh-mygo", "dsh-deployment-bundle", "cordis.bundle.yml")
+	bundlePath := filepath.Join(runtimeDir, "dsh", "node_modules", "@dsh-sora", "dsh-deployment-bundle", "cordis.bundle.yml")
 	if err := os.MkdirAll(filepath.Dir(bundlePath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -787,7 +787,7 @@ func TestFilterFixedDrivesAndBridgeConfigContract(t *testing.T) {
 		t.Fatalf("filterFixedDrives(0) = %#v, want non-nil empty slice", empty)
 	}
 
-	// Verify /__dsh_mygo/api/bridge-config exposes fixedDrives array (default & injected)
+	// Verify /__dsh_sora/api/bridge-config exposes fixedDrives array (default & injected)
 	backend := newMockDSHBackend(t)
 	defer backend.Close()
 	cfg, _ := config.Defaults()
@@ -806,7 +806,7 @@ func TestFilterFixedDrivesAndBridgeConfigContract(t *testing.T) {
 	}
 	defer srv.Close(context.Background())
 
-	req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/__dsh_mygo/api/bridge-config", nil)
+	req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/__dsh_sora/api/bridge-config", nil)
 	req.Header.Set(BridgeHeaderName, "1")
 	req.Header.Set("Sec-Fetch-Site", "same-origin")
 	req.Header.Set("Sec-Fetch-Mode", "cors")
@@ -840,7 +840,7 @@ func TestFilterFixedDrivesAndBridgeConfigContract(t *testing.T) {
 	}
 	defer srvDefault.Close(context.Background())
 
-	req2, _ := http.NewRequest(http.MethodGet, srvDefault.BaseURL()+"/__dsh_mygo/api/bridge-config", nil)
+	req2, _ := http.NewRequest(http.MethodGet, srvDefault.BaseURL()+"/__dsh_sora/api/bridge-config", nil)
 	req2.Header.Set(BridgeHeaderName, "1")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {

@@ -1,7 +1,7 @@
-# Built-in Cordis patch for @dsh-mygo/dsh-session-import
+# Built-in Cordis patch for @dsh-sora/dsh-session-import
 - insert:
-    - id: dsh-mygo-session-import
-      name: '@dsh-mygo/dsh-session-import'
+    - id: dsh-sora-session-import
+      name: '@dsh-sora/dsh-session-import'
       config:
         compression: zstd
         maxFileBytes: 67108864

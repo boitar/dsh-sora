@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Release-package redline hard auditor for DSH MyGo.
+Release-package redline hard auditor for DSH Sora.
 
 Audits staged build directories and final archives (`.zip`, `.7z`, `.dmg`):
   1. Zero real `sk-...` API keys, PEM keys, or private user artifacts
@@ -235,7 +235,7 @@ def audit_directory(
                 enforced_cordis_paths.append(fpath)
                 _audit_cordis_file(fpath, errors)
 
-            if rel.endswith("dsh/node_modules/@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml"):
+            if rel.endswith("dsh/node_modules/@dsh-sora/dsh-deployment-bundle/cordis.bundle.yml"):
                 bundle_cordis_paths.append(fpath)
                 try:
                     b_content = fpath.read_text(encoding="utf-8")
@@ -341,7 +341,7 @@ def audit_zip_archive(zip_path: Path, platform: str, *, package_type: str = "mai
             if mode == stat.S_IFLNK:
                 errors.append(f"[ZIP_SYMLINK] ZIP entry is a POSIX symlink (0o120000): {info.filename}")
 
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-audit-zip-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-audit-zip-") as tmp:
         tmp_path = Path(tmp)
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(tmp_path)
@@ -359,7 +359,7 @@ def audit_7z_archive(archive_path: Path, platform: str, *, package_type: str = "
     if not seven_zip:
         raise RuntimeError("7zz or 7z is required to audit .7z archives")
 
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-audit-7z-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-audit-7z-") as tmp:
         tmp_path = Path(tmp)
         subprocess.run(
             [seven_zip, "x", "-y", f"-o{tmp_path}", str(archive_path)],
@@ -375,7 +375,7 @@ def audit_7z_archive(archive_path: Path, platform: str, *, package_type: str = "
 
 def audit_dmg_archive(dmg_path: Path, platform: str, *, package_type: str = "main") -> dict[str, Any]:
     dmg_path = dmg_path.resolve()
-    with tempfile.TemporaryDirectory(prefix="dsh-mygo-audit-dmg-") as mount_point:
+    with tempfile.TemporaryDirectory(prefix="dsh-sora-audit-dmg-") as mount_point:
         subprocess.run(
             [
                 "hdiutil",
@@ -422,7 +422,7 @@ def audit_target(target: Path, platform: str, *, package_type: str = "main") -> 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Release redline auditor for DSH MyGo packages.")
+    parser = argparse.ArgumentParser(description="Release redline auditor for DSH Sora packages.")
     parser.add_argument("--target", type=Path, required=True, help="Directory, .zip, .7z, or .dmg to audit")
     parser.add_argument("--platform", choices=("win32-x64", "darwin-arm64"), required=True, help="Target platform")
     parser.add_argument(

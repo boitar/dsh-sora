@@ -62,7 +62,7 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="dsh-mygo-csrf" content="%s" />
+  <meta name="dsh-sora-csrf" content="%s" />
   <meta name="theme-color" content="#f8fafc" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#0f172a" media="(prefers-color-scheme: dark)" />
   <link rel="icon" type="image/svg+xml" href="%s" />
@@ -350,7 +350,7 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
 
   <script>
     (function () {
-      const csrf = document.querySelector('meta[name="dsh-mygo-csrf"]').content;
+      const csrf = document.querySelector('meta[name="dsh-sora-csrf"]').content;
       const presetEl = document.getElementById('preset');
       const presetDescEl = document.getElementById('presetDesc');
       const baseURLEl = document.getElementById('baseURL');
@@ -381,13 +381,13 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
           baseURLEl.value = p.defaultBaseURL || '';
           modelEl.value = p.defaultModel || '';
           providerIdEl.value = p.id;
-          apiKeyEnvEl.value = p.defaultApiKeyEnv || 'DSH_MYGO_API_KEY';
+          apiKeyEnvEl.value = p.defaultApiKeyEnv || 'DSH_SORA_API_KEY';
         }
       }
 
       async function init() {
         try {
-          const resp = await fetch('/__dsh_mygo/api/state');
+          const resp = await fetch('/__dsh_sora/api/state');
           const data = await resp.json();
           presets = data.presets || [];
           presetEl.innerHTML = '';
@@ -473,11 +473,11 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
         probeBtn.disabled = true;
         probeBtn.textContent = '探测中…';
         try {
-          const resp = await fetch('/__dsh_mygo/api/probe', {
+          const resp = await fetch('/__dsh_sora/api/probe', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'X-DSH-MyGo-CSRF': csrf,
+              'X-DSH-Sora-CSRF': csrf,
             },
             body: JSON.stringify({
               presetId: presetEl.value,
@@ -569,11 +569,11 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
         saveBtn.disabled = true;
         saveBtn.textContent = '保存中…';
         try {
-          const resp = await fetch('/__dsh_mygo/api/save', {
+          const resp = await fetch('/__dsh_sora/api/save', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
-              'X-DSH-MyGo-CSRF': csrf,
+              'X-DSH-Sora-CSRF': csrf,
             },
             body: JSON.stringify({
               presetId: presetEl.value,

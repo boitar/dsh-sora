@@ -8,7 +8,7 @@
  * - L4: O(1) fixed-anchor `lstat` probing on caller-supplied Windows fixed non-C
  *       drives (STRICTLY no recursive walk; never probes `D:`-`Z:` on its own)
  *
- * @module @dsh-mygo/dsh-session-import/core/discovery
+ * @module @dsh-sora/dsh-session-import/core/discovery
  */
 
 import { lstat, readdir, realpath } from 'node:fs/promises'

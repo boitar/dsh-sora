@@ -1,7 +1,7 @@
 /**
  * Idempotent deduplication and incremental append detection based on
  * `(source, sourceSessionId)` + SHA-256 message-prefix fingerprint.
- * @module @dsh-mygo/dsh-session-import/core/dedup
+ * @module @dsh-sora/dsh-session-import/core/dedup
  */
 
 import { createHash } from 'node:crypto'

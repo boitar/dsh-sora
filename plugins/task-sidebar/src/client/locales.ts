@@ -1,8 +1,8 @@
 /**
- * Bilingual (`zh` / `en`) dictionary for `@dsh-mygo/dsh-task-sidebar`.
+ * Bilingual (`zh` / `en`) dictionary for `@dsh-sora/dsh-task-sidebar`.
  * Keys in `zh` and `en` are strictly aligned and verified by unit tests.
  *
- * @module @dsh-mygo/dsh-task-sidebar/client/locales
+ * @module @dsh-sora/dsh-task-sidebar/client/locales
  */
 
 export type SupportedLocale = 'zh' | 'en'

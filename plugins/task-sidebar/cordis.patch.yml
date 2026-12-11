@@ -1,6 +1,6 @@
-# Cordis patch snippet for @dsh-mygo/dsh-task-sidebar
+# Cordis patch snippet for @dsh-sora/dsh-task-sidebar
 - insert:
-    - id: dsh-mygo-task-sidebar
-      name: '@dsh-mygo/dsh-task-sidebar'
+    - id: dsh-sora-task-sidebar
+      name: '@dsh-sora/dsh-task-sidebar'
       config:
         defaultViewMode: status

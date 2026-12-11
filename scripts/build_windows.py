@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Windows x64 green portable (& optional non-UAC NSIS installer) packager for DSH MyGo.
+Windows x64 green portable (& optional non-UAC NSIS installer) packager for DSH Sora.
 
 Builds:
   - Pure-Go (`CGO_ENABLED=0 GOOS=windows GOARCH=amd64 -ldflags="-H=windowsgui -s -w"`)
@@ -40,7 +40,7 @@ from build_runtime import build_runtime
 
 def slugify_app_name(app_name: str) -> str:
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", app_name.strip()).strip("-")
-    return slug or "DSH-MyGo"
+    return slug or "DSH-Sora"
 
 
 _NSIS_SAFE_BRAND_RE = re.compile(r"^[\w .()\-]+$", re.UNICODE)
@@ -129,7 +129,7 @@ def build_windows_package(
             overlay_app_json = overlay_stage / "app.json"
             app_cfg = json.loads(overlay_app_json.read_text(encoding="utf-8"))
 
-        app_name = validate_nsis_brand_string(app_cfg.get("appName", "DSH MyGo"), "appName")
+        app_name = validate_nsis_brand_string(app_cfg.get("appName", "DSH Sora"), "appName")
         slug = slugify_app_name(app_name)
         bundle_name = f"{slug}-win32-x64-{preset}"
         bundle_dir = assert_safe_cleanable_dir(out_dir / bundle_name, repo_dir, label="windows bundleDir")
@@ -236,7 +236,7 @@ def build_windows_package(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build Windows x64 portable package for DSH MyGo.")
+    parser = argparse.ArgumentParser(description="Build Windows x64 portable package for DSH Sora.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--preset", choices=("minimal", "standard"), default="minimal")
     parser.add_argument("--overlay", type=Path, default=None)

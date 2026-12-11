@@ -1,6 +1,6 @@
 # External Overlay Example
 
-DSH MyGo supports injecting custom branding, default gateway configuration, and plugin selections from an **out-of-repo overlay directory** at build time without modifying any tracked source files.
+DSH Sora supports injecting custom branding, default gateway configuration, and plugin selections from an **out-of-repo overlay directory** at build time without modifying any tracked source files.
 
 ## Structure
 

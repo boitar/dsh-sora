@@ -5,7 +5,7 @@
  * `%LOCALAPPDATA%\opencode\opencode.db`. Inspects `PRAGMA table_info(session)`
  * to tolerate schema evolution, imports only top-level sessions (`WHERE parent_id IS NULL`),
  * and skips synthetic `compaction` prompts as well as `step-start` / `step-finish` parts.
- * @module @dsh-mygo/dsh-session-import/providers/opencode
+ * @module @dsh-sora/dsh-session-import/providers/opencode
  */
 
 import { join } from 'node:path'

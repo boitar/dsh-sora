@@ -1,6 +1,6 @@
 /**
- * Shared types for the multi-source DSH MyGo session importer.
- * @module @dsh-mygo/dsh-session-import/core/types
+ * Shared types for the multi-source DSH Sora session importer.
+ * @module @dsh-sora/dsh-session-import/core/types
  */
 
 export type ImportSourceId =

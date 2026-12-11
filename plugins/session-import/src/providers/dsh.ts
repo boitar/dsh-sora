@@ -4,7 +4,7 @@
  * Scans `$DSH_HOME/sessions/` or a user-selected backup directory, decompresses
  * `.jsonl.zstd` via Node 24 native `node:zlib` (`zstdDecompressSync`), and preserves
  * header `sessionId` so the deduplication layer prevents duplicate mounting.
- * @module @dsh-mygo/dsh-session-import/providers/dsh
+ * @module @dsh-sora/dsh-session-import/providers/dsh
  */
 
 import { realpath } from 'node:fs/promises'

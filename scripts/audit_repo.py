@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Open-source hygiene & security auditor for DSH MyGo.
+Open-source hygiene & security auditor for DSH Sora.
 
 Checks:
   1. Required open-source compliance files: LICENSE (MIT) and THIRD_PARTY_NOTICES.md.
   2. Zero real API secrets (`sk-[A-Za-z0-9_-]{12,}`, PEM private keys, etc.) in tracked/workspace files.
   3. Zero forbidden private/untracked files (`.credentials.yaml`, `.env`, `overlay.local/`, `*.local.*`).
   4. Deny-list terms check (built-in generic internal-leak guards + optional `--deny-word` /
-     `--deny-file` / `DSH_MYGO_DENY_WORDS` custom organization deny-list).
+     `--deny-file` / `DSH_SORA_DENY_WORDS` custom organization deny-list).
   5. Baseline integrity: `runtime/cordis.base-clean.yml` locks loopback host `'127.0.0.1'` and has no duplicate keys.
 """
 
@@ -143,7 +143,7 @@ def audit_repository(
     # 3. Compile extra deny-word patterns
     compiled_deny: list[tuple[str, re.Pattern[str]]] = list(DEFAULT_DENY_PATTERNS)
     extra_words = list(deny_words or [])
-    env_words = os.environ.get("DSH_MYGO_DENY_WORDS", "").strip()
+    env_words = os.environ.get("DSH_SORA_DENY_WORDS", "").strip()
     if env_words:
         extra_words.extend(w.strip() for w in env_words.split(",") if w.strip())
     for word in extra_words:
@@ -194,7 +194,7 @@ def audit_repository(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Audit DSH MyGo repository for open-source hygiene and security.")
+    parser = argparse.ArgumentParser(description="Audit DSH Sora repository for open-source hygiene and security.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root")
     parser.add_argument("--deny-word", action="append", default=[], help="Extra case-insensitive forbidden term (repeatable)")
     parser.add_argument("--deny-file", type=Path, help="Optional newline-delimited file of forbidden terms")

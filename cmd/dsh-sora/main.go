@@ -11,17 +11,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/dsh-mygo/dsh-mygo/internal/config"
-	"github.com/dsh-mygo/dsh-mygo/internal/credentials"
-	"github.com/dsh-mygo/dsh-mygo/internal/harness"
-	"github.com/dsh-mygo/dsh-mygo/internal/proxy"
-	"github.com/dsh-mygo/dsh-mygo/internal/singleinstance"
-	"github.com/dsh-mygo/dsh-mygo/internal/webview"
+	"github.com/boitar/dsh-sora/internal/config"
+	"github.com/boitar/dsh-sora/internal/credentials"
+	"github.com/boitar/dsh-sora/internal/harness"
+	"github.com/boitar/dsh-sora/internal/proxy"
+	"github.com/boitar/dsh-sora/internal/singleinstance"
+	"github.com/boitar/dsh-sora/internal/webview"
 	"github.com/egoist/mygo"
 )
 
 func main() {
-	log.SetPrefix("[dsh-mygo] ")
+	log.SetPrefix("[dsh-sora] ")
 	log.SetFlags(log.LstdFlags)
 
 	cfg, err := config.Load(os.Args[1:])

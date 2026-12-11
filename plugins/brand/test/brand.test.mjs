@@ -21,7 +21,7 @@ import {
   t,
 } from '../src/client/index.ts'
 
-describe('@dsh-mygo/dsh-brand', () => {
+describe('@dsh-sora/dsh-brand', () => {
   it('host plugin injects brand global, favicon link, and serves static SVG route', () => {
     const routes = new Map()
     const listeners = new Map()
@@ -44,7 +44,7 @@ describe('@dsh-mygo/dsh-brand', () => {
 
     const table = []
     listeners.get('webserver/index-inject')(table)
-    const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_MYGO_BRAND__')
+    const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_SORA_BRAND__')
     assert.ok(globalRow)
     assert.equal(globalRow.value.name, 'Custom Brand')
     assert.equal(globalRow.value.version, 'v0.2.1')
@@ -55,27 +55,27 @@ describe('@dsh-mygo/dsh-brand', () => {
 
     const scriptRow = table.find((r) => r.kind === 'script' && String(r.text).includes('__DSH_LOCALE__'))
     assert.ok(scriptRow)
-    const brandHeadRow = table.find((r) => r.kind === 'script' && r.placement === 'head' && String(r.text).includes('__DSH_MYGO_BRAND__'))
+    const brandHeadRow = table.find((r) => r.kind === 'script' && r.placement === 'head' && String(r.text).includes('__DSH_SORA_BRAND__'))
     assert.ok(brandHeadRow)
     assert.ok(String(brandHeadRow.text).includes('document.title='))
     // Execute injected bootstrap scripts in an isolated globalThis stub
     const prevBridge = globalThis.__DSH_LOCALE__
-    const prevBrand = globalThis.__DSH_MYGO_BRAND__
+    const prevBrand = globalThis.__DSH_SORA_BRAND__
     const prevDoc = globalThis.document
     delete globalThis.__DSH_LOCALE__
-    delete globalThis.__DSH_MYGO_BRAND__
+    delete globalThis.__DSH_SORA_BRAND__
     globalThis.document = { title: 'DeepSeek Harness' }
     try {
       new Function(String(brandHeadRow.text))()
-      assert.equal(globalThis.__DSH_MYGO_BRAND__?.name, 'Custom Brand')
+      assert.equal(globalThis.__DSH_SORA_BRAND__?.name, 'Custom Brand')
       assert.equal(globalThis.document.title, 'Custom Brand')
       new Function(String(scriptRow.text))()
       assert.ok(globalThis.__DSH_LOCALE__ && typeof globalThis.__DSH_LOCALE__.read === 'function')
     } finally {
       if (prevBridge === undefined) delete globalThis.__DSH_LOCALE__
       else globalThis.__DSH_LOCALE__ = prevBridge
-      if (prevBrand === undefined) delete globalThis.__DSH_MYGO_BRAND__
-      else globalThis.__DSH_MYGO_BRAND__ = prevBrand
+      if (prevBrand === undefined) delete globalThis.__DSH_SORA_BRAND__
+      else globalThis.__DSH_SORA_BRAND__ = prevBrand
       if (prevDoc === undefined) delete globalThis.document
       else globalThis.document = prevDoc
     }

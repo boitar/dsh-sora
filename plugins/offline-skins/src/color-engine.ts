@@ -4,7 +4,7 @@
  *
  * Shared cleanly between Host (`src/index.ts`) and Client (`src/client/index.ts`).
  *
- * @module @dsh-mygo/dsh-offline-skins/color-engine
+ * @module @dsh-sora/dsh-offline-skins/color-engine
  */
 
 export type ThemeAppearance = 'light' | 'dark'

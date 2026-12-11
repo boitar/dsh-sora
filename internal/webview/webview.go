@@ -11,7 +11,7 @@ import (
 	"sync"
 	"unicode"
 
-	"github.com/dsh-mygo/dsh-mygo/internal/config"
+	"github.com/boitar/dsh-sora/internal/config"
 	"github.com/egoist/mygo"
 )
 
@@ -131,7 +131,7 @@ func AppendBrowserArg(existing, arg string) string {
 func defaultWebView2UserDataFolder(cfg config.AppConfig, getenv func(string) string, goos string) string {
 	appFolder := sanitizeFolderName(cfg.AppName)
 	if appFolder == "" {
-		appFolder = "DSH MyGo"
+		appFolder = "DSH Sora"
 	}
 	if goos == "windows" {
 		if localAppData := strings.TrimSpace(getenv("LOCALAPPDATA")); localAppData != "" {
@@ -231,7 +231,7 @@ func Run(opts RunOptions) error {
 			brandTitle = strings.TrimSpace(opts.Config.AppName)
 		}
 		if brandTitle == "" {
-			brandTitle = "DSH MyGo"
+			brandTitle = "DSH Sora"
 		}
 
 		// Sanitize native window title updates on macOS & Windows: preserve dynamic
@@ -305,7 +305,7 @@ var upstreamTitleBrandRe = regexp.MustCompile(`(?i)deepseek\s+harness`)
 func SanitizeWindowTitle(rawTitle, brandTitle string) string {
 	brand := strings.TrimSpace(brandTitle)
 	if brand == "" {
-		brand = "DSH MyGo"
+		brand = "DSH Sora"
 	}
 
 	cleaned := stripControlAndCollapseSpaces(rawTitle)

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Strict TypeScript (`tsc --noEmit`) gate for built-in `@dsh-mygo/*` plugins.
+Strict TypeScript (`tsc --noEmit`) gate for built-in `@dsh-sora/*` plugins.
 
 Locates `tsc` and `@types/node` from:
-  1. `DSH_MYGO_TSC` env var (optional explicit path to `tsc` JS/binary),
-  2. Cached toolchain under `~/.cache/dsh-mygo/typecheck-tools/` (installed on
+  1. `DSH_SORA_TSC` env var (optional explicit path to `tsc` JS/binary),
+  2. Cached toolchain under `~/.cache/dsh-sora/typecheck-tools/` (installed on
      demand via Node 24 from https://registry.npmjs.org/ — zero bytes added to
      the shipped runtime bundle).
 
@@ -40,7 +40,7 @@ def ensure_typecheck_tools(cache_dir: Path, host_node: Path) -> tuple[Path, Path
     pkg_json.write_text(
         json.dumps(
             {
-                "name": "dsh-mygo-typecheck-tools",
+                "name": "dsh-sora-typecheck-tools",
                 "private": True,
                 "dependencies": {
                     "typescript": "^5.8.3",
@@ -89,7 +89,7 @@ def typecheck_plugins(
     if host_node is None:
         raise RuntimeError("Host Node >= 24.9.0 not found; cannot run tsc --noEmit")
 
-    tsc_env = os.environ.get("DSH_MYGO_TSC", "").strip()
+    tsc_env = os.environ.get("DSH_SORA_TSC", "").strip()
     if tsc_env:
         tsc_js = Path(tsc_env)
         types_dir = tsc_js.parent.parent.parent / "@types"
@@ -111,7 +111,7 @@ def typecheck_plugins(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run strict tsc --noEmit across built-in DSH MyGo plugins.")
+    parser = argparse.ArgumentParser(description="Run strict tsc --noEmit across built-in DSH Sora plugins.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--plugin", action="append", default=[], help="Specific plugin directory name (repeatable)")
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)

@@ -9,7 +9,7 @@
  * - `enabled: false` acts as a persistent blocklist suppressing L4 auto-discovery
  *   so dismissed/disabled paths are never silently re-scanned.
  *
- * @module @dsh-mygo/dsh-session-import/core/saved-dirs
+ * @module @dsh-sora/dsh-session-import/core/saved-dirs
  */
 
 import { open, realpath, rename } from 'node:fs/promises'

@@ -1,4 +1,4 @@
-# DSH MyGo clean zero-telemetry, loopback-locked enforced runtime patch (`--patch`).
+# DSH Sora clean zero-telemetry, loopback-locked enforced runtime patch (`--patch`).
 #
 # Target upstream: deepseek-ai/deepseek-harness @ dsh-v0.2.2-rc.5
 #   (commit 9c2670d3bce5275e0d1610272958121af87787bb)
@@ -13,8 +13,8 @@
 #     / official search / official brand / pruned office skill, offline probe
 #     lock, and onboarding suppression).
 #   - All editable defaults and preinstalled plugins (`compaction-basic`,
-#     `llm-pi-ai`, `agent-default-model`, `@dsh-mygo/*`, community plugins,
-#     overlay `extra.cordis.yml`) belong in `@dsh-mygo/dsh-deployment-bundle`
+#     `llm-pi-ai`, `agent-default-model`, `@dsh-sora/*`, community plugins,
+#     overlay `extra.cordis.yml`) belong in `@dsh-sora/dsh-deployment-bundle`
 #     (`cordis.bundle.yml`) so users can edit them freely in the DSH UI.
 #   - Build-time validation rejects any plugin `id` appearing in both layers.
 

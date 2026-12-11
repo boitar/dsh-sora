@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Shared build, verification, and cross-platform packaging helpers for DSH MyGo.
+Shared build, verification, and cross-platform packaging helpers for DSH Sora.
 
 Provides:
   - Automatic host Node >= 24.9.0 detection (nvm / fnm / homebrew / cache / PATH)
@@ -31,7 +31,7 @@ from typing import Any
 
 NPM_REGISTRY = "https://registry.npmjs.org/"
 MIN_NODE_VERSION = (24, 9, 0)
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "dsh-mygo"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "dsh-sora"
 
 # Mach-O & PE constants
 PE_MACHINE_AMD64 = 0x8664
@@ -99,7 +99,7 @@ def _probe_node_version(node_bin: Path) -> tuple[int, int, int] | None:
 def find_host_node24(cache_dir: Path | None = None) -> Path | None:
     """Locate an executable host Node >= 24.9.0 across env, cache, nvm, fnm, homebrew, and PATH."""
     candidates: list[Path] = []
-    if env_node := os.environ.get("DSH_MYGO_NODE24", "").strip():
+    if env_node := os.environ.get("DSH_SORA_NODE24", "").strip():
         candidates.append(Path(env_node))
 
     search_caches = [DEFAULT_CACHE_DIR]
@@ -150,7 +150,7 @@ def find_host_node24(cache_dir: Path | None = None) -> Path | None:
 def _download_file(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + f".tmp-{os.getpid()}")
-    req = urllib.request.Request(url, headers={"User-Agent": "dsh-mygo-builder/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "dsh-sora-builder/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, tmp.open("wb") as out:
             shutil.copyfileobj(resp, out, length=1024 * 1024)
@@ -503,7 +503,7 @@ def build_go_binary(
     staging_dir: Path | None = None,
 ) -> Path:
     """
-    Build `cmd/dsh-mygo` with CGO_ENABLED=0. When `overlay_app_json` or
+    Build `cmd/dsh-sora` with CGO_ENABLED=0. When `overlay_app_json` or
     `windows_syso_path` is provided, stages an isolated temporary Go source copy
     so tracked repository files are NEVER mutated.
     """
@@ -528,7 +528,7 @@ def build_go_binary(
             if overlay_app_json is not None:
                 shutil.copy2(overlay_app_json, temp_src / "internal" / "config" / "defaults" / "app.json")
             if windows_syso_path is not None and goos == "windows":
-                shutil.copy2(windows_syso_path, temp_src / "cmd" / "dsh-mygo" / "rsrc_windows_amd64.syso")
+                shutil.copy2(windows_syso_path, temp_src / "cmd" / "dsh-sora" / "rsrc_windows_amd64.syso")
             build_cwd = temp_src
 
         env = os.environ.copy()
@@ -544,7 +544,7 @@ def build_go_binary(
                 f"-ldflags={ldflags}",
                 "-o",
                 str(output_bin.resolve()),
-                "./cmd/dsh-mygo",
+                "./cmd/dsh-sora",
             ],
             cwd=str(build_cwd),
             env=env,
@@ -975,7 +975,7 @@ def patch_llm_pi_ai_package(pkg_dir: Path, patch_file: Path) -> dict[str, bool]:
 
 # ── Offline plugin-manager & RC preview notice surgical runtime patches ───────
 
-def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyGo") -> dict[str, bool]:
+def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH Sora") -> dict[str, bool]:
     """
     Keep `@deepseek-ai/dsh-client-ui-plugin-manager`'s local plugin management and
     configuration UI intact while completely disabling public npm/npmmirror ping
@@ -989,7 +989,7 @@ def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyG
 
     js_text = lib_js.read_text(encoding="utf-8")
     js_patched = False
-    if "/* dsh-mygo-offline-probe-disabled */" not in js_text:
+    if "/* dsh-sora-offline-probe-disabled */" not in js_text:
         replacements = [
             (
                 "registryProbeEnabled: z.boolean().default(true),",
@@ -997,7 +997,7 @@ def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyG
             ),
             (
                 "async probe() {",
-                "async probe() { /* dsh-mygo-offline-probe-disabled */ return null;",
+                "async probe() { /* dsh-sora-offline-probe-disabled */ return null;",
             ),
         ]
         for idx, (old, new) in enumerate(replacements, 1):
@@ -1013,7 +1013,7 @@ def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyG
     src_patched = False
     if src_ts.is_file():
         ts_text = src_ts.read_text(encoding="utf-8")
-        if "/* dsh-mygo-offline-probe-disabled */" not in ts_text:
+        if "/* dsh-sora-offline-probe-disabled */" not in ts_text:
             replacements = [
                 (
                     "registryProbeEnabled: z.boolean().default(true),",
@@ -1021,7 +1021,7 @@ def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyG
                 ),
                 (
                     "private async probe(): Promise<string | null> {",
-                    "private async probe(): Promise<string | null> { /* dsh-mygo-offline-probe-disabled */ return null;",
+                    "private async probe(): Promise<string | null> { /* dsh-sora-offline-probe-disabled */ return null;",
                 ),
             ]
             for idx, (old, new) in enumerate(replacements, 1):
@@ -1033,7 +1033,7 @@ def patch_ui_plugin_manager_offline(pkg_dir: Path, *, brand_name: str = "DSH MyG
             src_ts.write_text(ts_text, encoding="utf-8")
             src_patched = True
 
-    safe_brand = (brand_name or "DSH MyGo").strip().replace("`", "").replace("${", "")
+    safe_brand = (brand_name or "DSH Sora").strip().replace("`", "").replace("${", "")
     client_js = pkg_dir / "lib" / "client.js"
     if client_js.is_file():
         c_text = client_js.read_text(encoding="utf-8")
@@ -1064,7 +1064,7 @@ def patch_remove_welcome_notice(pkg_dir: Path) -> dict[str, bool]:
         "()=>ctx.slots.register({name:`settings.onboarding`,id:`welcome-notice`,"
         "order:-100,inject:welcomeInjected},WelcomeNotice));"
     )
-    js_marker = "/* dsh-mygo-welcome-notice-removed */"
+    js_marker = "/* dsh-sora-welcome-notice-removed */"
     if js_marker not in js_text:
         if js_target not in js_text:
             raise RuntimeError(
@@ -1110,7 +1110,7 @@ def patch_remove_preview_badge(pkg_dir: Path) -> dict[str, bool]:
     js_text = client_js.read_text(encoding="utf-8")
     js_patched = False
     js_target = ",(0,react_jsx_runtime.jsx)(`span`,{className:HeroShell_module_css_default.previewBadge,children:t(`hero.preview`)})"
-    js_marker = "/* dsh-mygo-preview-badge-removed */"
+    js_marker = "/* dsh-sora-preview-badge-removed */"
     if js_marker not in js_text:
         if js_target not in js_text:
             raise RuntimeError(
@@ -1158,7 +1158,7 @@ _DSH_ANNOTATION_FAIL_OPEN_ANCHOR = (
 
 _DSH_ANNOTATION_FAIL_CLOSED_REPLACEMENT = (
     "function deniedByConnection(ctx, req, res) {\n"
-    "  /* dsh-mygo-annotation-fail-closed */\n"
+    "  /* dsh-sora-annotation-fail-closed */\n"
     "  let rejection;\n"
     "  try {\n"
     "    const connection = (ctx?.reflect && typeof ctx.reflect.get === 'function' ? ctx.reflect.get('connection') : undefined)\n"
@@ -1200,7 +1200,7 @@ def patch_dsh_annotation_fail_closed(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-annotation bundle missing: {lib_js}")
 
     js_text = lib_js.read_text(encoding="utf-8")
-    marker = "/* dsh-mygo-annotation-fail-closed */"
+    marker = "/* dsh-sora-annotation-fail-closed */"
     if marker in js_text:
         return {"libJsPatched": False}
 
@@ -1218,7 +1218,7 @@ def patch_dsh_annotation_fail_closed(pkg_dir: Path) -> dict[str, bool]:
 
 # ── Two-layer Cordis architecture: enforced `--patch` vs editable bundle ─────
 
-DEPLOYMENT_BUNDLE_NAME = "@dsh-mygo/dsh-deployment-bundle"
+DEPLOYMENT_BUNDLE_NAME = "@dsh-sora/dsh-deployment-bundle"
 DEPLOYMENT_BUNDLE_PATCH_FILE = "cordis.bundle.yml"
 
 _TOP_LEVEL_ID_RE = re.compile(r"^-\s+id:\s+['\"]?([A-Za-z0-9_.-]+)['\"]?\s*(?:#.*)?$")
@@ -1273,7 +1273,7 @@ def assert_disjoint_cordis_layers(enforced_yaml: str, bundle_yaml: str) -> None:
     """
     Hard build-time gate: fail immediately if any Cordis plugin `id` appears in
     BOTH the top-level enforced `--patch` layer (`cordis.base-clean.yml`) and
-    the editable deployment bundle (`@dsh-mygo/dsh-deployment-bundle`).
+    the editable deployment bundle (`@dsh-sora/dsh-deployment-bundle`).
     """
     overlap = sorted(extract_cordis_plugin_ids(enforced_yaml) & extract_cordis_plugin_ids(bundle_yaml))
     if overlap:
@@ -1292,8 +1292,8 @@ def assemble_deployment_bundle(
     version: str = "0.2.1",
 ) -> Path:
     """
-    Materialize the native DSH profile bundle `@dsh-mygo/dsh-deployment-bundle`
-    under `<dsh_nm_dir>/@dsh-mygo/dsh-deployment-bundle/` with `package.json`
+    Materialize the native DSH profile bundle `@dsh-sora/dsh-deployment-bundle`
+    under `<dsh_nm_dir>/@dsh-sora/dsh-deployment-bundle/` with `package.json`
     (`dsh.bundle.patch: "./cordis.bundle.yml"`) and `cordis.bundle.yml`.
     """
     if enforced_yaml is not None:
@@ -1308,7 +1308,7 @@ def assemble_deployment_bundle(
         "name": DEPLOYMENT_BUNDLE_NAME,
         "version": version,
         "private": True,
-        "description": "Editable deployment defaults and preinstalled plugins bundle for DSH MyGo.",
+        "description": "Editable deployment defaults and preinstalled plugins bundle for DSH Sora.",
         "license": "MIT",
         "exports": {
             f"./{DEPLOYMENT_BUNDLE_PATCH_FILE}": f"./{DEPLOYMENT_BUNDLE_PATCH_FILE}",
@@ -1439,7 +1439,7 @@ def patch_settings_general_version_label(pkg_dir: Path) -> dict[str, bool]:
 
 def patch_brand_document_title(
     dsh_nm_dir: Path,
-    brand_name: str = "DSH MyGo",
+    brand_name: str = "DSH Sora",
 ) -> dict[str, bool]:
     """
     Replace hardcoded `DeepSeek Harness` document title defaults so dynamic
@@ -1449,7 +1449,7 @@ def patch_brand_document_title(
          -> `<title>{html.escape(brand_name, quote=True)}</title>`.
       2. `@deepseek-ai/dsh-client-ui-layout/lib/client.js`:
          `const productTitle=`DeepSeek Harness`;` -> dynamic lookup of
-         `globalThis.__DSH_MYGO_BRAND__?.name` with `json.dumps(brand_name)` fallback
+         `globalThis.__DSH_SORA_BRAND__?.name` with `json.dumps(brand_name)` fallback
          (never raw template-literal interpolation).
       3. `@deepseek-ai/dsh-client-ui-layout/src/client/AppFrame.tsx` (if present):
          updates `const productTitle = ...` consistently.
@@ -1457,7 +1457,7 @@ def patch_brand_document_title(
     Idempotent; raises FileNotFoundError if required files are missing and
     RuntimeError if any expected upstream anchor cannot be found.
     """
-    safe_brand = (brand_name or "DSH MyGo").strip() or "DSH MyGo"
+    safe_brand = (brand_name or "DSH Sora").strip() or "DSH Sora"
 
     # 1. @deepseek-ai/dsh-web-frontend/dist/index.html
     index_html = dsh_nm_dir / "@deepseek-ai" / "dsh-web-frontend" / "dist" / "index.html"
@@ -1486,9 +1486,9 @@ def patch_brand_document_title(
         raise FileNotFoundError(f"Expected dsh-client-ui-layout client bundle missing: {layout_js}")
 
     brand_json = json.dumps(safe_brand, ensure_ascii=False)
-    marker = "/* dsh-mygo-brand-title */"
+    marker = "/* dsh-sora-brand-title */"
     js_old = "const productTitle=`DeepSeek Harness`;"
-    js_new = f"const productTitle={marker}(globalThis.__DSH_MYGO_BRAND__?.name||{brand_json});"
+    js_new = f"const productTitle={marker}(globalThis.__DSH_SORA_BRAND__?.name||{brand_json});"
 
     js_text = layout_js.read_text(encoding="utf-8")
     layout_js_patched = False
@@ -1509,7 +1509,7 @@ def patch_brand_document_title(
         tsx_old = "const productTitle = process.env.DSH_CLIENT_TITLE ?? t('brand.localBuild')"
         tsx_new = (
             f"const productTitle = {marker} "
-            f"((globalThis as {{ __DSH_MYGO_BRAND__?: {{ name?: string }} }}).__DSH_MYGO_BRAND__?.name || {brand_json})"
+            f"((globalThis as {{ __DSH_SORA_BRAND__?: {{ name?: string }} }}).__DSH_SORA_BRAND__?.name || {brand_json})"
         )
         if marker not in tsx_text:
             if tsx_old not in tsx_text:
@@ -1547,7 +1547,7 @@ _DSH_ARTIFACT_DIVISION_PROMPT = (
 
 _DSH_ARTIFACT_PROMPT_REPLACEMENT = (
     "function registerPromptSection(ctx, service) {\n"
-    "\t/* dsh-mygo-artifact-reactive-and-division */\n"
+    "\t/* dsh-sora-artifact-reactive-and-division */\n"
     "\tconst mountPrompt = (targetCtx) => {\n"
     '\t\tconst systemPrompt = targetCtx?.systemPrompt ?? (typeof targetCtx?.get === "function" ? targetCtx.get("systemPrompt") : undefined);\n'
     "\t\tif (systemPrompt === undefined) return;\n"
@@ -1580,7 +1580,7 @@ _DSH_ARTIFACT_SKILL_ANCHOR = (
 
 _DSH_ARTIFACT_SKILL_REPLACEMENT = (
     "function registerSkill(ctx, service) {\n"
-    "\t/* dsh-mygo-artifact-reactive-skill */\n"
+    "\t/* dsh-sora-artifact-reactive-skill */\n"
     "\tconst mountSkill = (targetCtx) => {\n"
     '\t\tconst skills = targetCtx?.skills ?? (typeof targetCtx?.get === "function" ? targetCtx.get("skills") : undefined);\n'
     "\t\tif (skills === undefined) return;\n"
@@ -1674,7 +1674,7 @@ _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR = (
 )
 
 _DSH_ARTIFACT_CLIENT_TOOLVIEW_REPLACEMENT = (
-    "function se(y){/* dsh-mygo-artifact-card-and-event */"
+    "function se(y){/* dsh-sora-artifact-card-and-event */"
     'let A=typeof y.t=="function"?y.t:f=>f,D=ue(y.block),rawArgs=Ue(y.block),z=At[D.command],'
     'T=A("row.openTitle",{name:D.name}),Q=typeof y.revealArtifact=="function"||typeof y.showArtifact=="function",'
     "le=i.useRef(!D.settled),ve=i.useRef(!1),evSent=i.useRef(!1);"
@@ -1756,7 +1756,7 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
     # 1. Patch lib/index.js
     idx_raw = index_js.read_text(encoding="utf-8")
     idx_patched = False
-    if "/* dsh-mygo-artifact-reactive-and-division */" not in idx_raw:
+    if "/* dsh-sora-artifact-reactive-and-division */" not in idx_raw:
         norm = idx_raw.replace("\r\n", "\n")
         if _DSH_ARTIFACT_PROMPT_ANCHOR not in norm:
             raise RuntimeError(
@@ -1786,7 +1786,7 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
     # 3. Patch lib/client.js (explicit Artifact card, real-time refresh listener, empty-state example)
     cli_raw = client_js.read_text(encoding="utf-8")
     cli_patched = False
-    if "/* dsh-mygo-artifact-card-and-event */" not in cli_raw:
+    if "/* dsh-sora-artifact-card-and-event */" not in cli_raw:
         replacements: tuple[tuple[str, str, str], ...] = (
             ("zh-locale", _DSH_ARTIFACT_CLIENT_ZH_ANCHOR, _DSH_ARTIFACT_CLIENT_ZH_REPLACEMENT),
             ("en-locale", _DSH_ARTIFACT_CLIENT_EN_ANCHOR, _DSH_ARTIFACT_CLIENT_EN_REPLACEMENT),
@@ -1823,8 +1823,8 @@ _SIDEBAR_PANEL_PINS_ANCHOR = (
 )
 
 _SIDEBAR_PANEL_PINS_REPLACEMENT = (
-    "/* dsh-mygo-sidebar-panel-prefs */"
-    "const SIDEBAR_PREFS_STORAGE_KEY=`dsh-mygo.sidebar-panels.v1`;"
+    "/* dsh-sora-sidebar-panel-prefs */"
+    "const SIDEBAR_PREFS_STORAGE_KEY=`dsh-sora.sidebar-panels.v1`;"
     "const NO_PANELS=[];"
     "function normalizeSidebarIdList(raw){"
     "if(!Array.isArray(raw))return[];"
@@ -1880,7 +1880,7 @@ _SIDEBAR_PANEL_PINS_REPLACEMENT = (
     "if(p<1)rafRef.current=requestAnimationFrame(step);else rafRef.current=0};"
     "rafRef.current=requestAnimationFrame(step);"
     "return()=>{if(rafRef.current){cancelAnimationFrame(rafRef.current);rafRef.current=0}}},[collapsed]);"
-    "return(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-mygo-whisper-wrap`,children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:`dsh-mygo-whisper-btn`,\"data-sidebar-nav-collapse\":`true`,\"aria-expanded\":!collapsed,\"aria-label\":label,title:label,onClick:onToggle,children:[(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-mygo-whisper-line`,\"aria-hidden\":`true`}),(0,react_jsx_runtime.jsx)(`svg`,{className:`dsh-mygo-whisper-svg`,width:16,height:14,viewBox:`0 0 16 14`,fill:`none`,\"aria-hidden\":`true`,children:(0,react_jsx_runtime.jsx)(`path`,{ref:pathRef,d:`M 0 7 L 8 `+yRef.current.toFixed(2)+` L 16 7`,stroke:`currentColor`,strokeWidth:`1.25`,strokeLinecap:`round`,strokeLinejoin:`round`})}),(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-mygo-whisper-line`,\"aria-hidden\":`true`})]})})}"
+    "return(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-sora-whisper-wrap`,children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:`dsh-sora-whisper-btn`,\"data-sidebar-nav-collapse\":`true`,\"aria-expanded\":!collapsed,\"aria-label\":label,title:label,onClick:onToggle,children:[(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-sora-whisper-line`,\"aria-hidden\":`true`}),(0,react_jsx_runtime.jsx)(`svg`,{className:`dsh-sora-whisper-svg`,width:16,height:14,viewBox:`0 0 16 14`,fill:`none`,\"aria-hidden\":`true`,children:(0,react_jsx_runtime.jsx)(`path`,{ref:pathRef,d:`M 0 7 L 8 `+yRef.current.toFixed(2)+` L 16 7`,stroke:`currentColor`,strokeWidth:`1.25`,strokeLinecap:`round`,strokeLinejoin:`round`})}),(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-sora-whisper-line`,\"aria-hidden\":`true`})]})})}"
 )
 
 _SIDEBAR_CSS_ANCHOR = (
@@ -1888,25 +1888,25 @@ _SIDEBAR_CSS_ANCHOR = (
 )
 
 _SIDEBAR_CSS_REPLACEMENT = (
-    ".dsh-mygo-nav-block{grid-area:2/2;display:flex;flex-direction:column;min-width:0}"
-    "[data-windows-titlebar] .hHd-Xa_collapsed .dsh-mygo-nav-block{display:none}"
-    ".dsh-mygo-nav-collapse{display:grid;grid-template-rows:1fr;margin-top:0;"
+    ".dsh-sora-nav-block{grid-area:2/2;display:flex;flex-direction:column;min-width:0}"
+    "[data-windows-titlebar] .hHd-Xa_collapsed .dsh-sora-nav-block{display:none}"
+    ".dsh-sora-nav-collapse{display:grid;grid-template-rows:1fr;margin-top:0;"
     "transition:grid-template-rows 180ms cubic-bezier(.2,.8,.2,1),margin-top 180ms cubic-bezier(.2,.8,.2,1)}"
-    ".dsh-mygo-nav-collapse[data-collapsed=true]{grid-template-rows:0fr;margin-top:0}"
-    ".dsh-mygo-nav-collapse-inner{overflow:hidden;min-height:0;opacity:1;transform:translateY(0);"
+    ".dsh-sora-nav-collapse[data-collapsed=true]{grid-template-rows:0fr;margin-top:0}"
+    ".dsh-sora-nav-collapse-inner{overflow:hidden;min-height:0;opacity:1;transform:translateY(0);"
     "transition:opacity 180ms cubic-bezier(.2,.8,.2,1),transform 180ms cubic-bezier(.2,.8,.2,1)}"
-    ".dsh-mygo-nav-collapse[data-collapsed=true] .dsh-mygo-nav-collapse-inner{"
+    ".dsh-sora-nav-collapse[data-collapsed=true] .dsh-sora-nav-collapse-inner{"
     "opacity:0;transform:translateY(-4px);pointer-events:none}"
-    ".dsh-mygo-whisper-wrap{padding:2px 12px 3px;flex:none}"
-    ".dsh-mygo-whisper-btn{appearance:none;background:0 0;border:none;padding:0;margin:0;width:100%;height:14px;"
+    ".dsh-sora-whisper-wrap{padding:2px 12px 3px;flex:none}"
+    ".dsh-sora-whisper-btn{appearance:none;background:0 0;border:none;padding:0;margin:0;width:100%;height:14px;"
     "display:flex;align-items:center;justify-content:center;cursor:pointer;color:currentColor;opacity:.28;"
     "transition:opacity 160ms cubic-bezier(.2,.8,.2,1)}"
-    ".dsh-mygo-whisper-btn:hover,.dsh-mygo-whisper-btn:focus-visible{opacity:.85}"
-    ".dsh-mygo-whisper-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid "
+    ".dsh-sora-whisper-btn:hover,.dsh-sora-whisper-btn:focus-visible{opacity:.85}"
+    ".dsh-sora-whisper-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid "
     "var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px;border-radius:3px}"
-    ".dsh-mygo-whisper-line{flex:1;height:1.25px;background:currentColor;border-radius:1px}"
-    ".dsh-mygo-whisper-svg{flex:none;display:block;overflow:visible}"
-    "@media (prefers-reduced-motion:reduce){.dsh-mygo-nav-collapse,.dsh-mygo-nav-collapse-inner,.dsh-mygo-whisper-btn{transition:none}}"
+    ".dsh-sora-whisper-line{flex:1;height:1.25px;background:currentColor;border-radius:1px}"
+    ".dsh-sora-whisper-svg{flex:none;display:block;overflow:visible}"
+    "@media (prefers-reduced-motion:reduce){.dsh-sora-nav-collapse,.dsh-sora-nav-collapse-inner,.dsh-sora-whisper-btn{transition:none}}"
     ".hHd-Xa_panelList{flex-direction:column;flex:none;gap:2px;margin-bottom:4px;display:flex}"
 )
 
@@ -1948,9 +1948,9 @@ _SIDEBAR_NAV_RENDER_ANCHOR = (
 )
 
 _SIDEBAR_NAV_RENDER_REPLACEMENT = (
-    "orderedPanels.length>0&&(0,react_jsx_runtime.jsxs)(`div`,{className:`dsh-mygo-nav-block`,children:["
-    "(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-mygo-nav-collapse`,\"data-collapsed\":wide&&navCollapsed?`true`:`false`,"
-    "children:(0,react_jsx_runtime.jsx)(`div`,{ref:navInnerRef,className:`dsh-mygo-nav-collapse-inner`,"
+    "orderedPanels.length>0&&(0,react_jsx_runtime.jsxs)(`div`,{className:`dsh-sora-nav-block`,children:["
+    "(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-sora-nav-collapse`,\"data-collapsed\":wide&&navCollapsed?`true`:`false`,"
+    "children:(0,react_jsx_runtime.jsx)(`div`,{ref:navInnerRef,className:`dsh-sora-nav-collapse-inner`,"
     "\"aria-hidden\":wide&&navCollapsed?`true`:void 0,children:(0,react_jsx_runtime.jsxs)(`nav`,"
     "{className:SidebarRoot_module_css_default.panelList,\"aria-label\":t(`panels.label`),children:["
     "orderedPanels.filter(({id})=>!hasEntryActions||!unpinned.includes(id)).map(({id,label})=>"
@@ -1998,15 +1998,15 @@ _SIDEBAR_APPLY_REPLACEMENT = (
     "setOrder:order=>{panelPins.setOrder(order)},"
     "setNavCollapsed:collapsed=>{panelPins.setNavCollapsed(collapsed)},"
     "reset:()=>{panelPins.reset()}};"
-    "ctx.effect(()=>{const prevGlobal=globalThis.__DSH_MYGO_SIDEBAR_PREFS__;"
-    "globalThis.__DSH_MYGO_SIDEBAR_PREFS__=sidebarPanelPrefsService;"
+    "ctx.effect(()=>{const prevGlobal=globalThis.__DSH_SORA_SIDEBAR_PREFS__;"
+    "globalThis.__DSH_SORA_SIDEBAR_PREFS__=sidebarPanelPrefsService;"
     "let disposeProvided;"
     "if(typeof ctx.provide===`function`){disposeProvided=ctx.provide(`sidebarPanelPrefs`,sidebarPanelPrefsService)}"
     "else if(ctx.reflect&&typeof ctx.reflect.provide===`function`){disposeProvided=ctx.reflect.provide(`sidebarPanelPrefs`,sidebarPanelPrefsService)}"
     "return()=>{if(typeof disposeProvided===`function`)disposeProvided();"
-    "if(globalThis.__DSH_MYGO_SIDEBAR_PREFS__===sidebarPanelPrefsService){"
-    "if(prevGlobal===void 0)delete globalThis.__DSH_MYGO_SIDEBAR_PREFS__;"
-    "else globalThis.__DSH_MYGO_SIDEBAR_PREFS__=prevGlobal}}},`ui-sidebar: panel prefs service`);"
+    "if(globalThis.__DSH_SORA_SIDEBAR_PREFS__===sidebarPanelPrefsService){"
+    "if(prevGlobal===void 0)delete globalThis.__DSH_SORA_SIDEBAR_PREFS__;"
+    "else globalThis.__DSH_SORA_SIDEBAR_PREFS__=prevGlobal}}},`ui-sidebar: panel prefs service`);"
     "const entryActions={getSnapshot:()=>ctx.slots.entriesOfSlot(`sidebar.panellist.actions`).length>0,"
     "subscribe:listener=>ctx.slots.subscribe(`sidebar.panellist.actions`,listener)};"
     "const injectProps=()=>({startSession:workspaceId=>{workspaceNavigation.startSession(workspaceId)},"
@@ -2022,7 +2022,7 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
     Patch `@deepseek-ai/dsh-client-ui-sidebar/lib/client.js` (the runtime module
     loaded by DSH's client module loader; upstream `src/` is type-reference only):
       1. Persist `{ unpinned, order, navCollapsed }` in `localStorage` under
-         `dsh-mygo.sidebar-panels.v1` with try/catch fallback and cross-tab
+         `dsh-sora.sidebar-panels.v1` with try/catch fallback and cross-tab
          `storage` event sync cleaned up on plugin dispose.
       2. Lift the `FIXED_PANEL_ID = 'plugins'` lock so every `sidebar.panellist`
          entry (including `plugins`) can be unpinned and re-pinned.
@@ -2032,7 +2032,7 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
          below the top nav and above Workspaces, with rAF chevron morph,
          `prefers-reduced-motion`, `aria-hidden` + `inert`, and bilingual labels.
       5. Expose shared `sidebarPanelPrefs` via `ctx.provide` / `ctx.reflect.provide`
-         and `globalThis.__DSH_MYGO_SIDEBAR_PREFS__` with dispose cleanup.
+         and `globalThis.__DSH_SORA_SIDEBAR_PREFS__` with dispose cleanup.
 
     Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
     RuntimeError if any upstream anchor is absent.
@@ -2042,7 +2042,7 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-client-ui-sidebar client bundle missing: {client_js}")
 
     raw = client_js.read_text(encoding="utf-8")
-    if "/* dsh-mygo-sidebar-panel-prefs */" in raw:
+    if "/* dsh-sora-sidebar-panel-prefs */" in raw:
         return {"clientJsPatched": False}
 
     replacements: tuple[tuple[str, str, str], ...] = (
@@ -2086,7 +2086,7 @@ _ENTRY_CUSTOM_ROW_ANCHOR = (
     "children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton,"
 )
 _ENTRY_CUSTOM_ROW_REPLACEMENT = (
-    "/* dsh-mygo-entry-customization-visible-pin */"
+    "/* dsh-sora-entry-customization-visible-pin */"
     "moreEntries.map(entry=>(0,react_jsx_runtime.jsxs)(`div`,{"
     "className:region===`sidebar`?EntryMenu_module_css_default.sidebarEntry:void 0,"
     "onContextMenu:region===`sidebar`?event=>{event.preventDefault();event.stopPropagation();onDismiss();onPinnedChange(entry.id,!entry.pinned)}:void 0,"
@@ -2128,7 +2128,7 @@ def patch_entry_customization_visible_pin(pkg_dir: Path) -> dict[str, bool]:
         )
 
     raw = client_js.read_text(encoding="utf-8")
-    if "/* dsh-mygo-entry-customization-visible-pin */" in raw:
+    if "/* dsh-sora-entry-customization-visible-pin */" in raw:
         return {"clientJsPatched": False}
 
     replacements: tuple[tuple[str, str, str], ...] = (

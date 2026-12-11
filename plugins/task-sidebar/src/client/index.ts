@@ -1,11 +1,11 @@
 /**
- * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-mygo/dsh-task-sidebar`.
+ * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-task-sidebar`.
  *
  * Registers at `priority: -10` on `kind: 'single'` slot `sidebar.workspaces`
  * (without re-declaring native child slots) so disabling this plugin restores
  * the official `WorkspaceBrowser` (`priority: 0`) untouched.
  *
- * @module @dsh-mygo/dsh-task-sidebar/client
+ * @module @dsh-sora/dsh-task-sidebar/client
  */
 
 import {
@@ -92,8 +92,8 @@ export * from '../core/rules.ts'
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
-export const LOCALE_NAMESPACE = 'dshMyGoTaskSidebar'
-export const API_STATE_URL = './api/dsh-mygo/task-sidebar/state'
+export const LOCALE_NAMESPACE = 'dshSoraTaskSidebar'
+export const API_STATE_URL = './api/dsh-sora/task-sidebar/state'
 export const SIDEBAR_SLOT_PRIORITY = -10
 export const UNDO_TOAST_MS = 5000
 export const SEARCH_DEBOUNCE_MS = 150
@@ -2432,7 +2432,7 @@ export function apply(ctx: TaskSidebarClientContext): void {
   }
 
   if (typeof ctx.effect === 'function') {
-    ctx.effect(registerLocales, 'dsh-mygo-task-sidebar:locales')
+    ctx.effect(registerLocales, 'dsh-sora-task-sidebar:locales')
   } else {
     registerLocales()
   }
