@@ -766,3 +766,90 @@ func TestWriteUserProviderPatchWithBundlePreservesPresetModels(t *testing.T) {
 		t.Fatalf("Case 4 expected custom-oss + qwen3-coder, got:\n%s", string(raw4))
 	}
 }
+
+func TestFilterFixedDrivesAndBridgeConfigContract(t *testing.T) {
+	// Bitmask: A (0)=removable, C (2)=fixed, D (3)=fixed, E (4)=CDROM, Z (25)=remote
+	mask := uint32((1 << 0) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 25))
+	types := map[string]uint32{
+		`A:\`: winDriveRemovable,
+		`C:\`: winDriveFixed,
+		`D:\`: winDriveFixed,
+		`E:\`: winDriveCDROM,
+		`Z:\`: winDriveRemote,
+	}
+	got := filterFixedDrives(mask, func(root string) uint32 { return types[root] })
+	if len(got) != 2 || got[0] != `C:\` || got[1] != `D:\` {
+		t.Fatalf("filterFixedDrives() = %#v, want [C:\\ D:\\]", got)
+	}
+	// Empty mask returns non-nil empty slice
+	empty := filterFixedDrives(0, func(string) uint32 { return winDriveFixed })
+	if empty == nil || len(empty) != 0 {
+		t.Fatalf("filterFixedDrives(0) = %#v, want non-nil empty slice", empty)
+	}
+
+	// Verify /__dsh_mygo/api/bridge-config exposes fixedDrives array (default & injected)
+	backend := newMockDSHBackend(t)
+	defer backend.Close()
+	cfg, _ := config.Defaults()
+	cfg.DSHHome = t.TempDir()
+
+	srv, err := Start(context.Background(), Options{
+		AppConfig:  cfg,
+		BackendURL: backend.URL,
+		TokenURL:   backend.URL + "/?token=boot-token-abc123",
+		FixedDrives: func() []string {
+			return []string{`C:\`, `D:\`}
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.Start() error = %v", err)
+	}
+	defer srv.Close(context.Background())
+
+	req, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/__dsh_mygo/api/bridge-config", nil)
+	req.Header.Set(BridgeHeaderName, "1")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET bridge-config: %v", err)
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		OK           bool            `json:"ok"`
+		CSRFToken    string          `json:"csrfToken"`
+		Capabilities map[string]bool `json:"capabilities"`
+		FixedDrives  []string        `json:"fixedDrives"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode bridge-config: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !body.OK || len(body.FixedDrives) != 2 || body.FixedDrives[0] != `C:\` || body.FixedDrives[1] != `D:\` {
+		t.Fatalf("unexpected bridge-config fixedDrives: status=%d body=%+v", resp.StatusCode, body)
+	}
+
+	// Default non-Windows platform returns JSON array `[]` (never null).
+	srvDefault, err := Start(context.Background(), Options{
+		AppConfig:  cfg,
+		BackendURL: backend.URL,
+		TokenURL:   backend.URL + "/?token=boot-token-abc123",
+	})
+	if err != nil {
+		t.Fatalf("proxy.Start() default error = %v", err)
+	}
+	defer srvDefault.Close(context.Background())
+
+	req2, _ := http.NewRequest(http.MethodGet, srvDefault.BaseURL()+"/__dsh_mygo/api/bridge-config", nil)
+	req2.Header.Set(BridgeHeaderName, "1")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET default bridge-config: %v", err)
+	}
+	defer resp2.Body.Close()
+	var rawBuf bytes.Buffer
+	_, _ = rawBuf.ReadFrom(resp2.Body)
+	if !strings.Contains(rawBuf.String(), `"fixedDrives":[]`) {
+		t.Fatalf("expected non-null empty JSON array for fixedDrives on non-Windows, got: %s", rawBuf.String())
+	}
+}

@@ -43,6 +43,8 @@ type Options struct {
 	PreferredPort int
 	// PickDirectory bridges /__dsh_mygo/api/pick-directory to a native folder dialog.
 	PickDirectory func(ctx context.Context, title string) (string, error)
+	// FixedDrives overrides fixed-drive probing for /__dsh_mygo/api/bridge-config (tests).
+	FixedDrives func() []string
 	// OnConfigSaved is invoked asynchronously after setup writes credentials & provider patch.
 	OnConfigSaved func(providerID, modelID string)
 	// ProbeHTTPClient allows tests to inject a custom HTTP client for gateway probing.
@@ -297,12 +299,20 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Vary", "Origin, Sec-Fetch-Site, Sec-Fetch-Mode")
+		fixedDrives := detectFixedDrives()
+		if s.opts.FixedDrives != nil {
+			fixedDrives = s.opts.FixedDrives()
+		}
+		if fixedDrives == nil {
+			fixedDrives = []string{}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
 			"csrfToken": s.csrfToken,
 			"capabilities": map[string]bool{
 				"pickDirectory": s.opts.PickDirectory != nil,
 			},
+			"fixedDrives": fixedDrives,
 		})
 		return
 
