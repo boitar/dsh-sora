@@ -1,11 +1,12 @@
-# DSH MyGo
+# DSH MyGo (`v0.2.1`)
 
-A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows).
+A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
 
 ## Highlights
 
-- **Zero-Telemetry Loopback Baseline (`runtime/cordis.base-clean.yml`)**: Pins `webserver.config.host` to `'127.0.0.1'`, disables telemetry/analytics/account/cloud-search/marketplace outbound pings in-place, and ships `@deepseek-ai/dsh-compaction-basic` anti-truncation guidance.
-- **8 Open-Source Gateway Presets (`runtime/presets/gateways.json`)**: Shared directly with the Go shell via `go:embed`:
+### BYOK Gateway Adaptation & Session Affinity
+
+- **8 Open-Source Gateway Presets (`runtime/presets/gateways.json`)**: Embedded directly into the Go shell via `go:embed` for any OpenAI-Compatible endpoint:
   1. `vllm-qwen4` — vLLM / SGLang + Qwen4 (`chat-template`, omits `medium`, `supportsDeveloperRole: false`, `max_tokens`)
   2. `local-qwen3` — vLLM / llama.cpp / oMLX + Qwen3 / 3.5 / 3.8
   3. `dashscope-qwen` — DashScope Qwen (`thinkingFormat: qwen`)
@@ -14,14 +15,43 @@ A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop she
   6. `ollama-thinking` — Ollama local thinking models (top-level `think: true/false` via `requestBodyPatch`)
   7. `oneapi-litellm` — One-API / New-API / LiteLLM relays (strips `stream_options`, `prompt_cache_key`, off-mode `reasoning_effort`)
   8. `openai-standard` — OpenAI / OpenRouter standard interface
-- **Minimal Upstream `onPayload` Patch (`runtime/patches/0001-llm-pi-ai-request-body-patch.patch`)**: Adds declarative `compat.requestBodyPatch` rules (`whenThinking`, `set` with `$var` substitution, dot-path `delete`, strict prototype-pollution blocking) cleanly on top of `dsh-v0.2.2-rc.5` (`9c2670d3`).
-- **Out-of-Repo Overlay Injection (`scripts/apply_overlay.py`)**: Merge custom branding, defaults, and plugin manifests into an isolated staging directory without modifying tracked source files.
-- **Native Desktop Shell (`cmd/dsh-mygo` + `internal/*`)**:
-  - Cross-platform single-instance lock with foreground wake (`flock` + Unix socket on macOS/Unix, Win32 `CreateMutexW` + loopback nonce on Windows)
-  - Zero-zombie child process supervision (Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, Unix process-group `SIGTERM` -> `SIGKILL`)
-  - Loopback-only authenticating HTTP/SSE (`FlushInterval: -1`) + full-duplex WebSocket reverse proxy exchanging `?token=` for `dsh-auth-*` cookies in process memory (token never exposed in WebView URLs), protected by Host/Origin DNS-rebinding guards and per-process CSRF tokens
-  - Zero-external-link first-run setup UI (`/__dsh_mygo/setup`) with live `/chat/completions` gateway compatibility probing (`internal/probe`) and atomic `0600` `version: 1` `.credentials.yaml` persistence
-  - Windows WebView2 non-roaming `WEBVIEW2_USER_DATA_FOLDER`, automatic RDP (`SM_REMOTESESSION`) and DXGI software-renderer GPU fallback, plus `mygo.WebViewAvailable()` browser fallback
+- **Minimal Upstream `llm-pi-ai` Patch (`runtime/patches/0001-llm-pi-ai-request-body-patch.patch`)**: Cleanly extends `dsh-v0.2.2-rc.5` (`9c2670d3`) with declarative `compat.requestBodyPatch` rules (`whenThinking`, `set` with `$var` substitution, dot-path `delete`, strict prototype-pollution blocking) and automatic session-affinity HTTP headers (`x-session-id` and `x-deepseek-harness-session-id`) for custom gateways and sticky-cache relays.
+
+### Two-Layer Cordis Configuration Architecture
+
+- **Enforced Security & Offline Lock Layer (`--patch`, `runtime/cordis.base-clean.yml`)**: Top-level immutable patch pinning `webserver.config.host` to `'127.0.0.1'` and disabling telemetry, analytics, cloud accounts, cloud feedback, cloud search, public registry probes, and onboarding dialogs in place.
+- **Native Editable Deployment Bundle (`@dsh-mygo/dsh-deployment-bundle`)**: Built from `runtime/cordis.bundle-base.yml` (plus `runtime/cordis.standard.yml` for `--preset standard`) and mounted before `$DSH_HOME/profiles/web/cordis.patch.yml`, so users can freely edit, add, remove, and save models/plugins in **Settings › Models** and other UIs without patch-lock errors, with anti-truncation defaults for `@deepseek-ai/dsh-compaction-basic`.
+- **Out-of-Repo Overlay Injection & Seamless Upgrade Migration**: `scripts/apply_overlay.py` merges custom branding, defaults, and extra plugin manifests cleanly into the bundle layer in an isolated staging directory without touching tracked source files, while `internal/harness/profile_migration.go` automatically migrates legacy user profiles on startup.
+
+### Dual-Mode Task Sidebar & Navigation Customization (`@dsh-mygo/dsh-task-sidebar`)
+
+- **Dual-Mode Session Views**: Defaults to the T3 task status stream (`Pinned / Active / Working / Snoozed / Settled`) with one-click switching back to the Workspace project tree.
+- **Whisper Chevron Line Collapse**: A minimalist divider chevron beneath top navigation collapses and restores top sidebar items under **New Session** in one click with persistent state.
+- **Sidebar Navigation Settings**: **Settings › Sidebar Navigation** lets users pin/unpin any panel entry (including Plugins), reorder items, and restore defaults with live hot sync, complemented by direct pin controls in the **More** menu.
+
+### Full-Stack Offline Migration: Sessions, Skills & MCP (`@dsh-mygo/dsh-session-import`)
+
+- **Sessions (7 Sources + 4-Layer Discovery)**: Read-only importers for `pi`, `omp`, `pi-desktop`, `opencode`, `claude-code`, `codex`, and `dsh`, with multi-root and Windows fixed-drive auto-discovery (`internal/proxy/drives_*.go`) plus remembered custom scan directories.
+- **Skills Import**: One-click offline Skill import with automatic `~/.agents/skills` (and multi-tool) discovery, compatible frontmatter normalization, symlink-safe path checks, and atomic writes.
+- **MCP Import**: One-click MCP server import with full secret redaction automatically stored in `.credentials.yaml`, security-first defaults (`stdio` servers imported disabled until reviewed), live connectivity `probe`, and zero-restart hot reload.
+
+### Streamlined Appearance & Offline Custom Background Image (`@dsh-mygo/dsh-offline-skins`)
+
+- **10 Pure-CSS Themes & OKLab Editor**: 10 WCAG-verified light/dark pure-CSS themes plus a live 4-color OKLab palette editor.
+- **Offline Custom Background Images**: Supports local `PNG`, `JPEG`, `WebP`, and `GIF` images verified strictly by magic bytes (atomic `0600` symlink-safe storage, ETag caching), with VDI / no-GPU friendly default (`blur: 0`), opacity/blur/surface scrim sliders, and automatic light/dark readability guardrails.
+
+### Hardened Artifacts, 10 Offline Skills & Curated Community Plugins
+
+- **Artifact Enhancements (`dsh-artifact`)**: Race-free `writing-artifacts` skill and prompt registration, explicit Artifact vs `dsh-ui` division guidance, 100% offline font stacks, upgraded in-message preview cards, and automatic artifact list refresh.
+- **10 Pinned Offline Skills (`runtime/skills.lock.json`)**: Mounted automatically by the Go harness with zero network dependencies — `ui-ux-pro-max` (with pure-Node search), `taste-skill`, `impeccable`, `apple-hig`, `systematic-debugging`, `verification-before-completion`, `writing-plans`, `requesting-code-review`, `skill-creator`, and `security-code-review`.
+- **12 Curated Offline Community Plugins (`--preset standard`, `runtime/cordis.standard.yml`)**: Pure-local SQLite + FTS5 long-term memory (`@modusensus/dsh-mneme`), local auto-resume (`@weibaohui/dsh-continue`), synchronized conversation/file rewind (`dsh-rewind-plugin`), `Sandboxed Auto` classifier approval (`dsh-auto-approve`), Tab ghost-text input predictions (`dsh-composer-predictions`), selection annotation hardened with fail-closed auth (`dsh-annotation`), plus `dsh-artifact`, `dsh-auto-paste`, `dsh-basics-panel`, `dsh-context`, `@changfenhuang/dsh-genui`, and `dsh-better-sidebar`.
+
+### Native Desktop Shell & Unified Window Titles (`cmd/dsh-mygo`, `internal/*`, `@dsh-mygo/dsh-brand`)
+
+- **Unified Dynamic Titles & Clear Version Copy**: Synchronizes web document titles and native macOS/Windows window titles as `{Session Title} — DSH MyGo` (sanitizing loopback URLs and tokens on boot), and clarifies the **Current DSH Version** label in General Settings.
+- **Single-Instance & Zero-Zombie Supervision**: Cross-platform single-instance lock with foreground wake (`flock` + Unix socket on macOS/Unix, Win32 `CreateMutexW` + loopback nonce on Windows) and clean child process teardown (Windows Job Object `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, Unix process-group `SIGTERM` -> `SIGKILL`).
+- **Loopback Authenticating Reverse Proxy**: HTTP/SSE (`FlushInterval: -1`) + full-duplex WebSocket proxy exchanging `?token=` for in-memory `dsh-auth-*` cookies (token never exposed in WebView URLs), protected by Host/Origin DNS-rebinding guards and per-process CSRF tokens.
+- **Offline First-Run Setup & VDI Resilience**: Zero-external-link setup UI (`/__dsh_mygo/setup`) with live `/chat/completions` probing (`internal/probe`) and atomic `0600` `version: 1` `.credentials.yaml` persistence; Windows WebView2 non-roaming `WEBVIEW2_USER_DATA_FOLDER`, automatic RDP (`SM_REMOTESESSION`) and DXGI software-renderer GPU fallback, plus `mygo.WebViewAvailable()` browser fallback.
 
 ## Quick Verification
 
@@ -33,11 +63,22 @@ go test -race -v ./...
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o .build/dsh-mygo-darwin ./cmd/dsh-mygo
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-H=windowsgui -s -w" -o .build/dsh-mygo-win.exe ./cmd/dsh-mygo
 
-# 3. Upstream requestBodyPatch unit tests
-node --test runtime/patches/request_body_patch.test.mjs
+# 3. Strict TypeScript gate for built-in @dsh-mygo/* plugins (tsc --noEmit)
+python3 scripts/typecheck_plugins.py
 
-# 4. Overlay injector tests & repository hygiene audit
+# 4. Node 24 runtime patch, bundled skill, and built-in plugin unit tests
+node --test \
+  runtime/patches/request_body_patch.test.mjs \
+  runtime/skills/ui-ux-pro-max-node/search.test.mjs \
+  plugins/brand/test/brand.test.mjs \
+  plugins/offline-skins/test/offline-skins.test.mjs \
+  plugins/session-import/test/session-import.test.mjs \
+  plugins/task-sidebar/test/task-sidebar.test.mjs
+
+# 5. Python build/overlay/audit script unit tests
 python3 -m unittest discover -s scripts -p "test_*.py" -v
+
+# 6. Open-source hygiene & security audit
 python3 scripts/audit_repo.py
 ```
 
