@@ -1127,6 +1127,164 @@ async function run() {
             with self.assertRaises(FileNotFoundError):
                 patch_dsh_artifact(pkg)
 
+    def test_patch_sidebar_panel_prefs_idempotent_and_fail_loud(self) -> None:
+        import subprocess
+        from build_common import (
+            _SIDEBAR_APPLY_ANCHOR,
+            _SIDEBAR_CSS_ANCHOR,
+            _SIDEBAR_EN_LOCALE_ANCHOR,
+            _SIDEBAR_NAV_RENDER_ANCHOR,
+            _SIDEBAR_PANEL_PINS_ANCHOR,
+            _SIDEBAR_ROOT_PROPS_ANCHOR,
+            _SIDEBAR_WIDE_ANCHOR,
+            _SIDEBAR_ZH_LOCALE_ANCHOR,
+            find_host_node24,
+            patch_sidebar_panel_prefs,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-client-ui-sidebar"
+            lib = pkg / "lib"
+            lib.mkdir(parents=True)
+
+            client_src = (
+                "const _deepseek_ai_dsh_client_store={createSnapshotStore(v){let s=v;const l=new Set();"
+                "return{getSnapshot:()=>s,set(n){s=n;l.forEach(f=>f())},subscribe(f){l.add(f);return()=>l.delete(f)}}}};\n"
+                "const react={useRef:v=>({current:v}),useEffect:()=>{},useMemo:f=>f()};\n"
+                "const react_jsx_runtime={jsx:()=>null,jsxs:()=>null};\n"
+                "const SidebarRoot_module_css_default={panelList:'p'};\n"
+                "const PanelRow=()=>null,PanelMoreMenu=()=>null,officialEntry=()=>void 0;\n"
+                + _SIDEBAR_PANEL_PINS_ANCHOR + "\n"
+                + "const css=`" + _SIDEBAR_CSS_ANCHOR + "`;\n"
+                + _SIDEBAR_ROOT_PROPS_ANCHOR
+                + "const activePanelId=null,hasEntryActions=true,windowsTitlebar=false,settled=false;"
+                + _SIDEBAR_WIDE_ANCHOR
+                + "return " + _SIDEBAR_NAV_RENDER_ANCHOR + ";}\n"
+                + "const zh={" + _SIDEBAR_ZH_LOCALE_ANCHOR + "};\n"
+                + "const en={" + _SIDEBAR_EN_LOCALE_ANCHOR + "};\n"
+                + "export function apply(ctx){const workspaceNavigation=ctx.get('uiWorkspace');const panels=_deepseek_ai_dsh_client_store.createSnapshotStore([{id:'plugins',order:1,label:'Plugins'},{id:'artifacts',order:2,label:'Artifacts'},{id:'memory',order:3,label:'Memory'}]);"
+                + _SIDEBAR_APPLY_ANCHOR
+                + "return injectProps;}\n"
+                + "export { sortSidebarPanels };\n"
+            )
+            client_js = lib / "client.js"
+            client_js.write_text(client_src, encoding="utf-8")
+
+            # 1. First patch succeeds
+            r1 = patch_sidebar_panel_prefs(pkg)
+            self.assertEqual(r1, {"clientJsPatched": True})
+            patched = client_js.read_text(encoding="utf-8")
+            self.assertIn("dsh-mygo.sidebar-panels.v1", patched)
+            self.assertIn("dsh-mygo-whisper-btn", patched)
+            self.assertIn("sidebarPanelPrefs", patched)
+            self.assertIn("__DSH_MYGO_SIDEBAR_PREFS__", patched)
+            self.assertIn("收起上方导航", patched)
+            self.assertIn("Collapse navigation", patched)
+            self.assertNotIn("FIXED_PANEL_ID=`plugins`", patched)
+
+            # 2. Idempotent second call
+            r2 = patch_sidebar_panel_prefs(pkg)
+            self.assertEqual(r2, {"clientJsPatched": False})
+
+            # 3. Node 24 syntax + behavioral verification (corrupt JSON fallback, plugins unpin, sort, storage sync, dispose)
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(client_js)], check=True)
+
+            verify_js = (
+                f"import {{ apply, sortSidebarPanels }} from {json.dumps(client_js.as_uri())};"
+                "const storeMap = new Map([['dsh-mygo.sidebar-panels.v1', '{broken']]);"
+                "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
+                "const listeners = [];"
+                "globalThis.window = { addEventListener: (_e, fn) => listeners.push(fn), removeEventListener: (_e, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } };"
+                "const cleanups = []; let provided = null;"
+                "const ctx = { get: () => ({}), effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); }, provide: (n, s) => { provided = { n, s }; return () => { provided = null; }; }, layout: { toggleSidebar(){}, selectPanel(){} }, shortcuts: { catalog: {} }, slots: { entriesOfSlot: () => [], subscribe: () => () => {} } };"
+                "apply(ctx);"
+                "const svc = globalThis.__DSH_MYGO_SIDEBAR_PREFS__;"
+                "if (!svc || provided?.n !== 'sidebarPanelPrefs') process.exit(31);"
+                "if (svc.getSnapshot().unpinned.length !== 0 || svc.getSnapshot().navCollapsed !== false) process.exit(32);"
+                "svc.setPinned('plugins', false);"
+                "svc.setOrder(['memory', 'plugins']);"
+                "svc.setNavCollapsed(true);"
+                "const saved = JSON.parse(storeMap.get('dsh-mygo.sidebar-panels.v1'));"
+                "if (saved.unpinned[0] !== 'plugins' || saved.navCollapsed !== true) process.exit(33);"
+                "const sorted = sortSidebarPanels([{id:'plugins'},{id:'artifacts'},{id:'memory'}], saved.order).map(p => p.id);"
+                "if (JSON.stringify(sorted) !== JSON.stringify(['memory', 'plugins', 'artifacts'])) process.exit(34);"
+                "storeMap.set('dsh-mygo.sidebar-panels.v1', JSON.stringify({ unpinned: ['artifacts'], order: [], navCollapsed: false }));"
+                "for (const fn of [...listeners]) fn({ key: 'dsh-mygo.sidebar-panels.v1' });"
+                "if (svc.getSnapshot().unpinned[0] !== 'artifacts' || svc.getSnapshot().navCollapsed !== false) process.exit(35);"
+                "svc.reset();"
+                "if (svc.getSnapshot().unpinned.length !== 0) process.exit(36);"
+                "for (const c of cleanups) c();"
+                "if (listeners.length !== 0 || globalThis.__DSH_MYGO_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # 4. Missing anchor fails hard
+            client_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_sidebar_panel_prefs(pkg)
+
+            # 5. Missing file raises FileNotFoundError
+            client_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_sidebar_panel_prefs(pkg)
+
+    def test_patch_entry_customization_visible_pin_idempotent_and_fail_loud(self) -> None:
+        import subprocess
+        from build_common import (
+            _ENTRY_CUSTOM_CSS_ANCHOR,
+            _ENTRY_CUSTOM_EN_ANCHOR,
+            _ENTRY_CUSTOM_HOVER_CSS_ANCHOR,
+            _ENTRY_CUSTOM_PIN_BTN_ANCHOR,
+            _ENTRY_CUSTOM_ROW_ANCHOR,
+            _ENTRY_CUSTOM_ZH_ANCHOR,
+            find_host_node24,
+            patch_entry_customization_visible_pin,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-client-ui-entry-customization"
+            lib = pkg / "lib"
+            lib.mkdir(parents=True)
+
+            client_src = (
+                "const css=`" + _ENTRY_CUSTOM_CSS_ANCHOR + "@media (hover:hover){" + _ENTRY_CUSTOM_HOVER_CSS_ANCHOR + "}`;\n"
+                "function render(moreEntries,region,EntryMenu_module_css_default,react_jsx_runtime,_deepseek_ai_dsh_client_ui_primitives,onDismiss,onPinnedChange,t){\n"
+                "  return " + _ENTRY_CUSTOM_ROW_ANCHOR + "{}),"
+                "  {" + _ENTRY_CUSTOM_PIN_BTN_ANCHOR + "}]}));\n"
+                "}\n"
+                "const en={" + _ENTRY_CUSTOM_EN_ANCHOR + "};\n"
+                "const zh={" + _ENTRY_CUSTOM_ZH_ANCHOR + "};\n"
+            )
+            client_js = lib / "client.js"
+            client_js.write_text(client_src, encoding="utf-8")
+
+            r1 = patch_entry_customization_visible_pin(pkg)
+            self.assertEqual(r1, {"clientJsPatched": True})
+            patched = client_js.read_text(encoding="utf-8")
+            self.assertIn(".T3y5qq_pinAnchor{opacity:.45", patched)
+            self.assertNotIn(".T3y5qq_pinAnchor{opacity:0}", patched)
+            self.assertIn("onContextMenu:region===`sidebar`?", patched)
+            self.assertIn("title:t(`pinTooltip`)", patched)
+            self.assertIn("置顶到左侧栏", patched)
+            self.assertIn("Pin to sidebar", patched)
+
+            r2 = patch_entry_customization_visible_pin(pkg)
+            self.assertEqual(r2, {"clientJsPatched": False})
+
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(client_js)], check=True)
+
+            client_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_entry_customization_visible_pin(pkg)
+
+            client_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_entry_customization_visible_pin(pkg)
+
 
 if __name__ == "__main__":
     unittest.main()

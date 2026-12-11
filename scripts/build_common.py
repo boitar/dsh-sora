@@ -1289,7 +1289,7 @@ def assemble_deployment_bundle(
     bundle_yaml: str,
     *,
     enforced_yaml: str | None = None,
-    version: str = "0.2.0",
+    version: str = "0.2.1",
 ) -> Path:
     """
     Materialize the native DSH profile bundle `@dsh-mygo/dsh-deployment-bundle`
@@ -1810,3 +1810,344 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
         "textJsPatched": txt_patched,
         "clientJsPatched": cli_patched,
     }
+
+
+_SIDEBAR_PANEL_PINS_ANCHOR = (
+    "const FIXED_PANEL_ID=`plugins`;const NO_PANELS=[];"
+    "function createPanelPins(){"
+    "const store=(0,_deepseek_ai_dsh_client_store.createSnapshotStore)({unpinned:NO_PANELS});"
+    "return{unpinned:{getSnapshot:()=>store.getSnapshot().unpinned,subscribe:listener=>store.subscribe(listener)},"
+    "setPinned:(id,pinned)=>{const current=store.getSnapshot().unpinned;"
+    "if(id===`plugins`||pinned!==current.includes(id))return;"
+    "store.set({unpinned:pinned?current.filter(entry=>entry!==id):[...current,id]})}}}"
+)
+
+_SIDEBAR_PANEL_PINS_REPLACEMENT = (
+    "/* dsh-mygo-sidebar-panel-prefs */"
+    "const SIDEBAR_PREFS_STORAGE_KEY=`dsh-mygo.sidebar-panels.v1`;"
+    "const NO_PANELS=[];"
+    "function normalizeSidebarIdList(raw){"
+    "if(!Array.isArray(raw))return[];"
+    "const out=[];const seen=new Set();"
+    "for(let i=0;i<raw.length;i++){const v=raw[i];if(typeof v===`string`&&v.length>0&&!seen.has(v)){seen.add(v);out.push(v)}}"
+    "return out}"
+    "function normalizeSidebarPrefs(raw){"
+    "if(!raw||typeof raw!==`object`||Array.isArray(raw))return{unpinned:[],order:[],navCollapsed:false};"
+    "return{unpinned:normalizeSidebarIdList(raw.unpinned),order:normalizeSidebarIdList(raw.order),navCollapsed:typeof raw.navCollapsed===`boolean`?raw.navCollapsed:false}}"
+    "function sameStringList(a,b){if(a.length!==b.length)return false;for(let i=0;i<a.length;i++){if(a[i]!==b[i])return false}return true}"
+    "function sameSidebarPrefs(a,b){return a.navCollapsed===b.navCollapsed&&sameStringList(a.unpinned,b.unpinned)&&sameStringList(a.order,b.order)}"
+    "function readSidebarPrefs(){"
+    "try{if(typeof localStorage===`undefined`)return normalizeSidebarPrefs(null);"
+    "const raw=localStorage.getItem(SIDEBAR_PREFS_STORAGE_KEY);"
+    "if(!raw)return normalizeSidebarPrefs(null);"
+    "return normalizeSidebarPrefs(JSON.parse(raw))}catch{return normalizeSidebarPrefs(null)}}"
+    "function writeSidebarPrefs(next){"
+    "try{if(typeof localStorage!==`undefined`)localStorage.setItem(SIDEBAR_PREFS_STORAGE_KEY,JSON.stringify(next))}catch{}}"
+    "function sortSidebarPanels(list,order){"
+    "if(!Array.isArray(order)||order.length===0)return list;"
+    "const rank=new Map();for(let i=0;i<order.length;i++)rank.set(order[i],i);"
+    "return list.map((item,idx)=>({item,pos:rank.has(item.id)?rank.get(item.id):1e9+idx})).sort((a,b)=>a.pos-b.pos).map(entry=>entry.item)}"
+    "function createPanelPins(){"
+    "const store=(0,_deepseek_ai_dsh_client_store.createSnapshotStore)(readSidebarPrefs());"
+    "const commit=nextRaw=>{const next=normalizeSidebarPrefs(nextRaw);const prev=store.getSnapshot();if(sameSidebarPrefs(prev,next))return;store.set(next);writeSidebarPrefs(next)};"
+    "const syncFromStorage=()=>{const next=readSidebarPrefs();const prev=store.getSnapshot();if(!sameSidebarPrefs(prev,next))store.set(next)};"
+    "const attachStorageListener=()=>{if(typeof window===`undefined`||typeof window.addEventListener!==`function`)return()=>{};"
+    "const onStorage=ev=>{if(!ev||ev.key===null||ev.key===SIDEBAR_PREFS_STORAGE_KEY)syncFromStorage()};"
+    "window.addEventListener(`storage`,onStorage);"
+    "return()=>{window.removeEventListener(`storage`,onStorage)}};"
+    "return{"
+    "prefsStore:{getSnapshot:()=>store.getSnapshot(),subscribe:listener=>store.subscribe(listener)},"
+    "unpinned:{getSnapshot:()=>store.getSnapshot().unpinned,subscribe:listener=>store.subscribe(listener)},"
+    "setPinned:(id,pinned)=>{if(typeof id!==`string`||id.length===0)return;const prev=store.getSnapshot();const isUnpinned=prev.unpinned.includes(id);if(Boolean(pinned)!==isUnpinned)return;commit({...prev,unpinned:pinned?prev.unpinned.filter(entry=>entry!==id):[...prev.unpinned,id]})},"
+    "setOrder:order=>{if(!Array.isArray(order))return;const prev=store.getSnapshot();commit({...prev,order})},"
+    "setNavCollapsed:collapsed=>{const prev=store.getSnapshot();commit({...prev,navCollapsed:Boolean(collapsed)})},"
+    "reset:()=>{commit({unpinned:[],order:[],navCollapsed:false})},"
+    "attachStorageListener}}"
+    "function WhisperChevronDivider({collapsed,onToggle,label}){"
+    "const pathRef=(0,react.useRef)(null);"
+    "const yRef=(0,react.useRef)(collapsed?10.25:3.75);"
+    "const rafRef=(0,react.useRef)(0);"
+    "(0,react.useEffect)(()=>{const targetY=collapsed?10.25:3.75;const el=pathRef.current;"
+    "const reduced=typeof window!==`undefined`&&typeof window.matchMedia===`function`&&window.matchMedia(`(prefers-reduced-motion: reduce)`).matches;"
+    "if(!el||reduced||typeof requestAnimationFrame!==`function`){yRef.current=targetY;if(el)el.setAttribute(`d`,`M 0 7 L 8 `+targetY.toFixed(2)+` L 16 7`);return}"
+    "if(rafRef.current)cancelAnimationFrame(rafRef.current);"
+    "const startY=yRef.current;"
+    "if(Math.abs(targetY-startY)<0.01){el.setAttribute(`d`,`M 0 7 L 8 `+targetY.toFixed(2)+` L 16 7`);return}"
+    "const startTime=typeof performance!==`undefined`?performance.now():Date.now();"
+    "const duration=180;"
+    "const step=now=>{const elapsed=(typeof now===`number`?now:Date.now())-startTime;const p=Math.min(1,Math.max(0,elapsed/duration));const eased=1-Math.pow(1-p,3);const curY=startY+(targetY-startY)*eased;yRef.current=curY;"
+    "if(pathRef.current)pathRef.current.setAttribute(`d`,`M 0 7 L 8 `+curY.toFixed(2)+` L 16 7`);"
+    "if(p<1)rafRef.current=requestAnimationFrame(step);else rafRef.current=0};"
+    "rafRef.current=requestAnimationFrame(step);"
+    "return()=>{if(rafRef.current){cancelAnimationFrame(rafRef.current);rafRef.current=0}}},[collapsed]);"
+    "return(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-mygo-whisper-wrap`,children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:`dsh-mygo-whisper-btn`,\"data-sidebar-nav-collapse\":`true`,\"aria-expanded\":!collapsed,\"aria-label\":label,title:label,onClick:onToggle,children:[(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-mygo-whisper-line`,\"aria-hidden\":`true`}),(0,react_jsx_runtime.jsx)(`svg`,{className:`dsh-mygo-whisper-svg`,width:16,height:14,viewBox:`0 0 16 14`,fill:`none`,\"aria-hidden\":`true`,children:(0,react_jsx_runtime.jsx)(`path`,{ref:pathRef,d:`M 0 7 L 8 `+yRef.current.toFixed(2)+` L 16 7`,stroke:`currentColor`,strokeWidth:`1.25`,strokeLinecap:`round`,strokeLinejoin:`round`})}),(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-mygo-whisper-line`,\"aria-hidden\":`true`})]})})}"
+)
+
+_SIDEBAR_CSS_ANCHOR = (
+    ".hHd-Xa_panelList{flex-direction:column;flex:none;grid-area:2/2;gap:2px;margin-bottom:8px;display:flex}"
+)
+
+_SIDEBAR_CSS_REPLACEMENT = (
+    ".dsh-mygo-nav-block{grid-area:2/2;display:flex;flex-direction:column;min-width:0}"
+    "[data-windows-titlebar] .hHd-Xa_collapsed .dsh-mygo-nav-block{display:none}"
+    ".dsh-mygo-nav-collapse{display:grid;grid-template-rows:1fr;margin-top:0;"
+    "transition:grid-template-rows 180ms cubic-bezier(.2,.8,.2,1),margin-top 180ms cubic-bezier(.2,.8,.2,1)}"
+    ".dsh-mygo-nav-collapse[data-collapsed=true]{grid-template-rows:0fr;margin-top:0}"
+    ".dsh-mygo-nav-collapse-inner{overflow:hidden;min-height:0;opacity:1;transform:translateY(0);"
+    "transition:opacity 180ms cubic-bezier(.2,.8,.2,1),transform 180ms cubic-bezier(.2,.8,.2,1)}"
+    ".dsh-mygo-nav-collapse[data-collapsed=true] .dsh-mygo-nav-collapse-inner{"
+    "opacity:0;transform:translateY(-4px);pointer-events:none}"
+    ".dsh-mygo-whisper-wrap{padding:2px 12px 3px;flex:none}"
+    ".dsh-mygo-whisper-btn{appearance:none;background:0 0;border:none;padding:0;margin:0;width:100%;height:14px;"
+    "display:flex;align-items:center;justify-content:center;cursor:pointer;color:currentColor;opacity:.28;"
+    "transition:opacity 160ms cubic-bezier(.2,.8,.2,1)}"
+    ".dsh-mygo-whisper-btn:hover,.dsh-mygo-whisper-btn:focus-visible{opacity:.85}"
+    ".dsh-mygo-whisper-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid "
+    "var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px;border-radius:3px}"
+    ".dsh-mygo-whisper-line{flex:1;height:1.25px;background:currentColor;border-radius:1px}"
+    ".dsh-mygo-whisper-svg{flex:none;display:block;overflow:visible}"
+    "@media (prefers-reduced-motion:reduce){.dsh-mygo-nav-collapse,.dsh-mygo-nav-collapse-inner,.dsh-mygo-whisper-btn{transition:none}}"
+    ".hHd-Xa_panelList{flex-direction:column;flex:none;gap:2px;margin-bottom:4px;display:flex}"
+)
+
+_SIDEBAR_ROOT_PROPS_ANCHOR = (
+    "function SidebarRoot({collapsed,width,drawer,startSession,toggleSidebar,selectPanel,setPinned,"
+    "trackEntryClick,useRemoteAccess,usePanels,useEntryPins,useEntryActions,useShortcuts,usePanelInfo,"
+    "t,renderSlot,renderFactorySlot}){const panels=usePanels(snapshot=>snapshot);const unpinned=useEntryPins(ids=>ids);"
+)
+
+_SIDEBAR_ROOT_PROPS_REPLACEMENT = (
+    "function SidebarRoot({collapsed,width,drawer,startSession,toggleSidebar,selectPanel,setPinned,setNavCollapsed,"
+    "trackEntryClick,useRemoteAccess,usePanels,useEntryPins,usePanelPrefs,useEntryActions,useShortcuts,usePanelInfo,"
+    "t,renderSlot,renderFactorySlot}){const panels=usePanels(snapshot=>snapshot);const unpinned=useEntryPins(ids=>ids);"
+    "const panelPrefs=usePanelPrefs?usePanelPrefs(snapshot=>snapshot):{unpinned,order:[],navCollapsed:false};"
+    "const orderedPanels=(0,react.useMemo)(()=>sortSidebarPanels(panels,panelPrefs.order),[panels,panelPrefs.order]);"
+    "const navCollapsed=Boolean(panelPrefs.navCollapsed);const navInnerRef=(0,react.useRef)(null);"
+)
+
+_SIDEBAR_WIDE_ANCHOR = "const wide=drawer||(windowsTitlebar?!collapsed:!collapsed||!settled);"
+
+_SIDEBAR_WIDE_REPLACEMENT = (
+    "const wide=drawer||(windowsTitlebar?!collapsed:!collapsed||!settled);"
+    "(0,react.useEffect)(()=>{const el=navInnerRef.current;if(!el)return;const hidden=wide&&navCollapsed;"
+    "if(`inert`in el)el.inert=hidden;else if(hidden)el.setAttribute(`inert`,``);else el.removeAttribute(`inert`)},"
+    "[wide,navCollapsed]);"
+)
+
+_SIDEBAR_NAV_RENDER_ANCHOR = (
+    "panels.length>0&&(0,react_jsx_runtime.jsxs)(`nav`,{className:SidebarRoot_module_css_default.panelList,"
+    "\"aria-label\":t(`panels.label`),children:[panels.filter(({id})=>id===`plugins`||!hasEntryActions||!unpinned.includes(id))"
+    ".map(({id,label})=>(0,react_jsx_runtime.jsx)(PanelRow,{id,label,wide,unpinLabel:t(`panels.unpin`,{name:label}),"
+    "unpinTooltip:t(`panels.unpinTooltip`),canUnpin:hasEntryActions&&id!==`plugins`,setPinned,usePanelInfo,selectPanel,"
+    "trackEntryClick,renderFactorySlot},id)),hasEntryActions&&(0,react_jsx_runtime.jsx)(PanelMoreMenu,{wide,"
+    "label:t(`panels.more`),entries:panels.filter(({id})=>id!==`plugins`).map(({id,label})=>({id,label,"
+    "pinned:!unpinned.includes(id),active:id===activePanelId})),onOpen:id=>{const entry=officialEntry(id);"
+    "if(entry!==void 0)trackEntryClick({menu_name:entry,position:`sidebar_more`});"
+    "const panel=panels.find(candidate=>candidate.id===id);if(panel!==void 0)selectPanel(panel.id)},"
+    "onPinnedChange:setPinned,trackEntryClick,renderSlot})]})"
+)
+
+_SIDEBAR_NAV_RENDER_REPLACEMENT = (
+    "orderedPanels.length>0&&(0,react_jsx_runtime.jsxs)(`div`,{className:`dsh-mygo-nav-block`,children:["
+    "(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-mygo-nav-collapse`,\"data-collapsed\":wide&&navCollapsed?`true`:`false`,"
+    "children:(0,react_jsx_runtime.jsx)(`div`,{ref:navInnerRef,className:`dsh-mygo-nav-collapse-inner`,"
+    "\"aria-hidden\":wide&&navCollapsed?`true`:void 0,children:(0,react_jsx_runtime.jsxs)(`nav`,"
+    "{className:SidebarRoot_module_css_default.panelList,\"aria-label\":t(`panels.label`),children:["
+    "orderedPanels.filter(({id})=>!hasEntryActions||!unpinned.includes(id)).map(({id,label})=>"
+    "(0,react_jsx_runtime.jsx)(PanelRow,{id,label,wide,unpinLabel:t(`panels.unpin`,{name:label}),"
+    "unpinTooltip:t(`panels.unpinTooltip`),canUnpin:hasEntryActions,setPinned,usePanelInfo,selectPanel,"
+    "trackEntryClick,renderFactorySlot},id)),hasEntryActions&&(0,react_jsx_runtime.jsx)(PanelMoreMenu,{wide,"
+    "label:t(`panels.more`),entries:orderedPanels.map(({id,label})=>({id,label,pinned:!unpinned.includes(id),"
+    "active:id===activePanelId})),onOpen:id=>{const entry=officialEntry(id);"
+    "if(entry!==void 0)trackEntryClick({menu_name:entry,position:`sidebar_more`});"
+    "const panel=orderedPanels.find(candidate=>candidate.id===id);if(panel!==void 0)selectPanel(panel.id)},"
+    "onPinnedChange:setPinned,trackEntryClick,renderSlot})]})})}),"
+    "wide&&(0,react_jsx_runtime.jsx)(WhisperChevronDivider,{collapsed:navCollapsed,"
+    "onToggle:()=>{if(setNavCollapsed)setNavCollapsed(!navCollapsed)},"
+    "label:navCollapsed?t(`panels.navExpand`):t(`panels.navCollapse`)})]})"
+)
+
+_SIDEBAR_ZH_LOCALE_ANCHOR = '"panels.more":`更多`,'
+_SIDEBAR_ZH_LOCALE_REPLACEMENT = (
+    '"panels.more":`更多`,"panels.navCollapse":`收起上方导航`,"panels.navExpand":`展开上方导航`,'
+)
+_SIDEBAR_EN_LOCALE_ANCHOR = '"panels.more":`More`,'
+_SIDEBAR_EN_LOCALE_REPLACEMENT = (
+    '"panels.more":`More`,"panels.navCollapse":`Collapse navigation`,"panels.navExpand":`Expand navigation`,'
+)
+
+_SIDEBAR_APPLY_ANCHOR = (
+    "const panelPins=createPanelPins();"
+    "const entryActions={getSnapshot:()=>ctx.slots.entriesOfSlot(`sidebar.panellist.actions`).length>0,"
+    "subscribe:listener=>ctx.slots.subscribe(`sidebar.panellist.actions`,listener)};"
+    "const injectProps=()=>({startSession:workspaceId=>{workspaceNavigation.startSession(workspaceId)},"
+    "toggleSidebar:()=>{ctx.layout.toggleSidebar()},selectPanel:id=>{ctx.layout.selectPanel(id)},"
+    "setPinned:panelPins.setPinned,trackEntryClick:attributes=>{ctx.get(`productAnalytics`)?.track(`sidebar_menu_click`,attributes)},"
+    "hooks:{panels,shortcuts:ctx.shortcuts.catalog,entryPins:panelPins.unpinned,entryActions}});"
+)
+
+_SIDEBAR_APPLY_REPLACEMENT = (
+    "const panelPins=createPanelPins();"
+    "ctx.effect(()=>panelPins.attachStorageListener(),`ui-sidebar: panel prefs storage sync`);"
+    "const sidebarPanelPrefsService={"
+    "getSnapshot:()=>panelPins.prefsStore.getSnapshot(),"
+    "subscribe:listener=>panelPins.prefsStore.subscribe(listener),"
+    "getPanels:()=>panels.getSnapshot(),"
+    "subscribePanels:listener=>panels.subscribe(listener),"
+    "setPinned:(id,pinned)=>{panelPins.setPinned(id,pinned)},"
+    "setOrder:order=>{panelPins.setOrder(order)},"
+    "setNavCollapsed:collapsed=>{panelPins.setNavCollapsed(collapsed)},"
+    "reset:()=>{panelPins.reset()}};"
+    "ctx.effect(()=>{const prevGlobal=globalThis.__DSH_MYGO_SIDEBAR_PREFS__;"
+    "globalThis.__DSH_MYGO_SIDEBAR_PREFS__=sidebarPanelPrefsService;"
+    "let disposeProvided;"
+    "if(typeof ctx.provide===`function`){disposeProvided=ctx.provide(`sidebarPanelPrefs`,sidebarPanelPrefsService)}"
+    "else if(ctx.reflect&&typeof ctx.reflect.provide===`function`){disposeProvided=ctx.reflect.provide(`sidebarPanelPrefs`,sidebarPanelPrefsService)}"
+    "return()=>{if(typeof disposeProvided===`function`)disposeProvided();"
+    "if(globalThis.__DSH_MYGO_SIDEBAR_PREFS__===sidebarPanelPrefsService){"
+    "if(prevGlobal===void 0)delete globalThis.__DSH_MYGO_SIDEBAR_PREFS__;"
+    "else globalThis.__DSH_MYGO_SIDEBAR_PREFS__=prevGlobal}}},`ui-sidebar: panel prefs service`);"
+    "const entryActions={getSnapshot:()=>ctx.slots.entriesOfSlot(`sidebar.panellist.actions`).length>0,"
+    "subscribe:listener=>ctx.slots.subscribe(`sidebar.panellist.actions`,listener)};"
+    "const injectProps=()=>({startSession:workspaceId=>{workspaceNavigation.startSession(workspaceId)},"
+    "toggleSidebar:()=>{ctx.layout.toggleSidebar()},selectPanel:id=>{ctx.layout.selectPanel(id)},"
+    "setPinned:panelPins.setPinned,setNavCollapsed:panelPins.setNavCollapsed,"
+    "trackEntryClick:attributes=>{ctx.get(`productAnalytics`)?.track(`sidebar_menu_click`,attributes)},"
+    "hooks:{panels,shortcuts:ctx.shortcuts.catalog,entryPins:panelPins.unpinned,panelPrefs:panelPins.prefsStore,entryActions}});"
+)
+
+
+def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-sidebar/lib/client.js` (the runtime module
+    loaded by DSH's client module loader; upstream `src/` is type-reference only):
+      1. Persist `{ unpinned, order, navCollapsed }` in `localStorage` under
+         `dsh-mygo.sidebar-panels.v1` with try/catch fallback and cross-tab
+         `storage` event sync cleaned up on plugin dispose.
+      2. Lift the `FIXED_PANEL_ID = 'plugins'` lock so every `sidebar.panellist`
+         entry (including `plugins`) can be unpinned and re-pinned.
+      3. Sort rendered panels stably by custom `order`, appending unknown entries
+         in their upstream order.
+      4. Add smooth CSS Grid collapse + Plan C Whisper Chevron Line divider
+         below the top nav and above Workspaces, with rAF chevron morph,
+         `prefers-reduced-motion`, `aria-hidden` + `inert`, and bilingual labels.
+      5. Expose shared `sidebarPanelPrefs` via `ctx.provide` / `ctx.reflect.provide`
+         and `globalThis.__DSH_MYGO_SIDEBAR_PREFS__` with dispose cleanup.
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
+    RuntimeError if any upstream anchor is absent.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-client-ui-sidebar client bundle missing: {client_js}")
+
+    raw = client_js.read_text(encoding="utf-8")
+    if "/* dsh-mygo-sidebar-panel-prefs */" in raw:
+        return {"clientJsPatched": False}
+
+    replacements: tuple[tuple[str, str, str], ...] = (
+        ("panel-pins-store", _SIDEBAR_PANEL_PINS_ANCHOR, _SIDEBAR_PANEL_PINS_REPLACEMENT),
+        ("sidebar-collapse-css", _SIDEBAR_CSS_ANCHOR, _SIDEBAR_CSS_REPLACEMENT),
+        ("sidebar-root-props", _SIDEBAR_ROOT_PROPS_ANCHOR, _SIDEBAR_ROOT_PROPS_REPLACEMENT),
+        ("sidebar-wide-inert", _SIDEBAR_WIDE_ANCHOR, _SIDEBAR_WIDE_REPLACEMENT),
+        ("sidebar-nav-render", _SIDEBAR_NAV_RENDER_ANCHOR, _SIDEBAR_NAV_RENDER_REPLACEMENT),
+        ("sidebar-zh-locale", _SIDEBAR_ZH_LOCALE_ANCHOR, _SIDEBAR_ZH_LOCALE_REPLACEMENT),
+        ("sidebar-en-locale", _SIDEBAR_EN_LOCALE_ANCHOR, _SIDEBAR_EN_LOCALE_REPLACEMENT),
+        ("sidebar-apply-service", _SIDEBAR_APPLY_ANCHOR, _SIDEBAR_APPLY_REPLACEMENT),
+    )
+
+    patched = raw
+    for label, old, new in replacements:
+        if old not in patched:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-sidebar lib/client.js ({client_js}): {label} anchor not found"
+            )
+        patched = patched.replace(old, new, 1)
+
+    client_js.write_text(patched, encoding="utf-8")
+    return {"clientJsPatched": True}
+
+
+_ENTRY_CUSTOM_CSS_ANCHOR = (
+    ".T3y5qq_sidebarEntry .T3y5qq_activeMark{opacity:0;pointer-events:none;position:absolute;top:50%;right:9px;transform:translateY(-50%)}"
+)
+_ENTRY_CUSTOM_CSS_REPLACEMENT = (
+    ".T3y5qq_sidebarEntry .T3y5qq_activeMark{opacity:0;pointer-events:none;position:absolute;top:50%;right:32px;transform:translateY(-50%)}"
+)
+
+_ENTRY_CUSTOM_HOVER_CSS_ANCHOR = ".T3y5qq_pinAnchor{opacity:0}"
+_ENTRY_CUSTOM_HOVER_CSS_REPLACEMENT = (
+    ".T3y5qq_pinAnchor{opacity:.45;transition:opacity 140ms ease}.T3y5qq_pinAnchor:focus-within{opacity:1}"
+)
+
+_ENTRY_CUSTOM_ROW_ANCHOR = (
+    "moreEntries.map(entry=>(0,react_jsx_runtime.jsxs)(`div`,{"
+    "className:region===`sidebar`?EntryMenu_module_css_default.sidebarEntry:void 0,"
+    "children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton,"
+)
+_ENTRY_CUSTOM_ROW_REPLACEMENT = (
+    "/* dsh-mygo-entry-customization-visible-pin */"
+    "moreEntries.map(entry=>(0,react_jsx_runtime.jsxs)(`div`,{"
+    "className:region===`sidebar`?EntryMenu_module_css_default.sidebarEntry:void 0,"
+    "onContextMenu:region===`sidebar`?event=>{event.preventDefault();event.stopPropagation();onDismiss();onPinnedChange(entry.id,!entry.pinned)}:void 0,"
+    "children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton,"
+)
+
+_ENTRY_CUSTOM_PIN_BTN_ANCHOR = (
+    'className:EntryMenu_module_css_default.pinButton,"aria-label":t(`pin`,{name:entry.label}),'
+    "onClick:()=>{onDismiss();onPinnedChange(entry.id,true)},"
+)
+_ENTRY_CUSTOM_PIN_BTN_REPLACEMENT = (
+    'className:EntryMenu_module_css_default.pinButton,"aria-label":t(`pin`,{name:entry.label}),'
+    "title:t(`pinTooltip`),onClick:()=>{onDismiss();onPinnedChange(entry.id,true)},"
+)
+
+_ENTRY_CUSTOM_EN_ANCHOR = '"pinTooltip":`Pin to left sidebar`,'
+_ENTRY_CUSTOM_EN_REPLACEMENT = '"pinTooltip":`Pin to sidebar`,'
+_ENTRY_CUSTOM_ZH_ANCHOR = '"pinTooltip":`固定到左侧栏`,'
+_ENTRY_CUSTOM_ZH_REPLACEMENT = '"pinTooltip":`置顶到左侧栏`,'
+
+
+def patch_entry_customization_visible_pin(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-entry-customization/lib/client.js`:
+      1. Keep `.pinAnchor` visibly discoverable at `opacity: 0.45` (brightening to
+         `1` on hover/focus) instead of hidden `opacity: 0`, and shift `.activeMark`
+         left of the pin anchor so active unpinned entries never overlap.
+      2. Add native `title` attribute (`置顶到左侧栏` / `Pin to sidebar`) on the pin button.
+      3. Add `onContextMenu` on each sidebar More-menu entry to toggle pinned state
+         directly back into the left sidebar.
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
+    RuntimeError if any upstream anchor is absent.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-client-ui-entry-customization client bundle missing: {client_js}"
+        )
+
+    raw = client_js.read_text(encoding="utf-8")
+    if "/* dsh-mygo-entry-customization-visible-pin */" in raw:
+        return {"clientJsPatched": False}
+
+    replacements: tuple[tuple[str, str, str], ...] = (
+        ("active-mark-offset", _ENTRY_CUSTOM_CSS_ANCHOR, _ENTRY_CUSTOM_CSS_REPLACEMENT),
+        ("visible-pin-css", _ENTRY_CUSTOM_HOVER_CSS_ANCHOR, _ENTRY_CUSTOM_HOVER_CSS_REPLACEMENT),
+        ("row-context-menu", _ENTRY_CUSTOM_ROW_ANCHOR, _ENTRY_CUSTOM_ROW_REPLACEMENT),
+        ("pin-button-title", _ENTRY_CUSTOM_PIN_BTN_ANCHOR, _ENTRY_CUSTOM_PIN_BTN_REPLACEMENT),
+        ("en-pin-tooltip", _ENTRY_CUSTOM_EN_ANCHOR, _ENTRY_CUSTOM_EN_REPLACEMENT),
+        ("zh-pin-tooltip", _ENTRY_CUSTOM_ZH_ANCHOR, _ENTRY_CUSTOM_ZH_REPLACEMENT),
+    )
+
+    patched = raw
+    for label, old, new in replacements:
+        if old not in patched:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-entry-customization lib/client.js ({client_js}): "
+                f"{label} anchor not found"
+            )
+        patched = patched.replace(old, new, 1)
+
+    client_js.write_text(patched, encoding="utf-8")
+    return {"clientJsPatched": True}

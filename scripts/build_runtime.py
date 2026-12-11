@@ -55,11 +55,13 @@ from build_common import (
     patch_brand_document_title,
     patch_dsh_annotation_fail_closed,
     patch_dsh_artifact,
+    patch_entry_customization_visible_pin,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
     patch_settings_general_version_label,
+    patch_sidebar_panel_prefs,
     patch_ui_plugin_manager_offline,
     sha256_file,
 )
@@ -1260,6 +1262,26 @@ def build_runtime(
 
     brand_title_patch_results = patch_brand_document_title(dsh_nm, brand_name=overlay_brand_name)
 
+    ui_sidebar_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-sidebar") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_sidebar_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-sidebar/lib/client.js")
+    sidebar_prefs_patch_results = [patch_sidebar_panel_prefs(p) for p in ui_sidebar_dirs]
+    subprocess.run([str(host_node), "--check", str(ui_sidebar_dirs[0] / "lib" / "client.js")], check=True)
+
+    ui_entry_custom_dirs = [
+        p
+        for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-entry-customization")
+        if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_entry_custom_dirs:
+        raise RuntimeError(
+            "Installed runtime is missing @deepseek-ai/dsh-client-ui-entry-customization/lib/client.js"
+        )
+    entry_custom_patch_results = [patch_entry_customization_visible_pin(p) for p in ui_entry_custom_dirs]
+    subprocess.run([str(host_node), "--check", str(ui_entry_custom_dirs[0] / "lib" / "client.js")], check=True)
+
     # 6c. Mandatory security hardening patch for `dsh-annotation`: fail-closed HTTP 503
     # whenever the connection auth service is missing, incomplete, or throws.
     annotation_dirs = [
@@ -1399,6 +1421,8 @@ def build_runtime(
         "previewBadgeRemoved": preview_patch_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
         "brandDocumentTitle": brand_title_patch_results,
+        "sidebarPanelPrefs": sidebar_prefs_patch_results,
+        "entryCustomizationVisiblePin": entry_custom_patch_results,
         "dshAnnotationFailClosed": annotation_patch_results,
         "dshArtifactEnhanced": artifact_patch_results,
     }

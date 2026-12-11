@@ -33,11 +33,17 @@ import {
 import {
   BACKOFF_DELAYS_MS,
   IMMEDIATE_CONFLICT_RETRIES,
+  SIDEBAR_NAV_SETTINGS_ORDER,
+  SIDEBAR_NAV_SETTINGS_SECTION_ID,
   SIDEBAR_SLOT_PRIORITY,
   TASK_SIDEBAR_MESSAGES,
   TaskSidebarSyncController,
   apply as applyClient,
+  createSidebarNavSettingsSection,
+  movePanelInOrder,
   resolveExternalEntryProps,
+  resolveSidebarPanelPrefsService,
+  sortSidebarPanels,
 } from '../src/client/index.ts'
 
 function makeSession(overrides = {}) {
@@ -579,8 +585,11 @@ test('client plugin registers sidebar.workspaces at priority -10 without re-decl
     },
   })
 
-  assert.equal(registeredSlots.length, 1)
-  assert.equal(registeredSlots[0].spec.name, 'sidebar.workspaces')
+  assert.equal(registeredSlots.length, 3)
+  assert.deepEqual(
+    registeredSlots.map((entry) => entry.spec.name),
+    ['sidebar.workspaces', 'settings.section', 'settings.section.icon'],
+  )
   assert.equal(registeredSlots[0].spec.priority, SIDEBAR_SLOT_PRIORITY)
   assert.equal(registeredSlots[0].spec.priority, -10)
   assert.equal(registeredSlots[0].spec.children, undefined)
@@ -952,4 +961,138 @@ test('TaskSidebarSyncController rolls back cleanly to latest server snapshot and
   ctrl.dispose()
   assert.equal(ctrl.hasPendingTimer(), false)
   assert.ok(clearedCount >= 1)
+})
+
+test('Sidebar Navigation settings helpers sort stably and swap entries cleanly', () => {
+  const panels = [
+    { id: 'plugins', order: 1, label: '插件' },
+    { id: 'artifacts', order: 2, label: '工件' },
+    { id: 'dsh-context', order: 3, label: '上下文洞察' },
+    { id: 'dsh-mneme', order: 4, label: '记忆' },
+  ]
+  assert.deepEqual(
+    sortSidebarPanels(panels, ['dsh-mneme', 'plugins']).map((p) => p.id),
+    ['dsh-mneme', 'plugins', 'artifacts', 'dsh-context'],
+  )
+  assert.deepEqual(
+    sortSidebarPanels(panels, []).map((p) => p.id),
+    ['plugins', 'artifacts', 'dsh-context', 'dsh-mneme'],
+  )
+
+  assert.deepEqual(movePanelInOrder(['a', 'b', 'c'], 1, -1), ['b', 'a', 'c'])
+  assert.deepEqual(movePanelInOrder(['a', 'b', 'c'], 1, 1), ['a', 'c', 'b'])
+  assert.deepEqual(movePanelInOrder(['a', 'b', 'c'], 0, -1), ['a', 'b', 'c'])
+  assert.deepEqual(movePanelInOrder(['a', 'b', 'c'], 2, 1), ['a', 'b', 'c'])
+})
+
+test('TaskSidebar client registers Sidebar Navigation settings section at order 105 with matching icon and live controls', () => {
+  const registered = []
+  const mockPrefsState = {
+    unpinned: ['dsh-mneme'],
+    order: ['artifacts', 'plugins'],
+    navCollapsed: false,
+  }
+  const calls = []
+  const mockService = {
+    getSnapshot: () => ({ ...mockPrefsState }),
+    subscribe: () => () => {},
+    getPanels: () => [
+      { id: 'plugins', order: 1, label: '插件' },
+      { id: 'artifacts', order: 2, label: '工件' },
+      { id: 'dsh-mneme', order: 3, label: '记忆' },
+    ],
+    subscribePanels: () => () => {},
+    setPinned: (id, pinned) => calls.push(['setPinned', id, pinned]),
+    setOrder: (order) => calls.push(['setOrder', order]),
+    setNavCollapsed: (collapsed) => calls.push(['setNavCollapsed', collapsed]),
+    reset: () => calls.push(['reset']),
+  }
+
+  const ctx = {
+    slots: {
+      inject(_name, factory) {
+        return factory()
+      },
+      register(spec, component) {
+        registered.push({ spec, component })
+      },
+    },
+    locale: {
+      register: () => () => {},
+      getSnapshot: () => ({ active: 'zh' }),
+    },
+    reflect: {
+      get: (name) => (name === 'sidebarPanelPrefs' ? mockService : undefined),
+    },
+  }
+
+  assert.equal(resolveSidebarPanelPrefsService(ctx), mockService)
+  applyClient(ctx)
+
+  const navSection = registered.find((r) => r.spec.name === 'settings.section')
+  const navIcon = registered.find((r) => r.spec.name === 'settings.section.icon')
+  assert.ok(navSection, 'settings.section must be registered')
+  assert.ok(navIcon, 'settings.section.icon must be registered')
+  assert.equal(navSection.spec.id, SIDEBAR_NAV_SETTINGS_SECTION_ID)
+  assert.equal(navSection.spec.order, SIDEBAR_NAV_SETTINGS_ORDER)
+  assert.equal(navSection.spec.order, 105)
+  assert.equal(navIcon.spec.id, SIDEBAR_NAV_SETTINGS_SECTION_ID)
+  assert.equal(navSection.spec.label(), '左侧栏导航')
+
+  // Render settings component with minimal test React harness and verify buttons invoke live service
+  const prevReact = globalThis.__DSH_TEST_REACT__
+  globalThis.__DSH_TEST_REACT__ = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children: children.flat() }
+    },
+    useState(init) {
+      const val = typeof init === 'function' ? init() : init
+      return [val, () => {}]
+    },
+    useEffect() {},
+    useMemo(fn) {
+      return fn()
+    },
+  }
+  try {
+    const Section = createSidebarNavSettingsSection(ctx)
+    const tree = Section({
+      renderFactorySlot: (slotName, props) => ({ slotName, id: props.id }),
+    })
+    const walk = (node, out = []) => {
+      if (!node || typeof node !== 'object') return out
+      out.push(node)
+      for (const ch of node.children ?? []) walk(ch, out)
+      return out
+    }
+    const nodes = walk(tree)
+    const rows = nodes.filter((n) => n.props?.['data-sidebar-nav-row'])
+    assert.deepEqual(
+      rows.map((r) => r.props['data-sidebar-nav-row']),
+      ['artifacts', 'plugins', 'dsh-mneme'],
+    )
+
+    const collapseBtn = nodes.find((n) => n.props?.['data-nav-collapse-toggle'] === 'true')
+    const resetBtn = nodes.find((n) => n.props?.['data-nav-reset'] === 'true')
+    const pluginsPinBtn = nodes.find((n) => n.props?.['data-panel-pin-toggle'] === 'plugins')
+    const mnemePinBtn = nodes.find((n) => n.props?.['data-panel-pin-toggle'] === 'dsh-mneme')
+    const pluginsUpBtn = nodes.find((n) => n.props?.['data-panel-move-up'] === 'plugins')
+
+    collapseBtn.props.onClick()
+    pluginsPinBtn.props.onClick()
+    mnemePinBtn.props.onClick()
+    pluginsUpBtn.props.onClick()
+    resetBtn.props.onClick()
+
+    assert.deepEqual(calls, [
+      ['setNavCollapsed', true],
+      ['setPinned', 'plugins', false],
+      ['setPinned', 'dsh-mneme', true],
+      ['setOrder', ['plugins', 'artifacts', 'dsh-mneme']],
+      ['reset'],
+    ])
+  } finally {
+    if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+    else globalThis.__DSH_TEST_REACT__ = prevReact
+  }
 })

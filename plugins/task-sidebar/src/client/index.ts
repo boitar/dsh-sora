@@ -51,8 +51,32 @@ import {
   TaskSidebarSyncController,
   type TaskSidebarSyncStatus,
 } from './sync-controller.ts'
+import {
+  SIDEBAR_NAV_SETTINGS_ORDER,
+  SIDEBAR_NAV_SETTINGS_SECTION_ID,
+  SidebarNavSectionIcon,
+  createSidebarNavSettingsSection,
+  movePanelInOrder,
+  resolveSidebarPanelPrefsService,
+  sortSidebarPanels,
+  type SidebarPanelEntry,
+  type SidebarPanelPrefsService,
+  type SidebarPanelPrefsSnapshot,
+} from './sidebar-nav-settings.ts'
 
 export { TASK_SIDEBAR_MESSAGES, resolveLocale, t } from './locales.ts'
+export {
+  SIDEBAR_NAV_SETTINGS_ORDER,
+  SIDEBAR_NAV_SETTINGS_SECTION_ID,
+  SidebarNavSectionIcon,
+  createSidebarNavSettingsSection,
+  movePanelInOrder,
+  resolveSidebarPanelPrefsService,
+  sortSidebarPanels,
+  type SidebarPanelEntry,
+  type SidebarPanelPrefsService,
+  type SidebarPanelPrefsSnapshot,
+} from './sidebar-nav-settings.ts'
 export {
   BACKOFF_DELAYS_MS,
   IMMEDIATE_CONFLICT_RETRIES,
@@ -219,6 +243,7 @@ export interface TaskSidebarClientContext {
   readonly slots: SlotRegistryLike
   readonly locale?: LocaleServiceLike
   readonly reflect?: { get?(name: string): unknown }
+  readonly get?: (name: string) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
   readonly sessions?: SessionsServiceLike
   readonly workspaces?: WorkspacesServiceLike
@@ -2421,6 +2446,30 @@ export function apply(ctx: TaskSidebarClientContext): void {
         priority: SIDEBAR_SLOT_PRIORITY,
       },
       TaskSidebarBrowser,
+    ),
+  )
+
+  const SidebarNavSettingsSection = createSidebarNavSettingsSection(ctx)
+
+  ctx.slots.inject('settings.section', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section',
+        id: SIDEBAR_NAV_SETTINGS_SECTION_ID,
+        order: SIDEBAR_NAV_SETTINGS_ORDER,
+        label: () => t(detectActiveLocale(ctx.locale), 'navSettings.nav'),
+      },
+      SidebarNavSettingsSection,
+    ),
+  )
+
+  ctx.slots.inject('settings.section.icon', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.section.icon',
+        id: SIDEBAR_NAV_SETTINGS_SECTION_ID,
+      },
+      SidebarNavSectionIcon,
     ),
   )
 }

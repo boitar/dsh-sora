@@ -1,0 +1,696 @@
+/**
+ * Settings section ("左侧栏导航" / "Sidebar Navigation", `order: 105`) for
+ * managing left-sidebar top navigation entries: pinning/unpinning (including
+ * `plugins`), custom ordering, top-nav collapse sync with the Plan C Whisper
+ * Chevron Line, and one-click reset to defaults.
+ *
+ * Shares the live `sidebarPanelPrefs` store exposed by
+ * `@deepseek-ai/dsh-client-ui-sidebar` so every change applies on the next frame
+ * with zero refresh.
+ *
+ * @module @dsh-mygo/dsh-task-sidebar/client/sidebar-nav-settings
+ */
+
+import { resolveLocale, t, type SupportedLocale } from './locales.ts'
+
+declare const __dshRequire: ((id: string) => unknown) | undefined
+
+export const SIDEBAR_NAV_SETTINGS_SECTION_ID = 'dsh-mygo-sidebar-nav'
+export const SIDEBAR_NAV_SETTINGS_ORDER = 105
+export const SIDEBAR_NAV_SETTINGS_STYLE_ID = 'dsh-mygo-sidebar-nav-settings-styles'
+
+export interface SidebarPanelEntry {
+  readonly id: string
+  readonly order: number
+  readonly label: string
+}
+
+export interface SidebarPanelPrefsSnapshot {
+  readonly unpinned: readonly string[]
+  readonly order: readonly string[]
+  readonly navCollapsed: boolean
+}
+
+export interface SidebarPanelPrefsService {
+  getSnapshot(): SidebarPanelPrefsSnapshot
+  subscribe(listener: () => void): () => void
+  getPanels(): readonly SidebarPanelEntry[]
+  subscribePanels(listener: () => void): () => void
+  setPinned(id: string, pinned: boolean): void
+  setOrder(order: readonly string[]): void
+  setNavCollapsed(collapsed: boolean): void
+  reset(): void
+}
+
+interface ReactLike {
+  createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
+  useState<T>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
+  useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
+  useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
+}
+
+interface LocaleServiceLike {
+  current?: (() => string) | string
+  locale?: string
+  getSnapshot?: () => { readonly active?: string; readonly locale?: string } | string
+}
+
+export interface SidebarNavSettingsContextLike {
+  readonly locale?: LocaleServiceLike
+  readonly reflect?: { get?(name: string): unknown }
+  readonly get?: (name: string) => unknown
+}
+
+export interface SidebarNavSettingsProps {
+  readonly renderFactorySlot?: (
+    name: string,
+    props?: Record<string, unknown>,
+  ) => unknown
+}
+
+const DEFAULT_PREFS: SidebarPanelPrefsSnapshot = {
+  unpinned: [],
+  order: [],
+  navCollapsed: false,
+}
+
+function getReact(): ReactLike {
+  if (typeof __dshRequire === 'function') {
+    return __dshRequire('react') as ReactLike
+  }
+  const g = globalThis as { __DSH_TEST_REACT__?: ReactLike }
+  if (g.__DSH_TEST_REACT__) return g.__DSH_TEST_REACT__
+  throw new Error('React runtime unavailable outside DSH client bundle')
+}
+
+function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
+  try {
+    if (typeof localeSvc?.getSnapshot === 'function') {
+      const snap = localeSvc.getSnapshot()
+      if (typeof snap === 'string') return resolveLocale(snap)
+      if (snap && typeof snap.active === 'string') return resolveLocale(snap.active)
+      if (snap && typeof snap.locale === 'string') return resolveLocale(snap.locale)
+    }
+    if (typeof localeSvc?.current === 'function') return resolveLocale(localeSvc.current())
+    if (typeof localeSvc?.current === 'string') return resolveLocale(localeSvc.current)
+    if (typeof localeSvc?.locale === 'string') return resolveLocale(localeSvc.locale)
+  } catch {
+    // Fallback to navigator language
+  }
+  const navLang = typeof navigator !== 'undefined' ? navigator.language : 'zh-CN'
+  return resolveLocale(navLang)
+}
+
+function isSidebarPanelPrefsService(value: unknown): value is SidebarPanelPrefsService {
+  if (!value || typeof value !== 'object') return false
+  const cand = value as Record<string, unknown>
+  return (
+    typeof cand.getSnapshot === 'function' &&
+    typeof cand.subscribe === 'function' &&
+    typeof cand.getPanels === 'function' &&
+    typeof cand.subscribePanels === 'function' &&
+    typeof cand.setPinned === 'function' &&
+    typeof cand.setOrder === 'function' &&
+    typeof cand.setNavCollapsed === 'function' &&
+    typeof cand.reset === 'function'
+  )
+}
+
+export function resolveSidebarPanelPrefsService(
+  ctx?: SidebarNavSettingsContextLike,
+): SidebarPanelPrefsService | null {
+  try {
+    const viaReflect = ctx?.reflect?.get?.('sidebarPanelPrefs')
+    if (isSidebarPanelPrefsService(viaReflect)) return viaReflect
+  } catch {
+    // Ignore isolated Cordis scope access errors
+  }
+  try {
+    const viaGet = ctx?.get?.('sidebarPanelPrefs')
+    if (isSidebarPanelPrefsService(viaGet)) return viaGet
+  } catch {
+    // Ignore isolated Cordis scope access errors
+  }
+  const viaGlobal = (globalThis as { __DSH_MYGO_SIDEBAR_PREFS__?: unknown })
+    .__DSH_MYGO_SIDEBAR_PREFS__
+  if (isSidebarPanelPrefsService(viaGlobal)) return viaGlobal
+  return null
+}
+
+export function sortSidebarPanels(
+  panels: readonly SidebarPanelEntry[],
+  order: readonly string[],
+): SidebarPanelEntry[] {
+  if (!Array.isArray(order) || order.length === 0) {
+    return [...panels]
+  }
+  const rank = new Map<string, number>()
+  for (let i = 0; i < order.length; i += 1) {
+    const id = order[i]
+    if (typeof id === 'string' && !rank.has(id)) {
+      rank.set(id, i)
+    }
+  }
+  return panels
+    .map((item, idx) => ({
+      item,
+      pos: rank.has(item.id) ? (rank.get(item.id) as number) : 1_000_000_000 + idx,
+    }))
+    .sort((a, b) => a.pos - b.pos)
+    .map((entry) => entry.item)
+}
+
+export function movePanelInOrder(
+  orderedIds: readonly string[],
+  index: number,
+  delta: -1 | 1,
+): string[] {
+  const targetIndex = index + delta
+  if (index < 0 || index >= orderedIds.length || targetIndex < 0 || targetIndex >= orderedIds.length) {
+    return [...orderedIds]
+  }
+  const next = [...orderedIds]
+  const tmp = next[index]
+  next[index] = next[targetIndex]
+  next[targetIndex] = tmp
+  return next
+}
+
+const SIDEBAR_NAV_SETTINGS_CSS = `
+.dsh-ts-navset {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.dsh-ts-navset__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dsh-ts-navset__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.dsh-ts-navset__sub {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-ts-navset__card {
+  border-radius: 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
+  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.04));
+  overflow: hidden;
+}
+.dsh-ts-navset__top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 16px;
+}
+.dsh-ts-navset__top-info {
+  min-width: 0;
+  flex: 1;
+}
+.dsh-ts-navset__top-label {
+  font-size: 13.5px;
+  font-weight: 550;
+}
+.dsh-ts-navset__top-desc {
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-ts-navset__top-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+.dsh-ts-navset__reset-btn {
+  appearance: none;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, inherit);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 11px;
+  border-radius: 8px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.dsh-ts-navset__reset-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dsh-ts-navset__list-head {
+  padding: 10px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+}
+.dsh-ts-navset__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.14));
+}
+.dsh-ts-navset__row:last-child {
+  border-bottom: none;
+}
+.dsh-ts-navset__row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.dsh-ts-navset__icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.08));
+  color: var(--dsw-alias-label-primary, currentColor);
+}
+.dsh-ts-navset__name {
+  font-size: 13.5px;
+  font-weight: 520;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsh-ts-navset__badge {
+  flex: none;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.dsh-ts-navset__badge[data-pinned="true"] {
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #2b5ce6) 14%, transparent);
+  color: var(--dsw-alias-state-business-primary, #2b5ce6);
+}
+.dsh-ts-navset__badge[data-pinned="false"] {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-ts-navset__controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.dsh-ts-navset__order-btn {
+  appearance: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24));
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, inherit);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+.dsh-ts-navset__order-btn:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dsh-ts-navset__order-btn:disabled {
+  opacity: 0.32;
+  cursor: not-allowed;
+}
+.dsh-ts-navset__switch {
+  appearance: none;
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  background: var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.36));
+  transition: background-color 160ms ease;
+  flex: none;
+}
+.dsh-ts-navset__switch[aria-checked="true"] {
+  background: var(--dsw-alias-state-business-primary, #2b5ce6);
+}
+.dsh-ts-navset__switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.dsh-ts-navset__switch[aria-checked="true"]::after {
+  transform: translateX(16px);
+}
+.dsh-ts-navset__pin-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: 6px;
+}
+.dsh-ts-navset__pin-text {
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  min-width: 52px;
+  text-align: right;
+}
+.dsh-ts-navset__empty {
+  padding: 18px 16px;
+  text-align: center;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 12.5px;
+}
+`
+
+function ensureSidebarNavSettingsStyles(): void {
+  if (typeof document === 'undefined' || !document.head) return
+  if (document.getElementById(SIDEBAR_NAV_SETTINGS_STYLE_ID)) return
+  const style = document.createElement('style')
+  style.id = SIDEBAR_NAV_SETTINGS_STYLE_ID
+  style.textContent = SIDEBAR_NAV_SETTINGS_CSS
+  document.head.appendChild(style)
+}
+
+export function SidebarNavSectionIcon(props: { readonly size?: number; readonly active?: boolean }): unknown {
+  const React = getReact()
+  const size = typeof props?.size === 'number' && props.size > 0 ? props.size : 16
+  return React.createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.5,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    React.createElement('rect', { x: 2, y: 2.5, width: 12, height: 11, rx: 2 }),
+    React.createElement('line', { x1: 6.25, y1: 2.5, x2: 6.25, y2: 13.5 }),
+    React.createElement('line', { x1: 3.75, y1: 5.5, x2: 4.5, y2: 5.5 }),
+    React.createElement('line', { x1: 3.75, y1: 8, x2: 4.5, y2: 8 }),
+    React.createElement('line', { x1: 3.75, y1: 10.5, x2: 4.5, y2: 10.5 }),
+  )
+}
+
+function FallbackPanelIcon(React: ReactLike): unknown {
+  return React.createElement(
+    'svg',
+    {
+      width: 15,
+      height: 15,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.5,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    React.createElement('rect', { x: 2.5, y: 2.5, width: 11, height: 11, rx: 2.25 }),
+    React.createElement('line', { x1: 5.5, y1: 6.25, x2: 10.5, y2: 6.25 }),
+    React.createElement('line', { x1: 5.5, y1: 9.75, x2: 9, y2: 9.75 }),
+  )
+}
+
+function ChevronIcon(React: ReactLike, direction: 'up' | 'down'): unknown {
+  return React.createElement(
+    'svg',
+    {
+      width: 13,
+      height: 13,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.6,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+    },
+    React.createElement('path', {
+      d: direction === 'up' ? 'M4 10 L8 6 L12 10' : 'M4 6 L8 10 L12 6',
+    }),
+  )
+}
+
+export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLike) {
+  return function SidebarNavSettingsSection(props?: SidebarNavSettingsProps): unknown {
+    const React = getReact()
+    const h = React.createElement
+    const locale = detectActiveLocale(ctx.locale)
+
+    const [service, setService] = React.useState<SidebarPanelPrefsService | null>(() =>
+      resolveSidebarPanelPrefsService(ctx),
+    )
+    const [prefs, setPrefs] = React.useState<SidebarPanelPrefsSnapshot>(() =>
+      service ? service.getSnapshot() : DEFAULT_PREFS,
+    )
+    const [panels, setPanels] = React.useState<readonly SidebarPanelEntry[]>(() =>
+      service ? service.getPanels() : [],
+    )
+
+    React.useEffect(() => {
+      ensureSidebarNavSettingsStyles()
+    }, [])
+
+    React.useEffect(() => {
+      const current = resolveSidebarPanelPrefsService(ctx)
+      if (current !== service) {
+        setService(current)
+      }
+      if (!current) return undefined
+      setPrefs(current.getSnapshot())
+      setPanels(current.getPanels())
+      const offPrefs = current.subscribe(() => {
+        setPrefs(current.getSnapshot())
+      })
+      const offPanels = current.subscribePanels(() => {
+        setPanels(current.getPanels())
+      })
+      return () => {
+        if (typeof offPrefs === 'function') offPrefs()
+        if (typeof offPanels === 'function') offPanels()
+      }
+    }, [service])
+
+    const orderedPanels = React.useMemo(
+      () => sortSidebarPanels(panels, prefs.order),
+      [panels, prefs.order],
+    )
+    const unpinnedSet = React.useMemo(() => new Set(prefs.unpinned), [prefs.unpinned])
+
+    const renderPanelIcon = (id: string): unknown => {
+      if (typeof props?.renderFactorySlot === 'function') {
+        try {
+          const rendered = props.renderFactorySlot('sidebar.panel.icon', {
+            id,
+            size: 16,
+            active: false,
+          })
+          if (rendered !== null && rendered !== undefined && rendered !== false) {
+            return rendered
+          }
+        } catch {
+          // Fallback to minimal SVG icon
+        }
+      }
+      return FallbackPanelIcon(React)
+    }
+
+    const handleToggleCollapse = (): void => {
+      if (!service) return
+      service.setNavCollapsed(!prefs.navCollapsed)
+    }
+
+    const handleReset = (): void => {
+      if (!service) return
+      service.reset()
+    }
+
+    const handleTogglePin = (id: string, currentlyPinned: boolean): void => {
+      if (!service) return
+      service.setPinned(id, !currentlyPinned)
+    }
+
+    const handleMove = (index: number, delta: -1 | 1): void => {
+      if (!service) return
+      const currentIds = orderedPanels.map((panel) => panel.id)
+      const nextOrder = movePanelInOrder(currentIds, index, delta)
+      service.setOrder(nextOrder)
+    }
+
+    return h(
+      'section',
+      {
+        className: 'dsh-ts-navset',
+        'aria-label': t(locale, 'navSettings.nav'),
+        'data-dsh-mygo-sidebar-nav-settings': 'true',
+      },
+      h(
+        'header',
+        { className: 'dsh-ts-navset__header' },
+        h(
+          'div',
+          null,
+          h('h2', { className: 'dsh-ts-navset__title' }, t(locale, 'navSettings.title')),
+          h('p', { className: 'dsh-ts-navset__sub' }, t(locale, 'navSettings.subtitle')),
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-ts-navset__reset-btn',
+            'data-nav-reset': 'true',
+            disabled: !service,
+            onClick: handleReset,
+          },
+          t(locale, 'navSettings.reset'),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'dsh-ts-navset__card' },
+        h(
+          'div',
+          { className: 'dsh-ts-navset__top-row' },
+          h(
+            'div',
+            { className: 'dsh-ts-navset__top-info' },
+            h('div', { className: 'dsh-ts-navset__top-label' }, t(locale, 'navSettings.collapseLabel')),
+            h('div', { className: 'dsh-ts-navset__top-desc' }, t(locale, 'navSettings.collapseDesc')),
+          ),
+          h(
+            'div',
+            { className: 'dsh-ts-navset__top-actions' },
+            h('button', {
+              type: 'button',
+              role: 'switch',
+              className: 'dsh-ts-navset__switch',
+              'aria-checked': prefs.navCollapsed ? 'true' : 'false',
+              'aria-label': t(locale, 'navSettings.collapseLabel'),
+              'data-nav-collapse-toggle': 'true',
+              disabled: !service,
+              onClick: handleToggleCollapse,
+            }),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'dsh-ts-navset__card' },
+        h('div', { className: 'dsh-ts-navset__list-head' }, t(locale, 'navSettings.listTitle')),
+        !service
+          ? h('div', { className: 'dsh-ts-navset__empty' }, t(locale, 'navSettings.unavailable'))
+          : orderedPanels.length === 0
+            ? h('div', { className: 'dsh-ts-navset__empty' }, t(locale, 'navSettings.empty'))
+            : orderedPanels.map((panel, index) => {
+                const isPinned = !unpinnedSet.has(panel.id)
+                const isFirst = index === 0
+                const isLast = index === orderedPanels.length - 1
+                const pinActionLabel = isPinned
+                  ? t(locale, 'navSettings.unpinAction')
+                  : t(locale, 'navSettings.pinAction')
+                return h(
+                  'div',
+                  {
+                    key: panel.id,
+                    className: 'dsh-ts-navset__row',
+                    'data-sidebar-nav-row': panel.id,
+                  },
+                  h(
+                    'div',
+                    { className: 'dsh-ts-navset__row-main' },
+                    h('span', { className: 'dsh-ts-navset__icon', 'aria-hidden': 'true' }, renderPanelIcon(panel.id)),
+                    h('span', { className: 'dsh-ts-navset__name' }, panel.label || panel.id),
+                    h(
+                      'span',
+                      {
+                        className: 'dsh-ts-navset__badge',
+                        'data-pinned': isPinned ? 'true' : 'false',
+                      },
+                      isPinned
+                        ? t(locale, 'navSettings.statusPinned')
+                        : t(locale, 'navSettings.statusMore'),
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { className: 'dsh-ts-navset__controls' },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-ts-navset__order-btn',
+                        'data-panel-move-up': panel.id,
+                        'aria-label': `${t(locale, 'navSettings.moveUp')} ${panel.label || panel.id}`,
+                        title: t(locale, 'navSettings.moveUp'),
+                        disabled: isFirst,
+                        onClick: () => handleMove(index, -1),
+                      },
+                      ChevronIcon(React, 'up'),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-ts-navset__order-btn',
+                        'data-panel-move-down': panel.id,
+                        'aria-label': `${t(locale, 'navSettings.moveDown')} ${panel.label || panel.id}`,
+                        title: t(locale, 'navSettings.moveDown'),
+                        disabled: isLast,
+                        onClick: () => handleMove(index, 1),
+                      },
+                      ChevronIcon(React, 'down'),
+                    ),
+                    h(
+                      'span',
+                      { className: 'dsh-ts-navset__pin-wrap' },
+                      h('span', { className: 'dsh-ts-navset__pin-text' }, pinActionLabel),
+                      h('button', {
+                        type: 'button',
+                        role: 'switch',
+                        className: 'dsh-ts-navset__switch',
+                        'data-panel-pin-toggle': panel.id,
+                        'aria-checked': isPinned ? 'true' : 'false',
+                        'aria-label': `${pinActionLabel}: ${panel.label || panel.id}`,
+                        title: pinActionLabel,
+                        onClick: () => handleTogglePin(panel.id, isPinned),
+                      }),
+                    ),
+                  ),
+                )
+              }),
+      ),
+    )
+  }
+}
