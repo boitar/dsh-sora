@@ -1292,6 +1292,128 @@ async function run() {
             with self.assertRaises(FileNotFoundError):
                 patch_entry_customization_visible_pin(pkg)
 
+    def test_patch_context_meter_display_mode_idempotent_strict_and_runtime_verified(self) -> None:
+        import subprocess
+        from build_common import (
+            _CONTEXT_METER_EN_LOCALE_ANCHOR,
+            _CONTEXT_METER_FN_ANCHOR,
+            _CONTEXT_METER_ZH_LOCALE_ANCHOR,
+            find_host_node24,
+            patch_context_meter_display_mode,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "@deepseek-ai" / "dsh-client-ui-conversation"
+            lib = pkg / "lib"
+            lib.mkdir(parents=True)
+
+            client_src = (
+                "const RADIUS=5.25,CIRCUMFERENCE=2*Math.PI*RADIUS,READING_SLOT=`\\0`;\n"
+                "const ContextMeter_module_css_default={root:'r',trigger:'tr',track:'tk',fill:'fl',panel:'p',header:'h',headline:'hl',percent:'pct',figures:'fig',bar:'b',segment:'seg',rows:'rs',row:'rw',swatch:'sw',colorSystem:'cs',colorTools:'ct',colorMessages:'cm'};\n"
+                "const ROWS=[{key:'systemTokens',label:'context.system',color:'cs'},{key:'toolsTokens',label:'context.tools',color:'ct'},{key:'messageTokens',label:'context.messages',color:'cm'}];\n"
+                "function contextOccupancy(p){return p?{percent:Math.min(100,Math.round(p.projectedTokens/p.contextWindow*100)),usedTokens:p.projectedTokens,contextWindow:p.contextWindow}:null;}\n"
+                "function formatTokens(v){return v>=1000?`${Math.round(v/1000)}K`:String(v);}\n"
+                "const _deepseek_ai_dsh_client_ui_primitives={Tooltip:({label,children})=>({type:'Tooltip',label,children}),useDismissOnOutsidePointer:()=>{}};\n"
+                "const react_dom={createPortal:(el)=>({type:'Portal',el})};\n"
+                "const react_jsx_runtime={jsx:(type,props)=>({type,props}),jsxs:(type,props)=>({type,props})};\n"
+                "const stateVals=[]; let stateIdx=0; const effects=[];\n"
+                "const react={useState:(init)=>{const i=stateIdx++;if(!(i in stateVals))stateVals[i]=typeof init==='function'?init():init;return[stateVals[i],v=>{stateVals[i]=typeof v==='function'?v(stateVals[i]):v}];},useRef:v=>({current:v}),useId:()=>':r1:',useEffect:(fn)=>{effects.push(fn);}};\n"
+                "const zh={" + _CONTEXT_METER_ZH_LOCALE_ANCHOR + "'context.system':'系统','context.tools':'工具','context.messages':'消息'};\n"
+                "const en={" + _CONTEXT_METER_EN_LOCALE_ANCHOR + "'context.system':'System','context.tools':'Tools','context.messages':'Messages'};\n"
+                + _CONTEXT_METER_FN_ANCHOR + "\n"
+                + "export { ContextMeter, zh, en, stateVals, effects, resetIdx: () => { stateIdx = 0; } };\n"
+            )
+            # Fix export syntax: define helper function for resetIdx
+            client_src = client_src.replace(
+                "export { ContextMeter, zh, en, stateVals, effects, resetIdx: () => { stateIdx = 0; } };",
+                "function resetIdx(){stateIdx=0;} export { ContextMeter, zh, en, stateVals, effects, resetIdx };",
+            )
+            client_js = lib / "client.js"
+            client_js.write_text(client_src, encoding="utf-8")
+
+            # 1. First patch succeeds
+            r1 = patch_context_meter_display_mode(pkg)
+            self.assertEqual(r1, {"clientJsPatched": True})
+            patched = client_js.read_text(encoding="utf-8")
+            self.assertIn("/* dsh-sora-context-meter-display-mode */", patched)
+            self.assertIn("dsh-sora:context-meter-mode:v1", patched)
+            self.assertIn("上下文剩余 {percent}", patched)
+            self.assertIn("{percent} of context remaining", patched)
+
+            # 2. Idempotent second call
+            r2 = patch_context_meter_display_mode(pkg)
+            self.assertEqual(r2, {"clientJsPatched": False})
+
+            # 3. Node 24 syntax + behavioral verification (used vs remaining, live event, storage sync, cleanup)
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(client_js)], check=True)
+
+            verify_js = (
+                f"import {{ ContextMeter, zh, en, stateVals, effects, resetIdx }} from {json.dumps(client_js.as_uri())};"
+                "const storeMap = new Map();"
+                "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
+                "const winListeners = new Map();"
+                "globalThis.window = {"
+                "  addEventListener: (t, fn) => { if (!winListeners.has(t)) winListeners.set(t, new Set()); winListeners.get(t).add(fn); },"
+                "  removeEventListener: (t, fn) => { winListeners.get(t)?.delete(fn); },"
+                "};"
+                "globalThis.document = { body: {}, addEventListener(){}, removeEventListener(){} };"
+                "const makeT = (dict) => (k, p) => { let s = dict[k] ?? k; if (p) for (const [pk, pv] of Object.entries(p)) s = s.replaceAll(`{${pk}}`, String(pv)); return s; };"
+                "const useProjection = (k) => k === 'contextPressure' ? { projectedTokens: 38000, contextWindow: 100000 } : { systemTokens: 10000, toolsTokens: 8000, messageTokens: 20000 };"
+                # Render #1: default 'used' mode with dialog open (force open=true after first render)
+                "stateVals[0] = true;"
+                "resetIdx();"
+                "const usedTree = ContextMeter({ useProjection, t: makeT(zh) });"
+                "const usedTooltip = usedTree.props.children[0];"
+                "if (usedTooltip.props.label !== '上下文已用 38%') process.exit(41);"
+                "const usedBtn = usedTooltip.props.children;"
+                "if (usedBtn.props['data-context-meter-mode'] !== 'used') process.exit(42);"
+                "if (usedBtn.props.children[1].props.children !== '38%') process.exit(43);"
+                "const usedPortal = usedTree.props.children[1].el;"
+                "const usedFigures = usedPortal.props.children[0].props.children[3].props.children;"
+                "if (usedFigures !== '~38K / 100K') process.exit(44);"
+                # Run effects to attach listeners, then fire custom event -> 'remaining'
+                "const cleanups = effects.map(fn => fn()).filter(fn => typeof fn === 'function');"
+                "for (const fn of winListeners.get('dsh-sora:context-meter-mode') ?? []) fn({ detail: 'remaining' });"
+                "resetIdx();"
+                "const remZhTree = ContextMeter({ useProjection, t: makeT(zh) });"
+                "if (remZhTree.props.children[0].props.label !== '上下文剩余 62%') process.exit(45);"
+                "const remBtn = remZhTree.props.children[0].props.children;"
+                "if (remBtn.props['data-context-meter-mode'] !== 'remaining') process.exit(46);"
+                "if (remBtn.props.children[1].props.children !== '62%') process.exit(47);"
+                "const remPortal = remZhTree.props.children[1].el;"
+                "if (remPortal.props['aria-label'] !== '上下文剩余') process.exit(48);"
+                "if (remPortal.props.children[0].props.children[3].props.children !== '~62K / 100K') process.exit(49);"
+                # Breakdown rows must still show used composition (~10K, ~8K, ~20K)
+                "const rows = remPortal.props.children[2].props.children;"
+                "if (rows[0].props.children[1].props.children !== '~10K') process.exit(50);"
+                # English remaining check
+                "resetIdx();"
+                "const remEnTree = ContextMeter({ useProjection, t: makeT(en) });"
+                "if (remEnTree.props.children[0].props.label !== '62% of context remaining') process.exit(51);"
+                # Cross-tab storage event switches back to 'used'
+                "for (const fn of winListeners.get('storage') ?? []) fn({ key: 'dsh-sora:context-meter-mode:v1', newValue: 'used' });"
+                "resetIdx();"
+                "const backTree = ContextMeter({ useProjection, t: makeT(en) });"
+                "if (backTree.props.children[0].props.label !== '38% of context used') process.exit(52);"
+                # Cleanup releases all window listeners
+                "for (const c of cleanups) c();"
+                "if ((winListeners.get('dsh-sora:context-meter-mode')?.size ?? 0) !== 0) process.exit(53);"
+                "if ((winListeners.get('storage')?.size ?? 0) !== 0) process.exit(54);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # 4. Missing anchor MUST hard-abort with RuntimeError
+            client_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_context_meter_display_mode(pkg)
+
+            # 5. Missing file MUST raise FileNotFoundError
+            client_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_context_meter_display_mode(pkg)
+
 
 if __name__ == "__main__":
     unittest.main()

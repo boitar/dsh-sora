@@ -53,6 +53,7 @@ from build_common import (
     find_symlinks,
     inspect_binary_arch,
     patch_brand_document_title,
+    patch_context_meter_display_mode,
     patch_dsh_annotation_fail_closed,
     patch_dsh_artifact,
     patch_entry_customization_visible_pin,
@@ -1252,6 +1253,8 @@ def build_runtime(
     if not ui_conv_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-conversation/lib/client.js")
     preview_patch_results = [patch_remove_preview_badge(p) for p in ui_conv_dirs]
+    context_meter_patch_results = [patch_context_meter_display_mode(p) for p in ui_conv_dirs]
+    subprocess.run([str(host_node), "--check", str(ui_conv_dirs[0] / "lib" / "client.js")], check=True)
 
     ui_general_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-settings-general") if (p / "lib" / "client.js").is_file()
@@ -1419,6 +1422,7 @@ def build_runtime(
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
         "previewBadgeRemoved": preview_patch_results,
+        "contextMeterDisplayMode": context_meter_patch_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
         "brandDocumentTitle": brand_title_patch_results,
         "sidebarPanelPrefs": sidebar_prefs_patch_results,

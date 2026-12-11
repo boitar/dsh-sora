@@ -2151,3 +2151,182 @@ def patch_entry_customization_visible_pin(pkg_dir: Path) -> dict[str, bool]:
 
     client_js.write_text(patched, encoding="utf-8")
     return {"clientJsPatched": True}
+
+
+_CONTEXT_METER_ZH_LOCALE_ANCHOR = (
+    '"context.aria":`上下文已用 {percent}`,"context.used":`上下文已用`,'
+)
+_CONTEXT_METER_ZH_LOCALE_REPLACEMENT = (
+    '"context.aria":`上下文已用 {percent}`,"context.used":`上下文已用`,'
+    '"context.ariaRemaining":`上下文剩余 {percent}`,"context.remaining":`上下文剩余`,'
+)
+
+_CONTEXT_METER_EN_LOCALE_ANCHOR = (
+    '"context.aria":`{percent} of context used`,"context.used":`of context used`,'
+)
+_CONTEXT_METER_EN_LOCALE_REPLACEMENT = (
+    '"context.aria":`{percent} of context used`,"context.used":`of context used`,'
+    '"context.ariaRemaining":`{percent} of context remaining`,"context.remaining":`of context remaining`,'
+)
+
+_CONTEXT_METER_FN_ANCHOR = (
+    "function ContextMeter({useProjection,t}){"
+    "const pressure=useProjection(`contextPressure`);"
+    "const breakdown=useProjection(`contextBreakdown`);"
+    "const[open,setOpen]=(0,react.useState)(false);"
+    "const rootRef=(0,react.useRef)(null);"
+    "const panelRef=(0,react.useRef)(null);"
+    "const context=contextOccupancy(pressure);"
+    "const available=context!==null;"
+    "const anchorName=`--dsh-context-${(0,react.useId)().replaceAll(`:`,``)}`;"
+    "(0,_deepseek_ai_dsh_client_ui_primitives.useDismissOnOutsidePointer)(rootRef,open&&available,setOpen,panelRef);"
+    "(0,react.useEffect)(()=>{if(!available&&open)setOpen(false)},[available,open]);"
+    "(0,react.useEffect)(()=>{if(!open||!available)return;const onKeyDown=e=>{if(e.key===`Escape`)setOpen(false)};"
+    "document.addEventListener(`keydown`,onKeyDown);return()=>{document.removeEventListener(`keydown`,onKeyDown)}},[available,open]);"
+    "if(context===null)return null;"
+    "const percent=context.percent;"
+    "const reading=`${percent}%`;"
+    "const[headBefore=``,headAfter=``]=t(`context.aria`,{percent:READING_SLOT}).split(READING_SLOT).map(part=>part.trim());"
+    "const breakdownTotal=breakdown===void 0?0:breakdown.systemTokens+breakdown.toolsTokens+breakdown.messageTokens;"
+    "const segments=(breakdown===void 0||breakdownTotal===0?[{key:`total`,color:void 0,width:percent}]:"
+    "ROWS.map(row=>({key:row.key,color:row.color,width:percent*breakdown[row.key]/breakdownTotal}))).filter(part=>part.width>0);"
+    "return(0,react_jsx_runtime.jsxs)(`span`,{ref:rootRef,style:{anchorName},className:ContextMeter_module_css_default.root,children:["
+    "(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:t(`context.aria`,{percent:reading}),side:`top`,delayMs:200,disabled:open,portal:true,children:"
+    "(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:ContextMeter_module_css_default.trigger,"
+    "\"aria-label\":t(`context.aria`,{percent:reading}),\"aria-haspopup\":`dialog`,\"aria-expanded\":open,"
+    "onClick:()=>{setOpen(!open)},children:["
+    "(0,react_jsx_runtime.jsxs)(`svg`,{viewBox:`0 0 14 14`,width:`14`,height:`14`,\"aria-hidden\":true,children:["
+    "(0,react_jsx_runtime.jsx)(`circle`,{className:ContextMeter_module_css_default.track,cx:`7`,cy:`7`,r:RADIUS}),"
+    "(0,react_jsx_runtime.jsx)(`circle`,{className:ContextMeter_module_css_default.fill,cx:`7`,cy:`7`,r:RADIUS,"
+    "strokeDasharray:`${CIRCUMFERENCE*percent/100} ${CIRCUMFERENCE}`,transform:`rotate(-90 7 7)`})]}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{children:reading})]})}),"
+    "open&&(0,react_dom.createPortal)((0,react_jsx_runtime.jsxs)(`div`,{ref:panelRef,className:ContextMeter_module_css_default.panel,"
+    "style:{positionAnchor:anchorName},role:`dialog`,\"aria-label\":t(`context.used`),children:["
+    "(0,react_jsx_runtime.jsxs)(`div`,{className:ContextMeter_module_css_default.header,children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.headline,children:headBefore}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.percent,children:reading}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.headline,children:headAfter}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.figures,"
+    "children:`~${formatTokens(context.usedTokens,t)} / ${formatTokens(context.contextWindow,t)}`})]}),"
+    "(0,react_jsx_runtime.jsx)(`div`,{className:ContextMeter_module_css_default.bar,children:segments.map(segment=>"
+    "(0,react_jsx_runtime.jsx)(`div`,{className:segment.color===void 0?ContextMeter_module_css_default.segment:"
+    "`${ContextMeter_module_css_default.segment} ${segment.color}`,style:{width:`${segment.width}%`}},segment.key))}),"
+    "breakdown!==void 0&&(0,react_jsx_runtime.jsx)(`dl`,{className:ContextMeter_module_css_default.rows,children:"
+    "ROWS.map(row=>(0,react_jsx_runtime.jsxs)(`div`,{className:ContextMeter_module_css_default.row,children:["
+    "(0,react_jsx_runtime.jsxs)(`dt`,{children:[(0,react_jsx_runtime.jsx)(`span`,{"
+    "className:`${ContextMeter_module_css_default.swatch} ${row.color}`,\"aria-hidden\":true}),t(row.label)]}),"
+    "(0,react_jsx_runtime.jsx)(`dd`,{children:`~${formatTokens(breakdown[row.key],t)}`})]},row.key))})]}),document.body)]})}"
+)
+
+_CONTEXT_METER_FN_REPLACEMENT = (
+    "/* dsh-sora-context-meter-display-mode */"
+    "const CONTEXT_METER_MODE_STORAGE_KEY=`dsh-sora:context-meter-mode:v1`;"
+    "const CONTEXT_METER_MODE_EVENT=`dsh-sora:context-meter-mode`;"
+    "function normalizeContextMeterMode(raw){return raw===`remaining`?`remaining`:`used`}"
+    "function readContextMeterMode(){"
+    "try{if(typeof localStorage===`undefined`)return`used`;"
+    "return normalizeContextMeterMode(localStorage.getItem(CONTEXT_METER_MODE_STORAGE_KEY))}catch{return`used`}}"
+    "function ContextMeter({useProjection,t}){"
+    "const pressure=useProjection(`contextPressure`);"
+    "const breakdown=useProjection(`contextBreakdown`);"
+    "const[open,setOpen]=(0,react.useState)(false);"
+    "const[displayMode,setDisplayMode]=(0,react.useState)(readContextMeterMode);"
+    "const rootRef=(0,react.useRef)(null);"
+    "const panelRef=(0,react.useRef)(null);"
+    "const context=contextOccupancy(pressure);"
+    "const available=context!==null;"
+    "const anchorName=`--dsh-context-${(0,react.useId)().replaceAll(`:`,``)}`;"
+    "(0,_deepseek_ai_dsh_client_ui_primitives.useDismissOnOutsidePointer)(rootRef,open&&available,setOpen,panelRef);"
+    "(0,react.useEffect)(()=>{if(!available&&open)setOpen(false)},[available,open]);"
+    "(0,react.useEffect)(()=>{if(!open||!available)return;const onKeyDown=e=>{if(e.key===`Escape`)setOpen(false)};"
+    "document.addEventListener(`keydown`,onKeyDown);return()=>{document.removeEventListener(`keydown`,onKeyDown)}},[available,open]);"
+    "(0,react.useEffect)(()=>{"
+    "if(typeof window===`undefined`||typeof window.addEventListener!==`function`)return;"
+    "const onCustom=e=>{setDisplayMode(e&&e.detail!==void 0?normalizeContextMeterMode(e.detail):readContextMeterMode())};"
+    "const onStorage=e=>{if(!e||e.key===null||e.key===CONTEXT_METER_MODE_STORAGE_KEY)"
+    "setDisplayMode(e&&e.key===CONTEXT_METER_MODE_STORAGE_KEY?normalizeContextMeterMode(e.newValue):readContextMeterMode())};"
+    "window.addEventListener(CONTEXT_METER_MODE_EVENT,onCustom);"
+    "window.addEventListener(`storage`,onStorage);"
+    "return()=>{window.removeEventListener(CONTEXT_METER_MODE_EVENT,onCustom);window.removeEventListener(`storage`,onStorage)}},[]);"
+    "if(context===null)return null;"
+    "const percent=context.percent;"
+    "const isRemaining=displayMode===`remaining`;"
+    "const remainingTokens=Math.max(0,context.contextWindow-context.usedTokens);"
+    "const remainingPercent=Math.max(0,100-percent);"
+    "const displayPercent=isRemaining?remainingPercent:percent;"
+    "const displayTokens=isRemaining?remainingTokens:context.usedTokens;"
+    "const reading=`${displayPercent}%`;"
+    "const ariaKey=isRemaining?`context.ariaRemaining`:`context.aria`;"
+    "const dialogLabelKey=isRemaining?`context.remaining`:`context.used`;"
+    "const[headBefore=``,headAfter=``]=t(ariaKey,{percent:READING_SLOT}).split(READING_SLOT).map(part=>part.trim());"
+    "const breakdownTotal=breakdown===void 0?0:breakdown.systemTokens+breakdown.toolsTokens+breakdown.messageTokens;"
+    "const segments=(breakdown===void 0||breakdownTotal===0?[{key:`total`,color:void 0,width:percent}]:"
+    "ROWS.map(row=>({key:row.key,color:row.color,width:percent*breakdown[row.key]/breakdownTotal}))).filter(part=>part.width>0);"
+    "return(0,react_jsx_runtime.jsxs)(`span`,{ref:rootRef,style:{anchorName},className:ContextMeter_module_css_default.root,children:["
+    "(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:t(ariaKey,{percent:reading}),side:`top`,delayMs:200,disabled:open,portal:true,children:"
+    "(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:ContextMeter_module_css_default.trigger,"
+    "\"data-context-meter-mode\":displayMode,"
+    "\"aria-label\":t(ariaKey,{percent:reading}),\"aria-haspopup\":`dialog`,\"aria-expanded\":open,"
+    "onClick:()=>{setOpen(!open)},children:["
+    "(0,react_jsx_runtime.jsxs)(`svg`,{viewBox:`0 0 14 14`,width:`14`,height:`14`,\"aria-hidden\":true,children:["
+    "(0,react_jsx_runtime.jsx)(`circle`,{className:ContextMeter_module_css_default.track,cx:`7`,cy:`7`,r:RADIUS}),"
+    "(0,react_jsx_runtime.jsx)(`circle`,{className:ContextMeter_module_css_default.fill,cx:`7`,cy:`7`,r:RADIUS,"
+    "strokeDasharray:`${CIRCUMFERENCE*displayPercent/100} ${CIRCUMFERENCE}`,transform:`rotate(-90 7 7)`})]}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{children:reading})]})}),"
+    "open&&(0,react_dom.createPortal)((0,react_jsx_runtime.jsxs)(`div`,{ref:panelRef,className:ContextMeter_module_css_default.panel,"
+    "style:{positionAnchor:anchorName},role:`dialog`,\"aria-label\":t(dialogLabelKey),children:["
+    "(0,react_jsx_runtime.jsxs)(`div`,{className:ContextMeter_module_css_default.header,children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.headline,children:headBefore}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.percent,children:reading}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.headline,children:headAfter}),"
+    "(0,react_jsx_runtime.jsx)(`span`,{className:ContextMeter_module_css_default.figures,"
+    "children:`~${formatTokens(displayTokens,t)} / ${formatTokens(context.contextWindow,t)}`})]}),"
+    "(0,react_jsx_runtime.jsx)(`div`,{className:ContextMeter_module_css_default.bar,children:segments.map(segment=>"
+    "(0,react_jsx_runtime.jsx)(`div`,{className:segment.color===void 0?ContextMeter_module_css_default.segment:"
+    "`${ContextMeter_module_css_default.segment} ${segment.color}`,style:{width:`${segment.width}%`}},segment.key))}),"
+    "breakdown!==void 0&&(0,react_jsx_runtime.jsx)(`dl`,{className:ContextMeter_module_css_default.rows,children:"
+    "ROWS.map(row=>(0,react_jsx_runtime.jsxs)(`div`,{className:ContextMeter_module_css_default.row,children:["
+    "(0,react_jsx_runtime.jsxs)(`dt`,{children:[(0,react_jsx_runtime.jsx)(`span`,{"
+    "className:`${ContextMeter_module_css_default.swatch} ${row.color}`,\"aria-hidden\":true}),t(row.label)]}),"
+    "(0,react_jsx_runtime.jsx)(`dd`,{children:`~${formatTokens(breakdown[row.key],t)}`})]},row.key))})]}),document.body)]})}"
+)
+
+
+def patch_context_meter_display_mode(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-conversation/lib/client.js` so `ContextMeter`
+    supports live switching between `'used'` (default) and `'remaining'` display
+    modes via `localStorage['dsh-sora:context-meter-mode:v1']`, custom event
+    `'dsh-sora:context-meter-mode'`, and cross-tab `'storage'` events (with full
+    `useEffect` listener cleanup).
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
+    RuntimeError if any upstream anchor is absent.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-client-ui-conversation client bundle missing: {client_js}"
+        )
+
+    raw = client_js.read_text(encoding="utf-8")
+    if "/* dsh-sora-context-meter-display-mode */" in raw:
+        return {"clientJsPatched": False}
+
+    replacements: tuple[tuple[str, str, str], ...] = (
+        ("context-meter-zh-locale", _CONTEXT_METER_ZH_LOCALE_ANCHOR, _CONTEXT_METER_ZH_LOCALE_REPLACEMENT),
+        ("context-meter-en-locale", _CONTEXT_METER_EN_LOCALE_ANCHOR, _CONTEXT_METER_EN_LOCALE_REPLACEMENT),
+        ("context-meter-component", _CONTEXT_METER_FN_ANCHOR, _CONTEXT_METER_FN_REPLACEMENT),
+    )
+
+    patched = raw
+    for label, old, new in replacements:
+        if old not in patched:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-conversation lib/client.js ({client_js}): "
+                f"{label} anchor not found"
+            )
+        patched = patched.replace(old, new, 1)
+
+    client_js.write_text(patched, encoding="utf-8")
+    return {"clientJsPatched": True}
