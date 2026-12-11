@@ -7,6 +7,8 @@ import { Readable } from 'node:stream'
 import test, { describe, it } from 'node:test'
 
 import {
+  API_BACKGROUND_CURRENT_PATH,
+  API_BACKGROUND_PATH,
   API_CATALOG_PATH,
   API_STATE_PATH,
   BUILTIN_THEMES,
@@ -21,6 +23,7 @@ import {
   apply as applyHost,
   contrastRatio,
   derivePaletteTokens,
+  detectImageMagic,
   mixOklab,
   readBoundedHandle,
   readBoundedJsonBody,
@@ -37,18 +40,31 @@ import {
   STORAGE_KEY_V2,
   apply as applyClient,
   applyBuiltinTheme,
+  applyCustomBackgroundToDocument,
   applyCustomPalette,
+  readActiveBrandName,
   readStoredAppearance,
 } from '../src/client/index.ts'
 
 function createMockDocument() {
   const attrs = new Map()
   const bodyAttrs = new Map()
+  const styleProps = new Map()
   const elementsById = new Map()
   let themeMeta = null
   return {
     documentElement: {
-      style: {},
+      style: {
+        setProperty(k, v) {
+          styleProps.set(k, String(v))
+        },
+        removeProperty(k) {
+          styleProps.delete(k)
+        },
+        getPropertyValue(k) {
+          return styleProps.get(k) ?? ''
+        },
+      },
       setAttribute(k, v) {
         attrs.set(k, String(v))
       },
@@ -533,7 +549,9 @@ describe('Host routes single-arg Node HTTP contract, fail-closed owner admission
       applyHost(mockCtx, { dshHome: dir })
       assert.equal(routes.has(API_CATALOG_PATH), true)
       assert.equal(routes.has(API_STATE_PATH), true)
-      assert.equal(routes.size, 2, 'Legacy /assets route must be removed')
+      assert.equal(routes.has(API_BACKGROUND_PATH), true)
+      assert.equal(routes.has(API_BACKGROUND_CURRENT_PATH), true)
+      assert.equal(routes.size, 4, 'Expected exactly 4 offline-skins routes (no legacy /assets route)')
 
       server = http.createServer((req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
@@ -884,9 +902,298 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   assert.equal(doc.body.hasAttribute('data-ds-dark-theme'), false)
   assert.equal(doc.querySelector('meta[name="theme-color"]').getAttribute('content'), '#f4f4f6')
 
-  // Bilingual key alignment
+  // Bilingual key alignment & simplified panel title (subtitle removed)
   assert.deepEqual(
     Object.keys(OFFLINE_SKINS_MESSAGES.zh).sort(),
     Object.keys(OFFLINE_SKINS_MESSAGES.en).sort(),
   )
+  assert.equal(OFFLINE_SKINS_MESSAGES.zh['panel.title'], '外观')
+  assert.equal(OFFLINE_SKINS_MESSAGES.en['panel.title'], 'Appearance')
+  assert.equal('panel.subtitle' in OFFLINE_SKINS_MESSAGES.zh, false)
+  assert.equal('panel.subtitle' in OFFLINE_SKINS_MESSAGES.en, false)
+
+  // Brand name reading for mini preview card
+  const prevBrand = globalThis.__DSH_MYGO_BRAND__
+  try {
+    delete globalThis.__DSH_MYGO_BRAND__
+    assert.equal(readActiveBrandName(), 'DSH MyGo')
+    globalThis.__DSH_MYGO_BRAND__ = { name: 'Custom Studio' }
+    assert.equal(readActiveBrandName(), 'Custom Studio')
+  } finally {
+    if (prevBrand === undefined) delete globalThis.__DSH_MYGO_BRAND__
+    else globalThis.__DSH_MYGO_BRAND__ = prevBrand
+  }
+
+  // Custom background DOM application: VDI zero-filter default when blurPx === 0
+  applyCustomBackgroundToDocument(doc, {
+    fileName: 'custom-bg.png',
+    mimeType: 'image/png',
+    revision: 'abcd1234',
+    opacity: 0.2,
+    blurPx: 0,
+    surfaceOpacity: 0.9,
+  })
+  assert.equal(doc.documentElement.getAttribute('data-dsh-bg'), 'custom')
+  assert.equal(doc.documentElement.getAttribute('data-dsh-bg-blur'), null, 'blurPx=0 must not enable blur layer')
+  assert.equal(doc.documentElement.style.getPropertyValue('--dsh-custom-bg-opacity'), '0.2')
+  assert.equal(doc.documentElement.style.getPropertyValue('--dsh-bg-surface-alpha'), '0.9')
+
+  applyCustomBackgroundToDocument(doc, {
+    fileName: 'custom-bg.png',
+    mimeType: 'image/png',
+    revision: 'abcd1234',
+    opacity: 0.25,
+    blurPx: 8,
+    surfaceOpacity: 0.85,
+  })
+  assert.equal(doc.documentElement.getAttribute('data-dsh-bg-blur'), 'on')
+  assert.equal(doc.documentElement.style.getPropertyValue('--dsh-custom-bg-blur'), '8px')
+
+  applyCustomBackgroundToDocument(doc, null)
+  assert.equal(doc.documentElement.getAttribute('data-dsh-bg'), null)
+  assert.equal(doc.documentElement.getAttribute('data-dsh-bg-blur'), null)
+  assert.equal(doc.documentElement.style.getPropertyValue('--dsh-custom-bg-image'), '')
+
+  // Guardrail CSS invariants: never put z-index on #root or clip [data-composer-card]
+  const strippedShellCss = MINIMAL_SHELL_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+  assert.ok(!strippedShellCss.includes('#root'))
+  assert.ok(strippedShellCss.includes('prefers-reduced-transparency: reduce'))
+})
+
+describe('Offline custom background image routes & security gates', () => {
+  const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+  const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
+  const WEBP_BYTES = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, 0x10, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x20,
+  ])
+  const GIF_BYTES = Buffer.from('GIF89a\x01\x00\x01\x00', 'binary')
+
+  it('detectImageMagic strictly allows PNG/JPEG/WebP/GIF and rejects SVG/HTML/empty/unknown', () => {
+    assert.equal(detectImageMagic(PNG_BYTES)?.mimeType, 'image/png')
+    assert.equal(detectImageMagic(JPEG_BYTES)?.mimeType, 'image/jpeg')
+    assert.equal(detectImageMagic(WEBP_BYTES)?.mimeType, 'image/webp')
+    assert.equal(detectImageMagic(GIF_BYTES)?.mimeType, 'image/gif')
+    assert.equal(detectImageMagic(Buffer.alloc(0)), null)
+    assert.equal(detectImageMagic(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')), null)
+    assert.equal(detectImageMagic(Buffer.from('<html><body>hi</body></html>')), null)
+    assert.equal(detectImageMagic(Buffer.from([0x00, 0x01, 0x02, 0x03])), null)
+  })
+
+  it('handles upload, magic-byte 415, 413 overflow, ETag/304/HEAD/Cache-Control, state spoofing defense, symlink rejection, and delete', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-bg-'))
+    let server = null
+    try {
+      const routes = new Map()
+      let currentConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+      const mockCtx = {
+        reflect: {
+          get(svc) {
+            if (svc === 'webServer') {
+              return {
+                register(route) {
+                  routes.set(route.path, route.handler)
+                  return () => {}
+                },
+              }
+            }
+            if (svc === 'connection') return currentConn
+            return undefined
+          },
+        },
+        inject(_deps, cb) {
+          cb(mockCtx)
+        },
+      }
+      applyHost(mockCtx, { dshHome: dir, maxBackgroundBytes: 1024 })
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end('not found')
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const { port } = server.address()
+      const base = `http://127.0.0.1:${port}`
+
+      // 1. Fail-closed admission on background routes
+      currentConn = undefined
+      assert.equal((await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: PNG_BYTES })).status, 503)
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 503)
+      currentConn = { admit: () => ({ rejection: 401 }) }
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 401)
+      currentConn = { admit: () => ({ peer: { principal: { kind: 'guest' } } }) }
+      assert.equal((await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'DELETE' })).status, 403)
+      currentConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+
+      // 2. GET /background/current when unset -> 404
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 404)
+
+      // 3. Reject SVG masquerading as image/png -> 415
+      const svgRes = await fetch(`${base}${API_BACKGROUND_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'image/png' },
+        body: '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+      })
+      assert.equal(svgRes.status, 415)
+
+      // 4. Reject empty body -> 415
+      const emptyRes = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: new Uint8Array(0) })
+      assert.equal(emptyRes.status, 415)
+
+      // 5. Reject oversized upload (> 1024 bytes) -> 413
+      const bigPng = Buffer.concat([PNG_BYTES, Buffer.alloc(1200, 0xaa)])
+      const bigRes = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: bigPng })
+      assert.equal(bigRes.status, 413)
+
+      // 6. Client PUT /state cannot forge background metadata when server has none
+      const forgeNoBg = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          activeThemeId: 'dark-default',
+          customPalette: null,
+          background: {
+            fileName: '../../etc/passwd',
+            mimeType: 'text/html',
+            revision: 'forged1234',
+            opacity: 0.3,
+          },
+        }),
+      })
+      assert.equal(forgeNoBg.status, 200)
+      assert.equal((await forgeNoBg.json()).background, null)
+
+      // 7. Valid PNG upload succeeds with default blurPx=0 (VDI perf default)
+      const upPng = await fetch(`${base}${API_BACKGROUND_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/octet-stream' },
+        body: PNG_BYTES,
+      })
+      assert.equal(upPng.status, 200)
+      const state1 = await upPng.json()
+      assert.equal(state1.background.fileName, 'custom-bg.png')
+      assert.equal(state1.background.mimeType, 'image/png')
+      assert.equal(state1.background.blurPx, 0)
+      assert.equal(state1.background.opacity, 0.18)
+      assert.equal(state1.background.surfaceOpacity, 0.88)
+      const rev1 = state1.background.revision
+      assert.match(rev1, /^[a-f0-9]{16}$/)
+
+      // 8. GET /background/current: matching ?v= gets immutable, mismatched/absent gets no-store
+      const curMatch = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=${rev1}`)
+      assert.equal(curMatch.status, 200)
+      assert.equal(curMatch.headers.get('content-type'), 'image/png')
+      assert.equal(curMatch.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(curMatch.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+      assert.equal(curMatch.headers.get('etag'), `"${rev1}"`)
+      assert.equal(curMatch.headers.get('cache-control'), 'private, max-age=31536000, immutable')
+      assert.deepEqual(Buffer.from(await curMatch.arrayBuffer()), PNG_BYTES)
+
+      const curNoV = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)
+      assert.equal(curNoV.status, 200)
+      assert.equal(curNoV.headers.get('cache-control'), 'no-store')
+
+      const curWrongV = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=stale999`)
+      assert.equal(curWrongV.status, 200)
+      assert.equal(curWrongV.headers.get('cache-control'), 'no-store')
+
+      // 9. If-None-Match -> 304 zero body; HEAD -> 200 zero body
+      const notMod = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=${rev1}`, {
+        headers: { 'if-none-match': `"${rev1}"` },
+      })
+      assert.equal(notMod.status, 304)
+      assert.equal((await notMod.arrayBuffer()).byteLength, 0)
+
+      const headRes = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=${rev1}`, { method: 'HEAD' })
+      assert.equal(headRes.status, 200)
+      assert.equal(headRes.headers.get('content-length'), String(PNG_BYTES.length))
+      assert.equal((await headRes.arrayBuffer()).byteLength, 0)
+
+      // 10. PUT /state ignores spoofed fileName/mimeType/revision, rejects non-finite numbers, clamps ranges
+      const badNum = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          activeThemeId: 'dark-default',
+          customPalette: null,
+          background: { opacity: 'NaN' },
+        }),
+      })
+      assert.equal(badNum.status, 400)
+
+      const clamped = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          activeThemeId: 'dark-default',
+          customPalette: null,
+          background: {
+            fileName: 'custom-bg.gif',
+            mimeType: 'image/gif',
+            revision: 'spoofed',
+            opacity: 9.9,
+            blurPx: 120,
+            surfaceOpacity: 0.1,
+          },
+        }),
+      })
+      assert.equal(clamped.status, 200)
+      const clampedState = await clamped.json()
+      assert.equal(clampedState.background.fileName, 'custom-bg.png')
+      assert.equal(clampedState.background.mimeType, 'image/png')
+      assert.equal(clampedState.background.revision, rev1)
+      assert.equal(clampedState.background.opacity, 0.45)
+      assert.equal(clampedState.background.blurPx, 24)
+      assert.equal(clampedState.background.surfaceOpacity, 0.78)
+
+      // 11. Uploading WebP cleans up old PNG & preserves slider settings
+      const upWebp = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: WEBP_BYTES })
+      assert.equal(upWebp.status, 200)
+      const state2 = await upWebp.json()
+      assert.equal(state2.background.fileName, 'custom-bg.webp')
+      assert.equal(state2.background.mimeType, 'image/webp')
+      assert.notEqual(state2.background.revision, rev1)
+      assert.equal(state2.background.opacity, 0.45)
+      await assert.rejects(() => stat(join(dir, 'skins', 'backgrounds', 'custom-bg.png')))
+      assert.ok((await stat(join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))).isFile())
+
+      // 12. External deletion returns 404 on GET /background/current
+      await rm(join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 404)
+
+      // 13. Symlink leaf attack is rejected with 403
+      const outsideImg = join(dir, 'outside.webp')
+      await writeFile(outsideImg, WEBP_BYTES)
+      await symlink(outsideImg, join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 403)
+      await rm(join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))
+
+      // 14. DELETE /background clears state cleanly
+      const delRes = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'DELETE' })
+      assert.equal(delRes.status, 200)
+      assert.equal((await delRes.json()).background, null)
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 404)
+
+      // 15. Symlinked parent directory (`skins/backgrounds`) is rejected on PUT
+      await rm(join(dir, 'skins', 'backgrounds'), { recursive: true, force: true })
+      const outsideDir = await mkdtemp(join(tmpdir(), 'dsh-outside-bg-'))
+      try {
+        await symlink(outsideDir, join(dir, 'skins', 'backgrounds'))
+        const symPut = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: JPEG_BYTES })
+        assert.equal(symPut.status, 403)
+      } finally {
+        await rm(outsideDir, { recursive: true, force: true })
+      }
+    } finally {
+      if (server) {
+        await new Promise((r) => server.close(r))
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

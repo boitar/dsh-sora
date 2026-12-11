@@ -1,6 +1,7 @@
 /**
- * Zero-flicker DOM theme injector & `<meta name="theme-color">` synchronizer
- * for `@dsh-mygo/dsh-offline-skins`.
+ * Zero-flicker DOM theme injector, custom offline background CSS variable
+ * controller, & `<meta name="theme-color">` synchronizer for
+ * `@dsh-mygo/dsh-offline-skins`.
  *
  * Updates `<style id="dsh-mygo-offline-theme-css">` in-place so live slider
  * dragging never detaches DOM nodes or interrupts pointer capture.
@@ -24,13 +25,27 @@ import {
 
 export const THEME_STYLE_ELEMENT_ID = 'dsh-mygo-offline-theme-css'
 export const SHELL_STYLE_ELEMENT_ID = 'dsh-mygo-minimal-shell-css'
+export const API_BACKGROUND_CURRENT_URL = './api/dsh-mygo/offline-skins/background/current'
+
+export interface ClientCustomBackground {
+  readonly fileName: string
+  readonly mimeType: string
+  readonly revision: string
+  readonly opacity: number
+  readonly blurPx: number
+  readonly surfaceOpacity: number
+}
 
 export interface DocumentLike {
   readonly documentElement: {
     setAttribute(name: string, value: string): void
     removeAttribute(name: string): void
     getAttribute(name: string): string | null
-    style: { colorScheme?: string }
+    style: {
+      colorScheme?: string
+      setProperty?(name: string, value: string): void
+      removeProperty?(name: string): void
+    }
   }
   readonly body?: {
     toggleAttribute?(name: string, force?: boolean): boolean
@@ -87,6 +102,61 @@ export function syncDshAppearance(doc: DocumentLike, appearance: ThemeAppearance
       doc.body.removeAttribute('data-ds-dark-theme')
     }
   }
+}
+
+function clampVal(v: number, min: number, max: number, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback
+  if (v < min) return min
+  if (v > max) return max
+  return v
+}
+
+export function buildBackgroundImageUrl(revision: string): string {
+  const safeRev = /^[a-zA-Z0-9_-]{4,64}$/.test(revision) ? revision : ''
+  return safeRev
+    ? `${API_BACKGROUND_CURRENT_URL}?v=${encodeURIComponent(safeRev)}`
+    : API_BACKGROUND_CURRENT_URL
+}
+
+/**
+ * Apply or clear custom offline background image CSS variables on `<html>`.
+ * Preserves VDI zero-filter default: `data-dsh-bg-blur="on"` is set ONLY when
+ * `blurPx > 0` so `blurPx === 0` keeps `filter: none; inset: 0`.
+ */
+export function applyCustomBackgroundToDocument(
+  doc: DocumentLike | undefined,
+  bg: ClientCustomBackground | null | undefined,
+): void {
+  if (!doc) return
+  const root = doc.documentElement
+  const style = root.style
+
+  if (!bg || typeof bg.revision !== 'string' || !/^[a-zA-Z0-9_-]{4,64}$/.test(bg.revision)) {
+    root.removeAttribute('data-dsh-bg')
+    root.removeAttribute('data-dsh-bg-blur')
+    style.removeProperty?.('--dsh-custom-bg-image')
+    style.removeProperty?.('--dsh-custom-bg-opacity')
+    style.removeProperty?.('--dsh-custom-bg-blur')
+    style.removeProperty?.('--dsh-bg-surface-alpha')
+    return
+  }
+
+  const opacity = clampVal(bg.opacity, 0.05, 0.45, 0.18)
+  const blurPx = Math.round(clampVal(bg.blurPx, 0, 24, 0))
+  const surfaceAlpha = clampVal(bg.surfaceOpacity, 0.78, 0.98, 0.88)
+  const imgUrl = buildBackgroundImageUrl(bg.revision)
+
+  root.setAttribute('data-dsh-bg', 'custom')
+  if (blurPx > 0) {
+    root.setAttribute('data-dsh-bg-blur', 'on')
+  } else {
+    root.removeAttribute('data-dsh-bg-blur')
+  }
+
+  style.setProperty?.('--dsh-custom-bg-image', `url("${imgUrl}")`)
+  style.setProperty?.('--dsh-custom-bg-opacity', String(opacity))
+  style.setProperty?.('--dsh-custom-bg-blur', `${blurPx}px`)
+  style.setProperty?.('--dsh-bg-surface-alpha', String(surfaceAlpha))
 }
 
 /**

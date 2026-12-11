@@ -9,8 +9,7 @@ export type SupportedLocale = 'zh' | 'en'
 
 export const OFFLINE_SKINS_MESSAGES = {
   zh: {
-    'panel.title': '外观与极简壳',
-    'panel.subtitle': '10 套 WCAG 纯 CSS 主题与 OKLab 4 色实时调色板，零外链纯离线。',
+    'panel.title': '外观',
     'panel.lightGroup': '浅色主题 (4)',
     'panel.darkGroup': '深色主题 (6)',
     'panel.activeBadge': '当前',
@@ -22,6 +21,19 @@ export const OFFLINE_SKINS_MESSAGES = {
     'panel.draftRevertedToast': '未保存的调色板草稿已自动还原',
     'panel.legacyMigratedNotice': '原带图皮肤「{id}」已在 v0.2 移除，已按原明暗平稳回落至「{target}」。',
     'panel.dismiss': '知道了',
+
+    'bg.title': '背景图片',
+    'bg.formatsHint': '支持本地 PNG / JPEG / WebP / GIF 图片（≤ 16 MiB），纯离线存储。',
+    'bg.choose': '选择图片…',
+    'bg.change': '更换图片',
+    'bg.clear': '清除背景',
+    'bg.uploading': '上传中…',
+    'bg.opacity': '图片强度',
+    'bg.blur': '模糊度',
+    'bg.surfaceOpacity': '界面护栏',
+    'bg.errorTooLarge': '图片大小超过 16 MiB 上限',
+    'bg.errorUnsupported': '仅支持 PNG、JPEG、WebP 或 GIF 图片',
+    'bg.errorUploadFailed': '背景图片保存失败，请重试',
 
     'editor.title': '4 色 OKLab 实时调色板',
     'editor.basePolarity': '明暗基底',
@@ -56,8 +68,7 @@ export const OFFLINE_SKINS_MESSAGES = {
     'local.skippedTitle': '已跳过的非法 JSON 文件',
   },
   en: {
-    'panel.title': 'Appearance & Shell',
-    'panel.subtitle': '10 WCAG pure-CSS themes & OKLab 4-color live palette editor, 100% offline.',
+    'panel.title': 'Appearance',
     'panel.lightGroup': 'Light Themes (4)',
     'panel.darkGroup': 'Dark Themes (6)',
     'panel.activeBadge': 'Active',
@@ -69,6 +80,19 @@ export const OFFLINE_SKINS_MESSAGES = {
     'panel.draftRevertedToast': 'Unsaved palette draft automatically reverted',
     'panel.legacyMigratedNotice': 'Legacy image skin "{id}" was removed in v0.2 and safely migrated to "{target}".',
     'panel.dismiss': 'Dismiss',
+
+    'bg.title': 'Background Image',
+    'bg.formatsHint': 'Supports local PNG, JPEG, WebP, or GIF images (≤ 16 MiB), stored 100% offline.',
+    'bg.choose': 'Choose Image…',
+    'bg.change': 'Change Image',
+    'bg.clear': 'Clear Background',
+    'bg.uploading': 'Uploading…',
+    'bg.opacity': 'Image Intensity',
+    'bg.blur': 'Blur',
+    'bg.surfaceOpacity': 'Surface Guard',
+    'bg.errorTooLarge': 'Image exceeds the 16 MiB size limit',
+    'bg.errorUnsupported': 'Only PNG, JPEG, WebP, or GIF images are supported',
+    'bg.errorUploadFailed': 'Failed to save background image. Please try again.',
 
     'editor.title': '4-Color OKLab Live Palette',
     'editor.basePolarity': 'Base Polarity',

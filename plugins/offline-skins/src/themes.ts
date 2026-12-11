@@ -502,6 +502,93 @@ html[data-dsh-peek-shell="true"] [data-shortcut-modal="settings"] {
     transition-duration: 0.001ms !important;
   }
 }
+
+/* Custom offline background image layer & dual-mode readability guardrails.
+   Never sets z-index on #root and never touches [data-composer-card] transform/contain/overflow. */
+html[data-dsh-bg="custom"] {
+  background: var(--dsh-bg, var(--dsw-alias-bg-base));
+}
+
+html[data-dsh-bg="custom"] body {
+  background: transparent !important;
+  isolation: isolate;
+}
+
+html[data-dsh-bg="custom"] body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background-image: var(--dsh-custom-bg-image, none);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  opacity: var(--dsh-custom-bg-opacity, 0.18);
+  filter: none;
+}
+
+/* Activate blur filter compositing layer ONLY when blurPx > 0 (VDI zero-filter default) */
+html[data-dsh-bg="custom"][data-dsh-bg-blur="on"] body::before {
+  inset: -24px;
+  filter: blur(var(--dsh-custom-bg-blur, 0px));
+}
+
+html[data-dsh-bg="custom"] body,
+html[data-dsh-bg="custom"] body[data-ds-dark-theme] {
+  --dsw-alias-bg-base: color-mix(in srgb, var(--dsh-bg) calc(var(--dsh-bg-surface-alpha, 0.88) * 100%), transparent);
+  --dsw-specific-sidebar-fill: color-mix(in srgb, var(--dsh-bg-elevated) calc(min(0.96, var(--dsh-bg-surface-alpha, 0.88) + 0.04) * 100%), transparent);
+  --dsw-specific-sidebar-tint: color-mix(in srgb, var(--dsh-bg-elevated) calc(min(0.96, var(--dsh-bg-surface-alpha, 0.88) + 0.04) * 100%), transparent);
+  --dsw-specific-sidebar-wash-top: color-mix(in srgb, var(--dsh-bg-elevated) calc(min(0.96, var(--dsh-bg-surface-alpha, 0.88) + 0.04) * 100%), transparent);
+  --dsw-specific-sidebar-wash-bottom: color-mix(in srgb, var(--dsh-bg-elevated) calc(min(0.96, var(--dsh-bg-surface-alpha, 0.88) + 0.04) * 100%), transparent);
+  --dsw-specific-input-major: color-mix(in srgb, var(--dsh-bg-elevated) calc(max(0.92, var(--dsh-bg-surface-alpha, 0.88)) * 100%), transparent);
+  --dsw-alias-markdown-code-block: color-mix(in srgb, var(--dsh-code-bg) calc(max(0.92, var(--dsh-bg-surface-alpha, 0.88)) * 100%), transparent);
+  /* Modals, settings, dropdown menus, hovercards, and tooltips remain 100% solid */
+  --dsw-alias-bg-overlay: var(--dsh-surface);
+  --dsw-specific-menu: var(--dsh-surface);
+  --dsw-menu-surface-fill: var(--dsh-surface);
+  --dsw-alias-hovercard-bg: var(--dsh-surface);
+  --dsw-alias-settings-card-fill: var(--dsh-bg-elevated);
+}
+
+html[data-dsh-bg="custom"] header[data-window-drag] {
+  background: color-mix(in srgb, var(--dsh-bg) calc(var(--dsh-bg-surface-alpha, 0.88) * 100%), transparent);
+}
+
+html[data-dsh-bg="custom"] .md-code-block {
+  background: color-mix(in srgb, var(--dsh-code-bg) calc(max(0.92, var(--dsh-bg-surface-alpha, 0.88)) * 100%), transparent);
+}
+
+html[data-dsh-bg="custom"] [data-chat-flow-kind="user"] > div {
+  background: color-mix(in srgb, var(--dsh-surface) calc(max(0.92, var(--dsh-bg-surface-alpha, 0.88)) * 100%), transparent);
+}
+
+html[data-dsh-bg="custom"] [data-shortcut-modal="settings"],
+html[data-dsh-bg="custom"] [role="dialog"],
+html[data-dsh-bg="custom"] [role="menu"],
+html[data-dsh-bg="custom"] [role="listbox"],
+html[data-dsh-bg="custom"] [role="tooltip"] {
+  --dsw-alias-bg-base: var(--dsh-bg);
+  --dsw-alias-bg-layer-1: var(--dsh-bg-elevated);
+  --dsw-alias-bg-layer-2: var(--dsh-surface);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  html[data-dsh-bg="custom"] body::before {
+    opacity: 0 !important;
+    filter: none !important;
+  }
+  html[data-dsh-bg="custom"] body,
+  html[data-dsh-bg="custom"] body[data-ds-dark-theme] {
+    --dsw-alias-bg-base: var(--dsh-bg);
+    --dsw-specific-sidebar-fill: var(--dsh-bg-elevated);
+    --dsw-specific-sidebar-tint: var(--dsh-bg-elevated);
+    --dsw-specific-sidebar-wash-top: var(--dsh-bg-elevated);
+    --dsw-specific-sidebar-wash-bottom: var(--dsh-bg-elevated);
+    --dsw-specific-input-major: var(--dsh-bg-elevated);
+    --dsw-alias-markdown-code-block: var(--dsh-code-bg);
+  }
+}
 `
 
 export function renderBuiltinThemeCss(theme: BuiltinThemeDefinition): string {

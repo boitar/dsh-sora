@@ -1,16 +1,19 @@
 /**
  * `@dsh-mygo/dsh-offline-skins` — DSH v0.2.2-rc.5 Host plugin.
  *
- * Exposes two strict fail-closed owner-authenticated endpoints via the upstream
+ * Exposes four strict fail-closed owner-authenticated endpoints via the upstream
  * single-argument `webServer.register({ kind, path, handler })` Node HTTP
  * (`IncomingMessage`, `ServerResponse`) contract:
  * - `GET/HEAD /api/dsh-mygo/offline-skins/catalog`: 10 WCAG builtin themes +
  *   validated pure-JSON `$DSH_HOME/skins/*.json` extensions + `skippedFiles`.
- * - `GET/HEAD/PUT /api/dsh-mygo/offline-skins/state`: persisted active theme &
- *   custom 4-color OKLab palette stored atomically (`0600`) at
- *   `$DSH_HOME/offline-skins-state.json`.
- *
- * Zero outbound network requests; legacy image-asset routes have been removed.
+ * - `GET/HEAD/PUT /api/dsh-mygo/offline-skins/state`: persisted active theme,
+ *   custom 4-color OKLab palette, and custom background display parameters
+ *   stored atomically (`0600`) at `$DSH_HOME/offline-skins-state.json`.
+ * - `PUT/DELETE /api/dsh-mygo/offline-skins/background`: upload/clear local
+ *   custom background image (`$DSH_HOME/skins/backgrounds/custom-bg.<ext>`),
+ *   magic-byte verified (PNG/JPEG/WebP/GIF) and bounded to 16 MiB.
+ * - `GET/HEAD /api/dsh-mygo/offline-skins/background/current`: serve the active
+ *   custom background with `ETag`, `304`, sandbox CSP, and revision-gated cache.
  *
  * @module @dsh-mygo/dsh-offline-skins
  */
@@ -20,6 +23,21 @@ import { chmod, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import {
+  CUSTOM_BG_FILENAME_RE,
+  DEFAULT_BACKGROUND_SETTINGS,
+  MAX_BACKGROUND_IMAGE_BYTES,
+  cleanupBackgroundFiles,
+  detectImageMagic,
+  etagMatches,
+  readBoundedBinaryBody,
+  readBoundedBinaryFile,
+  validateBackgroundSettingsUpdate,
+  validatePersistedBackgroundState,
+  verifyBackgroundDirChain,
+  writeBackgroundImageAtomic,
+  type CustomBackgroundState,
+} from './background-store.ts'
 import {
   validateCorePalette,
   type CorePalette,
@@ -40,6 +58,7 @@ import {
   type BuiltinThemeDefinition,
 } from './themes.ts'
 
+export * from './background-store.ts'
 export * from './color-engine.ts'
 export * from './skin-loader.ts'
 export * from './themes.ts'
@@ -47,6 +66,8 @@ export * from './themes.ts'
 export const name = 'dsh-mygo-offline-skins'
 export const API_CATALOG_PATH = '/api/dsh-mygo/offline-skins/catalog'
 export const API_STATE_PATH = '/api/dsh-mygo/offline-skins/state'
+export const API_BACKGROUND_PATH = '/api/dsh-mygo/offline-skins/background'
+export const API_BACKGROUND_CURRENT_PATH = '/api/dsh-mygo/offline-skins/background/current'
 export const STATE_FILENAME = 'offline-skins-state.json'
 export const MAX_STATE_BODY_BYTES = 64 * 1024 // 64 KiB
 export const DEFAULT_BODY_READ_TIMEOUT_MS = 10_000
@@ -55,6 +76,7 @@ export interface PersistedAppearanceState {
   readonly version: 2
   readonly activeThemeId: string
   readonly customPalette: CorePalette | null
+  readonly background: CustomBackgroundState | null
   readonly updatedAt: string
 }
 
@@ -63,6 +85,7 @@ export interface OfflineSkinsPluginConfig {
   readonly offlineOnly?: boolean
   readonly defaultTheme?: string
   readonly bodyReadTimeoutMs?: number
+  readonly maxBackgroundBytes?: number
 }
 
 export type HostHttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
@@ -382,6 +405,7 @@ export async function readBoundedJsonBody(
 
 export function validateAppearanceStateUpdate(
   raw: unknown,
+  serverBackground: CustomBackgroundState | null = null,
 ): { ok: true; state: PersistedAppearanceState } | { ok: false; error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'State payload must be a JSON object' }
@@ -406,12 +430,36 @@ export function validateAppearanceStateUpdate(
     return { ok: false, error: `Unsupported activeThemeId: ${activeThemeId}` }
   }
 
+  // Always treat server-side background identity (`fileName`, `mimeType`, `revision`)
+  // as authoritative and completely ignore any client-supplied metadata.
+  let nextBackground: CustomBackgroundState | null = serverBackground
+  if (obj.background !== undefined && obj.background !== null) {
+    const checkedBg = validateBackgroundSettingsUpdate(
+      obj.background,
+      serverBackground ?? DEFAULT_BACKGROUND_SETTINGS,
+    )
+    if (!checkedBg.ok) {
+      return { ok: false, error: checkedBg.error }
+    }
+    if (serverBackground) {
+      nextBackground = {
+        fileName: serverBackground.fileName,
+        mimeType: serverBackground.mimeType,
+        revision: serverBackground.revision,
+        ...checkedBg.settings,
+      }
+    } else {
+      nextBackground = null
+    }
+  }
+
   return {
     ok: true,
     state: {
       version: 2,
       activeThemeId,
       customPalette,
+      background: nextBackground,
       updatedAt: new Date().toISOString(),
     },
   }
@@ -432,6 +480,7 @@ export class OfflineSkinsStateStore {
       version: 2,
       activeThemeId: this.defaultThemeId,
       customPalette: null,
+      background: null,
       updatedAt: new Date(0).toISOString(),
     }
   }
@@ -440,13 +489,17 @@ export class OfflineSkinsStateStore {
     try {
       const raw = await readFile(this.filePath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
-      const checked = validateAppearanceStateUpdate(parsed)
+      const bg =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? validatePersistedBackgroundState((parsed as Record<string, unknown>).background)
+          : null
+      const checked = validateAppearanceStateUpdate(parsed, bg)
       if (checked.ok) {
         const updatedAt =
           typeof (parsed as { updatedAt?: unknown }).updatedAt === 'string'
             ? (parsed as { updatedAt: string }).updatedAt
             : checked.state.updatedAt
-        return { ...checked.state, updatedAt }
+        return { ...checked.state, background: bg, updatedAt }
       }
     } catch {
       // Missing or corrupted file -> default state
@@ -454,16 +507,25 @@ export class OfflineSkinsStateStore {
     return this.defaultState()
   }
 
-  async saveState(next: PersistedAppearanceState): Promise<PersistedAppearanceState> {
-    const task = this.writeQueue.then(async () => {
-      await atomicWriteJsonFile(this.filePath, next)
-      return next
-    })
+  async enqueueWrite<T>(fn: () => Promise<T>): Promise<T> {
+    const task = this.writeQueue.then(fn)
     this.writeQueue = task.then(
       () => undefined,
       () => undefined,
     )
     return task
+  }
+
+  async saveState(next: PersistedAppearanceState): Promise<PersistedAppearanceState> {
+    return this.enqueueWrite(async () => {
+      await atomicWriteJsonFile(this.filePath, next)
+      return next
+    })
+  }
+
+  async writeStateDirect(next: PersistedAppearanceState): Promise<PersistedAppearanceState> {
+    await atomicWriteJsonFile(this.filePath, next)
+    return next
   }
 }
 
@@ -475,6 +537,7 @@ export function apply(
   const skinsDir = join(dshHome, 'skins')
   const defaultTheme = resolveMigratedThemeId(config.defaultTheme ?? DEFAULT_DARK_THEME_ID).themeId
   const bodyReadTimeoutMs = config.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
+  const maxBackgroundBytes = config.maxBackgroundBytes ?? MAX_BACKGROUND_IMAGE_BYTES
   const store = new OfflineSkinsStateStore(dshHome, defaultTheme)
 
   const mountWebServer = (wsCtx: OfflineSkinsHostContext): void => {
@@ -547,18 +610,173 @@ export function apply(
             }
             return
           }
-          const validated = validateAppearanceStateUpdate(parsed.value)
-          if (!validated.ok) {
-            sendJson(res, 400, { error: validated.error })
+          const outcome = await store.enqueueWrite(async () => {
+            const existing = await store.getState()
+            const validated = validateAppearanceStateUpdate(parsed.value, existing.background)
+            if (!validated.ok) {
+              return { ok: false as const, error: validated.error }
+            }
+            const saved = await store.writeStateDirect(validated.state)
+            return { ok: true as const, state: saved }
+          })
+          if (!outcome.ok) {
+            sendJson(res, 400, { error: outcome.error })
             return
           }
-          const saved = await store.saveState(validated.state)
-          sendJson(res, 200, saved)
+          sendJson(res, 200, outcome.state)
           return
         }
         sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD, PUT' })
       } catch (err) {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
+      }
+    }
+
+    const backgroundHandler: HostHttpHandler = async (req, res) => {
+      try {
+        const denied = enforceSkinsOwnerAdmission(getConn(), req)
+        if (denied) {
+          sendJson(res, denied.status, { error: denied.error })
+          return
+        }
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method === 'PUT') {
+          const bodyRes = await readBoundedBinaryBody(req, maxBackgroundBytes, bodyReadTimeoutMs)
+          if (!bodyRes.ok) {
+            if (bodyRes.closeConnection) {
+              sendJsonAndClose(req, res, bodyRes.status, { error: bodyRes.error })
+            } else {
+              sendJson(res, bodyRes.status, { error: bodyRes.error })
+            }
+            return
+          }
+          const detected = detectImageMagic(bodyRes.buffer)
+          if (!detected) {
+            sendJson(res, 415, { error: 'Unsupported media type: expected PNG, JPEG, WebP, or GIF image' })
+            return
+          }
+          const saved = await store.enqueueWrite(async () => {
+            const written = await writeBackgroundImageAtomic(dshHome, bodyRes.buffer, detected)
+            const existing = await store.getState()
+            const prevSettings = existing.background
+              ? {
+                  opacity: existing.background.opacity,
+                  blurPx: existing.background.blurPx,
+                  surfaceOpacity: existing.background.surfaceOpacity,
+                }
+              : DEFAULT_BACKGROUND_SETTINGS
+            const nextState: PersistedAppearanceState = {
+              version: 2,
+              activeThemeId: existing.activeThemeId,
+              customPalette: existing.customPalette,
+              background: {
+                fileName: written.fileName,
+                mimeType: written.mimeType,
+                revision: written.revision,
+                ...prevSettings,
+              },
+              updatedAt: new Date().toISOString(),
+            }
+            return await store.writeStateDirect(nextState)
+          })
+          sendJson(res, 200, saved)
+          return
+        }
+
+        if (method === 'DELETE') {
+          const saved = await store.enqueueWrite(async () => {
+            await cleanupBackgroundFiles(dshHome)
+            const existing = await store.getState()
+            const nextState: PersistedAppearanceState = {
+              version: 2,
+              activeThemeId: existing.activeThemeId,
+              customPalette: existing.customPalette,
+              background: null,
+              updatedAt: new Date().toISOString(),
+            }
+            return await store.writeStateDirect(nextState)
+          })
+          sendJson(res, 200, saved)
+          return
+        }
+
+        sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'PUT, DELETE' })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = /Symbolic links are not permitted|escapes/i.test(msg) ? 403 : 500
+        sendJson(res, status, { error: msg })
+      }
+    }
+
+    const backgroundCurrentHandler: HostHttpHandler = async (req, res) => {
+      try {
+        const denied = enforceSkinsOwnerAdmission(getConn(), req)
+        if (denied) {
+          sendJson(res, denied.status, { error: denied.error })
+          return
+        }
+        const method = (req.method ?? 'GET').toUpperCase()
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD' })
+          return
+        }
+
+        const state = await store.getState()
+        const bg = state.background
+        if (!bg || !CUSTOM_BG_FILENAME_RE.test(bg.fileName)) {
+          sendJson(res, 404, { error: 'No custom background configured' })
+          return
+        }
+
+        const verifiedDir = await verifyBackgroundDirChain(dshHome, false)
+        if (!verifiedDir) {
+          sendJson(res, 404, { error: 'Custom background file missing' })
+          return
+        }
+
+        const fullPath = join(verifiedDir.realBgDir, bg.fileName)
+        let buf: Buffer
+        try {
+          buf = await readBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code === 'ENOENT') {
+            sendJson(res, 404, { error: 'Custom background file missing' })
+            return
+          }
+          throw err
+        }
+
+        const parsedUrl = new URL(req.url ?? API_BACKGROUND_CURRENT_PATH, 'http://127.0.0.1')
+        const versionQuery = parsedUrl.searchParams.get('v')
+        const cacheControl =
+          versionQuery === bg.revision
+            ? 'private, max-age=31536000, immutable'
+            : 'no-store'
+
+        const baseHeaders: Record<string, string> = {
+          'content-type': bg.mimeType,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          etag: `"${bg.revision}"`,
+          'cache-control': cacheControl,
+        }
+
+        if (etagMatches(req.headers['if-none-match'], bg.revision)) {
+          res.writeHead(304, baseHeaders)
+          res.end()
+          return
+        }
+
+        res.writeHead(200, {
+          ...baseHeaders,
+          'content-length': String(buf.length),
+        })
+        res.end(method === 'HEAD' ? undefined : buf)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        const status = /Symbolic links are not permitted|escapes/i.test(msg) ? 403 : 500
+        sendJson(res, status, { error: msg })
       }
     }
 
@@ -573,9 +791,21 @@ export function apply(
         path: API_STATE_PATH,
         handler: stateHandler,
       })
+      const u3 = webServer.register({
+        kind: 'exact',
+        path: API_BACKGROUND_PATH,
+        handler: backgroundHandler,
+      })
+      const u4 = webServer.register({
+        kind: 'exact',
+        path: API_BACKGROUND_CURRENT_PATH,
+        handler: backgroundCurrentHandler,
+      })
       return () => {
         u1()
         u2()
+        u3()
+        u4()
       }
     }
 

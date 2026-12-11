@@ -42,10 +42,14 @@ import {
   type SupportedLocale,
 } from './locales.ts'
 import {
+  API_BACKGROUND_CURRENT_URL,
   applyBuiltinTheme,
+  applyCustomBackgroundToDocument,
   applyCustomPalette,
   applyPaletteTheme,
+  buildBackgroundImageUrl,
   setPeekShellMode,
+  type ClientCustomBackground,
   type DocumentLike,
 } from './theme-color.ts'
 
@@ -63,6 +67,8 @@ export const STORAGE_KEY_V2 = 'dsh-mygo:offline-skins:state:v2'
 export const LEGACY_STORAGE_KEY_V1 = 'dsh-mygo:offline-skins:selection:v1'
 export const API_CATALOG_URL = './api/dsh-mygo/offline-skins/catalog'
 export const API_STATE_URL = './api/dsh-mygo/offline-skins/state'
+export const API_BACKGROUND_URL = './api/dsh-mygo/offline-skins/background'
+export const MAX_CLIENT_BACKGROUND_BYTES = 16 * 1024 * 1024
 export const UI_STYLE_ELEMENT_ID = 'dsh-mygo-offline-skins-ui-styles'
 
 interface ReactLike {
@@ -105,10 +111,42 @@ export interface StoredClientAppearance {
   readonly version: 2
   readonly activeThemeId: string
   readonly customPalette: CorePalette | null
+  readonly background?: ClientCustomBackground | null
   readonly migrationNotice?: {
     readonly fromId: string
     readonly toId: string
   } | null
+}
+
+export function readActiveBrandName(): string {
+  const g = globalThis as { __DSH_MYGO_BRAND__?: { readonly name?: string } }
+  const raw = g.__DSH_MYGO_BRAND__?.name
+  return typeof raw === 'string' && raw.trim() ? raw.trim() : 'DSH MyGo'
+}
+
+function parseClientBackground(raw: unknown): ClientCustomBackground | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (
+    typeof obj.fileName !== 'string' ||
+    typeof obj.mimeType !== 'string' ||
+    typeof obj.revision !== 'string' ||
+    !/^[a-zA-Z0-9_-]{4,64}$/.test(obj.revision)
+  ) {
+    return null
+  }
+  const opacity = typeof obj.opacity === 'number' && Number.isFinite(obj.opacity) ? obj.opacity : 0.18
+  const blurPx = typeof obj.blurPx === 'number' && Number.isFinite(obj.blurPx) ? obj.blurPx : 0
+  const surfaceOpacity =
+    typeof obj.surfaceOpacity === 'number' && Number.isFinite(obj.surfaceOpacity) ? obj.surfaceOpacity : 0.88
+  return {
+    fileName: obj.fileName,
+    mimeType: obj.mimeType,
+    revision: obj.revision,
+    opacity,
+    blurPx,
+    surfaceOpacity,
+  }
 }
 
 interface LocalJsonThemeView {
@@ -173,11 +211,12 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         const checked = validateCorePalette(parsed.customPalette)
         if (checked.ok) customPalette = checked.palette
       }
+      const background = parseClientBackground(parsed.background)
       if (id === CUSTOM_THEME_ID && customPalette) {
-        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette }
+        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette, background }
       }
       if (id.startsWith('local-')) {
-        return { version: 2, activeThemeId: id, customPalette }
+        return { version: 2, activeThemeId: id, customPalette, background }
       }
       const migrated = resolveMigratedThemeId(id)
       const notice = migrated.migratedFromRemovedSkin && migrated.originalId
@@ -187,6 +226,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         version: 2,
         activeThemeId: migrated.themeId,
         customPalette,
+        background,
         ...(notice ? { migrationNotice: notice } : {}),
       }
     }
@@ -233,6 +273,7 @@ export function writeStoredAppearance(
         version: 2,
         activeThemeId: state.activeThemeId,
         customPalette: state.customPalette,
+        background: state.background ?? null,
         ...(state.migrationNotice ? { migrationNotice: state.migrationNotice } : {}),
       }),
     )
@@ -249,16 +290,17 @@ function applyStoredToDocument(
   if (!doc) return
   if (state.activeThemeId === CUSTOM_THEME_ID && state.customPalette) {
     applyCustomPalette(doc, state.customPalette)
-    return
-  }
-  if (state.activeThemeId.startsWith('local-')) {
+  } else if (state.activeThemeId.startsWith('local-')) {
     const found = localThemes.find((lt) => lt.id === state.activeThemeId)
     if (found) {
       applyPaletteTheme(doc, found.id, found)
-      return
+    } else {
+      applyBuiltinTheme(doc, state.activeThemeId)
     }
+  } else {
+    applyBuiltinTheme(doc, state.activeThemeId)
   }
-  applyBuiltinTheme(doc, state.activeThemeId)
+  applyCustomBackgroundToDocument(doc, state.background ?? null)
 }
 
 function showFloatingToast(doc: Document | undefined, message: string): void {
@@ -307,10 +349,80 @@ const UI_CSS = `
   font-size: 16px;
   font-weight: 600;
 }
-.dsh-os-sub {
-  margin: 3px 0 0 0;
-  font-size: 12.5px;
+.dsh-os-bg-card {
+  border-radius: 12px;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  padding: 13px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.dsh-os-bg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dsh-os-bg-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.dsh-os-bg-hint {
+  margin: 0;
+  font-size: 12px;
   color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-os-bg-active {
+  display: grid;
+  grid-template-columns: 116px minmax(0, 1fr);
+  gap: 14px;
+  align-items: center;
+}
+@media (max-width: 560px) {
+  .dsh-os-bg-active {
+    grid-template-columns: 1fr;
+  }
+}
+.dsh-os-bg-thumb {
+  width: 116px;
+  height: 74px;
+  border-radius: 8px;
+  object-fit: cover;
+  border: 1px solid var(--dsh-border, rgba(128,128,128,0.24));
+  background: var(--dsw-alias-bg-base, transparent);
+  display: block;
+}
+.dsh-os-bg-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.dsh-os-bg-slider-row {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-variant-numeric: tabular-nums;
+}
+.dsh-os-bg-slider-row input[type="range"] {
+  width: 100%;
+  min-width: 0;
+}
+.dsh-os-bg-val {
+  text-align: right;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dsh-os-bg-error {
+  margin: 0;
+  font-size: 11.5px;
+  color: #dc2626;
 }
 .dsh-os-notice {
   display: flex;
@@ -665,6 +777,9 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const [dirty, setDirty] = React.useState(false)
     const [saving, setSaving] = React.useState(false)
     const [savedFlash, setSavedFlash] = React.useState(false)
+    const [bgUploading, setBgUploading] = React.useState(false)
+    const [bgError, setBgError] = React.useState<string | null>(null)
+    const [bgDraft, setBgDraft] = React.useState<ClientCustomBackground | null>(() => savedState.background ?? null)
     const [localThemes, setLocalThemes] = React.useState<readonly LocalJsonThemeView[]>([])
     const [skippedFiles, setSkippedFiles] = React.useState<readonly SkippedSkinFileView[]>([])
     const [localTruncated, setLocalTruncated] = React.useState(false)
@@ -676,6 +791,11 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const localThemesRef = React.useRef(localThemes)
     localThemesRef.current = localThemes
     const rafRef = React.useRef<number | null>(null)
+    const bgRafRef = React.useRef<number | null>(null)
+    const bgDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+    const bgDraftRef = React.useRef<ClientCustomBackground | null>(bgDraft)
+    bgDraftRef.current = bgDraft
+    const fileInputRef = React.useRef<HTMLInputElement | null>(null)
 
     React.useEffect(() => {
       ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
@@ -709,15 +829,34 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             const hostState = (await stateRes.json()) as {
               activeThemeId?: string
               customPalette?: CorePalette | null
+              background?: unknown
             }
             if (hostState && typeof hostState.activeThemeId === 'string') {
+              let nextBg = parseClientBackground(hostState.background)
+              if (nextBg) {
+                try {
+                  const headRes = await fetch(buildBackgroundImageUrl(nextBg.revision), {
+                    method: 'HEAD',
+                    credentials: 'same-origin',
+                  })
+                  if (headRes.status === 404) {
+                    nextBg = null
+                  }
+                } catch {
+                  // Ignore transient network errors
+                }
+              }
+              if (cancelled) return
               const merged: StoredClientAppearance = {
                 version: 2,
                 activeThemeId: hostState.activeThemeId,
                 customPalette: hostState.customPalette ?? null,
+                background: nextBg,
                 migrationNotice: savedStateRef.current.migrationNotice ?? null,
               }
               setSavedState(merged)
+              setBgDraft(nextBg)
+              bgDraftRef.current = nextBg
               writeStoredAppearance(merged)
               if (!dirtyRef.current && typeof document !== 'undefined') {
                 applyStoredToDocument(document as unknown as DocumentLike, merged, loadedLocals)
@@ -738,6 +877,12 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       return () => {
         if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(rafRef.current)
+        }
+        if (bgRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(bgRafRef.current)
+        }
+        if (bgDebounceRef.current !== null) {
+          clearTimeout(bgDebounceRef.current)
         }
         if (typeof document !== 'undefined') {
           setPeekShellMode(document as unknown as DocumentLike, false)
@@ -780,15 +925,34 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       if (typeof fetch !== 'function') return
       setSaving(true)
       try {
-        await fetch(API_STATE_URL, {
+        const resp = await fetch(API_STATE_URL, {
           method: 'PUT',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             activeThemeId: next.activeThemeId,
             customPalette: next.customPalette,
+            ...(next.background
+              ? {
+                  background: {
+                    opacity: next.background.opacity,
+                    blurPx: next.background.blurPx,
+                    surfaceOpacity: next.background.surfaceOpacity,
+                  },
+                }
+              : {}),
           }),
         })
+        if (resp.ok) {
+          const confirmed = (await resp.json()) as { background?: unknown }
+          const confirmedBg = parseClientBackground(confirmed.background)
+          const reconciled: StoredClientAppearance = { ...next, background: confirmedBg }
+          setSavedState(reconciled)
+          savedStateRef.current = reconciled
+          setBgDraft(confirmedBg)
+          bgDraftRef.current = confirmedBg
+          writeStoredAppearance(reconciled)
+        }
         setSavedFlash(true)
         setTimeout(() => setSavedFlash(false), 1600)
       } catch {
@@ -813,6 +977,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           version: 2,
           activeThemeId: id,
           customPalette: savedStateRef.current.customPalette,
+          background: savedStateRef.current.background ?? null,
           migrationNotice: null,
         })
       },
@@ -880,9 +1045,189 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         version: 2,
         activeThemeId: CUSTOM_THEME_ID,
         customPalette: draftPalette,
+        background: savedStateRef.current.background ?? null,
         migrationNotice: null,
       })
     }, [draftPalette, persistState])
+
+    const scheduleBgPreview = React.useCallback((nextBg: ClientCustomBackground | null) => {
+      if (typeof document === 'undefined') return
+      const run = () => {
+        bgRafRef.current = null
+        applyCustomBackgroundToDocument(document as unknown as DocumentLike, nextBg)
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        if (bgRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(bgRafRef.current)
+        }
+        bgRafRef.current = requestAnimationFrame(run)
+      } else {
+        run()
+      }
+    }, [])
+
+    const flushBgSettingsSave = React.useCallback(
+      (targetBg: ClientCustomBackground | null) => {
+        if (bgDebounceRef.current !== null) {
+          clearTimeout(bgDebounceRef.current)
+          bgDebounceRef.current = null
+        }
+        if (!targetBg) return
+        const cur = savedStateRef.current
+        const next: StoredClientAppearance = {
+          ...cur,
+          background: targetBg,
+        }
+        setSavedState(next)
+        savedStateRef.current = next
+        writeStoredAppearance(next)
+        if (typeof fetch !== 'function') return
+        void fetch(API_STATE_URL, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            activeThemeId: next.activeThemeId,
+            customPalette: next.customPalette,
+            background: {
+              opacity: targetBg.opacity,
+              blurPx: targetBg.blurPx,
+              surfaceOpacity: targetBg.surfaceOpacity,
+            },
+          }),
+        }).catch(() => {
+          // ignore offline error
+        })
+      },
+      [],
+    )
+
+    const updateBgSlider = React.useCallback(
+      (patch: Partial<Pick<ClientCustomBackground, 'opacity' | 'blurPx' | 'surfaceOpacity'>>) => {
+        const cur = bgDraftRef.current
+        if (!cur) return
+        const nextBg: ClientCustomBackground = { ...cur, ...patch }
+        setBgDraft(nextBg)
+        bgDraftRef.current = nextBg
+        scheduleBgPreview(nextBg)
+        if (bgDebounceRef.current !== null) {
+          clearTimeout(bgDebounceRef.current)
+        }
+        bgDebounceRef.current = setTimeout(() => {
+          bgDebounceRef.current = null
+          flushBgSettingsSave(bgDraftRef.current)
+        }, 250)
+      },
+      [flushBgSettingsSave, scheduleBgPreview],
+    )
+
+    const handleBackgroundFileSelected = React.useCallback(
+      async (file: File | null | undefined) => {
+        if (!file || typeof fetch !== 'function') return
+        setBgError(null)
+        if (file.size > MAX_CLIENT_BACKGROUND_BYTES) {
+          setBgError(t(locale, 'bg.errorTooLarge'))
+          return
+        }
+        setBgUploading(true)
+        try {
+          const resp = await fetch(API_BACKGROUND_URL, {
+            method: 'PUT',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/octet-stream' },
+            body: file,
+          })
+          if (resp.status === 413) {
+            setBgError(t(locale, 'bg.errorTooLarge'))
+            return
+          }
+          if (resp.status === 415) {
+            setBgError(t(locale, 'bg.errorUnsupported'))
+            return
+          }
+          if (!resp.ok) {
+            setBgError(t(locale, 'bg.errorUploadFailed'))
+            return
+          }
+          const updated = (await resp.json()) as {
+            activeThemeId?: string
+            customPalette?: CorePalette | null
+            background?: unknown
+          }
+          const nextBg = parseClientBackground(updated.background)
+          const merged: StoredClientAppearance = {
+            version: 2,
+            activeThemeId:
+              typeof updated.activeThemeId === 'string'
+                ? updated.activeThemeId
+                : savedStateRef.current.activeThemeId,
+            customPalette:
+              updated.customPalette !== undefined
+                ? updated.customPalette
+                : savedStateRef.current.customPalette,
+            background: nextBg,
+            migrationNotice: savedStateRef.current.migrationNotice ?? null,
+          }
+          setSavedState(merged)
+          savedStateRef.current = merged
+          setBgDraft(nextBg)
+          bgDraftRef.current = nextBg
+          writeStoredAppearance(merged)
+          if (typeof document !== 'undefined') {
+            applyCustomBackgroundToDocument(document as unknown as DocumentLike, nextBg)
+          }
+        } catch {
+          setBgError(t(locale, 'bg.errorUploadFailed'))
+        } finally {
+          setBgUploading(false)
+        }
+      },
+      [locale],
+    )
+
+    const handleClearBackground = React.useCallback(async () => {
+      setBgError(null)
+      if (bgDebounceRef.current !== null) {
+        clearTimeout(bgDebounceRef.current)
+        bgDebounceRef.current = null
+      }
+      const cleared: StoredClientAppearance = {
+        ...savedStateRef.current,
+        background: null,
+      }
+      setSavedState(cleared)
+      savedStateRef.current = cleared
+      setBgDraft(null)
+      bgDraftRef.current = null
+      writeStoredAppearance(cleared)
+      if (typeof document !== 'undefined') {
+        applyCustomBackgroundToDocument(document as unknown as DocumentLike, null)
+      }
+      if (typeof fetch !== 'function') return
+      try {
+        await fetch(API_BACKGROUND_URL, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+        })
+      } catch {
+        // local state already cleared
+      }
+    }, [])
+
+    const handleMissingBackgroundFallback = React.useCallback(() => {
+      const cleared: StoredClientAppearance = {
+        ...savedStateRef.current,
+        background: null,
+      }
+      setSavedState(cleared)
+      savedStateRef.current = cleared
+      setBgDraft(null)
+      bgDraftRef.current = null
+      writeStoredAppearance(cleared)
+      if (typeof document !== 'undefined') {
+        applyCustomBackgroundToDocument(document as unknown as DocumentLike, null)
+      }
+    }, [])
 
     const handleResetDefault = React.useCallback(() => {
       const def = getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
@@ -996,7 +1341,6 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           'div',
           null,
           React.createElement('h3', { className: 'dsh-os-title' }, t(locale, 'panel.title')),
-          React.createElement('p', { className: 'dsh-os-sub' }, t(locale, 'panel.subtitle')),
         ),
         React.createElement(
           'button',
@@ -1052,6 +1396,146 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         null,
         React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.darkGroup')),
         React.createElement('div', { className: 'dsh-os-grid' }, ...darkPresets.map(renderPresetCard)),
+      ),
+
+      // Compact offline Custom Background Image card
+      React.createElement(
+        'div',
+        { className: 'dsh-os-bg-card', 'data-offline-bg-card': 'true' },
+        React.createElement('input', {
+          ref: fileInputRef,
+          type: 'file',
+          accept: 'image/png,image/jpeg,image/webp,image/gif',
+          style: { display: 'none' },
+          onChange: (e: Event) => {
+            const input = e.target as HTMLInputElement
+            const file = input.files?.[0]
+            input.value = ''
+            void handleBackgroundFileSelected(file)
+          },
+        }),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-bg-head' },
+          React.createElement('strong', { style: { fontSize: '13.5px' } }, t(locale, 'bg.title')),
+          bgDraft
+            ? React.createElement(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-os-btn',
+                    disabled: bgUploading,
+                    onClick: () => fileInputRef.current?.click(),
+                  },
+                  bgUploading ? t(locale, 'bg.uploading') : t(locale, 'bg.change'),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-os-btn',
+                    disabled: bgUploading,
+                    onClick: () => void handleClearBackground(),
+                  },
+                  t(locale, 'bg.clear'),
+                ),
+              )
+            : null,
+        ),
+        !bgDraft
+          ? React.createElement(
+              'div',
+              { className: 'dsh-os-bg-empty' },
+              React.createElement('p', { className: 'dsh-os-bg-hint' }, t(locale, 'bg.formatsHint')),
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-os-btn',
+                  disabled: bgUploading,
+                  onClick: () => fileInputRef.current?.click(),
+                },
+                bgUploading ? t(locale, 'bg.uploading') : t(locale, 'bg.choose'),
+              ),
+            )
+          : React.createElement(
+              'div',
+              { className: 'dsh-os-bg-active' },
+              React.createElement('img', {
+                className: 'dsh-os-bg-thumb',
+                src: buildBackgroundImageUrl(bgDraft.revision),
+                alt: t(locale, 'bg.title'),
+                onError: handleMissingBackgroundFallback,
+              }),
+              React.createElement(
+                'div',
+                { className: 'dsh-os-bg-controls' },
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-bg-slider-row' },
+                  React.createElement('span', null, t(locale, 'bg.opacity')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 5,
+                    max: 45,
+                    step: 1,
+                    value: Math.round(bgDraft.opacity * 100),
+                    onChange: (e: Event) => {
+                      const pct = Number((e.target as HTMLInputElement).value)
+                      updateBgSlider({ opacity: Math.round(pct) / 100 })
+                    },
+                    onPointerUp: () => flushBgSettingsSave(bgDraftRef.current),
+                  }),
+                  React.createElement('span', { className: 'dsh-os-bg-val' }, `${Math.round(bgDraft.opacity * 100)}%`),
+                ),
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-bg-slider-row' },
+                  React.createElement('span', null, t(locale, 'bg.blur')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 0,
+                    max: 24,
+                    step: 1,
+                    value: Math.round(bgDraft.blurPx),
+                    onChange: (e: Event) => {
+                      const px = Number((e.target as HTMLInputElement).value)
+                      updateBgSlider({ blurPx: Math.round(px) })
+                    },
+                    onPointerUp: () => flushBgSettingsSave(bgDraftRef.current),
+                  }),
+                  React.createElement('span', { className: 'dsh-os-bg-val' }, `${Math.round(bgDraft.blurPx)}px`),
+                ),
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-bg-slider-row' },
+                  React.createElement('span', null, t(locale, 'bg.surfaceOpacity')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 78,
+                    max: 98,
+                    step: 1,
+                    value: Math.round(bgDraft.surfaceOpacity * 100),
+                    onChange: (e: Event) => {
+                      const pct = Number((e.target as HTMLInputElement).value)
+                      updateBgSlider({ surfaceOpacity: Math.round(pct) / 100 })
+                    },
+                    onPointerUp: () => flushBgSettingsSave(bgDraftRef.current),
+                  }),
+                  React.createElement(
+                    'span',
+                    { className: 'dsh-os-bg-val' },
+                    `${Math.round(bgDraft.surfaceOpacity * 100)}%`,
+                  ),
+                ),
+              ),
+            ),
+        bgError
+          ? React.createElement('p', { className: 'dsh-os-bg-error', role: 'alert' }, bgError)
+          : null,
       ),
 
       // 4-Color OKLab Live Palette Editor
@@ -1236,7 +1720,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               React.createElement(
                 'div',
                 { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' } },
-                React.createElement('span', { style: { fontSize: '10.5px', color: derived.fgMuted } }, 'DSH MyGo'),
+                React.createElement('span', { style: { fontSize: '10.5px', color: derived.fgMuted } }, readActiveBrandName()),
                 React.createElement(
                   'span',
                   {
@@ -1440,13 +1924,29 @@ export function apply(ctx: OfflineSkinsClientContext): void {
         const hostState = (await resp.json()) as {
           activeThemeId?: string
           customPalette?: CorePalette | null
+          background?: unknown
         }
         if (hostState && typeof hostState.activeThemeId === 'string') {
+          let nextBg = parseClientBackground(hostState.background)
+          if (nextBg) {
+            try {
+              const checkRes = await fetch(buildBackgroundImageUrl(nextBg.revision), {
+                method: 'HEAD',
+                credentials: 'same-origin',
+              })
+              if (checkRes.status === 404) {
+                nextBg = null
+              }
+            } catch {
+              // Keep cached state on transient fetch error
+            }
+          }
           const prev = readStoredAppearance()
           const next: StoredClientAppearance = {
             version: 2,
             activeThemeId: hostState.activeThemeId,
             customPalette: hostState.customPalette ?? null,
+            background: nextBg,
             migrationNotice: prev.migrationNotice ?? null,
           }
           writeStoredAppearance(next)
