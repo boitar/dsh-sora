@@ -244,9 +244,22 @@ export function matchPromptStashShortcut(
   return null
 }
 
+function textStartsWithCommandToken(text: string, token: string): boolean {
+  const trimmed = token.trim()
+  if (!trimmed) return false
+  if (text === trimmed) return true
+  return (
+    text.startsWith(`${trimmed} `)
+    || text.startsWith(`${trimmed}\t`)
+    || text.startsWith(`${trimmed}\n`)
+    || text.startsWith(`${trimmed}\r`)
+  )
+}
+
 /**
  * Losslessly merge an incoming `DraftSnapshot` onto a non-empty current
- * `DraftSnapshot`, separating with a blank line (`\n\n`) and shifting all
+ * `DraftSnapshot`, separating with a blank line (`\n\n`), preserving any
+ * incoming slash command token (such as `/review`), and shifting all
  * `@reference` offsets accurately so chips remain intact.
  */
 export function mergeDraftSnapshots(
@@ -256,7 +269,9 @@ export function mergeDraftSnapshots(
   const curText = current?.text ?? ''
   const curRefs = current?.references ?? []
   const curQuotes = current?.quotes ?? []
-  const curHasAny = curText.length > 0 || curRefs.length > 0 || curQuotes.length > 0
+  const curCommandToken = current?.command?.token?.trim() ?? ''
+  const curHasAny = curText.length > 0 || curRefs.length > 0 || curQuotes.length > 0 || curCommandToken.length > 0
+
   if (!curHasAny) {
     return {
       text: incoming.text,
@@ -266,16 +281,51 @@ export function mergeDraftSnapshots(
     }
   }
 
-  const sep = curText.length > 0 && incoming.text.length > 0 ? '\n\n' : ''
-  const shift = curText.length + sep.length
+  const incomingToken = incoming.command?.token?.trim() ?? ''
+  const mergedQuotes = [...curQuotes, ...(incoming.quotes ?? [])]
+
+  // If current has no text, no references, and no command (e.g., quotes only),
+  // incoming occupies offset 0 so DSH's leading-command claim semantics stay intact.
+  if (curText.length === 0 && curRefs.length === 0 && curCommandToken.length === 0) {
+    let nextText = incoming.text
+    let prefixShift = 0
+    if (incomingToken && !textStartsWithCommandToken(incoming.text, incomingToken)) {
+      const prefix = incoming.text.length > 0 ? `${incomingToken} ` : incomingToken
+      nextText = `${prefix}${incoming.text}`
+      prefixShift = prefix.length
+    }
+    const shiftedRefs = incoming.references.map((r) => ({
+      ...r,
+      offset: r.offset + prefixShift,
+    }))
+    return {
+      text: nextText,
+      references: shiftedRefs,
+      ...(incoming.command ? { command: incoming.command } : {}),
+      ...(mergedQuotes.length > 0 ? { quotes: mergedQuotes } : {}),
+    }
+  }
+
+  // Current already has leading content or a leading command; attaching incoming.command
+  // at offset 0 would overwrite current's prefix in DSH's restoreCommand(). Preserve
+  // incoming's command token explicitly at the head of the appended segment instead.
+  let incomingSegment = incoming.text
+  let incomingPrefixShift = 0
+  if (incomingToken && !textStartsWithCommandToken(incoming.text, incomingToken)) {
+    const prefix = incoming.text.length > 0 ? `${incomingToken} ` : incomingToken
+    incomingSegment = `${prefix}${incoming.text}`
+    incomingPrefixShift = prefix.length
+  }
+
+  const sep = curText.length > 0 && incomingSegment.length > 0 ? '\n\n' : ''
+  const shift = curText.length + sep.length + incomingPrefixShift
   const shiftedIncomingRefs = incoming.references.map((r) => ({
     ...r,
     offset: r.offset + shift,
   }))
-  const mergedQuotes = [...curQuotes, ...(incoming.quotes ?? [])]
 
   return {
-    text: `${curText}${sep}${incoming.text}`,
+    text: `${curText}${sep}${incomingSegment}`,
     references: [...curRefs, ...shiftedIncomingRefs],
     ...(current?.command ? { command: current.command } : {}),
     ...(mergedQuotes.length > 0 ? { quotes: mergedQuotes } : {}),
@@ -359,6 +409,171 @@ function pasteFilesFallback(files: readonly File[]): boolean {
   } catch {
     return false
   }
+}
+
+export interface RestoreTransactionDeps {
+  readonly item: PromptStashItem
+  readonly restoreMode: RestoreMode
+  readonly sessionId?: string
+  readonly inputState?: InputStateSnapshotLike
+  readonly shell?: SessionInputShellLike
+  readonly conversation?: ConversationServiceLike
+  readonly sessions?: SessionsServiceLike
+  readonly slotProps?: Pick<OverlaySlotProps, 'inputActions' | 'addFiles' | 'removeAttachment'>
+  readonly fetchImpl?: typeof fetch
+  readonly pasteFallback?: (files: readonly File[]) => boolean
+}
+
+/**
+ * Two-phase transactional prompt restore:
+ * - Stage 1 (read-only): fetch & assemble every attachment blob before mutating the composer.
+ *   Any fetch failure aborts cleanly without touching the current draft (preventing duplicate text on retry).
+ * - Stage 2 (rollback-safe): register attachments and apply draft snapshot; on any composer rejection
+ *   or error, release newly created attachments and restore the original draft snapshot.
+ * - Stage 3 (pop-only): delete the stashed item only after Stage 1 and Stage 2 both succeed.
+ */
+export async function restorePromptStashItemTransactionally(
+  deps: RestoreTransactionDeps,
+): Promise<{ readonly popped: boolean }> {
+  const {
+    item,
+    restoreMode,
+    sessionId,
+    inputState,
+    shell,
+    conversation,
+    sessions,
+    slotProps,
+    fetchImpl = fetch,
+    pasteFallback = pasteFilesFallback,
+  } = deps
+
+  // Stage 1: Fetch all attachment blobs BEFORE modifying composer draft or attachments.
+  const files: File[] = []
+  for (const att of item.attachments) {
+    const resp = await fetchImpl(`${API_BLOBS_URL}/${encodeURIComponent(att.sha256)}`, {
+      method: 'GET',
+      credentials: 'same-origin',
+    })
+    if (!resp.ok) {
+      throw new Error(`Blob fetch HTTP ${resp.status}`)
+    }
+    const buf = await resp.arrayBuffer()
+    files.push(new File([buf], att.name, { type: att.mimeType || 'application/octet-stream' }))
+  }
+
+  // Stage 2: Capture pre-change composer snapshot and apply attachments + draft with full rollback.
+  const targetSnapshot: PromptStashDraftSnapshot = item.draftSnapshot ?? {
+    text: item.text,
+    references: [],
+  }
+  const curRawSnapshot: PromptStashDraftSnapshot = shell?.draftSnapshot ?? {
+    text: inputState?.draft ?? '',
+    references: inputState?.occurrences ?? [],
+  }
+  const prevDraftSnapshot: PromptStashDraftSnapshot = {
+    text: curRawSnapshot.text,
+    references: curRawSnapshot.references.map((r) => ({ ...r })),
+    ...(curRawSnapshot.command ? { command: { ...curRawSnapshot.command } } : {}),
+    ...(curRawSnapshot.quotes && curRawSnapshot.quotes.length > 0
+      ? { quotes: curRawSnapshot.quotes.map((q) => ({ ...q })) }
+      : {}),
+  }
+
+  const curHasContent = prevDraftSnapshot.text.length > 0
+    || prevDraftSnapshot.references.length > 0
+    || (prevDraftSnapshot.quotes?.length ?? 0) > 0
+    || Boolean(prevDraftSnapshot.command?.token?.trim())
+  const targetHasContent = targetSnapshot.text.length > 0
+    || targetSnapshot.references.length > 0
+    || (targetSnapshot.quotes?.length ?? 0) > 0
+    || Boolean(targetSnapshot.command?.token?.trim())
+
+  const applyDraft = (draft: PromptStashDraftSnapshot): void => {
+    if (shell?.setDraft) {
+      shell.setDraft(draft)
+    } else {
+      slotProps?.inputActions?.setDraft?.(draft)
+    }
+    slotProps?.inputActions?.persistDraft?.()
+  }
+
+  let createdDrafts: readonly ComposerAttachmentLike[] = []
+  let attachedDraftIds: readonly string[] = []
+  let draftApplied = false
+
+  const rollback = (): void => {
+    for (const id of attachedDraftIds) {
+      if (shell?.removeAttachment) {
+        shell.removeAttachment(id)
+      } else if (slotProps?.removeAttachment) {
+        slotProps.removeAttachment(id)
+      } else {
+        slotProps?.inputActions?.removeAttachment?.(id)
+      }
+    }
+    if (createdDrafts.length > 0) {
+      if (typeof conversation?.releaseDraftAttachments === 'function') {
+        conversation.releaseDraftAttachments(createdDrafts)
+      } else {
+        for (const d of createdDrafts) {
+          conversation?.releaseDraftAttachment?.(d.id)
+        }
+      }
+    }
+    if (draftApplied) {
+      try {
+        applyDraft(prevDraftSnapshot)
+      } catch {
+        // Best-effort draft rollback
+      }
+    }
+  }
+
+  try {
+    if (files.length > 0) {
+      if (sessionId && typeof conversation?.createDrafts === 'function') {
+        const ordinary = sessions?.binding?.(sessionId)?.session?.getSnapshot?.()?.subagent === null
+        const drafts = conversation.createDrafts(sessionId, files, ordinary)
+        createdDrafts = drafts
+        const draftIds = drafts.map((d) => d.id)
+        const added = shell?.addAttachments
+          ? shell.addAttachments(draftIds)
+          : (slotProps?.inputActions?.addAttachments ? slotProps.inputActions.addAttachments(draftIds) : false)
+        if (!added) {
+          throw new Error('Composer rejected restored attachments')
+        }
+        attachedDraftIds = draftIds
+      } else if (typeof slotProps?.addFiles === 'function') {
+        const err = slotProps.addFiles(files)
+        if (err) throw new Error(err)
+      } else {
+        const pasted = pasteFallback(files)
+        if (!pasted) throw new Error('Composer rejected restored attachments')
+      }
+    }
+
+    if (targetHasContent) {
+      const nextDraft = (curHasContent || restoreMode === 'append')
+        ? mergeDraftSnapshots(prevDraftSnapshot, targetSnapshot)
+        : targetSnapshot
+      applyDraft(nextDraft)
+      draftApplied = true
+    }
+  } catch (err) {
+    rollback()
+    throw err
+  }
+
+  // Stage 3: Delete stashed item only when pop mode is active and Stages 1-2 succeeded.
+  if (restoreMode === 'pop') {
+    const delResp = await fetchImpl(`${API_ITEMS_URL}/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+    })
+    return { popped: delResp.ok }
+  }
+  return { popped: false }
 }
 
 const STYLE_ID = 'dsh-sora-prompt-stash-styles'
@@ -1094,74 +1309,18 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
       setRestoringId(item.id)
       try {
         const { conversation, sessions, shell } = resolveServices()
-        const targetSnapshot: PromptStashDraftSnapshot = item.draftSnapshot ?? {
-          text: item.text,
-          references: [],
-        }
-        const curSnapshot: PromptStashDraftSnapshot = shell?.draftSnapshot ?? {
-          text: inputState?.draft ?? '',
-          references: inputState?.occurrences ?? [],
-        }
-        const curHasContent = curSnapshot.text.length > 0
-          || (curSnapshot.references?.length ?? 0) > 0
-          || (curSnapshot.quotes?.length ?? 0) > 0
-        const targetHasContent = targetSnapshot.text.length > 0
-          || (targetSnapshot.references?.length ?? 0) > 0
-          || (targetSnapshot.quotes?.length ?? 0) > 0
-
-        if (targetHasContent) {
-          const nextDraft = (curHasContent || restoreMode === 'append')
-            ? mergeDraftSnapshots(curSnapshot, targetSnapshot)
-            : targetSnapshot
-          if (shell?.setDraft) {
-            shell.setDraft(nextDraft)
-          } else {
-            slotProps?.inputActions?.setDraft?.(nextDraft)
-          }
-          slotProps?.inputActions?.persistDraft?.()
-        }
-
-        if (item.attachments.length > 0) {
-          const files: File[] = []
-          for (const att of item.attachments) {
-            const resp = await fetch(`${API_BLOBS_URL}/${encodeURIComponent(att.sha256)}`, {
-              method: 'GET',
-              credentials: 'same-origin',
-            })
-            if (!resp.ok) throw new Error(`Blob fetch HTTP ${resp.status}`)
-            const buf = await resp.arrayBuffer()
-            files.push(new File([buf], att.name, { type: att.mimeType || 'application/octet-stream' }))
-          }
-
-          if (sessionId && typeof conversation?.createDrafts === 'function') {
-            const ordinary = sessions?.binding?.(sessionId)?.session?.getSnapshot?.()?.subagent === null
-            const drafts = conversation.createDrafts(sessionId, files, ordinary)
-            const draftIds = drafts.map((d) => d.id)
-            const added = shell?.addAttachments
-              ? shell.addAttachments(draftIds)
-              : (slotProps?.inputActions?.addAttachments ? slotProps.inputActions.addAttachments(draftIds) : false)
-            if (!added) {
-              if (typeof conversation.releaseDraftAttachments === 'function') {
-                conversation.releaseDraftAttachments(drafts)
-              } else {
-                for (const d of drafts) conversation.releaseDraftAttachment?.(d.id)
-              }
-              throw new Error('Composer rejected restored attachments')
-            }
-          } else if (typeof slotProps?.addFiles === 'function') {
-            const err = slotProps.addFiles(files)
-            if (err) throw new Error(err)
-          } else {
-            pasteFilesFallback(files)
-          }
-        }
-
+        const { popped } = await restorePromptStashItemTransactionally({
+          item,
+          restoreMode,
+          sessionId,
+          inputState,
+          shell,
+          conversation,
+          sessions,
+          slotProps,
+        })
         if (restoreMode === 'pop') {
-          const delResp = await fetch(`${API_ITEMS_URL}/${encodeURIComponent(item.id)}`, {
-            method: 'DELETE',
-            credentials: 'same-origin',
-          })
-          if (delResp.ok) {
+          if (popped) {
             setItems((prev) => prev.filter((it) => it.id !== item.id))
           }
           showToast(t(locale, 'toast.restoredPopped'))

@@ -3,13 +3,17 @@
  * `@dsh-sora/dsh-prompt-stash`.
  *
  * Layout under `$DSH_HOME/prompt-stash/`:
- * - `index.json` (`0o600`, atomic `O_CREAT|O_EXCL|O_NOFOLLOW` + `fsync` + `rename`)
- * - `blobs/<sha2>/<sha256>` (deduplicated binary blobs with ref-counted GC)
+ * - `index.json` (`0o600`, pinned parent dir handle + `O_CREAT|O_EXCL|O_NOFOLLOW` + `fsync` + `rename`)
+ * - `blobs/<sha2>/<sha256>` (deduplicated binary blobs with SHA-256 integrity checks & ref-counted GC)
  *
  * Security invariants:
- * - Full-chain `lstat` symlink rejection across `dshHome`, `prompt-stash`, `blobs`, `<sha2>`, and target files
- * - `O_NOFOLLOW` + `bigint (dev, ino)` TOCTOU verification on reads and writes
- * - Strict size/count caps (200 items, 256 KiB text, 12 attachments, 16 MiB/blob, 32 MiB/item)
+ * - Full-chain `lstat` symlink rejection from filesystem root across every ancestor of `dshHome`,
+ *   `dshHome`, `prompt-stash`, `blobs`, `<sha2>`, and target files (only allowing macOS built-in
+ *   first-level `/var`, `/tmp`, `/etc` -> `private/...` aliases on darwin)
+ * - Pinned parent directory handle (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW` on POSIX) + `bigint (dev, ino)`
+ *   + `realpath` TOCTOU verification before & after `rename`
+ * - Strict size/count caps (200 items, 256 KiB text, 12 attachments, 16 MiB/blob, 32 MiB/item, 16 MiB index)
+ * - SHA-256 verification on both blob deduplication (self-healing overwrite on corruption) and reads (fail-closed)
  * - Safe inline image MIME allowlist (SVG & arbitrary types forced to `application/octet-stream` attachment)
  *
  * @module @dsh-sora/dsh-prompt-stash/store
@@ -17,8 +21,9 @@
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { chmod, lstat, mkdir, open, rename, unlink } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { chmod, lstat, mkdir, open, readlink, realpath, rename, unlink } from 'node:fs/promises'
+import type { FileHandle } from 'node:fs/promises'
+import { dirname, join, parse, resolve, sep } from 'node:path'
 
 export const PROMPT_STASH_DIRNAME = 'prompt-stash'
 export const PROMPT_STASH_INDEX_FILENAME = 'index.json'
@@ -163,6 +168,7 @@ function deriveTitle(
   explicitTitle: unknown,
   text: string,
   attachments: readonly PromptStashAttachment[],
+  commandToken?: string,
 ): string {
   if (typeof explicitTitle === 'string') {
     const clean = sanitizeSingleLine(explicitTitle, MAX_STASH_TITLE_CHARS)
@@ -174,6 +180,9 @@ function deriveTitle(
     .find((line) => line.length > 0)
   if (firstLine) {
     return sanitizeSingleLine(firstLine, 64)
+  }
+  if (typeof commandToken === 'string' && commandToken.trim().length > 0) {
+    return sanitizeSingleLine(commandToken, 64) || 'Command'
   }
   if (attachments.length > 0) {
     return sanitizeSingleLine(attachments[0]!.name || 'Attachment', 64) || 'Attachment'
@@ -323,30 +332,210 @@ async function withStoreLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   }
 }
 
-/**
- * Verify `baseDir` and every descendant segment in `relSegments` with `lstat`
- * (refusing any symlink at any level), creating missing directories cleanly.
- */
-async function ensureSafeDirChain(baseDir: string, relSegments: readonly string[]): Promise<string> {
-  const resolvedBase = resolve(baseDir)
+async function isAllowedDarwinSystemSymlink(absPath: string): Promise<boolean> {
+  if (process.platform !== 'darwin') return false
+  if (absPath !== '/var' && absPath !== '/tmp' && absPath !== '/etc') return false
   try {
-    const baseStat = await lstat(resolvedBase)
-    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-      throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-directory: ${resolvedBase}`)
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-      await mkdir(resolvedBase, { recursive: true, mode: 0o700 })
-      const created = await lstat(resolvedBase)
-      if (created.isSymbolicLink() || !created.isDirectory()) {
-        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-directory: ${resolvedBase}`)
+    const target = await readlink(absPath)
+    return target === `private${absPath}` || target === `/private${absPath}`
+  } catch {
+    return false
+  }
+}
+
+function splitPathFromRoot(absPath: string): { readonly root: string; readonly segments: readonly string[] } {
+  const resolved = resolve(absPath)
+  const { root } = parse(resolved)
+  const remainder = resolved.slice(root.length)
+  const segments = remainder.split(/[/\\]+/).filter((s) => s.length > 0 && s !== '.')
+  return { root, segments }
+}
+
+/**
+ * Walk every path component from the filesystem root (`/` or Windows drive root)
+ * down to `targetPath` using `lstat`, immediately rejecting any symlink segment
+ * (except macOS built-in first-level `/var`, `/tmp`, `/etc` -> `private/...` links).
+ *
+ * When `expectDirectory` is true, every existing component (including the final one)
+ * must be a directory. When false, all existing ancestor components before the final
+ * segment must be directories and the final segment (if present) must not be a symlink.
+ */
+export async function assertNoSymlinkAncestorsAndPath(
+  targetPath: string,
+  options: { readonly expectDirectory?: boolean; readonly allowMissing?: boolean } = {},
+): Promise<{ readonly exists: boolean; readonly resolvedPath: string }> {
+  const { expectDirectory = false, allowMissing = true } = options
+  if (targetPath.includes('\0')) {
+    throw new PromptStashError(400, 'INVALID_PATH', 'Path contains invalid null byte')
+  }
+  const resolvedPath = resolve(targetPath)
+  const { root, segments } = splitPathFromRoot(resolvedPath)
+
+  let current = root
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!
+    const isLast = i === segments.length - 1
+    current = i === 0 ? `${root}${seg}` : join(current, seg)
+    try {
+      const st = await lstat(current)
+      if (st.isSymbolicLink()) {
+        if (await isAllowedDarwinSystemSymlink(current)) {
+          continue
+        }
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink in path: ${current}`)
       }
-    } else {
+      if ((!isLast || expectDirectory) && !st.isDirectory()) {
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing non-directory path component: ${current}`)
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        if (!allowMissing) throw err
+        return { exists: false, resolvedPath }
+      }
       throw err
     }
   }
+  return { exists: true, resolvedPath }
+}
 
-  let current = resolvedBase
+function isWithinCanonicalRoot(candidatePath: string, canonicalRoot: string): boolean {
+  const normCand = process.platform === 'win32' ? candidatePath.toLowerCase() : candidatePath
+  const normRoot = process.platform === 'win32' ? canonicalRoot.toLowerCase() : canonicalRoot
+  if (normCand === normRoot) return true
+  const prefix = normRoot.endsWith(sep) ? normRoot : `${normRoot}${sep}`
+  return normCand.startsWith(prefix)
+}
+
+interface PinnedDirGuard {
+  readonly dirPath: string
+  readonly canonicalDir: string
+  readonly canonicalRoot: string
+  readonly dev: bigint
+  readonly ino: bigint
+  verify(): Promise<void>
+  close(): Promise<void>
+}
+
+async function openPinnedDirGuard(
+  dirPath: string,
+  canonicalRootDir: string,
+  deps: {
+    readonly lstatFn?: typeof lstat
+    readonly realpathFn?: typeof realpath
+    readonly openFn?: typeof open
+  } = {},
+): Promise<PinnedDirGuard> {
+  const lstatFn = deps.lstatFn ?? lstat
+  const realpathFn = deps.realpathFn ?? realpath
+  const openFn = deps.openFn ?? open
+
+  await assertNoSymlinkAncestorsAndPath(dirPath, { expectDirectory: true, allowMissing: false })
+  const canonicalDir = await realpathFn(dirPath)
+  const canonicalRoot = await realpathFn(canonicalRootDir)
+  if (!isWithinCanonicalRoot(canonicalDir, canonicalRoot)) {
+    throw new PromptStashError(400, 'SYMLINK_REJECTED', `Directory escapes canonical root: ${dirPath}`)
+  }
+
+  let dirHandle: FileHandle | null = null
+  let dev: bigint
+  let ino: bigint
+
+  if (process.platform !== 'win32' && typeof fsConstants.O_DIRECTORY === 'number') {
+    const flags = fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | (fsConstants.O_NOFOLLOW ?? 0)
+    dirHandle = await openFn(dirPath, flags)
+    try {
+      const fst = await dirHandle.stat({ bigint: true })
+      const lst = await lstatFn(dirPath, { bigint: true })
+      if (!fst.isDirectory() || lst.isSymbolicLink() || !lst.isDirectory() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+        throw new PromptStashError(400, 'TOCTOU_DETECTED', `Parent directory identity changed during pin: ${dirPath}`)
+      }
+      dev = fst.dev
+      ino = fst.ino
+    } catch (err) {
+      await dirHandle.close().catch(() => {})
+      throw err
+    }
+  } else {
+    const lst = await lstatFn(dirPath, { bigint: true })
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-directory: ${dirPath}`)
+    }
+    dev = lst.dev
+    ino = lst.ino
+  }
+
+  return {
+    dirPath,
+    canonicalDir,
+    canonicalRoot,
+    dev,
+    ino,
+    async verify(): Promise<void> {
+      await assertNoSymlinkAncestorsAndPath(dirPath, { expectDirectory: true, allowMissing: false })
+      const curLst = await lstatFn(dirPath, { bigint: true })
+      if (curLst.isSymbolicLink() || !curLst.isDirectory() || curLst.dev !== dev || curLst.ino !== ino) {
+        throw new PromptStashError(400, 'TOCTOU_DETECTED', `Parent directory identity drifted: ${dirPath}`)
+      }
+      if (dirHandle) {
+        const curFst = await dirHandle.stat({ bigint: true })
+        if (!curFst.isDirectory() || curFst.dev !== dev || curFst.ino !== ino) {
+          throw new PromptStashError(400, 'TOCTOU_DETECTED', `Pinned directory handle mismatch: ${dirPath}`)
+        }
+      }
+      const curReal = await realpathFn(dirPath)
+      if (curReal !== canonicalDir || !isWithinCanonicalRoot(curReal, canonicalRoot)) {
+        throw new PromptStashError(400, 'TOCTOU_DETECTED', `Parent directory realpath drifted: ${dirPath}`)
+      }
+    },
+    async close(): Promise<void> {
+      if (dirHandle) {
+        const h = dirHandle
+        dirHandle = null
+        await h.close().catch(() => {})
+      }
+    },
+  }
+}
+
+/**
+ * Verify every ancestor from filesystem root down to `baseDir` and every
+ * descendant segment in `relSegments` with `lstat` (refusing any symlink at any
+ * level), creating missing directories segment-by-segment safely.
+ */
+async function ensureSafeDirChain(baseDir: string, relSegments: readonly string[]): Promise<string> {
+  const resolvedBase = resolve(baseDir)
+  // First verify all existing ancestors of resolvedBase contain NO symlinks.
+  await assertNoSymlinkAncestorsAndPath(resolvedBase, { expectDirectory: true, allowMissing: true })
+
+  // Create any missing tail segments of resolvedBase segment-by-segment so mkdir never follows a symlink.
+  const { root, segments } = splitPathFromRoot(resolvedBase)
+  let current = root
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i]!
+    current = i === 0 ? `${root}${seg}` : join(current, seg)
+    try {
+      const st = await lstat(current)
+      if (st.isSymbolicLink()) {
+        if (await isAllowedDarwinSystemSymlink(current)) continue
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink in path: ${current}`)
+      }
+      if (!st.isDirectory()) {
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing non-directory: ${current}`)
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        await mkdir(current, { mode: 0o700 })
+        const created = await lstat(current)
+        if (created.isSymbolicLink() || !created.isDirectory()) {
+          throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-directory: ${current}`)
+        }
+      } else {
+        throw err
+      }
+    }
+  }
+
+  current = resolvedBase
   for (const seg of relSegments) {
     if (!seg || seg === '.' || seg === '..' || seg.includes('/') || seg.includes('\\') || seg.includes('\0')) {
       throw new PromptStashError(400, 'INVALID_PATH', `Invalid path segment: ${seg}`)
@@ -373,22 +562,19 @@ async function ensureSafeDirChain(baseDir: string, relSegments: readonly string[
 }
 
 /**
- * Verify an existing directory chain read-only without creating missing dirs.
+ * Verify every ancestor from filesystem root through `baseDir` and `relSegments`
+ * read-only without creating missing directories.
  */
 async function assertExistingDirChainNoSymlinks(
   baseDir: string,
   relSegments: readonly string[],
 ): Promise<string | null> {
   const resolvedBase = resolve(baseDir)
-  try {
-    const baseStat = await lstat(resolvedBase)
-    if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
-      throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-directory: ${resolvedBase}`)
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
-    throw err
-  }
+  const baseCheck = await assertNoSymlinkAncestorsAndPath(resolvedBase, {
+    expectDirectory: true,
+    allowMissing: true,
+  })
+  if (!baseCheck.exists) return null
 
   let current = resolvedBase
   for (const seg of relSegments) {
@@ -410,77 +596,117 @@ async function assertExistingDirChainNoSymlinks(
 }
 
 /**
- * Read a regular file with `lstat` + `O_NOFOLLOW` + `bigint (dev, ino)`
- * verification and strict byte ceiling to prevent symlink/TOCTOU/DoS.
+ * Read a regular file with full-chain ancestor check, pinned parent dir handle,
+ * `lstat` + `O_NOFOLLOW` + `bigint (dev, ino)` verification, and strict byte ceiling.
  */
-async function readRegularFileBoundedNoFollow(filePath: string, maxBytes: number): Promise<Buffer | null> {
-  let lst: Awaited<ReturnType<typeof lstat>>
+async function readRegularFileBoundedNoFollow(
+  filePath: string,
+  maxBytes: number,
+  canonicalRootDir: string,
+): Promise<Buffer | null> {
+  const dirGuard = await openPinnedDirGuard(dirname(filePath), canonicalRootDir)
   try {
-    lst = await lstat(filePath, { bigint: true })
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
-    throw err
-  }
-  if (lst.isSymbolicLink() || !lst.isFile()) {
-    throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-regular file: ${filePath}`)
-  }
-  if (lst.size > BigInt(maxBytes)) {
-    throw new PromptStashError(413, 'FILE_TOO_LARGE', `Stored file exceeds ${maxBytes} byte ceiling`)
-  }
-
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
-  const handle = await open(filePath, flags)
-  try {
-    const fst = await handle.stat({ bigint: true })
-    if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
-      throw new PromptStashError(400, 'TOCTOU_DETECTED', 'File identity changed during open')
+    let lst: Awaited<ReturnType<typeof lstat>>
+    try {
+      lst = await lstat(filePath, { bigint: true })
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+      throw err
     }
-    if (fst.size > BigInt(maxBytes)) {
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing symlink or non-regular file: ${filePath}`)
+    }
+    if (lst.size > BigInt(maxBytes)) {
       throw new PromptStashError(413, 'FILE_TOO_LARGE', `Stored file exceeds ${maxBytes} byte ceiling`)
     }
-    const chunks: Buffer[] = []
-    let total = 0
-    const buf = Buffer.allocUnsafe(64 * 1024)
-    while (true) {
-      const { bytesRead } = await handle.read(buf, 0, buf.length, null)
-      if (bytesRead === 0) break
-      total += bytesRead
-      if (total > maxBytes) {
+
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0)
+    const handle = await open(filePath, flags)
+    try {
+      await dirGuard.verify()
+      const fst = await handle.stat({ bigint: true })
+      if (!fst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+        throw new PromptStashError(400, 'TOCTOU_DETECTED', 'File identity changed during open')
+      }
+      if (fst.size > BigInt(maxBytes)) {
         throw new PromptStashError(413, 'FILE_TOO_LARGE', `Stored file exceeds ${maxBytes} byte ceiling`)
       }
-      chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
+      const chunks: Buffer[] = []
+      let total = 0
+      const buf = Buffer.allocUnsafe(64 * 1024)
+      while (true) {
+        const { bytesRead } = await handle.read(buf, 0, buf.length, null)
+        if (bytesRead === 0) break
+        total += bytesRead
+        if (total > maxBytes) {
+          throw new PromptStashError(413, 'FILE_TOO_LARGE', `Stored file exceeds ${maxBytes} byte ceiling`)
+        }
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
+      }
+      await dirGuard.verify()
+      return Buffer.concat(chunks, total)
+    } finally {
+      await handle.close()
     }
-    return Buffer.concat(chunks, total)
   } finally {
-    await handle.close()
+    await dirGuard.close()
   }
 }
 
+export interface AtomicWriteTestHooks {
+  readonly lstatFn?: typeof lstat
+  readonly realpathFn?: typeof realpath
+  readonly openFn?: typeof open
+  readonly renameFn?: typeof rename
+  readonly beforeRename?: () => Promise<void>
+  readonly afterRename?: () => Promise<void>
+}
+
 /**
- * Atomic file write with `O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`, `fsync`,
- * `bigint (dev, ino)` verification, target symlink check, and atomic `rename`.
+ * Atomic file write holding a pinned parent directory handle (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`
+ * on POSIX) across temp-file creation (`O_CREAT | O_EXCL | O_NOFOLLOW`, `0o600`), `fsync`,
+ * pre-rename & post-rename `(dev, ino)` + `realpath` verification, and atomic `rename`.
  */
-async function atomicWriteFileNoFollow(targetPath: string, data: Buffer): Promise<void> {
-  try {
-    const existing = await lstat(targetPath)
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing to overwrite symlink: ${targetPath}`)
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err
-  }
+export async function atomicWriteFileNoFollow(
+  targetPath: string,
+  data: Buffer,
+  canonicalRootDir: string = dirname(targetPath),
+  hooks: AtomicWriteTestHooks = {},
+): Promise<void> {
+  const lstatFn = hooks.lstatFn ?? lstat
+  const openFn = hooks.openFn ?? open
+  const renameFn = hooks.renameFn ?? rename
 
   const dir = dirname(targetPath)
+  const dirGuard = await openPinnedDirGuard(dir, canonicalRootDir, {
+    lstatFn: hooks.lstatFn,
+    realpathFn: hooks.realpathFn,
+    openFn: hooks.openFn,
+  })
+
   const tmpPath = join(dir, `.tmp.${process.pid}.${randomBytes(8).toString('hex')}`)
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
-  let handle: Awaited<ReturnType<typeof open>> | null = null
+  let handle: FileHandle | null = null
+  let tmpCreated = false
+
   try {
-    handle = await open(tmpPath, flags, 0o600)
+    await dirGuard.verify()
+    try {
+      const existing = await lstatFn(targetPath, { bigint: true })
+      if (existing.isSymbolicLink() || !existing.isFile()) {
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing to overwrite symlink: ${targetPath}`)
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err
+    }
+
+    handle = await openFn(tmpPath, flags, 0o600)
+    tmpCreated = true
     await handle.writeFile(data)
     await handle.sync()
     const fst = await handle.stat({ bigint: true })
-    const lst = await lstat(tmpPath, { bigint: true })
-    if (lst.isSymbolicLink() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
+    const lst = await lstatFn(tmpPath, { bigint: true })
+    if (lst.isSymbolicLink() || !lst.isFile() || fst.dev !== lst.dev || fst.ino !== lst.ino) {
       throw new PromptStashError(400, 'TOCTOU_DETECTED', 'Temp file identity mismatch')
     }
     await handle.close()
@@ -488,13 +714,45 @@ async function atomicWriteFileNoFollow(targetPath: string, data: Buffer): Promis
     if (process.platform !== 'win32') {
       await chmod(tmpPath, 0o600)
     }
-    await rename(tmpPath, targetPath)
+
+    if (hooks.beforeRename) {
+      await hooks.beforeRename()
+    }
+
+    // Re-verify pinned parent directory identity & target path immediately before rename.
+    await dirGuard.verify()
+    try {
+      const existingBeforeRename = await lstatFn(targetPath, { bigint: true })
+      if (existingBeforeRename.isSymbolicLink() || !existingBeforeRename.isFile()) {
+        throw new PromptStashError(400, 'SYMLINK_REJECTED', `Refusing to overwrite symlink: ${targetPath}`)
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err
+    }
+
+    await renameFn(tmpPath, targetPath)
+    tmpCreated = false
+
+    if (hooks.afterRename) {
+      await hooks.afterRename()
+    }
+
+    // Post-rename verification: parent directory must not have drifted and final path must match temp inode.
+    await dirGuard.verify()
+    const finalLst = await lstatFn(targetPath, { bigint: true })
+    if (finalLst.isSymbolicLink() || !finalLst.isFile() || finalLst.dev !== fst.dev || finalLst.ino !== fst.ino) {
+      throw new PromptStashError(400, 'TOCTOU_DETECTED', 'Final file identity mismatch after rename')
+    }
   } catch (err) {
     if (handle) {
       try { await handle.close() } catch { /* ignore */ }
     }
-    try { await unlink(tmpPath) } catch { /* ignore */ }
+    if (tmpCreated) {
+      try { await unlink(tmpPath) } catch { /* ignore */ }
+    }
     throw err
+  } finally {
+    await dirGuard.close()
   }
 }
 
@@ -532,7 +790,7 @@ function sanitizeLoadedIndex(raw: unknown): PromptStashIndexFile {
     const updatedAt = typeof rec.updatedAt === 'string' ? rec.updatedAt : createdAt
     items.push({
       id,
-      title: deriveTitle(rec.title, text, attachments),
+      title: deriveTitle(rec.title, text, attachments, draftSnapshot?.command?.token),
       text,
       ...(draftSnapshot ? { draftSnapshot } : {}),
       attachments,
@@ -559,7 +817,7 @@ export class PromptStashStore {
   private async readIndexUnlocked(): Promise<PromptStashIndexFile> {
     const dir = await assertExistingDirChainNoSymlinks(this.dshHome, [PROMPT_STASH_DIRNAME])
     if (!dir) return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
-    const buf = await readRegularFileBoundedNoFollow(this.indexPath, MAX_INDEX_FILE_BYTES)
+    const buf = await readRegularFileBoundedNoFollow(this.indexPath, MAX_INDEX_FILE_BYTES, this.dshHome)
     if (!buf) return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
     try {
       return sanitizeLoadedIndex(JSON.parse(buf.toString('utf8')) as unknown)
@@ -569,9 +827,17 @@ export class PromptStashStore {
   }
 
   private async writeIndexUnlocked(index: PromptStashIndexFile): Promise<void> {
+    const serialized = `${JSON.stringify(index, null, 2)}\n`
+    const byteLen = Buffer.byteLength(serialized, 'utf8')
+    if (byteLen > MAX_INDEX_FILE_BYTES) {
+      throw new PromptStashError(
+        413,
+        'INDEX_LIMIT_EXCEEDED',
+        `Prompt stash index size (${byteLen} bytes) exceeds ${MAX_INDEX_FILE_BYTES} byte limit`,
+      )
+    }
     await ensureSafeDirChain(this.dshHome, [PROMPT_STASH_DIRNAME])
-    const bytes = Buffer.from(`${JSON.stringify(index, null, 2)}\n`, 'utf8')
-    await atomicWriteFileNoFollow(this.indexPath, bytes)
+    await atomicWriteFileNoFollow(this.indexPath, Buffer.from(serialized, 'utf8'), this.dshHome)
   }
 
   async listItems(): Promise<readonly PromptStashItem[]> {
@@ -602,14 +868,21 @@ export class PromptStashStore {
         if (st.isSymbolicLink() || !st.isFile()) {
           throw new PromptStashError(400, 'SYMLINK_REJECTED', 'Refusing symlinked blob file')
         }
-        // Content-addressed deduplication: identical sha256 already exists
+        // Content-addressed deduplication ONLY when on-disk SHA-256 actually matches;
+        // same-size corrupted blobs are self-healed via atomic overwrite below.
         if (st.size === data.byteLength) {
-          return { sha256, size: data.byteLength }
+          const existing = await readRegularFileBoundedNoFollow(targetPath, MAX_BLOB_BYTES, this.dshHome)
+          if (existing !== null) {
+            const existingHash = createHash('sha256').update(existing).digest('hex')
+            if (existingHash === sha256) {
+              return { sha256, size: data.byteLength }
+            }
+          }
         }
       } catch (err) {
         if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err
       }
-      await atomicWriteFileNoFollow(targetPath, data)
+      await atomicWriteFileNoFollow(targetPath, data, this.dshHome)
       return { sha256, size: data.byteLength }
     })
   }
@@ -631,8 +904,16 @@ export class PromptStashStore {
       ])
       if (!bucketDir) return null
       const filePath = join(bucketDir, sha256)
-      const data = await readRegularFileBoundedNoFollow(filePath, MAX_BLOB_BYTES)
+      const data = await readRegularFileBoundedNoFollow(filePath, MAX_BLOB_BYTES, this.dshHome)
       if (!data) return null
+      const actualHash = createHash('sha256').update(data).digest('hex')
+      if (actualHash !== sha256) {
+        throw new PromptStashError(
+          500,
+          'BLOB_INTEGRITY_ERROR',
+          `Stored blob ${sha256} failed SHA-256 integrity verification`,
+        )
+      }
       const idx = await this.readIndexUnlocked()
       let mimeType = 'application/octet-stream'
       let name: string | undefined
@@ -661,8 +942,9 @@ export class PromptStashStore {
     const hasText = rawText.trim().length > 0
     const hasRefs = (snapshot?.references?.length ?? 0) > 0
     const hasQuotes = (snapshot?.quotes?.length ?? 0) > 0
+    const hasCommand = Boolean(snapshot?.command?.token?.trim())
     const hasAttachments = attachments.length > 0
-    if (!hasText && !hasRefs && !hasQuotes && !hasAttachments) {
+    if (!hasText && !hasRefs && !hasQuotes && !hasCommand && !hasAttachments) {
       throw new PromptStashError(400, 'EMPTY_ITEM', 'Prompt item must contain text, references, or attachments')
     }
 
@@ -703,7 +985,7 @@ export class PromptStashStore {
       const nowIso = new Date().toISOString()
       const item: PromptStashItem = {
         id: randomUUID(),
-        title: deriveTitle(input.title, rawText, attachments),
+        title: deriveTitle(input.title, rawText, attachments, snapshot?.command?.token),
         text: rawText,
         ...(snapshot ? { draftSnapshot: snapshot } : {}),
         attachments,
@@ -714,7 +996,16 @@ export class PromptStashStore {
         version: PROMPT_STASH_SCHEMA_VERSION,
         items: [item, ...idx.items],
       }
-      await this.writeIndexUnlocked(nextIndex)
+      try {
+        await this.writeIndexUnlocked(nextIndex)
+      } catch (err) {
+        // Reclaim any newly uploaded blobs that are not referenced by existing items.
+        if (attachments.length > 0) {
+          const candidateHashes = new Set(attachments.map((a) => a.sha256))
+          await this.gcUnreferencedBlobsUnlocked(candidateHashes, idx.items).catch(() => {})
+        }
+        throw err
+      }
       return item
     })
   }
@@ -788,12 +1079,13 @@ export class PromptStashStore {
       const hasText = nextText.trim().length > 0
       const hasRefs = (nextSnapshot?.references?.length ?? 0) > 0
       const hasQuotes = (nextSnapshot?.quotes?.length ?? 0) > 0
-      if (!hasText && !hasRefs && !hasQuotes && nextAttachments.length === 0) {
+      const hasCommand = Boolean(nextSnapshot?.command?.token?.trim())
+      if (!hasText && !hasRefs && !hasQuotes && !hasCommand && nextAttachments.length === 0) {
         throw new PromptStashError(400, 'EMPTY_ITEM', 'Prompt item must contain text or attachments')
       }
 
       const nextTitle = patch.title !== undefined
-        ? deriveTitle(patch.title, nextText, nextAttachments)
+        ? deriveTitle(patch.title, nextText, nextAttachments, nextSnapshot?.command?.token)
         : existing.title
 
       const updated: PromptStashItem = {
@@ -809,10 +1101,22 @@ export class PromptStashStore {
       }
 
       const nextItems = idx.items.map((it, i) => (i === pos ? updated : it))
-      await this.writeIndexUnlocked({
-        version: PROMPT_STASH_SCHEMA_VERSION,
-        items: nextItems,
-      })
+      try {
+        await this.writeIndexUnlocked({
+          version: PROMPT_STASH_SCHEMA_VERSION,
+          items: nextItems,
+        })
+      } catch (err) {
+        const addedHashes = new Set<string>()
+        const existingSet = new Set(existing.attachments.map((a) => a.sha256))
+        for (const att of nextAttachments) {
+          if (!existingSet.has(att.sha256)) addedHashes.add(att.sha256)
+        }
+        if (addedHashes.size > 0) {
+          await this.gcUnreferencedBlobsUnlocked(addedHashes, idx.items).catch(() => {})
+        }
+        throw err
+      }
 
       const removedHashes = new Set<string>()
       const keptSet = new Set(nextAttachments.map((a) => a.sha256))
