@@ -854,6 +854,77 @@ async function run() {
             with self.assertRaisesRegex(RuntimeError, "Forbidden platform binary"):
                 bundle_skills(repo_dir=fake_repo, out_dir=out_dir, cache_dir=cache_dir)
 
+    def test_deployment_bundle_assembly_disjoint_gate_and_official_bundles_patch(self) -> None:
+        from build_common import (
+            DEPLOYMENT_BUNDLE_NAME,
+            assemble_deployment_bundle,
+            assert_disjoint_cordis_layers,
+            extract_cordis_plugin_ids,
+            patch_official_bundles_web_template,
+        )
+
+        # 1. Verify repo's own enforced base-clean and editable bundle-base + standard are strictly disjoint.
+        repo_root = Path(__file__).resolve().parent.parent
+        enforced = (repo_root / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+        bundle = (
+            (repo_root / "runtime" / "cordis.bundle-base.yml").read_text(encoding="utf-8")
+            + "\n"
+            + (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8")
+        )
+        assert_disjoint_cordis_layers(enforced, bundle)
+
+        # Nested model `- id:` inside llm-pi-ai must NOT be misclassified as a plugin ID.
+        sample_llm = (
+            "- id: llm-pi-ai\n"
+            "  config:\n"
+            "    providers:\n"
+            "      demo:\n"
+            "        models:\n"
+            "          - id: otel\n"
+        )
+        self.assertEqual(extract_cordis_plugin_ids(sample_llm), {"llm-pi-ai"})
+        assert_disjoint_cordis_layers(enforced, sample_llm)
+
+        # Real overlap in `- insert:` or top-level `- id:` MUST raise ValueError.
+        with self.assertRaisesRegex(ValueError, "Cordis layer conflict.*webserver"):
+            assert_disjoint_cordis_layers(enforced, "- id: webserver\n  config: {}\n")
+        with self.assertRaisesRegex(ValueError, "Cordis layer conflict.*otel"):
+            assert_disjoint_cordis_layers(enforced, "- insert:\n    - id: otel\n      name: x\n")
+
+        # 2. Verify assemble_deployment_bundle writes valid package.json & cordis.bundle.yml.
+        with tempfile.TemporaryDirectory() as tmp:
+            nm = Path(tmp) / "node_modules"
+            bdir = assemble_deployment_bundle(nm, bundle, enforced_yaml=enforced)
+            pkg = json.loads((bdir / "package.json").read_text(encoding="utf-8"))
+            self.assertEqual(pkg["name"], DEPLOYMENT_BUNDLE_NAME)
+            self.assertEqual(pkg["dsh"]["bundle"]["patch"], "./cordis.bundle.yml")
+            self.assertTrue((bdir / "cordis.bundle.yml").is_file())
+
+            # 3. Verify patch_official_bundles_web_template patches lib/index.js + src/bundles.ts,
+            #    is idempotent, and hard-fails when anchors are missing.
+            ob_dir = nm / "@deepseek-ai" / "dsh-official-bundles"
+            (ob_dir / "lib").mkdir(parents=True)
+            (ob_dir / "src").mkdir(parents=True)
+            (ob_dir / "lib" / "index.js").write_text(
+                'const PROFILE_TEMPLATES = {\n\tweb: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] },\n};\n',
+                encoding="utf-8",
+            )
+            (ob_dir / "src" / "bundles.ts").write_text(
+                "export const PROFILE_TEMPLATES = {\n  web: {\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],\n  },\n}\n",
+                encoding="utf-8",
+            )
+            r1 = patch_official_bundles_web_template(ob_dir)
+            self.assertEqual(r1, {"libJsPatched": True, "srcTsPatched": True})
+            self.assertIn(DEPLOYMENT_BUNDLE_NAME, (ob_dir / "lib" / "index.js").read_text(encoding="utf-8"))
+            self.assertIn(DEPLOYMENT_BUNDLE_NAME, (ob_dir / "src" / "bundles.ts").read_text(encoding="utf-8"))
+            r2 = patch_official_bundles_web_template(ob_dir)
+            self.assertEqual(r2, {"libJsPatched": False, "srcTsPatched": False})
+
+            # Missing anchor must raise RuntimeError
+            (ob_dir / "lib" / "index.js").write_text("const PROFILE_TEMPLATES = {};\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_official_bundles_web_template(ob_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -213,6 +213,17 @@ func Start(ctx context.Context, opts Options) (*Process, error) {
 		return nil, err
 	}
 
+	if opts.DSHHome != "" {
+		migOut, migErr := PrepareProfileAndMigrate(opts.DSHHome, disc.RuntimeDir)
+		if migErr != nil {
+			if opts.LogLine != nil {
+				opts.LogLine("harness", fmt.Sprintf("warning: profile preflight/migration skipped: %v", migErr))
+			}
+		} else if opts.LogLine != nil && (migOut.BundleEnsured || (migOut.Applied && migOut.Action != "already_done" && migOut.Action != "no_user_patch")) {
+			opts.LogLine("harness", fmt.Sprintf("profile preflight completed (bundleEnsured=%v, migration=%s, addedModels=%d)", migOut.BundleEnsured, migOut.Action, migOut.AddedModels))
+		}
+	}
+
 	port, err := AllocateLoopbackPort(opts.PreferredPort)
 	if err != nil {
 		return nil, err

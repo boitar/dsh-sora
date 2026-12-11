@@ -1213,3 +1213,163 @@ def patch_dsh_annotation_fail_closed(pkg_dir: Path) -> dict[str, bool]:
     patched = normalized.replace(_DSH_ANNOTATION_FAIL_OPEN_ANCHOR, _DSH_ANNOTATION_FAIL_CLOSED_REPLACEMENT, 1)
     lib_js.write_text(patched, encoding="utf-8")
     return {"libJsPatched": True}
+
+
+# ── Two-layer Cordis architecture: enforced `--patch` vs editable bundle ─────
+
+DEPLOYMENT_BUNDLE_NAME = "@dsh-mygo/dsh-deployment-bundle"
+DEPLOYMENT_BUNDLE_PATCH_FILE = "cordis.bundle.yml"
+
+_TOP_LEVEL_ID_RE = re.compile(r"^-\s+id:\s+['\"]?([A-Za-z0-9_.-]+)['\"]?\s*(?:#.*)?$")
+_TOP_LEVEL_INSERT_RE = re.compile(r"^-\s+insert:\s*(?:#.*)?$")
+_INDENTED_ID_RE = re.compile(r"^(\s+)-\s+id:\s+['\"]?([A-Za-z0-9_.-]+)['\"]?\s*(?:#.*)?$")
+
+
+def extract_cordis_plugin_ids(yaml_text: str) -> set[str]:
+    """
+    Extract all Cordis plugin row IDs targeted or inserted by a Cordis YAML patch:
+      - Top-level `- id: <id>` mutation rows (column 0)
+      - Direct child `- id: <id>` rows inside top-level `- insert:` blocks
+        (strictly ignoring nested `- id:` entries such as `llm-pi-ai` `models:`).
+    """
+    ids: set[str] = set()
+    in_insert = False
+    insert_row_indent: int | None = None
+
+    for raw in yaml_text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        if not raw.startswith((" ", "\t")):
+            m_top = _TOP_LEVEL_ID_RE.match(raw)
+            if m_top:
+                ids.add(m_top.group(1))
+                in_insert = False
+                insert_row_indent = None
+                continue
+            if _TOP_LEVEL_INSERT_RE.match(raw):
+                in_insert = True
+                insert_row_indent = None
+                continue
+            in_insert = False
+            insert_row_indent = None
+            continue
+
+        if in_insert:
+            m_ins = _INDENTED_ID_RE.match(raw)
+            if m_ins:
+                indent_len = len(m_ins.group(1).expandtabs(2))
+                if insert_row_indent is None:
+                    insert_row_indent = indent_len
+                if indent_len == insert_row_indent:
+                    ids.add(m_ins.group(2))
+
+    return ids
+
+
+def assert_disjoint_cordis_layers(enforced_yaml: str, bundle_yaml: str) -> None:
+    """
+    Hard build-time gate: fail immediately if any Cordis plugin `id` appears in
+    BOTH the top-level enforced `--patch` layer (`cordis.base-clean.yml`) and
+    the editable deployment bundle (`@dsh-mygo/dsh-deployment-bundle`).
+    """
+    overlap = sorted(extract_cordis_plugin_ids(enforced_yaml) & extract_cordis_plugin_ids(bundle_yaml))
+    if overlap:
+        raise ValueError(
+            "Cordis layer conflict: plugin ID(s) appear in both enforced --patch "
+            f"(cordis.base-clean.yml) and editable deployment bundle ({DEPLOYMENT_BUNDLE_NAME}): "
+            + ", ".join(overlap)
+        )
+
+
+def assemble_deployment_bundle(
+    dsh_nm_dir: Path,
+    bundle_yaml: str,
+    *,
+    enforced_yaml: str | None = None,
+    version: str = "0.2.0",
+) -> Path:
+    """
+    Materialize the native DSH profile bundle `@dsh-mygo/dsh-deployment-bundle`
+    under `<dsh_nm_dir>/@dsh-mygo/dsh-deployment-bundle/` with `package.json`
+    (`dsh.bundle.patch: "./cordis.bundle.yml"`) and `cordis.bundle.yml`.
+    """
+    if enforced_yaml is not None:
+        assert_disjoint_cordis_layers(enforced_yaml, bundle_yaml)
+
+    bundle_dir = dsh_nm_dir / Path(*DEPLOYMENT_BUNDLE_NAME.split("/"))
+    if bundle_dir.exists():
+        shutil.rmtree(bundle_dir)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = {
+        "name": DEPLOYMENT_BUNDLE_NAME,
+        "version": version,
+        "private": True,
+        "description": "Editable deployment defaults and preinstalled plugins bundle for DSH MyGo.",
+        "license": "MIT",
+        "exports": {
+            f"./{DEPLOYMENT_BUNDLE_PATCH_FILE}": f"./{DEPLOYMENT_BUNDLE_PATCH_FILE}",
+            "./package.json": "./package.json",
+        },
+        "dsh": {
+            "bundle": {
+                "patch": f"./{DEPLOYMENT_BUNDLE_PATCH_FILE}",
+            }
+        },
+    }
+    (bundle_dir / "package.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    normalized_yaml = bundle_yaml.rstrip() + "\n" if bundle_yaml.strip() else "[]\n"
+    (bundle_dir / DEPLOYMENT_BUNDLE_PATCH_FILE).write_text(normalized_yaml, encoding="utf-8")
+    return bundle_dir
+
+
+def patch_official_bundles_web_template(
+    pkg_dir: Path,
+    bundle_name: str = DEPLOYMENT_BUNDLE_NAME,
+) -> dict[str, bool]:
+    """
+    Append `bundle_name` to `PROFILE_TEMPLATES.web.bundles` in
+    `@deepseek-ai/dsh-official-bundles` (`lib/index.js` and, if present,
+    `src/bundles.ts`). Idempotent; raises FileNotFoundError if `lib/index.js`
+    is missing and RuntimeError if an exact anchor cannot be found.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-official-bundles runtime missing: {lib_js}")
+
+    js_text = lib_js.read_text(encoding="utf-8")
+    js_old = 'web: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] },'
+    js_new = f'web: {{ bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", {json.dumps(bundle_name)}] }},'
+    js_patched = False
+    if js_new not in js_text:
+        if js_old not in js_text:
+            raise RuntimeError(
+                f"Failed to patch dsh-official-bundles lib/index.js ({lib_js}): "
+                "PROFILE_TEMPLATES.web.bundles anchor not found"
+            )
+        js_text = js_text.replace(js_old, js_new, 1)
+        lib_js.write_text(js_text, encoding="utf-8")
+        js_patched = True
+
+    src_ts = pkg_dir / "src" / "bundles.ts"
+    src_patched = False
+    if src_ts.is_file():
+        ts_text = src_ts.read_text(encoding="utf-8")
+        ts_old = "  web: {\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],\n  },"
+        ts_new = f"  web: {{\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '{bundle_name}'],\n  }},"
+        if ts_new not in ts_text:
+            if ts_old not in ts_text:
+                raise RuntimeError(
+                    f"Failed to patch dsh-official-bundles src/bundles.ts ({src_ts}): "
+                    "PROFILE_TEMPLATES.web.bundles anchor not found"
+                )
+            ts_text = ts_text.replace(ts_old, ts_new, 1)
+            src_ts.write_text(ts_text, encoding="utf-8")
+            src_patched = True
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}

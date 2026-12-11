@@ -1,0 +1,754 @@
+package harness
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	// DeploymentBundleName is the native DSH profile bundle carrying editable
+	// defaults and preinstalled plugins below the user patch layer.
+	DeploymentBundleName = "@dsh-mygo/dsh-deployment-bundle"
+	// MigrationsStateFilename records one-time profile upgrades under $DSH_HOME.
+	MigrationsStateFilename = ".dsh-mygo-migrations.json"
+	// MigrationKeyDeploymentBundleModelsV1 marks the v0.2.0 -> two-layer bundle
+	// provider patch migration as completed.
+	MigrationKeyDeploymentBundleModelsV1 = "deployment_bundle_models_v1"
+)
+
+// MigrationOutcome describes what MigrateLegacyProviderPatch performed.
+type MigrationOutcome struct {
+	Applied       bool
+	Action        string
+	AddedModels   int
+	BundleEnsured bool
+}
+
+// BundleProviderPreset captures a preconfigured `llm-pi-ai` provider declared
+// in `@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml`.
+type BundleProviderPreset struct {
+	ProviderID  string
+	DisplayName string
+	API         string
+	BaseURL     string
+	ApiKeyEnv   string
+	ApiKey      string
+	Reasoning   string
+	RawMap      map[string]any
+	ModelIDs    []string
+	ModelNodes  []*yaml.Node
+	ProviderKey string
+}
+
+// DeploymentBundleDefaults summarizes editable `llm-pi-ai` and
+// `agent-default-model` presets shipped inside `@dsh-mygo/dsh-deployment-bundle`.
+type DeploymentBundleDefaults struct {
+	Providers       map[string]BundleProviderPreset
+	DefaultProvider string
+	DefaultModel    string
+}
+
+type migrationRecord struct {
+	AppliedAt string `json:"appliedAt"`
+	Action    string `json:"action"`
+}
+
+type migrationsFile struct {
+	SchemaVersion int                        `json:"schemaVersion"`
+	Migrations    map[string]migrationRecord `json:"migrations"`
+}
+
+// DeploymentBundlePatchPath returns
+// `<runtimeDir>/dsh/node_modules/@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml`.
+func DeploymentBundlePatchPath(runtimeDir string) string {
+	if strings.TrimSpace(runtimeDir) == "" {
+		return ""
+	}
+	return filepath.Join(
+		runtimeDir,
+		"dsh",
+		"node_modules",
+		"@dsh-mygo",
+		"dsh-deployment-bundle",
+		"cordis.bundle.yml",
+	)
+}
+
+// PrepareProfileAndMigrate runs the startup preflight before launching DSH:
+//  1. Idempotently ensures existing `$DSH_HOME/profiles/web/package.json` lists
+//     `@dsh-mygo/dsh-deployment-bundle` after upstream default bundles.
+//  2. Executes the one-time v0.2.0 legacy `cordis.patch.yml` provider migration
+//     guarded by `$DSH_HOME/.dsh-mygo-migrations.json`.
+func PrepareProfileAndMigrate(dshHome, runtimeDir string) (MigrationOutcome, error) {
+	var out MigrationOutcome
+	if strings.TrimSpace(dshHome) == "" {
+		return out, nil
+	}
+
+	ensured, err := EnsureProfileDeploymentBundle(dshHome)
+	if err != nil {
+		return out, err
+	}
+	out.BundleEnsured = ensured
+
+	migOut, err := MigrateLegacyProviderPatch(dshHome, runtimeDir)
+	migOut.BundleEnsured = ensured
+	return migOut, err
+}
+
+// EnsureProfileDeploymentBundle idempotently ensures that an existing
+// `$DSH_HOME/profiles/web/package.json` includes `@dsh-mygo/dsh-deployment-bundle`
+// in `dsh.profile.bundles` (ordered after upstream default bundles).
+// Returns (false, nil) when the profile has not been initialized yet or already
+// includes the bundle.
+func EnsureProfileDeploymentBundle(dshHome string) (bool, error) {
+	if strings.TrimSpace(dshHome) == "" {
+		return false, nil
+	}
+	pkgPath := filepath.Join(dshHome, "profiles", "web", "package.json")
+	if err := verifyNoSymlinksFromBase(dshHome, pkgPath); err != nil {
+		return false, fmt.Errorf("profile package.json symlink guard: %w", err)
+	}
+
+	raw, err := os.ReadFile(pkgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read %s: %w", pkgPath, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return false, nil
+	}
+
+	var manifest map[string]any
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return false, fmt.Errorf("parse %s: %w", pkgPath, err)
+	}
+	if manifest == nil {
+		return false, nil
+	}
+
+	dshObj, ok := manifest["dsh"].(map[string]any)
+	if !ok || dshObj == nil {
+		dshObj = map[string]any{}
+		manifest["dsh"] = dshObj
+	}
+	profileObj, ok := dshObj["profile"].(map[string]any)
+	if !ok || profileObj == nil {
+		profileObj = map[string]any{}
+		dshObj["profile"] = profileObj
+	}
+
+	var bundles []string
+	if rawBundles, exists := profileObj["bundles"]; exists && rawBundles != nil {
+		slice, ok := rawBundles.([]any)
+		if !ok {
+			return false, fmt.Errorf("invalid dsh.profile.bundles in %s: expected array", pkgPath)
+		}
+		for _, item := range slice {
+			s, ok := item.(string)
+			if !ok {
+				return false, fmt.Errorf("invalid non-string entry in dsh.profile.bundles in %s", pkgPath)
+			}
+			if s == DeploymentBundleName {
+				return false, nil
+			}
+			bundles = append(bundles, s)
+		}
+	} else {
+		bundles = []string{"@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"}
+	}
+
+	bundles = append(bundles, DeploymentBundleName)
+	profileObj["bundles"] = bundles
+
+	encoded, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return false, fmt.Errorf("encode %s: %w", pkgPath, err)
+	}
+	encoded = append(encoded, '\n')
+	if err := atomicWriteFileSecure(dshHome, pkgPath, encoded, 0o600); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// LoadDeploymentBundleDefaults parses `llm-pi-ai` providers and
+// `agent-default-model` from `<runtimeDir>/dsh/node_modules/@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml`.
+func LoadDeploymentBundleDefaults(runtimeDir string) (*DeploymentBundleDefaults, error) {
+	bundlePath := DeploymentBundlePatchPath(runtimeDir)
+	if bundlePath == "" {
+		return nil, nil
+	}
+	if err := verifyNoSymlinksFromBase(runtimeDir, bundlePath); err != nil {
+		return nil, fmt.Errorf("deployment bundle symlink guard: %w", err)
+	}
+	raw, err := os.ReadFile(bundlePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read deployment bundle %s: %w", bundlePath, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return &DeploymentBundleDefaults{Providers: map[string]BundleProviderPreset{}}, nil
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse deployment bundle %s: %w", bundlePath, err)
+	}
+	seq := documentSequenceNode(&doc)
+	if seq == nil {
+		return &DeploymentBundleDefaults{Providers: map[string]BundleProviderPreset{}}, nil
+	}
+
+	res := &DeploymentBundleDefaults{
+		Providers: map[string]BundleProviderPreset{},
+	}
+
+	for _, item := range seq.Content {
+		if item.Kind != yaml.MappingNode {
+			continue
+		}
+		rowID := mappingStringValue(item, "id")
+		cfgNode := mappingValueNode(item, "config")
+		if cfgNode == nil || cfgNode.Kind != yaml.MappingNode {
+			continue
+		}
+		switch rowID {
+		case "llm-pi-ai":
+			providersNode := mappingValueNode(cfgNode, "providers")
+			if providersNode == nil || providersNode.Kind != yaml.MappingNode {
+				continue
+			}
+			for i := 0; i+1 < len(providersNode.Content); i += 2 {
+				pid := strings.TrimSpace(providersNode.Content[i].Value)
+				pNode := providersNode.Content[i+1]
+				if pid == "" || pNode.Kind != yaml.MappingNode {
+					continue
+				}
+				preset := parseBundleProviderNode(pid, pNode)
+				res.Providers[pid] = preset
+			}
+		case "agent-default-model":
+			if p := strings.TrimSpace(mappingStringValue(cfgNode, "provider")); p != "" {
+				res.DefaultProvider = p
+			}
+			if m := strings.TrimSpace(mappingStringValue(cfgNode, "model")); m != "" {
+				res.DefaultModel = m
+			}
+		}
+	}
+
+	return res, nil
+}
+
+// MigrateLegacyProviderPatch executes a one-time, fail-safe upgrade of
+// `$DSH_HOME/profiles/web/cordis.patch.yml` using `yaml.v3` `yaml.Node` so
+// v0.2.0 users inherit newly deployed models without clobbering user edits
+// and without ever resurrecting models a user later deletes in the UI.
+func MigrateLegacyProviderPatch(dshHome, runtimeDir string) (MigrationOutcome, error) {
+	if strings.TrimSpace(dshHome) == "" {
+		return MigrationOutcome{Action: "no_dsh_home"}, nil
+	}
+	migPath := filepath.Join(dshHome, MigrationsStateFilename)
+	if err := verifyNoSymlinksFromBase(dshHome, migPath); err != nil {
+		return MigrationOutcome{}, fmt.Errorf("migrations state symlink guard: %w", err)
+	}
+
+	migState, err := readMigrationsFile(migPath)
+	if err != nil {
+		// Fail-safe: do not overwrite a corrupted migrations file.
+		return MigrationOutcome{Action: "skipped_invalid_migrations_file"}, nil
+	}
+	if _, done := migState.Migrations[MigrationKeyDeploymentBundleModelsV1]; done {
+		return MigrationOutcome{Action: "already_done"}, nil
+	}
+
+	bundleDefaults, err := LoadDeploymentBundleDefaults(runtimeDir)
+	if err != nil {
+		return MigrationOutcome{}, err
+	}
+	if bundleDefaults == nil || len(bundleDefaults.Providers) == 0 {
+		return MigrationOutcome{Action: "no_bundle_providers"}, nil
+	}
+
+	patchPath := filepath.Join(dshHome, "profiles", "web", "cordis.patch.yml")
+	if err := verifyNoSymlinksFromBase(dshHome, patchPath); err != nil {
+		return MigrationOutcome{}, fmt.Errorf("user cordis.patch.yml symlink guard: %w", err)
+	}
+
+	raw, err := os.ReadFile(patchPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if err := recordMigrationDone(dshHome, migPath, migState, "no_user_patch"); err != nil {
+				return MigrationOutcome{}, err
+			}
+			return MigrationOutcome{Applied: true, Action: "no_user_patch"}, nil
+		}
+		return MigrationOutcome{}, fmt.Errorf("read %s: %w", patchPath, err)
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		if err := recordMigrationDone(dshHome, migPath, migState, "no_user_patch"); err != nil {
+			return MigrationOutcome{}, err
+		}
+		return MigrationOutcome{Applied: true, Action: "no_user_patch"}, nil
+	}
+
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		// Fail-safe: skip malformed YAML without touching the user's file.
+		return MigrationOutcome{Action: "skipped_invalid_yaml"}, nil
+	}
+	seq := documentSequenceNode(&doc)
+	if seq == nil {
+		return MigrationOutcome{Action: "skipped_invalid_yaml"}, nil
+	}
+
+	var llmIndices []int
+	for i, item := range seq.Content {
+		if item.Kind == yaml.MappingNode && mappingStringValue(item, "id") == "llm-pi-ai" {
+			llmIndices = append(llmIndices, i)
+		}
+	}
+
+	if len(llmIndices) == 0 {
+		if err := recordMigrationDone(dshHome, migPath, migState, "no_llm_pi_ai_row"); err != nil {
+			return MigrationOutcome{}, err
+		}
+		return MigrationOutcome{Applied: true, Action: "no_llm_pi_ai_row"}, nil
+	}
+
+	action := "no_changes"
+	modified := false
+	addedModels := 0
+
+	if len(llmIndices) == 1 && isLegacySetupStubRow(seq.Content[llmIndices[0]], bundleDefaults.Providers) {
+		idx := llmIndices[0]
+		seq.Content = append(seq.Content[:idx], seq.Content[idx+1:]...)
+		modified = true
+		action = "removed_stub"
+	} else {
+		for _, idx := range llmIndices {
+			cfgNode := mappingValueNode(seq.Content[idx], "config")
+			if cfgNode == nil || cfgNode.Kind != yaml.MappingNode {
+				continue
+			}
+			providersNode := mappingValueNode(cfgNode, "providers")
+			if providersNode == nil || providersNode.Kind != yaml.MappingNode {
+				continue
+			}
+			for i := 0; i+1 < len(providersNode.Content); i += 2 {
+				pid := strings.TrimSpace(providersNode.Content[i].Value)
+				userProv := providersNode.Content[i+1]
+				bundleProv, ok := bundleDefaults.Providers[pid]
+				if !ok || userProv.Kind != yaml.MappingNode || len(bundleProv.ModelNodes) == 0 {
+					continue
+				}
+				modelsNode := mappingValueNode(userProv, "models")
+				if modelsNode == nil || modelsNode.Kind != yaml.SequenceNode {
+					continue
+				}
+				existingIDs := map[string]struct{}{}
+				for _, mNode := range modelsNode.Content {
+					if mNode.Kind == yaml.MappingNode {
+						if mid := strings.TrimSpace(mappingStringValue(mNode, "id")); mid != "" {
+							existingIDs[mid] = struct{}{}
+						}
+					}
+				}
+				for j, mid := range bundleProv.ModelIDs {
+					if _, exists := existingIDs[mid]; exists {
+						continue
+					}
+					modelsNode.Content = append(modelsNode.Content, cloneYAMLNode(bundleProv.ModelNodes[j]))
+					existingIDs[mid] = struct{}{}
+					addedModels++
+					modified = true
+				}
+			}
+		}
+		if modified {
+			action = "upserted_models"
+		}
+	}
+
+	if modified {
+		encoded, err := encodeYAMLDocument(&doc, seq)
+		if err != nil {
+			return MigrationOutcome{}, fmt.Errorf("encode migrated %s: %w", patchPath, err)
+		}
+		if err := atomicWriteFileSecure(dshHome, patchPath, encoded, 0o600); err != nil {
+			return MigrationOutcome{}, err
+		}
+	}
+
+	if err := recordMigrationDone(dshHome, migPath, migState, action); err != nil {
+		return MigrationOutcome{}, err
+	}
+	return MigrationOutcome{
+		Applied:     true,
+		Action:      action,
+		AddedModels: addedModels,
+	}, nil
+}
+
+// isLegacySetupStubRow returns true iff the `llm-pi-ai` row matches the exact
+// single-model stub written by v0.2.0 first-run setup for a bundle-preset provider.
+func isLegacySetupStubRow(row *yaml.Node, bundleProviders map[string]BundleProviderPreset) bool {
+	if row == nil || row.Kind != yaml.MappingNode {
+		return false
+	}
+	// Row must only have keys `id` and `config`.
+	for i := 0; i+1 < len(row.Content); i += 2 {
+		k := row.Content[i].Value
+		if k != "id" && k != "config" {
+			return false
+		}
+	}
+	cfgNode := mappingValueNode(row, "config")
+	if cfgNode == nil || cfgNode.Kind != yaml.MappingNode {
+		return false
+	}
+	// `config` must only have key `providers`.
+	for i := 0; i+1 < len(cfgNode.Content); i += 2 {
+		if cfgNode.Content[i].Value != "providers" {
+			return false
+		}
+	}
+	providersNode := mappingValueNode(cfgNode, "providers")
+	if providersNode == nil || providersNode.Kind != yaml.MappingNode || len(providersNode.Content) != 2 {
+		return false
+	}
+	pid := strings.TrimSpace(providersNode.Content[0].Value)
+	userProv := providersNode.Content[1]
+	bundleProv, ok := bundleProviders[pid]
+	if !ok || userProv.Kind != yaml.MappingNode {
+		return false
+	}
+
+	allowedKeys := map[string]bool{
+		"displayName": true,
+		"api":         true,
+		"baseURL":     true,
+		"baseUrl":     true,
+		"apiKeyEnv":   true,
+		"apiKey":      true,
+		"models":      true,
+		"reasoning":   true,
+		"compat":      true,
+	}
+	for i := 0; i+1 < len(userProv.Content); i += 2 {
+		if !allowedKeys[userProv.Content[i].Value] {
+			return false
+		}
+	}
+
+	userBaseURL := firstNonEmpty(mappingStringValue(userProv, "baseURL"), mappingStringValue(userProv, "baseUrl"))
+	if normalizeEndpointURL(userBaseURL) != normalizeEndpointURL(bundleProv.BaseURL) {
+		return false
+	}
+
+	userApiKeyEnv := strings.TrimSpace(mappingStringValue(userProv, "apiKeyEnv"))
+	userApiKey := strings.TrimSpace(mappingStringValue(userProv, "apiKey"))
+	if bundleProv.ApiKeyEnv != "" && userApiKeyEnv != bundleProv.ApiKeyEnv {
+		return false
+	}
+	if bundleProv.ApiKey != "" && userApiKey != "" && userApiKey != bundleProv.ApiKey {
+		return false
+	}
+	if bundleProv.ApiKey == "" && userApiKey != "" {
+		return false
+	}
+
+	userAPI := strings.TrimSpace(mappingStringValue(userProv, "api"))
+	if bundleProv.API != "" && userAPI != "" && userAPI != bundleProv.API {
+		return false
+	}
+
+	modelsNode := mappingValueNode(userProv, "models")
+	if modelsNode == nil || modelsNode.Kind != yaml.SequenceNode || len(modelsNode.Content) != 1 {
+		return false
+	}
+	singleModel := modelsNode.Content[0]
+	if singleModel.Kind != yaml.MappingNode {
+		return false
+	}
+	singleModelID := strings.TrimSpace(mappingStringValue(singleModel, "id"))
+	if singleModelID == "" {
+		return false
+	}
+	for _, bMid := range bundleProv.ModelIDs {
+		if bMid == singleModelID {
+			return true
+		}
+	}
+	return false
+}
+
+func parseBundleProviderNode(pid string, pNode *yaml.Node) BundleProviderPreset {
+	preset := BundleProviderPreset{
+		ProviderID:  pid,
+		DisplayName: strings.TrimSpace(mappingStringValue(pNode, "displayName")),
+		API:         strings.TrimSpace(mappingStringValue(pNode, "api")),
+		BaseURL:     firstNonEmpty(mappingStringValue(pNode, "baseURL"), mappingStringValue(pNode, "baseUrl")),
+		ApiKeyEnv:   strings.TrimSpace(mappingStringValue(pNode, "apiKeyEnv")),
+		ApiKey:      strings.TrimSpace(mappingStringValue(pNode, "apiKey")),
+		Reasoning:   strings.TrimSpace(mappingStringValue(pNode, "reasoning")),
+	}
+	var rawMap map[string]any
+	if err := pNode.Decode(&rawMap); err == nil {
+		preset.RawMap = rawMap
+	}
+	modelsNode := mappingValueNode(pNode, "models")
+	if modelsNode != nil && modelsNode.Kind == yaml.SequenceNode {
+		for _, mNode := range modelsNode.Content {
+			if mNode.Kind != yaml.MappingNode {
+				continue
+			}
+			mid := strings.TrimSpace(mappingStringValue(mNode, "id"))
+			if mid == "" {
+				continue
+			}
+			preset.ModelIDs = append(preset.ModelIDs, mid)
+			preset.ModelNodes = append(preset.ModelNodes, cloneYAMLNode(mNode))
+		}
+	}
+	return preset
+}
+
+func documentSequenceNode(doc *yaml.Node) *yaml.Node {
+	if doc == nil {
+		return nil
+	}
+	if doc.Kind == yaml.DocumentNode {
+		if len(doc.Content) == 0 {
+			return nil
+		}
+		if doc.Content[0].Kind == yaml.SequenceNode {
+			return doc.Content[0]
+		}
+		return nil
+	}
+	if doc.Kind == yaml.SequenceNode {
+		return doc
+	}
+	return nil
+}
+
+func mappingValueNode(m *yaml.Node, key string) *yaml.Node {
+	if m == nil || m.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(m.Content); i += 2 {
+		if m.Content[i].Value == key {
+			return m.Content[i+1]
+		}
+	}
+	return nil
+}
+
+func mappingStringValue(m *yaml.Node, key string) string {
+	v := mappingValueNode(m, key)
+	if v == nil || v.Kind != yaml.ScalarNode {
+		return ""
+	}
+	return v.Value
+}
+
+func cloneYAMLNode(src *yaml.Node) *yaml.Node {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Content) > 0 {
+		cp.Content = make([]*yaml.Node, len(src.Content))
+		for i, child := range src.Content {
+			cp.Content[i] = cloneYAMLNode(child)
+		}
+	}
+	return &cp
+}
+
+func encodeYAMLDocument(doc *yaml.Node, seq *yaml.Node) ([]byte, error) {
+	if seq != nil && len(seq.Content) == 0 {
+		return []byte("[]\n"), nil
+	}
+	var buf bytes.Buffer
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
+	if err := enc.Encode(doc); err != nil {
+		_ = enc.Close()
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func normalizeEndpointURL(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
+}
+
+func firstNonEmpty(a, b string) string {
+	if s := strings.TrimSpace(a); s != "" {
+		return s
+	}
+	return strings.TrimSpace(b)
+}
+
+func readMigrationsFile(path string) (migrationsFile, error) {
+	empty := migrationsFile{
+		SchemaVersion: 1,
+		Migrations:    map[string]migrationRecord{},
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return empty, nil
+		}
+		return empty, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return empty, nil
+	}
+	var mf migrationsFile
+	if err := json.Unmarshal(raw, &mf); err != nil {
+		return empty, err
+	}
+	if mf.SchemaVersion == 0 {
+		mf.SchemaVersion = 1
+	}
+	if mf.Migrations == nil {
+		mf.Migrations = map[string]migrationRecord{}
+	}
+	return mf, nil
+}
+
+func recordMigrationDone(dshHome, migPath string, mf migrationsFile, action string) error {
+	if mf.Migrations == nil {
+		mf.Migrations = map[string]migrationRecord{}
+	}
+	mf.SchemaVersion = 1
+	mf.Migrations[MigrationKeyDeploymentBundleModelsV1] = migrationRecord{
+		AppliedAt: time.Now().UTC().Format(time.RFC3339),
+		Action:    action,
+	}
+	encoded, err := json.MarshalIndent(mf, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal migrations state: %w", err)
+	}
+	encoded = append(encoded, '\n')
+	return atomicWriteFileSecure(dshHome, migPath, encoded, 0o600)
+}
+
+// verifyNoSymlinksFromBase rejects any symlink at baseDir or along every
+// existing path segment down to targetPath (inclusive).
+func verifyNoSymlinksFromBase(baseDir, targetPath string) error {
+	cleanBase := filepath.Clean(baseDir)
+	cleanTarget := filepath.Clean(targetPath)
+
+	rel, err := filepath.Rel(cleanBase, cleanTarget)
+	if err != nil {
+		return fmt.Errorf("resolve relative path %s from %s: %w", cleanTarget, cleanBase, err)
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("path %s escapes base %s", cleanTarget, cleanBase)
+	}
+
+	if st, err := os.Lstat(cleanBase); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink directory %s", cleanBase)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	if rel == "." {
+		return nil
+	}
+
+	cur := cleanBase
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		st, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if st.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink path %s", cur)
+		}
+	}
+	return nil
+}
+
+func atomicWriteFileSecure(baseDir, targetPath string, data []byte, mode os.FileMode) error {
+	if err := verifyNoSymlinksFromBase(baseDir, targetPath); err != nil {
+		return err
+	}
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create dir %s: %w", dir, err)
+	}
+	if err := verifyNoSymlinksFromBase(baseDir, targetPath); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".dsh-mygo-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(mode); err != nil {
+			_ = tmp.Close()
+			return fmt.Errorf("chmod temp file: %w", err)
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := verifyNoSymlinksFromBase(baseDir, targetPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		return fmt.Errorf("rename temp file to %s: %w", targetPath, err)
+	}
+	cleanup = false
+	return nil
+}
+
+// ErrSymlinkRejected is exposed for tests checking symlink guard errors.
+var ErrSymlinkRejected = errors.New("refusing symlink")

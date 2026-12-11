@@ -1,18 +1,22 @@
-# DSH MyGo clean zero-telemetry, loopback-locked runtime baseline patch.
+# DSH MyGo clean zero-telemetry, loopback-locked enforced runtime patch (`--patch`).
 #
 # Target upstream: deepseek-ai/deepseek-harness @ dsh-v0.2.2-rc.5
 #   (commit 9c2670d3bce5275e0d1610272958121af87787bb)
 #
-# Apply as a deployment patch layer after dsh-base and dsh-web-app:
+# Apply as the top-level enforced deployment patch layer after all profile
+# bundles and user edits (`$DSH_HOME/profiles/web/cordis.patch.yml`):
 #   dsh --profile web --patch /path/to/cordis.base-clean.yml --no-open
 #
-# Rules enforced by this baseline:
-#   1. Webserver listener is strictly locked to 127.0.0.1 (loopback only).
-#   2. All cloud telemetry, analytics, feedback, account login, official hosted
-#      models, cloud web-search, and marketplace outbound pings are disabled
-#      in-place (`disabled: true` with no duplicate YAML keys).
-#   3. Compaction anti-truncation baseline for @deepseek-ai/dsh-compaction-basic
-#      (mitigating upstream issue #3465 where reasoning tokens exhaust summary cap).
+# IMPORTANT LAYER SEPARATION CONTRACT:
+#   - This file MUST contain ONLY immutable security / offline lock-down rows
+#     (loopback webserver binding, disabled telemetry / cloud account / feedback
+#     / official search / official brand / pruned office skill, offline probe
+#     lock, and onboarding suppression).
+#   - All editable defaults and preinstalled plugins (`compaction-basic`,
+#     `llm-pi-ai`, `agent-default-model`, `@dsh-mygo/*`, community plugins,
+#     overlay `extra.cordis.yml`) belong in `@dsh-mygo/dsh-deployment-bundle`
+#     (`cordis.bundle.yml`) so users can edit them freely in the DSH UI.
+#   - Build-time validation rejects any plugin `id` appearing in both layers.
 
 # ── 1. Loopback-only webserver binding ───────────────────────────────────────
 # Cordis patch replaces the targeted row's entire `config`, so all upstream
@@ -65,6 +69,8 @@
 
 # Keep local plugin management & configuration UI enabled while strictly
 # disabling outbound public registry ping probes (also enforced via runtime patch).
+# Toggling local plugins writes target plugin IDs to `cordis.patch.yml` and does
+# not mutate `ui-plugin-manager`'s own config.
 - id: ui-plugin-manager
   config:
     registryProbeEnabled: false
@@ -91,73 +97,10 @@
 - id: web-deepseek-api
   disabled: true
 
-# ── 7. Compaction anti-truncation baseline (@deepseek-ai/dsh-compaction-basic)
-# Verified against upstream packages/compaction/compaction-basic/src/types.ts:
-#   BasicCompactionConfig keys:
-#     thresholdRatio, headroomTokens, retainRatio | retainTokens,
-#     summarizationProvider, summarizationModel, maxTokens,
-#     compactionRetries, maxOverflowRetries, modelPolicies, auto.
-#
-# Anti-truncation guidance (upstream issue #3465):
-#   `summarizeWithLlm` does not pass `reasoningEffort`, so reasoning models
-#   inherit the provider profile's default thinking mode and can spend the
-#   entire summary token budget on thinking before emitting `<compacted-summary>`,
-#   failing with `MAX_TOKENS`.
-#   - Baseline below raises summary headroom (`maxTokens: 16384`, `compactionRetries: 2`)
-#     for non-web profiles (CLI/TUI/headless) without altering `disabled` on web-app.
-#   - For reasoning-heavy deployments (including Web presets `preset-standard` /
-#     `preset-minimal` where each preset mounts its own `compaction-basic` row
-#     inside the `compaction` group), configure a dedicated non-thinking provider
-#     route (e.g. `reasoning: off` or `reasoningEfforts: false`) and point
-#     `summarizationProvider` + `summarizationModel` to that non-thinking route:
-#
-#       # Example user-layer override in $DSH_HOME/profiles/web/cordis.patch.yml:
-#       # - id: compaction-basic
-#       #   config:
-#       #     thresholdRatio: 0.8
-#       #     headroomTokens: 65536
-#       #     retainRatio: 0.16
-#       #     maxTokens: 16384
-#       #     compactionRetries: 2
-#       #     maxOverflowRetries: 1
-#       #     summarizationProvider: local-fast
-#       #     summarizationModel: qwen3-8b-non-thinking
-- id: compaction-basic
-  config:
-    thresholdRatio: 0.8
-    headroomTokens: 65536
-    retainRatio: 0.16
-    maxTokens: 16384
-    compactionRetries: 2
-    maxOverflowRetries: 1
-    auto: true
-
-# ── 8. Replace official brand plugin with customizable DSH MyGo brand ────────
+# ── 7. Disable official brand & pruned office skill ──────────────────────────
 - id: ui-brand-official
   disabled: true
 
 # Pruned from lean main runtime (available in optional office-addon package)
 - id: skill-office
   disabled: true
-
-# ── 9. Built-in DSH MyGo core plugins (minimal & standard baseline) ──────────
-# Cordis patches MUST use `- insert:` to add new host/client plugin rows.
-- insert:
-    - id: dsh-mygo-brand
-      name: '@dsh-mygo/dsh-brand'
-      config:
-        brandName: DSH MyGo
-    - id: dsh-mygo-task-sidebar
-      name: '@dsh-mygo/dsh-task-sidebar'
-      config:
-        defaultViewMode: status
-    - id: dsh-mygo-session-import
-      name: '@dsh-mygo/dsh-session-import'
-      config:
-        compression: zstd
-        maxFileBytes: 67108864
-    - id: dsh-mygo-offline-skins
-      name: '@dsh-mygo/dsh-offline-skins'
-      config:
-        offlineOnly: true
-        defaultTheme: dark-default

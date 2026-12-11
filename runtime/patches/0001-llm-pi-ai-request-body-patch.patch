@@ -45,7 +45,7 @@ index f3f9ac0..c391064 100644
 @@ -274,6 +284,54 @@ function requestHeaders(
    }
  }
- 
+
 +/** Assemble per-request pi-ai stream options, including `onPayload` body patches and session-affinity HTTP headers. */
 +export function buildPiOptions(
 +  request: Pick<GenerateOptions, 'temperature' | 'maxTokens' | 'sessionId' | 'purpose' | 'provider' | 'model'>,

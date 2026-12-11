@@ -1,0 +1,53 @@
+# DSH MyGo editable deployment bundle baseline (`@dsh-mygo/dsh-deployment-bundle`).
+#
+# Mounted as a native DSH profile bundle layer (`dsh.profile.bundles`) BEFORE
+# `$DSH_HOME/profiles/web/cordis.patch.yml`, so every row declared here can be
+# customized, overridden, or toggled by the user in the DSH UI or via
+# `ctx.settings.update`.
+
+# ── 1. Compaction anti-truncation defaults (@deepseek-ai/dsh-compaction-basic)
+# Verified against upstream packages/compaction/compaction-basic/src/types.ts:
+#   BasicCompactionConfig keys:
+#     thresholdRatio, headroomTokens, retainRatio | retainTokens,
+#     summarizationProvider, summarizationModel, maxTokens,
+#     compactionRetries, maxOverflowRetries, modelPolicies, auto.
+#
+# Anti-truncation guidance (upstream issue #3465):
+#   `summarizeWithLlm` does not pass `reasoningEffort`, so reasoning models
+#   inherit the provider profile's default thinking mode and can spend the
+#   entire summary token budget on thinking before emitting `<compacted-summary>`,
+#   failing with `MAX_TOKENS`.
+#   - Baseline below raises summary headroom (`maxTokens: 16384`, `compactionRetries: 2`).
+#   - Deployments or users can override `summarizationProvider` / `summarizationModel`
+#     directly via UI or `$DSH_HOME/profiles/web/cordis.patch.yml`.
+- id: compaction-basic
+  config:
+    thresholdRatio: 0.8
+    headroomTokens: 65536
+    retainRatio: 0.16
+    maxTokens: 16384
+    compactionRetries: 2
+    maxOverflowRetries: 1
+    auto: true
+
+# ── 2. Built-in DSH MyGo core plugins (minimal & standard editable defaults) ─
+# Cordis patches MUST use `- insert:` to add new host/client plugin rows.
+- insert:
+    - id: dsh-mygo-brand
+      name: '@dsh-mygo/dsh-brand'
+      config:
+        brandName: DSH MyGo
+    - id: dsh-mygo-task-sidebar
+      name: '@dsh-mygo/dsh-task-sidebar'
+      config:
+        defaultViewMode: status
+    - id: dsh-mygo-session-import
+      name: '@dsh-mygo/dsh-session-import'
+      config:
+        compression: zstd
+        maxFileBytes: 67108864
+    - id: dsh-mygo-offline-skins
+      name: '@dsh-mygo/dsh-offline-skins'
+      config:
+        offlineOnly: true
+        defaultTheme: dark-default

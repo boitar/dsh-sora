@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from brand_icons import resolve_contained_overlay_path
+from build_common import assert_disjoint_cordis_layers, extract_cordis_plugin_ids
 
 SECRET_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}")
 INCOMPATIBLE_PLUGINS = {
@@ -181,14 +182,16 @@ def apply_overlay(
     base_app_path = repo_dir / "internal" / "config" / "defaults" / "app.json"
     lock_path = repo_dir / "runtime" / "upstream.lock.json"
     base_cordis_path = repo_dir / "runtime" / "cordis.base-clean.yml"
+    bundle_base_cordis_path = repo_dir / "runtime" / "cordis.bundle-base.yml"
 
-    for req in (base_app_path, lock_path, base_cordis_path):
+    for req in (base_app_path, lock_path, base_cordis_path, bundle_base_cordis_path):
         if not req.is_file():
             raise FileNotFoundError(f"Required repository file missing: {req}")
 
     app_cfg = json.loads(base_app_path.read_text(encoding="utf-8"))
     lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
     base_cordis = base_cordis_path.read_text(encoding="utf-8")
+    bundle_base_cordis = bundle_base_cordis_path.read_text(encoding="utf-8")
 
     # Merge brand fields
     brand = overlay.get("brand", {})
@@ -219,11 +222,14 @@ def apply_overlay(
     # Merge plugin manifest
     plugins_cfg = _merge_plugins(lock_data, overlay.get("plugins", {}))
 
-    # Build merged cordis YAML (Layer 1: base-clean -> Layer 2: standard -> Layer 3: overlay)
-    cordis_parts = [base_cordis.rstrip()]
-    inserted_ids = _collect_inserted_ids(base_cordis)
+    # Build two strictly disjoint Cordis layers:
+    #   1) Enforced `--patch` layer (`cordis.enforced.yml`): base-clean + disabledIds + optional enforcedCordisPath
+    #   2) Editable deployment bundle (`cordis.bundle.yml`): bundle-base + standard + brand overrides + extra.cordis.yml
+    enforced_parts = [base_cordis.rstrip()]
+    bundle_parts = [bundle_base_cordis.rstrip()]
+    inserted_ids = _collect_inserted_ids(bundle_base_cordis)
     if standard_cordis_text and standard_cordis_text.strip():
-        cordis_parts.append(standard_cordis_text.strip())
+        bundle_parts.append(standard_cordis_text.strip())
         inserted_ids |= _collect_inserted_ids(standard_cordis_text)
 
     # Apply brand overrides (appName and optional brand.brandLogoPath / icon.svg) to @dsh-mygo/dsh-brand
@@ -248,7 +254,7 @@ def apply_overlay(
         if svg_text.startswith("<svg"):
             brand_override_lines.append(f"    svgIcon: {json.dumps(svg_text, ensure_ascii=False)}")
     if brand_override_lines:
-        cordis_parts.append(
+        bundle_parts.append(
             "# ── Overlay brand override (@dsh-mygo/dsh-brand) ─────────────────────────────\n"
             "- id: dsh-mygo-brand\n"
             "  config:\n"
@@ -257,15 +263,29 @@ def apply_overlay(
 
     disabled_ids = plugins_cfg.get("disabledIds", [])
     if disabled_ids:
-        existing_ids = set(re.findall(r"^\s*-\s+id:\s+([A-Za-z0-9_.-]+)\s*$", base_cordis, re.MULTILINE))
-        extra_disabled = [pid for pid in disabled_ids if pid not in existing_ids]
+        existing_enforced_ids = extract_cordis_plugin_ids(base_cordis)
+        extra_disabled = [pid for pid in disabled_ids if pid not in existing_enforced_ids]
         if extra_disabled:
-            cordis_parts.append("\n# ── Overlay additional disabled rows ─────────────────────────────────────────")
+            enforced_parts.append("\n# ── Overlay additional disabled rows ─────────────────────────────────────────")
             for pid in extra_disabled:
                 if not re.fullmatch(r"[A-Za-z0-9_.-]+", pid):
                     raise ValueError(f"Invalid Cordis plugin id in disabledIds: {pid!r}")
-                cordis_parts.append(f"- id: {pid}\n  disabled: true")
+                enforced_parts.append(f"- id: {pid}\n  disabled: true")
 
+    # Optional enforced overlay YAML (strictly contained inside overlay_dir) -> `--patch`
+    enforced_cordis_raw = overlay.get("enforcedCordisPath")
+    if isinstance(enforced_cordis_raw, str) and enforced_cordis_raw.strip():
+        enforced_extra_path = resolve_contained_overlay_path(
+            overlay_dir, enforced_cordis_raw, field_name="enforcedCordisPath"
+        )
+        enforced_extra_text = enforced_extra_path.read_text(encoding="utf-8").strip()
+        if SECRET_RE.search(enforced_extra_text):
+            raise ValueError("Refusing enforcedCordisPath containing real API key pattern")
+        if enforced_extra_text:
+            enforced_parts.append("\n# ── Overlay enforcedCordisPath ───────────────────────────────────────────────")
+            enforced_parts.append(enforced_extra_text)
+
+    # Overlay `extra.cordis.yml` routes into editable `@dsh-mygo/dsh-deployment-bundle`
     extra_cordis_path = overlay_dir / "extra.cordis.yml"
     if extra_cordis_path.is_file():
         extra_text = extra_cordis_path.read_text(encoding="utf-8")
@@ -273,10 +293,14 @@ def apply_overlay(
             raise ValueError("Refusing extra.cordis.yml containing real API key pattern")
         deduped_extra = _deduplicate_insert_blocks(extra_text, inserted_ids).rstrip()
         if deduped_extra:
-            cordis_parts.append("\n# ── Overlay extra.cordis.yml ─────────────────────────────────────────────────")
-            cordis_parts.append(deduped_extra)
+            bundle_parts.append("\n# ── Overlay extra.cordis.yml ─────────────────────────────────────────────────")
+            bundle_parts.append(deduped_extra)
 
-    merged_cordis = "\n\n".join(cordis_parts) + "\n"
+    enforced_cordis = "\n\n".join(enforced_parts) + "\n"
+    bundle_cordis = "\n\n".join(bundle_parts) + "\n"
+
+    # Hard build-time gate: no plugin ID may appear in both layers.
+    assert_disjoint_cordis_layers(enforced_cordis, bundle_cordis)
 
     # Stage everything cleanly into out_dir (never touching repo_dir)
     if out_dir.exists():
@@ -287,7 +311,8 @@ def apply_overlay(
     (out_dir / "plugins.lock.json").write_text(
         json.dumps(plugins_cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    (out_dir / "cordis.merged.yml").write_text(merged_cordis, encoding="utf-8")
+    (out_dir / "cordis.enforced.yml").write_text(enforced_cordis, encoding="utf-8")
+    (out_dir / "cordis.bundle.yml").write_text(bundle_cordis, encoding="utf-8")
 
     manifest = {
         "schemaVersion": 1,
@@ -296,7 +321,7 @@ def apply_overlay(
         "appId": app_cfg["appId"],
         "profile": plugins_cfg["profile"],
         "pluginCount": len(plugins_cfg["communityPlugins"]),
-        "outputs": ["app.json", "plugins.lock.json", "cordis.merged.yml"],
+        "outputs": ["app.json", "plugins.lock.json", "cordis.enforced.yml", "cordis.bundle.yml"],
     }
     (out_dir / "overlay.manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"

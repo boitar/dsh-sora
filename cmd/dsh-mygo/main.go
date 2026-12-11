@@ -88,6 +88,9 @@ func main() {
 	}
 
 	launchInfo := proc.Info()
+	if cfg.RuntimeDir == "" && launchInfo.Discovery.RuntimeDir != "" {
+		cfg.RuntimeDir = launchInfo.Discovery.RuntimeDir
+	}
 	proxySrv, err := proxy.Start(bootCtx, proxy.Options{
 		AppConfig:     cfg,
 		BackendURL:    launchInfo.BaseURL,

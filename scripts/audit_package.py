@@ -34,7 +34,7 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from build_common import inspect_binary_arch
+from build_common import assert_disjoint_cordis_layers, inspect_binary_arch
 
 SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("openai-style-sk", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}")),
@@ -172,6 +172,8 @@ def audit_directory(
     found_license = False
     found_notices = False
     found_cordis = False
+    enforced_cordis_paths: list[Path] = []
+    bundle_cordis_paths: list[Path] = []
     found_addon_manifest = False
     found_addon_mount = False
     expected_mount_script = "mount-addon.ps1" if platform == "win32-x64" else "mount-addon.sh"
@@ -230,7 +232,16 @@ def audit_directory(
             # Cordis baseline verification (main package)
             if fname == "cordis.base-clean.yml":
                 found_cordis = True
+                enforced_cordis_paths.append(fpath)
                 _audit_cordis_file(fpath, errors)
+
+            if rel.endswith("dsh/node_modules/@dsh-mygo/dsh-deployment-bundle/cordis.bundle.yml"):
+                bundle_cordis_paths.append(fpath)
+                try:
+                    b_content = fpath.read_text(encoding="utf-8")
+                    _check_active_outbound_config("dsh-deployment-bundle/cordis.bundle.yml", b_content, errors)
+                except OSError as exc:
+                    errors.append(f"[BUNDLE_READ] Cannot read {rel}: {exc}")
 
             # Add-on manifest & mount script verification (addon package)
             if fname == "addon-manifest.json" and "node_modules" not in Path(rel).parts:
@@ -293,6 +304,15 @@ def audit_directory(
     if package_type == "main":
         if not found_cordis:
             errors.append("[BASELINE] Missing runtime/cordis.base-clean.yml in packaged artifact")
+        for ep in enforced_cordis_paths:
+            for bp in bundle_cordis_paths:
+                try:
+                    assert_disjoint_cordis_layers(
+                        ep.read_text(encoding="utf-8", errors="ignore"),
+                        bp.read_text(encoding="utf-8", errors="ignore"),
+                    )
+                except ValueError as exc:
+                    errors.append(f"[CORDIS_LAYER_CONFLICT] {exc}")
     else:
         if not found_addon_manifest:
             errors.append("[ADDON_MANIFEST] Missing addon-manifest.json in office add-on package")

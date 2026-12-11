@@ -46,9 +46,13 @@ class ApplyOverlayTests(unittest.TestCase):
             self.assertIn("dsh-better-sidebar", names)
             self.assertIn("dsh-basics-panel", names)
 
-            merged_cordis = (out_dir / "cordis.merged.yml").read_text(encoding="utf-8")
-            self.assertIn("host: '127.0.0.1'", merged_cordis)
-            self.assertEqual(merged_cordis.count("- id: ui-plugin-manager"), 1)
+            enforced_cordis = (out_dir / "cordis.enforced.yml").read_text(encoding="utf-8")
+            bundle_cordis = (out_dir / "cordis.bundle.yml").read_text(encoding="utf-8")
+            self.assertIn("host: '127.0.0.1'", enforced_cordis)
+            self.assertEqual(enforced_cordis.count("- id: ui-plugin-manager"), 1)
+            self.assertNotIn("- id: compaction-basic", enforced_cordis)
+            self.assertIn("- id: compaction-basic", bundle_cordis)
+            self.assertIn('brandName: "Acme AI Studio"', bundle_cordis)
 
         after_hashes = {p: _sha256(p) for p in tracked_files}
         self.assertEqual(before_hashes, after_hashes, "Tracked repo files must never be modified")
@@ -115,9 +119,11 @@ class ApplyOverlayTests(unittest.TestCase):
             (overlay_dir / "extra.cordis.yml").write_text("- id: extra-row\n  disabled: true\n", encoding="utf-8")
             out_dir = Path(tmp) / "staged"
             apply_overlay(REPO_ROOT, overlay_dir, out_dir)
-            cordis = (out_dir / "cordis.merged.yml").read_text(encoding="utf-8")
-            self.assertIn("- id: custom-plugin-row", cordis)
-            self.assertIn("- id: extra-row", cordis)
+            enforced = (out_dir / "cordis.enforced.yml").read_text(encoding="utf-8")
+            bundle = (out_dir / "cordis.bundle.yml").read_text(encoding="utf-8")
+            self.assertIn("- id: custom-plugin-row", enforced)
+            self.assertNotIn("- id: extra-row", enforced)
+            self.assertIn("- id: extra-row", bundle)
 
     def test_rejects_brand_logo_path_escapes_and_absolute_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,18 +166,52 @@ class ApplyOverlayTests(unittest.TestCase):
             std_text = (REPO_ROOT / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8")
             out_dir = root / "staged"
             apply_overlay(REPO_ROOT, overlay_dir, out_dir, standard_cordis_text=std_text)
-            merged = (out_dir / "cordis.merged.yml").read_text(encoding="utf-8")
+            bundle = (out_dir / "cordis.bundle.yml").read_text(encoding="utf-8")
+            enforced = (out_dir / "cordis.enforced.yml").read_text(encoding="utf-8")
 
             # Standard insert of auto-approve must appear BEFORE overlay mutation `- id: auto-approve`
-            pos_insert = merged.index("    - id: auto-approve")
-            pos_override = merged.index("\n- id: auto-approve\n")
+            pos_insert = bundle.index("    - id: auto-approve")
+            pos_override = bundle.index("\n- id: auto-approve\n")
             self.assertLess(pos_insert, pos_override)
             # Duplicate insert of basics-panel must appear only once
-            self.assertEqual(merged.count("    - id: basics-panel"), 1)
+            self.assertEqual(bundle.count("    - id: basics-panel"), 1)
             # Non-duplicate extra insert must be kept
-            self.assertIn("    - id: custom-extra", merged)
-            # Standard permission preset row must be present
-            self.assertIn("sandboxed-auto:", merged)
+            self.assertIn("    - id: custom-extra", bundle)
+            # Standard permission preset row must be present in bundle, not enforced --patch
+            self.assertIn("sandboxed-auto:", bundle)
+            self.assertNotIn("sandboxed-auto:", enforced)
+
+    def test_enforced_cordis_path_and_disjoint_layer_conflict_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            overlay_dir = root / "ov"
+            overlay_dir.mkdir()
+            (overlay_dir / "enforced.yml").write_text(
+                "- id: org-enforced-lock\n  disabled: true\n",
+                encoding="utf-8",
+            )
+            (overlay_dir / "overlay.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "brand": {"appName": "CustomApp"},
+                        "enforcedCordisPath": "enforced.yml",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = root / "staged"
+            apply_overlay(REPO_ROOT, overlay_dir, out_dir)
+            enforced = (out_dir / "cordis.enforced.yml").read_text(encoding="utf-8")
+            self.assertIn("- id: org-enforced-lock", enforced)
+
+            # Conflict: same plugin ID in both enforcedCordisPath and extra.cordis.yml MUST abort
+            (overlay_dir / "extra.cordis.yml").write_text(
+                "- id: org-enforced-lock\n  config:\n    foo: bar\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "Cordis layer conflict.*org-enforced-lock"):
+                apply_overlay(REPO_ROOT, overlay_dir, root / "staged-conflict")
 
 
 if __name__ == "__main__":

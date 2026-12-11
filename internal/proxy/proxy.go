@@ -405,7 +405,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		in.ApiKeyEnv = apiKeyEnv
-		patchPath, err := WriteUserProviderPatch(s.opts.AppConfig.DSHHome, preset, in)
+		patchPath, err := WriteUserProviderPatchWithBundle(s.opts.AppConfig.DSHHome, s.opts.AppConfig.RuntimeDir, preset, in)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("write provider profile: %v", err))
 			return

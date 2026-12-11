@@ -164,6 +164,28 @@ class AuditPackageTests(unittest.TestCase):
             self.assertFalse(rep["ok"])
             self.assertTrue(any("[SKILL_NATIVE_BINARY]" in e for e in rep["errors"]), rep["errors"])
 
+    def test_audits_deployment_bundle_disjoint_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "bundle-ok"
+            _make_clean_bundle(bundle, "darwin-arm64")
+            b_dir = bundle / "runtime" / "dsh" / "node_modules" / "@dsh-mygo" / "dsh-deployment-bundle"
+            b_dir.mkdir(parents=True)
+            (b_dir / "cordis.bundle.yml").write_text(
+                (REPO_ROOT / "runtime" / "cordis.bundle-base.yml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            rep = audit_target(bundle, "darwin-arm64", package_type="main")
+            self.assertTrue(rep["ok"], rep["errors"])
+
+            # Introduce overlapping ID (`otel`) between enforced base-clean and deployment bundle
+            (b_dir / "cordis.bundle.yml").write_text(
+                "- id: otel\n  disabled: false\n",
+                encoding="utf-8",
+            )
+            bad = audit_target(bundle, "darwin-arm64", package_type="main")
+            self.assertFalse(bad["ok"])
+            self.assertTrue(any("[CORDIS_LAYER_CONFLICT]" in e and "otel" in e for e in bad["errors"]), bad["errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

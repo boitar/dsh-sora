@@ -645,3 +645,124 @@ func TestSetupPageCSPAllowsDataURIImagesAndCustomRuntimeLogo(t *testing.T) {
 		t.Fatalf("Setup HTML missing overflow-wrap guard for probe cards")
 	}
 }
+
+func TestWriteUserProviderPatchWithBundlePreservesPresetModels(t *testing.T) {
+	preset, ok, err := presets.Find("openai-standard")
+	if err != nil || !ok {
+		t.Fatalf("find preset: ok=%v err=%v", ok, err)
+	}
+
+	runtimeDir := t.TempDir()
+	bundlePath := filepath.Join(runtimeDir, "dsh", "node_modules", "@dsh-mygo", "dsh-deployment-bundle", "cordis.bundle.yml")
+	if err := os.MkdirAll(filepath.Dir(bundlePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bundleYAML := `- id: llm-pi-ai
+  config:
+    providers:
+      corp-gw:
+        displayName: Corp Gateway
+        api: openai-completions
+        baseURL: https://gw.example.invalid/v1
+        apiKeyEnv: CORP_GW_KEY
+        models:
+          - id: model-one
+            contextWindow: 131072
+          - id: model-two
+            contextWindow: 262144
+- id: agent-default-model
+  config:
+    provider: corp-gw
+    model: model-one
+`
+	if err := os.WriteFile(bundlePath, []byte(bundleYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: User kept preset baseURL, apiKeyEnv, and default model -> no cordis.patch.yml override written.
+	home1 := t.TempDir()
+	patchPath1, err := WriteUserProviderPatchWithBundle(home1, runtimeDir, preset, ProviderSetupInput{
+		PresetID:   preset.ID,
+		ProviderID: "corp-gw",
+		BaseURL:    "https://gw.example.invalid/v1/",
+		Model:      "model-one",
+		ApiKeyEnv:  "CORP_GW_KEY",
+		APIKey:     "key-placeholder",
+	})
+	if err != nil {
+		t.Fatalf("Case 1 failed: %v", err)
+	}
+	if _, statErr := os.Stat(patchPath1); !os.IsNotExist(statErr) {
+		raw, _ := os.ReadFile(patchPath1)
+		t.Fatalf("expected no llm-pi-ai override file when user only supplies API key, got:\n%s", string(raw))
+	}
+
+	// Case 2: User picked another preset model -> only agent-default-model written, no llm-pi-ai override.
+	home2 := t.TempDir()
+	patchPath2, err := WriteUserProviderPatchWithBundle(home2, runtimeDir, preset, ProviderSetupInput{
+		PresetID:   preset.ID,
+		ProviderID: "corp-gw",
+		BaseURL:    "https://gw.example.invalid/v1",
+		Model:      "model-two",
+		ApiKeyEnv:  "CORP_GW_KEY",
+		APIKey:     "key-placeholder",
+	})
+	if err != nil {
+		t.Fatalf("Case 2 failed: %v", err)
+	}
+	raw2, err := os.ReadFile(patchPath2)
+	if err != nil {
+		t.Fatalf("read patch2: %v", err)
+	}
+	if strings.Contains(string(raw2), "llm-pi-ai") {
+		t.Fatalf("Case 2 must not write llm-pi-ai override, got:\n%s", string(raw2))
+	}
+	if !strings.Contains(string(raw2), "model-two") {
+		t.Fatalf("Case 2 expected agent-default-model=model-two, got:\n%s", string(raw2))
+	}
+
+	// Case 3: User customized baseURL & added a new model -> upserts onto ALL bundle preset models.
+	home3 := t.TempDir()
+	patchPath3, err := WriteUserProviderPatchWithBundle(home3, runtimeDir, preset, ProviderSetupInput{
+		PresetID:   preset.ID,
+		ProviderID: "corp-gw",
+		BaseURL:    "https://custom-gw.example.invalid/v1",
+		Model:      "model-three",
+		ApiKeyEnv:  "CORP_GW_KEY",
+		APIKey:     "key-placeholder",
+	})
+	if err != nil {
+		t.Fatalf("Case 3 failed: %v", err)
+	}
+	raw3, err := os.ReadFile(patchPath3)
+	if err != nil {
+		t.Fatalf("read patch3: %v", err)
+	}
+	text3 := string(raw3)
+	for _, want := range []string{"model-one", "model-two", "model-three", "https://custom-gw.example.invalid/v1"} {
+		if !strings.Contains(text3, want) {
+			t.Fatalf("Case 3 missing %q in:\n%s", want, text3)
+		}
+	}
+
+	// Case 4: Open-source (no bundle preset) -> normal write of provider + model.
+	home4 := t.TempDir()
+	patchPath4, err := WriteUserProviderPatchWithBundle(home4, t.TempDir(), preset, ProviderSetupInput{
+		PresetID:   preset.ID,
+		ProviderID: "custom-oss",
+		BaseURL:    "http://127.0.0.1:11434/v1",
+		Model:      "qwen3-coder",
+		ApiKeyEnv:  "CUSTOM_API_KEY",
+		APIKey:     "key-placeholder",
+	})
+	if err != nil {
+		t.Fatalf("Case 4 failed: %v", err)
+	}
+	raw4, err := os.ReadFile(patchPath4)
+	if err != nil {
+		t.Fatalf("read patch4: %v", err)
+	}
+	if !strings.Contains(string(raw4), "custom-oss") || !strings.Contains(string(raw4), "qwen3-coder") {
+		t.Fatalf("Case 4 expected custom-oss + qwen3-coder, got:\n%s", string(raw4))
+	}
+}

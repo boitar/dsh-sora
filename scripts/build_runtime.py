@@ -41,8 +41,11 @@ from apply_overlay import apply_overlay
 from brand_icons import resolve_brand_svg
 from build_common import (
     DEFAULT_CACHE_DIR,
+    DEPLOYMENT_BUNDLE_NAME,
     NPM_REGISTRY,
     PLATFORM_MAP,
+    assemble_deployment_bundle,
+    assert_disjoint_cordis_layers,
     assert_safe_cleanable_dir,
     dereference_symlinks,
     ensure_target_node_binary,
@@ -51,6 +54,7 @@ from build_common import (
     inspect_binary_arch,
     patch_dsh_annotation_fail_closed,
     patch_llm_pi_ai_package,
+    patch_official_bundles_web_template,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
     patch_ui_plugin_manager_offline,
@@ -1042,14 +1046,17 @@ def build_runtime(
     if platform == "darwin-arm64":
         target_node_dst.chmod(0o755)
 
-    # 3. Resolve plugins & merged cordis baseline (supporting optional --overlay).
+    # 3. Resolve plugins & split Cordis layers (enforced `--patch` vs editable `@dsh-mygo/dsh-deployment-bundle`).
     community_plugins: list[dict[str, Any]] = list(
         lock_data["profiles"][preset].get("communityPlugins", [])
     )
-    cordis_text = (repo_dir / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+    enforced_cordis_text = (repo_dir / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+    bundle_cordis_text = (repo_dir / "runtime" / "cordis.bundle-base.yml").read_text(encoding="utf-8")
     standard_cordis_path = repo_dir / "runtime" / "cordis.standard.yml"
     if preset == "standard" and standard_cordis_path.is_file():
-        cordis_text = cordis_text.rstrip() + "\n\n" + standard_cordis_path.read_text(encoding="utf-8").strip() + "\n"
+        bundle_cordis_text = (
+            bundle_cordis_text.rstrip() + "\n\n" + standard_cordis_path.read_text(encoding="utf-8").strip() + "\n"
+        )
 
     overlay_brand_name = "DSH MyGo"
     overlay_stage: Path | None = None
@@ -1075,8 +1082,12 @@ def build_runtime(
                 merged_comm[p["name"]] = p
         if preset == "standard":
             community_plugins = list(merged_comm.values())
-        cordis_text = (overlay_stage / "cordis.merged.yml").read_text(encoding="utf-8")
+        enforced_cordis_text = (overlay_stage / "cordis.enforced.yml").read_text(encoding="utf-8")
+        bundle_cordis_text = (overlay_stage / "cordis.bundle.yml").read_text(encoding="utf-8")
         shutil.rmtree(overlay_stage, ignore_errors=True)
+
+    # Hard build-time gate: fail immediately if any plugin ID appears in both layers.
+    assert_disjoint_cordis_layers(enforced_cordis_text, bundle_cordis_text)
 
     # 4. Install locked DSH web-app runtime closure via npmjs.org for exact target OS/CPU.
     dsh_dir = out_dir / "dsh"
@@ -1142,14 +1153,18 @@ def build_runtime(
     ]
     subprocess.run(npm_cmd, cwd=str(dsh_dir), env=npm_env, check=True)
 
-    # 5. Assemble built-in local plugins (@dsh-mygo/dsh-brand, @dsh-mygo/dsh-session-import, @dsh-mygo/dsh-offline-skins).
+    # 5. Assemble built-in local plugins (@dsh-mygo/dsh-brand, @dsh-mygo/dsh-session-import, @dsh-mygo/dsh-offline-skins)
+    # and the native editable deployment bundle (@dsh-mygo/dsh-deployment-bundle).
     dsh_nm = dsh_dir / "node_modules"
     builtin_names: list[str] = []
     for builtin in lock_data["profiles"][preset].get("builtinPlugins", []):
         compile_and_install_builtin_plugin(repo_dir / builtin["path"], dsh_nm, host_node)
         builtin_names.append(builtin["name"])
 
-    # 5a. Register all built-in and preinstalled community plugins in
+    assemble_deployment_bundle(dsh_nm, bundle_cordis_text, enforced_yaml=enforced_cordis_text)
+    builtin_names.append(DEPLOYMENT_BUNDLE_NAME)
+
+    # 5a. Register all built-in plugins, the deployment bundle, and preinstalled community plugins in
     # `@deepseek-ai/dsh/package.json` (`optionalDependencies`) so DSH's
     # `collectInstallationScopePackages()` BFS router automatically exposes them
     # to every newly created `$DSH_HOME/profiles/web/` without symlinks or copies.
@@ -1191,6 +1206,17 @@ def build_runtime(
     if not llm_pi_ai_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-llm-pi-ai/lib/index.js")
     patch_results = [patch_llm_pi_ai_package(p, patch_file) for p in llm_pi_ai_dirs]
+
+    # 6a. Patch @deepseek-ai/dsh-official-bundles PROFILE_TEMPLATES.web.bundles
+    # so newly initialized `web` profiles automatically mount `@dsh-mygo/dsh-deployment-bundle`.
+    official_bundles_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-official-bundles") if (p / "lib" / "index.js").is_file()
+    ]
+    if not official_bundles_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-official-bundles/lib/index.js")
+    official_bundles_patch_results = [
+        patch_official_bundles_web_template(p, DEPLOYMENT_BUNDLE_NAME) for p in official_bundles_dirs
+    ]
 
     # 6b. Patch ui-plugin-manager (disable public registry pings while preserving local plugin config UI),
     # ui-settings-models (remove RC preview notice modal), and ui-conversation (remove hero preview badge).
@@ -1294,8 +1320,8 @@ def build_runtime(
     )
     subprocess.run([str(host_node), "--input-type=module", "-e", verify_script], check=True)
 
-    # 7. Write merged cordis.base-clean.yml and bundle 10 offline skills into `<out>/skills/`.
-    (out_dir / "cordis.base-clean.yml").write_text(cordis_text, encoding="utf-8")
+    # 7. Write enforced cordis.base-clean.yml (`--patch`) and bundle offline skills into `<out>/skills/`.
+    (out_dir / "cordis.base-clean.yml").write_text(enforced_cordis_text, encoding="utf-8")
 
     skills_info = bundle_skills(
         repo_dir=repo_dir,
@@ -1324,6 +1350,7 @@ def build_runtime(
     size_report = generate_size_report(out_dir, platform, preset)
     size_report["patchResults"] = patch_results
     size_report["uiOfflinePatches"] = {
+        "officialBundlesWebTemplate": official_bundles_patch_results,
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
         "previewBadgeRemoved": preview_patch_results,
