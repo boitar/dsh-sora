@@ -72,6 +72,8 @@ type Server struct {
 
 	dshHomeMu       sync.Mutex
 	dshHomeApplying bool
+	dshHomeOps      map[string]map[string]string
+	dshHomeOrder    []string
 }
 
 // Start creates and starts the loopback reverse proxy. If opts.TokenURL is
@@ -540,6 +542,25 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, diag)
 		return
 
+	case "/__dsh_sora/api/dsh-home/status":
+		if r.Method != http.MethodGet {
+			writeJSONError(w, 405, "method not allowed")
+			return
+		}
+		if !s.validateSameOriginBridge(r) || !s.validateCSRF(r) {
+			writeJSONError(w, 403, "forbidden")
+			return
+		}
+		s.dshHomeMu.Lock()
+		op := s.dshHomeOps[r.URL.Query().Get("opId")]
+		s.dshHomeMu.Unlock()
+		if op == nil {
+			writeJSONError(w, 404, "unknown operation")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, op)
+		return
 	case "/__dsh_sora/api/dsh-home/apply":
 		if r.Method != http.MethodPost {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -616,7 +637,20 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			TargetDir: diag.TargetDir,
 			Mode:      req.Mode,
 		}
+		opID := rand.Text()
+		s.dshHomeMu.Lock()
+		if s.dshHomeOps == nil {
+			s.dshHomeOps = make(map[string]map[string]string)
+		}
+		if len(s.dshHomeOrder) >= 32 {
+			delete(s.dshHomeOps, s.dshHomeOrder[0])
+			s.dshHomeOrder = s.dshHomeOrder[1:]
+		}
+		s.dshHomeOrder = append(s.dshHomeOrder, opID)
+		s.dshHomeOps[opID] = map[string]string{"opId": opID, "status": "running"}
+		s.dshHomeMu.Unlock()
 		writeJSON(w, http.StatusAccepted, map[string]any{
+			"opId":      opID,
 			"ok":        true,
 			"accepted":  true,
 			"mode":      applyReq.Mode,
@@ -627,10 +661,14 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 		}
 
 		go func() {
-			if err := s.opts.ManageDSHHome(applyReq); err != nil {
-				s.dshHomeMu.Lock()
+			err := s.opts.ManageDSHHome(applyReq)
+			s.dshHomeMu.Lock()
+			defer s.dshHomeMu.Unlock()
+			if err != nil {
 				s.dshHomeApplying = false
-				s.dshHomeMu.Unlock()
+				s.dshHomeOps[opID] = map[string]string{"opId": opID, "status": "failed", "error": err.Error()}
+			} else {
+				s.dshHomeOps[opID] = map[string]string{"opId": opID, "status": "succeeded"}
 			}
 		}()
 		return

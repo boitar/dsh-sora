@@ -5,7 +5,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 )
 
 // ErrAlreadyRunning is returned by Acquire when another instance holds the lock
@@ -38,11 +41,26 @@ func Acquire(appID, lockDir string, onWake func()) (*Guard, error) {
 	if err != nil {
 		return nil, fmt.Errorf("singleinstance: resolve lockDir: %w", err)
 	}
+	if err := os.MkdirAll(absDir, 0700); err != nil {
+		return nil, err
+	}
+	absDir, err = filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve physical lock directory: %w", err)
+	}
 	key := instanceKey(appID, absDir)
 	return acquirePlatform(key, absDir, onWake)
 }
 
 func instanceKey(appID, absDir string) string {
+	if runtime.GOOS == "windows" {
+		absDir = strings.ToLower(filepath.Clean(absDir))
+		if strings.HasPrefix(absDir, "\\\\?\\unc\\") {
+			absDir = "\\\\" + absDir[8:]
+		} else {
+			absDir = strings.TrimPrefix(absDir, "\\\\?\\")
+		}
+	}
 	sum := sha256.Sum256([]byte(appID + "\x00" + absDir))
 	return hex.EncodeToString(sum[:8])
 }

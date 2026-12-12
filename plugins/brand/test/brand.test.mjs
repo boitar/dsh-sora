@@ -432,3 +432,12 @@ describe('@dsh-sora/dsh-brand', () => {
     }
   })
 })
+
+it('surfaces failed directory transitions and tolerates restart disconnects', async () => {
+  const { waitForDshHome } = await import('../src/client/dsh-home-bridge.ts')
+  await assert.rejects(waitForDshHome('test', 'one', async url => {
+    assert.match(url, /status\?opId=one$/)
+    return Response.json({ status: 'failed', error: 'copy failed' })
+  }), /copy failed/)
+  await waitForDshHome('test', 'two', async () => { throw new Error('restart') })
+})

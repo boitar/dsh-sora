@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -313,7 +314,28 @@ func TestProxyDSHHomeRoutesSecurityAndConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST apply #1: %v", err)
 	}
+	var accepted struct{ OpID string }
+	if err := json.NewDecoder(respApply1.Body).Decode(&accepted); err != nil || accepted.OpID == "" {
+		t.Fatal(err)
+	}
 	_ = respApply1.Body.Close()
+	status := func() map[string]string {
+		req, _ := http.NewRequest("GET", srv.BaseURL()+"/__dsh_sora/api/dsh-home/status?opId="+accepted.OpID, nil)
+		addBridgeHeaders(req, true)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var op map[string]string
+		if err := json.NewDecoder(resp.Body).Decode(&op); err != nil {
+			t.Fatal(err)
+		}
+		return op
+	}
+	if op := status(); op["status"] != "running" {
+		t.Fatal(op)
+	}
 	if respApply1.StatusCode != http.StatusAccepted {
 		t.Fatalf("apply #1 status = %d, want 202", respApply1.StatusCode)
 	}
@@ -341,7 +363,13 @@ func TestProxyDSHHomeRoutesSecurityAndConcurrency(t *testing.T) {
 
 	// Simulate failure so lock releases and subsequent apply can proceed
 	releaseApply <- errors.New("simulated copy error")
-	time.Sleep(50 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for status()["status"] == "running" && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if op := status(); op["status"] != "failed" || op["error"] != "simulated copy error" {
+		t.Fatal(op)
+	}
 
 	reqApply3, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/dsh-home/apply", bytes.NewReader(bodyBytes))
 	addBridgeHeaders(reqApply3, true)
@@ -561,6 +589,29 @@ func TestDSHHomeRejectsSymlinkSourceAncestorsAndInternalSymlinks(t *testing.T) {
 	for _, e := range entries {
 		if strings.Contains(e.Name(), ".dsh-migrating-") {
 			t.Errorf("leaked staging directory: %s", e.Name())
+		}
+	}
+}
+
+func TestMigrationPreservesDependencyLocks(t *testing.T) {
+	src, dst := t.TempDir(), filepath.Join(t.TempDir(), "dst")
+	if err := os.MkdirAll(filepath.Join(src, "skills", "demo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"SKILL.md", "uv.lock", "yarn.lock", "Cargo.lock"}
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(src, "skills", "demo", n), []byte(n), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stats, err := MigrateDSHHomeDir(src, dst)
+	if err != nil || stats.CopiedFiles != 4 {
+		t.Fatal(stats, err)
+	}
+	for _, n := range names {
+		data, err := os.ReadFile(filepath.Join(dst, "skills", "demo", n))
+		if err != nil || sha256.Sum256(data) != sha256.Sum256([]byte(n)) {
+			t.Fatal(n, err)
 		}
 	}
 }

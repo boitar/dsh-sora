@@ -263,3 +263,29 @@ func TestExecuteDSHHomeTransitionSuccessPersistsAndQuits(t *testing.T) {
 		t.Fatalf("loaded shell.json = (%+v, %v, %v), want %q", loaded, ok, err, targetHome)
 	}
 }
+
+func TestStopFailureBlocksMigration(t *testing.T) {
+	setupIsolatedUserConfigEnv(t)
+	id := "io.github.dsh-sora.stop"
+	home := t.TempDir()
+	if err := config.SaveShellConfig(id, config.ShellConfig{DSHHome: home}); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := config.ShellConfigPath(id)
+	before, _ := os.ReadFile(path)
+	failure := errors.New("stop timeout")
+	recovered := false
+	err := executeDSHHomeTransition(proxy.DSHHomeApplyRequest{Mode: proxy.DSHHomeModeMigrate, TargetDir: t.TempDir()}, dshHomeTransitionDeps{
+		AppID: id, CurrentDSHHome: home, StopBackend: func() error { return failure },
+		RecoverBackend: func(stage string, cause error) error { recovered = stage == "stop"; return nil },
+		MigrateDir: func(string, string) (proxy.MigrationStats, error) {
+			t.Fatal("migration attempted")
+			return proxy.MigrationStats{}, nil
+		},
+		StartReplacement: func(string, []string) (int, error) { t.Fatal("relaunched"); return 0, nil },
+	})
+	after, _ := os.ReadFile(path)
+	if !errors.Is(err, failure) || !recovered || len(before) == 0 || !bytes.Equal(before, after) {
+		t.Fatal(err)
+	}
+}

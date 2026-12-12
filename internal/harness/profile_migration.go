@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/boitar/dsh-sora/runtime/presets"
 	"gopkg.in/yaml.v3"
 )
 
@@ -177,6 +179,9 @@ func EnsureProfileDeploymentBundle(dshHome string) (bool, error) {
 		return false, fmt.Errorf("encode %s: %w", pkgPath, err)
 	}
 	encoded = append(encoded, '\n')
+	if err := atomicWriteFileSecure(dshHome, pkgPath+".backup-"+fmt.Sprint(time.Now().UnixNano()), raw, 0o600); err != nil {
+		return false, fmt.Errorf("backup before migration: %w", err)
+	}
 	if err := atomicWriteFileSecure(dshHome, pkgPath, encoded, 0o600); err != nil {
 		return false, err
 	}
@@ -389,6 +394,9 @@ func MigrateLegacyProviderPatch(dshHome, runtimeDir string) (MigrationOutcome, e
 		if err != nil {
 			return MigrationOutcome{}, fmt.Errorf("encode migrated %s: %w", patchPath, err)
 		}
+		if err := atomicWriteFileSecure(dshHome, patchPath+".backup-"+fmt.Sprint(time.Now().UnixNano()), raw, 0o600); err != nil {
+			return MigrationOutcome{}, fmt.Errorf("backup before migration: %w", err)
+		}
 		if err := atomicWriteFileSecure(dshHome, patchPath, encoded, 0o600); err != nil {
 			return MigrationOutcome{}, err
 		}
@@ -404,10 +412,24 @@ func MigrateLegacyProviderPatch(dshHome, runtimeDir string) (MigrationOutcome, e
 	}, nil
 }
 
+// Do not remove YAML anchors, merge keys or custom tags even if decoding
+// resolves them to the same values as the generated setup row.
+func plainSetupTree(n *yaml.Node) bool {
+	if n.Anchor != "" || n.Kind == yaml.AliasNode || n.Style&yaml.TaggedStyle != 0 || n.ShortTag() == "!!merge" {
+		return false
+	}
+	for _, child := range n.Content {
+		if !plainSetupTree(child) {
+			return false
+		}
+	}
+	return true
+}
+
 // isLegacySetupStubRow returns true iff the `llm-pi-ai` row matches the exact
 // single-model stub written by v0.2.0 first-run setup for a bundle-preset provider.
 func isLegacySetupStubRow(row *yaml.Node, bundleProviders map[string]BundleProviderPreset) bool {
-	if row == nil || row.Kind != yaml.MappingNode {
+	if row == nil || row.Kind != yaml.MappingNode || !plainSetupTree(row) {
 		return false
 	}
 	// Row must only have keys `id` and `config`.
@@ -438,59 +460,52 @@ func isLegacySetupStubRow(row *yaml.Node, bundleProviders map[string]BundleProvi
 		return false
 	}
 
-	allowedKeys := map[string]bool{
-		"displayName": true,
-		"api":         true,
-		"baseURL":     true,
-		"baseUrl":     true,
-		"apiKeyEnv":   true,
-		"apiKey":      true,
-		"models":      true,
-		"reasoning":   true,
-		"compat":      true,
+	// Reconstruct the old setup writer's entire row. Bundle model metadata
+	// was never emitted by that writer, even when the model ID matched.
+	models := mappingValueNode(userProv, "models")
+	if models == nil || models.Kind != yaml.SequenceNode || len(models.Content) != 1 {
+		return false
 	}
-	for i := 0; i+1 < len(userProv.Content); i += 2 {
-		if !allowedKeys[userProv.Content[i].Value] {
+	mid := mappingStringValue(models.Content[0], "id")
+	model := map[string]any{"id": mid}
+	base := mappingStringValue(userProv, "baseURL")
+	if base != bundleProv.BaseURL && base != strings.TrimSuffix(bundleProv.BaseURL, "/")+"/" {
+		return false
+	}
+	provider := map[string]any{"api": bundleProv.API, "displayName": bundleProv.DisplayName, "baseURL": base, "apiKeyEnv": bundleProv.ApiKeyEnv, "models": []any{model}}
+	reasoning := bundleProv.Reasoning
+	if preset, found, err := presets.Find(pid); err != nil {
+		return false
+	} else if found {
+		if preset.API != bundleProv.API {
 			return false
 		}
+		reasoning = preset.DefaultReasoning
+		if len(preset.Compat) > 0 {
+			provider["compat"] = preset.Compat
+		}
+		if len(preset.ReasoningEfforts) > 0 {
+			efforts := map[string]any{}
+			for level, value := range preset.ReasoningEfforts {
+				if value == nil {
+					efforts[level] = nil
+				} else {
+					efforts[level] = *value
+				}
+			}
+			model["reasoningEfforts"] = efforts
+		}
 	}
-
-	userBaseURL := firstNonEmpty(mappingStringValue(userProv, "baseURL"), mappingStringValue(userProv, "baseUrl"))
-	if normalizeEndpointURL(userBaseURL) != normalizeEndpointURL(bundleProv.BaseURL) {
+	if reasoning != "" {
+		provider["reasoning"] = reasoning
+	}
+	expected := map[string]any{"id": "llm-pi-ai", "config": map[string]any{"providers": map[string]any{pid: provider}}}
+	var got map[string]any
+	if row.Decode(&got) != nil || !reflect.DeepEqual(got, expected) {
 		return false
 	}
-
-	userApiKeyEnv := strings.TrimSpace(mappingStringValue(userProv, "apiKeyEnv"))
-	userApiKey := strings.TrimSpace(mappingStringValue(userProv, "apiKey"))
-	if bundleProv.ApiKeyEnv != "" && userApiKeyEnv != bundleProv.ApiKeyEnv {
-		return false
-	}
-	if bundleProv.ApiKey != "" && userApiKey != "" && userApiKey != bundleProv.ApiKey {
-		return false
-	}
-	if bundleProv.ApiKey == "" && userApiKey != "" {
-		return false
-	}
-
-	userAPI := strings.TrimSpace(mappingStringValue(userProv, "api"))
-	if bundleProv.API != "" && userAPI != "" && userAPI != bundleProv.API {
-		return false
-	}
-
-	modelsNode := mappingValueNode(userProv, "models")
-	if modelsNode == nil || modelsNode.Kind != yaml.SequenceNode || len(modelsNode.Content) != 1 {
-		return false
-	}
-	singleModel := modelsNode.Content[0]
-	if singleModel.Kind != yaml.MappingNode {
-		return false
-	}
-	singleModelID := strings.TrimSpace(mappingStringValue(singleModel, "id"))
-	if singleModelID == "" {
-		return false
-	}
-	for _, bMid := range bundleProv.ModelIDs {
-		if bMid == singleModelID {
+	for _, id := range bundleProv.ModelIDs {
+		if id == mid {
 			return true
 		}
 	}

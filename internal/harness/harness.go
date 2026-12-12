@@ -332,20 +332,21 @@ func (p *Process) Stop() error {
 		return nil
 	}
 	p.mu.Lock()
-	if p.stopped {
-		p.mu.Unlock()
-		return nil
-	}
+	alreadyStopping := p.stopped
 	p.stopped = true
 	p.mu.Unlock()
 
 	var err error
-	if p.child != nil && p.child.stop != nil {
+	if !alreadyStopping && p.child != nil && p.child.stop != nil {
 		err = p.child.stop(p.shutdownTimeout)
 	}
 	select {
 	case <-p.exitCh:
 	case <-time.After(p.shutdownTimeout + time.Second):
+		p.mu.Lock()
+		p.stopped = false
+		p.mu.Unlock()
+		return errors.Join(err, fmt.Errorf("timeout waiting for backend exit: %w", context.DeadlineExceeded))
 	}
 	return err
 }

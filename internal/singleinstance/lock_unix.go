@@ -17,6 +17,29 @@ import (
 )
 
 func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
+	// Keep the keyed lock for interoperability with older shells, and use a
+	// second invariant inode for case aliases, bind mounts and other app IDs.
+	home, err := os.OpenFile(filepath.Join(lockDir, ".singleinstance.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(home.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = home.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
+			_ = notifyUnixPrimary(unixSocketPath(key, lockDir))
+			return nil, ErrAlreadyRunning
+		}
+		return nil, err
+	}
+	keyed, err := acquireKeyed(key, lockDir, onWake)
+	if err != nil {
+		_ = home.Close()
+		return nil, err
+	}
+	return &Guard{closeFn: sync.OnceValue(func() error { return errors.Join(keyed.Close(), home.Close()) })}, nil
+}
+
+func acquireKeyed(key, lockDir string, onWake func()) (*Guard, error) {
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("singleinstance: create lock dir: %w", err)
 	}
@@ -24,7 +47,7 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 	lockPath := filepath.Join(lockDir, ".dsh-sora-"+key+".lock")
 	sockPath := unixSocketPath(key, lockDir)
 
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("singleinstance: open lock file: %w", err)
 	}

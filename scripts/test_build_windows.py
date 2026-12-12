@@ -29,6 +29,19 @@ class BuildWindowsTests(unittest.TestCase):
         self.assertIn("$LOCALAPPDATA\\DSH Sora", script)
         self.assertIn("Unicode True", script)
 
+    def test_nsis_manifest_and_nonempty_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "runtime/node").mkdir(parents=True)
+            (root / "runtime/node/node.exe").touch()
+            script = render_nsis_script("Example", "app.exe", root, root.parent / "setup.exe")
+            self.assertNotIn('RMDir /r', script)
+            self.assertNotIn('File /r', script)
+            self.assertIn('FindFirst', script)
+            self.assertIn('Abort "Please choose an empty', script)
+            self.assertIn(r'Delete "$INSTDIR\runtime\node\node.exe"', script)
+            self.assertLess(script.index(r'RMDir "$INSTDIR\runtime\node"'), script.index(r'RMDir "$INSTDIR\runtime"'))
+
     def test_nsis_brand_validation_blocks_directive_injection(self) -> None:
         for evil in (
             'Evil"\nExecWait "calc.exe"\n"',

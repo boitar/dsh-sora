@@ -510,7 +510,7 @@ func copyTreeWithRoots(srcRoot, dstRoot *os.Root) (map[string]migratedFileDigest
 			}
 
 			// Skip known transient lock files, sockets, pipes, and device nodes.
-			if isTransientMigrationEntry(name, mode) {
+			if isTransientMigrationEntry(relPath, mode) {
 				continue
 			}
 
@@ -745,7 +745,7 @@ func measureMigratableSource(srcPath string) (int, uint64, error) {
 			if mode&os.ModeSymlink != 0 {
 				return fmt.Errorf("%w: %s", errSourceSymlink, relPath)
 			}
-			if isTransientMigrationEntry(name, mode) {
+			if isTransientMigrationEntry(relPath, mode) {
 				continue
 			}
 			if info.IsDir() {
@@ -781,12 +781,24 @@ func isTransientMigrationEntry(name string, mode fs.FileMode) bool {
 	if mode&(os.ModeSocket|os.ModeNamedPipe|os.ModeDevice) != 0 {
 		return true
 	}
-	lower := strings.ToLower(name)
-	if lower == ".singleinstance.lock" {
+	if mode.IsDir() && !strings.Contains(name, "/") {
+		if _, suffix, ok := strings.Cut(name, ".dsh-migrating-"); ok && len(suffix) == 16 && strings.Trim(suffix, "0123456789abcdef") == "" {
+			return true
+		}
+	}
+	if strings.Contains(name, "/") || !mode.IsRegular() {
+		return false
+	}
+	if name == ".singleinstance.lock" {
 		return true
 	}
-	if strings.HasSuffix(lower, ".lock") || strings.HasSuffix(lower, ".sock") || strings.HasSuffix(lower, ".wake.json") {
-		return true
+	if !strings.HasPrefix(name, ".dsh-sora-") {
+		return false
+	}
+	for _, suffix := range []string{".lock", ".sock", ".wake.json"} {
+		if key, ok := strings.CutSuffix(strings.TrimPrefix(name, ".dsh-sora-"), suffix); ok && key != "" && strings.Trim(key, "0123456789abcdef") == "" {
+			return true
+		}
 	}
 	return false
 }

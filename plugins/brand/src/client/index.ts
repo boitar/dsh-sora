@@ -10,6 +10,7 @@
 import { DEFAULT_BRAND_NAME, DEFAULT_BRAND_SVG, svgToDataUri } from '../logo.ts'
 import {
   applyDshHome,
+  waitForDshHome,
   fetchBridgeConfig,
   formatByteSize,
   inspectDshHome,
@@ -30,6 +31,7 @@ import {
 export { BRAND_ABOUT_MESSAGES, resolveLocale, t } from './locales.ts'
 export {
   applyDshHome,
+  waitForDshHome,
   fetchBridgeConfig,
   formatByteSize,
   inspectDshHome,
@@ -590,7 +592,8 @@ export function createDataDirectoryRow(localeSvc?: LocaleServiceLike) {
       setApplying(true)
       setErrorText(null)
       try {
-        await applyDshHome(bridge.csrfToken, report.targetDir, mode)
+        const { opId } = await applyDshHome(bridge.csrfToken, report.targetDir, mode)
+        if (opId) await waitForDshHome(bridge.csrfToken, opId)
       } catch (err) {
         setApplying(false)
         const msg = err instanceof Error && err.message ? err.message : t(locale, 'dataDir.error.generic')

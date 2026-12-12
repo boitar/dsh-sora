@@ -78,6 +78,33 @@ def render_nsis_script(app_name: str, exe_name: str, source_dir: Path, out_insta
     safe_out = escape_nsis_string(str(out_installer.resolve()))
     if any(ch in safe_source or ch in safe_out for ch in ("\r", "\n", "\x00")):
         raise ValueError("Unsafe newline or NUL in NSIS path")
+    directories = {Path(".")}
+    files = []
+    for entry in sorted(source_dir.rglob("*")):
+        rel = entry.relative_to(source_dir)
+        if entry.is_symlink() or any(ch in str(rel) for ch in '*?"\\:\r\n'):
+            raise ValueError(f"Unsafe NSIS entry: {rel}")
+        if entry.is_dir():
+            directories.add(rel)
+        elif entry.is_file():
+            files.append(rel)
+        else:
+            raise ValueError(f"Unsupported NSIS entry: {rel}")
+
+    def suffix(rel: Path) -> str:
+        return "".join("\\" + escape_nsis_string(part) for part in rel.parts)
+
+    install = [f'  CreateDirectory "$INSTDIR{suffix(d)}"' for d in sorted(directories) if d.parts]
+    uninstall = []
+    previous = None
+    for rel in files:
+        if previous != rel.parent:
+            install.append(f'  SetOutPath "$INSTDIR{suffix(rel.parent)}"')
+            previous = rel.parent
+        install.append(f'  File "{safe_source}{suffix(rel)}"')
+        uninstall.append(f'  Delete "$INSTDIR{suffix(rel)}"')
+    cleanup = [f'  RMDir "$INSTDIR{suffix(d)}"'
+               for d in sorted(directories, key=lambda d: (len(d.parts), d), reverse=True)]
     return f"""Unicode True
 Name "{safe_app_name}"
 OutFile "{safe_out}"
@@ -88,15 +115,30 @@ Page directory
 Page instfiles
 
 Section "Install"
-  SetOutPath "$INSTDIR"
-  File /r "{safe_source}\\*.*"
+  IfFileExists "$INSTDIR\\*.*" 0 ready
+  FindFirst $0 $1 "$INSTDIR\\*.*"
+  checkEntry:
+    StrCmp $1 "" empty
+    StrCmp $1 "." nextEntry
+    StrCmp $1 ".." nextEntry
+    FindClose $0
+    Abort "Please choose an empty installation directory."
+  nextEntry:
+    FindNext $0 $1
+    Goto checkEntry
+  empty:
+    FindClose $0
+  ready:
+{chr(10).join(install)}
   CreateShortCut "$SMPROGRAMS\\{safe_app_name}.lnk" "$INSTDIR\\{safe_exe_name}"
   WriteUninstaller "$INSTDIR\\Uninstall.exe"
 SectionEnd
 
 Section "Uninstall"
   Delete "$SMPROGRAMS\\{safe_app_name}.lnk"
-  RMDir /r "$INSTDIR"
+{chr(10).join(uninstall)}
+  Delete "$INSTDIR\\Uninstall.exe"
+{chr(10).join(cleanup)}
 SectionEnd
 """
 

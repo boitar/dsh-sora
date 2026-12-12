@@ -29,28 +29,26 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 		return nil, fmt.Errorf("singleinstance: create lock dir: %w", err)
 	}
 
-	mutexName, err := windows.UTF16PtrFromString(`Local\DSHSora_` + key)
-	if err != nil {
-		return nil, fmt.Errorf("singleinstance: utf16 mutex name: %w", err)
-	}
-
+	// A fixed file in the physical directory also excludes other logon
+	// sessions, mapped drive aliases and alternate volume spellings.
 	wakePath := filepath.Join(lockDir, ".dsh-sora-"+key+".wake.json")
-
-	handle, err := windows.CreateMutex(nil, false, mutexName)
-	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
-		if handle != 0 {
-			_ = windows.CloseHandle(handle)
-		}
-		_ = notifyWindowsPrimary(wakePath)
-		return nil, ErrAlreadyRunning
-	}
+	lock, err := os.OpenFile(filepath.Join(lockDir, ".singleinstance.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
-		return nil, fmt.Errorf("singleinstance: CreateMutex: %w", err)
+		return nil, err
+	}
+	err = windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+	if err != nil {
+		_ = lock.Close()
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			_ = notifyWindowsPrimary(wakePath)
+			return nil, ErrAlreadyRunning
+		}
+		return nil, fmt.Errorf("singleinstance: LockFileEx: %w", err)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = windows.CloseHandle(handle)
+		_ = lock.Close()
 		return nil, fmt.Errorf("singleinstance: listen loopback wake port: %w", err)
 	}
 
@@ -77,7 +75,7 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 					closeErr = err
 				}
 				_ = os.Remove(wakePath)
-				if err := windows.CloseHandle(handle); err != nil && closeErr == nil {
+				if err := lock.Close(); err != nil && closeErr == nil {
 					closeErr = err
 				}
 			})

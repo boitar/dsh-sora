@@ -293,3 +293,14 @@ func TestBuildChildEnvRootFSHelper(t *testing.T) {
 		t.Fatalf("DSH_SORA_ROOTFS_HELPER = %q (ok=%v), want %q", binVal, binOK, wantExe)
 	}
 }
+
+func TestStopRequiresConfirmedExit(t *testing.T) {
+	p := &Process{exitCh: make(chan struct{})}
+	if err := p.Stop(); err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatal(err)
+	}
+	close(p.exitCh)
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+}

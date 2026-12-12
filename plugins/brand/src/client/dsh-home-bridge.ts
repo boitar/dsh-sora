@@ -168,7 +168,7 @@ export async function applyDshHome(
   targetDir: string,
   mode: DSHHomeApplyMode,
   fetchImpl: FetchLike = globalThis.fetch,
-): Promise<{ readonly accepted: boolean; readonly targetDir: string; readonly mode: DSHHomeApplyMode }> {
+): Promise<{ readonly opId?: string; readonly accepted: boolean; readonly targetDir: string; readonly mode: DSHHomeApplyMode }> {
   const resp = await fetchImpl(DSH_HOME_APPLY_PATH, {
     method: 'POST',
     headers: {
@@ -181,6 +181,7 @@ export async function applyDshHome(
   const data = (await resp.json().catch(() => ({}))) as {
     ok?: boolean
     accepted?: boolean
+    opId?: string
     targetDir?: string
     mode?: DSHHomeApplyMode
     error?: string
@@ -190,7 +191,28 @@ export async function applyDshHome(
   }
   return {
     accepted: true,
+    opId: data.opId,
     targetDir: data.targetDir || targetDir,
     mode: data.mode || mode,
+  }
+}
+
+export async function waitForDshHome(
+  csrfToken: string,
+  opId: string,
+  fetchImpl: FetchLike = globalThis.fetch,
+): Promise<void> {
+  for (;;) {
+    const response = await fetchImpl('/__dsh_sora/api/dsh-home/status?opId=' + encodeURIComponent(opId), {
+      headers: { [BRIDGE_HEADER_NAME]: '1', [CSRF_HEADER_NAME]: csrfToken },
+      cache: 'no-store',
+    }).catch(() => null)
+    // During relaunch the old proxy disconnects. Keep the restart hint visible.
+    if (!response) return
+    const op = await response.json().catch(() => null)
+    if (!op) return
+    if (!response.ok || op.status === 'failed') throw new Error(op.error || 'Directory change failed')
+    if (op.status !== 'running') return
+    await new Promise(resolve => setTimeout(resolve, 400))
   }
 }

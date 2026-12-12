@@ -63,10 +63,10 @@ type dshHomeTransitionDeps struct {
 }
 
 // executeDSHHomeTransition runs the transactional switch/migrate lifecycle:
-// 1. Validate replacement executable & capture pre-change shell.json snapshot before any mutation.
-// 2. Stop backend -> optional data migration -> persist new shell.json.
-// 3. Start replacement process; if starting fails, strictly roll back shell.json to its
-//    exact pre-change state (restoring bytes or removing if previously absent) and recover backend.
+//  1. Validate replacement executable & capture pre-change shell.json snapshot before any mutation.
+//  2. Stop backend -> optional data migration -> persist new shell.json.
+//  3. Start replacement process; if starting fails, strictly roll back shell.json to its
+//     exact pre-change state (restoring bytes or removing if previously absent) and recover backend.
 func executeDSHHomeTransition(req proxy.DSHHomeApplyRequest, deps dshHomeTransitionDeps) error {
 	logf := deps.Logf
 	if logf == nil {
@@ -139,7 +139,13 @@ func executeDSHHomeTransition(req proxy.DSHHomeApplyRequest, deps dshHomeTransit
 
 	if deps.StopBackend != nil {
 		if stopErr := deps.StopBackend(); stopErr != nil {
-			logf("warning: stop DSH backend before %s: %v", req.Mode, stopErr)
+			cause := fmt.Errorf("stop backend before %s: %w", req.Mode, stopErr)
+			if deps.RecoverBackend != nil {
+				if err := deps.RecoverBackend("stop", cause); err != nil {
+					return err
+				}
+			}
+			return cause
 		}
 	}
 
@@ -301,6 +307,18 @@ func main() {
 				return nil
 			},
 			RecoverBackend: func(stage string, cause error) error {
+				if stage == "stop" {
+					procMu.Lock()
+					active := proc
+					procMu.Unlock()
+					if active != nil {
+						select {
+						case <-active.ExitCh():
+						default:
+							return cause
+						} // Never run two backends on one home.
+					}
+				}
 				log.Printf("error: DSH_HOME %s failed at %s: %v (shell.json preserved/rolled back; restarting original backend)", req.Mode, stage, cause)
 				recCtx, recCancel := context.WithTimeout(context.Background(), 45*time.Second)
 				defer recCancel()

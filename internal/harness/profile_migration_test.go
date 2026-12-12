@@ -162,7 +162,7 @@ func TestMigrateLegacyProviderPatchRemovesSetupStub(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := MigrateLegacyProviderPatch(dshHome, runtimeDir)
+	out, err := PrepareProfileAndMigrate(dshHome, runtimeDir)
 	if err != nil {
 		t.Fatalf("migration failed: %v", err)
 	}
@@ -173,6 +173,13 @@ func TestMigrateLegacyProviderPatchRemovesSetupStub(t *testing.T) {
 	afterBytes, err := os.ReadFile(patchPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	backups, _ := filepath.Glob(patchPath + ".backup-*")
+	if len(backups) != 1 {
+		t.Fatal(backups)
+	}
+	if data, err := os.ReadFile(backups[0]); err != nil || string(data) != stubPatch {
+		t.Fatal("missing original snapshot")
 	}
 	afterText := string(afterBytes)
 	if strings.Contains(afterText, "llm-pi-ai") {
@@ -317,5 +324,32 @@ func TestMigrateLegacyProviderPatchFailSafeOnCorruptYAMLAndSymlink(t *testing.T)
 	}
 	if _, err := MigrateLegacyProviderPatch(home2, runtimeDir); err == nil {
 		t.Fatalf("expected symlink cordis.patch.yml to be rejected")
+	}
+}
+
+func TestPreserveCustomizedSetupRow(t *testing.T) {
+	for _, extra := range []string{"            contextWindow: 32768", "            maxTokens: 128", "            defaultReasoning: medium", "        compat: {custom: true}", "        reasoning: high", "            custom: true"} {
+		t.Run(strings.TrimSpace(extra), func(t *testing.T) {
+			home, rt := t.TempDir(), t.TempDir()
+			writeBundleFixture(t, rt, sampleBundleYAML)
+			path := filepath.Join(home, "profiles", "web", "cordis.patch.yml")
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			content := strings.Split(sampleBundleYAML, "            contextWindow")[0]
+			if strings.HasPrefix(extra, "            ") {
+				content += extra + "\n"
+			} else {
+				content = strings.Replace(content, "        models:", extra+"\n        models:", 1)
+			}
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := PrepareProfileAndMigrate(home, rt)
+			data, _ := os.ReadFile(path)
+			if err != nil || out.Action == "removed_stub" || !strings.Contains(string(data), strings.TrimSpace(extra)) {
+				t.Fatalf("%v %+v %s", err, out, data)
+			}
+		})
 	}
 }

@@ -77,6 +77,7 @@ func TestSingleInstanceConcurrentContendersAndStableLockInode(t *testing.T) {
 	var initialStat os.FileInfo
 	if runtime.GOOS != "windows" {
 		absDir, _ := filepath.Abs(dir)
+		absDir, _ = filepath.EvalSymlinks(absDir)
 		lockFilePath = filepath.Join(dir, ".dsh-sora-"+instanceKey(appID, absDir)+".lock")
 		initialStat, err = os.Stat(lockFilePath)
 		if err != nil {
@@ -150,5 +151,34 @@ func TestSingleInstanceConcurrentContendersAndStableLockInode(t *testing.T) {
 		if err != nil || !os.SameFile(initialStat, finalStat) {
 			t.Fatalf("lock file inode did not remain stable across concurrent rounds")
 		}
+	}
+}
+
+func TestPhysicalDirectoryAliases(t *testing.T) {
+	dir := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if runtime.GOOS == "darwin" {
+		var err error
+		dir, err = os.MkdirTemp("/tmp", "instance-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(dir)
+		alias = "/private" + dir
+	} else if err := os.Symlink(dir, alias); err != nil {
+		t.Skip(err)
+	}
+	g, err := Acquire("alias", dir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if other, err := Acquire("alternate", dir, nil); !errors.Is(err, ErrAlreadyRunning) {
+		other.Close()
+		t.Fatal(err)
+	}
+	if other, err := Acquire("alias", alias, nil); !errors.Is(err, ErrAlreadyRunning) {
+		other.Close()
+		t.Fatal(err)
 	}
 }
