@@ -14,7 +14,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readdir, rename, stat, writeFile } from 'node:fs/promises'
+import { lstat, readdir, link, unlink, rename, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { isCrossPlatformAbsolutePath } from './workspace-match.ts'
@@ -126,8 +126,17 @@ function isSessionArtifactFile(name: string): boolean {
   )
 }
 
+export async function artifactExists(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isFile()
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
+  }
+}
+
 /** List all existing session IDs mounted in `$DSH_HOME/sessions/` (3-tier project/session layout). */
-export async function listExistingTargetSessionIds(dshHome: string): Promise<Set<string>> {
+export async function listExistingTargetSessionIds(dshHome: string, paths = new Map<string, string>()): Promise<Set<string>> {
   const ids = new Set<string>()
   const root = sessionsRootDir(dshHome)
   let topEntries
@@ -150,21 +159,32 @@ export async function listExistingTargetSessionIds(dshHome: string): Promise<Set
       for (const child of children) {
         if (child.isFile() && isSessionArtifactFile(child.name)) {
           hasDirectArtifact = true
+          paths.set(entry.name, join(subPath, child.name))
         } else if (child.isDirectory()) {
-          ids.add(child.name)
+          for (const filename of [V4_ZSTD_FILENAME, V4_PLAIN_FILENAME]) {
+            const path = join(subPath, child.name, filename)
+            if (await artifactExists(path)) {
+              ids.add(child.name)
+              paths.set(child.name, path)
+              break
+            }
+          }
         }
       }
       // Also recognize legacy 2-tier dirs during dedup scans without ever writing 2-tier.
       if (hasDirectArtifact) {
         ids.add(entry.name)
       }
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() && isSessionArtifactFile(entry.name)) {
       const stripped = entry.name
         .replace(/\.v\d+\.jsonl\.zstd$/, '')
         .replace(/\.jsonl\.zstd$/, '')
         .replace(/\.v\d+\.jsonl$/, '')
         .replace(/\.jsonl$/, '')
-      if (stripped.length > 0) ids.add(stripped)
+      if (stripped.length > 0) {
+        ids.add(stripped)
+        paths.set(stripped, join(root, entry.name))
+      }
     }
   }
   return ids
@@ -585,11 +605,16 @@ export async function readV4SessionFile(
   return decodeV4Log(raw, isZstd, { maxOutputBytes: maxBytes })
 }
 
-async function writeAtomicInRoot(rootDir: string, filePath: string, bytes: Buffer): Promise<string> {
+async function writeAtomicInRoot(rootDir: string, filePath: string, bytes: Buffer, exclusive = false): Promise<string> {
   const safePath = await ensureSafeWriteTarget(rootDir, filePath)
   const tmpPath = `${safePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
   await writeFile(tmpPath, bytes, { mode: 0o600 })
-  await rename(tmpPath, safePath)
+  if (exclusive) {
+    // Publish without replacing a target concurrently created after enumeration.
+    try { await link(tmpPath, safePath) } finally { await unlink(tmpPath) }
+  } else {
+    await rename(tmpPath, safePath)
+  }
   return safePath
 }
 
@@ -604,6 +629,7 @@ function sessionLockKey(dshHome: string, sessionId: string): string {
  * target session with symlink-safe directory validation and read-back verification.
  */
 export async function persistNewV4Session(params: {
+  readonly onPersisted?: (lastSeq: number, path?: string) => void
   readonly dshHome: string
   readonly targetSessionId: string
   readonly session: DiscoveredSession
@@ -629,6 +655,7 @@ export async function persistNewV4Session(params: {
 
     if (params.hostPersistence?.createSession) {
       await params.hostPersistence.createSession(header, events)
+      params.onPersisted?.(nextSeq - 1)
       if (params.hostPersistence.attachSession) {
         await params.hostPersistence.attachSession(params.targetSessionId, {
           source: params.session.source,
@@ -643,7 +670,7 @@ export async function persistNewV4Session(params: {
     const root = sessionsRootDir(params.dshHome)
     const outPath = sessionArtifactPath(params.dshHome, params.targetSessionId, params.compression, header.cwd)
     const payload = encodeV4Log(header, events, params.compression)
-    const safeOutPath = await writeAtomicInRoot(root, outPath, payload)
+    const safeOutPath = await writeAtomicInRoot(root, outPath, payload, true)
 
     // Read-back verification to guarantee valid Zstd/JSONL roundtrip.
     const verified = await readV4SessionFile(safeOutPath)
@@ -651,6 +678,7 @@ export async function persistNewV4Session(params: {
       throw new Error(`Read-back verification failed for ${safeOutPath}`)
     }
 
+    params.onPersisted?.(nextSeq - 1, safeOutPath)
     if (params.hostPersistence?.attachSession) {
       await params.hostPersistence.attachSession(params.targetSessionId, {
         source: params.session.source,
@@ -684,12 +712,12 @@ export async function appendV4SessionMessages(params: {
       const { events, nextSeq } = buildV4Events(params.newMessages, {
         source: params.source,
         startSeq: params.startSeq,
-        startTurn: Math.max(1, Math.floor(params.startSeq / 4) + 1),
+        startTurn: 0, // Relative turns, rebased by the native write handle.
         includeTitle: false,
         includeSystemHead: false,
       })
-      await params.hostPersistence.appendEvents(params.targetSessionId, events)
-      return { lastSeq: nextSeq - 1 }
+      const persisted = await params.hostPersistence.appendEvents(params.targetSessionId, events)
+      return { lastSeq: persisted ?? nextSeq - 1 }
     }
 
     const root = sessionsRootDir(params.dshHome)

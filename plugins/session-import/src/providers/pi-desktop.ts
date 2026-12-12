@@ -116,7 +116,7 @@ function parseDesktopMessageRow(row: Record<string, unknown>): NormalizedMessage
     const toolCalls: NormalizedToolCall[] = []
     if (typeof row.tool_calls === 'string' && row.tool_calls.trim().startsWith('[')) {
       try {
-        const parsed = JSON.parse(row.tool_calls) as Array<Record<string, unknown>>
+        const parsed = JSON.parse(row.tool_calls) as Iterable<Record<string, unknown>>
         for (const tc of parsed) {
           const callId = String(tc.id ?? tc.callId ?? '')
           const name = String(tc.name ?? 'tool')
@@ -156,7 +156,7 @@ function parseDesktopMessageRow(row: Record<string, unknown>): NormalizedMessage
   return undefined
 }
 
-function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSession[] {
+async function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
@@ -187,9 +187,8 @@ function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSe
 
     const sessionRows = db
       .prepare(`SELECT * FROM ${sessionTable} ${whereClause} ${orderSession}`)
-      .all() as Array<Record<string, unknown>>
+      .iterate() as Iterable<Record<string, unknown>>
 
-    if (sessionRows.length === 0) return []
 
     const msgOrder = msgCols.has('seq')
       ? 'ORDER BY seq ASC, rowid ASC'
@@ -205,11 +204,13 @@ function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSe
       const pathCol = ['path', 'cwd', 'directory', 'worktree', 'root_path'].find((c) => cols.has(c))
       if (!pathCol) continue
       try {
-        const rows = db.prepare(`SELECT id, ${pathCol} AS rel_path FROM ${relTable}`).all() as Array<{
+        const rows = db.prepare(`SELECT id, ${pathCol} AS rel_path FROM ${relTable}`).iterate() as Iterable<{
           id?: unknown
           rel_path?: unknown
         }>
+        let related = 0
         for (const r of rows) {
+          if (++related % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
           if (r.id != null && typeof r.rel_path === 'string' && r.rel_path.trim().length > 0) {
             relatedPathById.set(`${relTable}:${String(r.id)}`, r.rel_path.trim())
             relatedPathById.set(String(r.id), r.rel_path.trim())
@@ -221,12 +222,15 @@ function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSe
     }
 
     const sessions: DiscoveredSession[] = []
+    let rowsRead = 0
     for (const sRow of sessionRows) {
+      if (++rowsRead % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       const id = String(sRow.id ?? '')
       if (!id) continue
-      const msgRows = msgStmt.all(id) as Array<Record<string, unknown>>
+      const msgRows = msgStmt.iterate(id) as Iterable<Record<string, unknown>>
       const messages: NormalizedMessage[] = []
       for (const mRow of msgRows) {
+        if (++rowsRead % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
         const parsed = parseDesktopMessageRow(mRow)
         if (parsed) messages.push(parsed)
       }
@@ -291,7 +295,7 @@ export const piDesktopProvider: SessionProvider = {
     for (const dbPath of candidates) {
       const valid = await isValidSqliteFile(dbPath, ctx.maxFileBytes * 8, ctx.customDir)
       if (!valid) continue
-      sessions.push(...readPiDesktopDb(dbPath, ctx))
+      sessions.push(...await readPiDesktopDb(dbPath, ctx))
     }
 
     return sessions

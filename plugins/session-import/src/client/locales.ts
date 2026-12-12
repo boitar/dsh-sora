@@ -8,6 +8,8 @@ export type SupportedLocale = 'zh' | 'en'
 
 export const SESSION_IMPORT_MESSAGES = {
   zh: {
+    'actions.more': '显示更多',
+    'actions.expand': '展开全部',
     'panel.title': '数据导入',
     'panel.subtitle': '只读扫描本地 AI 编程工具的历史会话、Skill 技能与 MCP 服务配置，安全脱敏并一键迁入 DSH。',
     'tabs.sessions': '会话导入',
@@ -153,6 +155,8 @@ export const SESSION_IMPORT_MESSAGES = {
     'actions.resetPanel': '重置面板',
   },
   en: {
+    'actions.more': 'Show more',
+    'actions.expand': 'Expand all',
     'panel.title': 'Import',
     'panel.subtitle': 'Read-only scan for local coding agent sessions, Skills, and MCP servers with secret redaction and DSH integration.',
     'tabs.sessions': 'Sessions',

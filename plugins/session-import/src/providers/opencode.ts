@@ -128,7 +128,7 @@ async function resolveOpenCodeDbs(ctx: ProviderScanContext): Promise<string[]> {
   return await dedupExistingRealFiles(files)
 }
 
-function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSession[] {
+async function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
@@ -163,9 +163,9 @@ function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSes
 
     const sessionRows = db
       .prepare(`SELECT ${selectCols.join(', ')} ${fromClause} ${whereClause} ORDER BY ${orderCol} DESC`)
-      .all() as Array<Record<string, unknown>>
+      .iterate() as Iterable<Record<string, unknown>>
 
-    if (sessionRows.length === 0 || !tableExists(db, 'message')) return []
+    if (!tableExists(db, 'message')) return []
 
     const msgCols = getColumns(db, 'message')
     if (!msgCols.has('id') || !msgCols.has('session_id')) return []
@@ -186,14 +186,17 @@ function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSes
 
     const sessions: DiscoveredSession[] = []
 
+    let rowsRead = 0
     for (const sRow of sessionRows) {
+      if (++rowsRead % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       const sessionId = String(sRow.id ?? '')
       if (!sessionId) continue
 
-      const msgRows = msgStmt.all(sessionId) as Array<Record<string, unknown>>
+      const msgRows = msgStmt.iterate(sessionId) as Iterable<Record<string, unknown>>
       const messages: NormalizedMessage[] = []
 
       for (const mRow of msgRows) {
+        if (++rowsRead % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
         const msgData = safeJsonParse(mRow.data)
         const role = String(mRow.role ?? msgData.role ?? '').toLowerCase()
         const msgType = String(mRow.type ?? msgData.type ?? '').toLowerCase()
@@ -214,9 +217,10 @@ function readOpenCodeDb(dbPath: string, ctx: ProviderScanContext): DiscoveredSes
         const toolResults: NormalizedMessage[] = []
 
         if (partStmt) {
-          const parts = partStmt.all(String(mRow.id)) as Array<Record<string, unknown>>
+          const parts = partStmt.iterate(String(mRow.id)) as Iterable<Record<string, unknown>>
           let sawCompactionPart = false
           for (const pRow of parts) {
+            if (++rowsRead % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
             const pData = safeJsonParse(pRow.data)
             const pType = String(pRow.type ?? pData.type ?? '').toLowerCase()
 
@@ -354,7 +358,7 @@ export const opencodeProvider: SessionProvider = {
     for (const dbPath of candidates) {
       const valid = await isValidSqliteFile(dbPath, ctx.maxFileBytes * 8, ctx.customDir)
       if (!valid) continue
-      sessions.push(...readOpenCodeDb(dbPath, ctx))
+      sessions.push(...await readOpenCodeDb(dbPath, ctx))
     }
 
     return sessions

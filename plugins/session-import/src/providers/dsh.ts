@@ -183,6 +183,8 @@ export const dshProvider: SessionProvider = {
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
     const roots = await resolveDshRoots(ctx)
+    const activeRoot = ctx.customDir ? undefined : await canonicalComparePath(join(ctx.dshHome, 'sessions'))
+    let visited = 0
 
     // Prefer newest generation (e.g. session.v4.jsonl.zstd) when multiple generations coexist for the same sessionId.
     const bySessionId = new Map<string, { version: number; session: DiscoveredSession }>()
@@ -200,7 +202,13 @@ export const dshProvider: SessionProvider = {
       if (walked.truncated) ctx.onTruncated?.()
 
       for (const filePath of walked.files) {
+        if (++visited % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
         if (seenFiles.has(filePath)) continue
+        // Only skip canonical live logs. Historical roots and explicit backups
+        // still require bounded decoding and incremental comparison.
+        if (activeRoot && normalizePathForCompare(filePath).startsWith(activeRoot + '/')
+            && /^session\.v4\.jsonl(?:\.zstd)?$/.test(basename(filePath))
+            && ctx.activeSessionIds?.has(basename(dirname(filePath)))) continue
         seenFiles.add(filePath)
         try {
           const raw = await readFileBounded(filePath, ctx.maxFileBytes, rootDir)

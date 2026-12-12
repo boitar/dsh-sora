@@ -221,20 +221,26 @@ export function deduplicateByFirstMessageWindow(
   const sorted = [...sessions].sort((a, b) => b.messages.length - a.messages.length || a.createdAt - b.createdAt)
   const kept: DiscoveredSession[] = []
 
+  const windows = new Map<string, Map<number, number>>()
+  const width = Math.max(1, windowMs)
   for (const cand of sorted) {
     const firstUser = cand.messages.find((m) => m.role === 'user')
     if (!firstUser) {
       kept.push(cand)
       continue
     }
-    const isDuplicate = kept.some((existing) => {
-      if ((existing.cwd ?? '') !== (cand.cwd ?? '')) return false
-      const existingFirst = existing.messages.find((m) => m.role === 'user')
-      if (!existingFirst) return false
-      if (existingFirst.content.trim() !== firstUser.content.trim()) return false
-      return Math.abs(existingFirst.timestamp - firstUser.timestamp) <= windowMs
+    const signature = JSON.stringify([cand.cwd ?? '', firstUser.content.trim()])
+    const buckets = windows.get(signature) ?? new Map<number, number>()
+    const stamp = firstUser.timestamp
+    const bucket = Math.floor(stamp / width)
+    // At most one retained timestamp per bucket. Check both boundary neighbors.
+    const duplicate = [bucket - 1, bucket, bucket + 1].some(key => {
+      const prior = buckets.get(key)
+      return prior !== undefined && Math.abs(prior - stamp) <= windowMs
     })
-    if (!isDuplicate) {
+    if (!duplicate) {
+      buckets.set(bucket, stamp)
+      windows.set(signature, buckets)
       kept.push(cand)
     }
   }
@@ -341,7 +347,9 @@ export const claudeCodeProvider: SessionProvider = {
     }
 
     const discovered: DiscoveredSession[] = []
+    let processed = 0
     for (const [sessionId, bucket] of mergedById.entries()) {
+      if (++processed % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       bucket.messages.sort((a, b) => a.timestamp - b.timestamp)
       if (bucket.messages.length === 0) continue
       const createdAt = bucket.messages[0]!.timestamp

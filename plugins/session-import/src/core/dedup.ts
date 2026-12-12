@@ -100,7 +100,10 @@ export function classifySession(
   const key = makeDedupKey(session.source, session.sourceSessionId)
   const entry = index.entries[key]
 
-  if (entry) {
+  if (entry && existingTargetIds.has(entry.targetSessionId)) {
+    if (entry.pendingAttach) {
+      return { status: 'new', existingCount: entry.messageCount, targetSessionId: entry.targetSessionId, diverged: false }
+    }
     const total = session.messages.length
     if (total === entry.messageCount) {
       const currentHash = computePrefixFingerprint(session.messages, total)

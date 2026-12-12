@@ -77,6 +77,8 @@ export const LOCALE_NAMESPACE = 'sessionImport'
 export const TASK_SIDEBAR_STATE_URL = './api/dsh-sora/task-sidebar/state'
 
 interface ReactLike {
+  memo?<T>(component: T): T
+  useRef<T>(initial: T): { current: T }
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
   Component?: new (props: Record<string, unknown>) => {
     props: Record<string, unknown>
@@ -933,6 +935,190 @@ function mcpSourceLabelKey(source: McpSourceId | SkillSourceId): SessionImportLo
   return `mcp.source.${source}` as SessionImportLocaleKey
 }
 
+export function projectImportResult(scan: ScanResult, result: ImportBatchResult): ScanResult {
+  const byKey = new Map(result.results.map(r => [r.key, r]))
+  const countsByStatus = { ...scan.countsByStatus }
+  const items = scan.items.map(item => {
+    const r = byKey.get(item.key)
+    if (!r || r.action === 'failed' || !r.targetSessionId) return item
+    countsByStatus[item.status]--
+    countsByStatus.imported++
+    return { ...item, status: 'imported' as const, existingCount: r.totalMessages, targetSessionId: r.targetSessionId }
+  })
+  return { ...scan, items, countsByStatus }
+}
+
+function SessionRow({ item, checked, locale, policyNowMs, activePolicy, override, toggleKey, toggleDisposition }: {
+  item: ScannedSessionItem
+  checked: boolean
+  locale: SupportedLocale
+  policyNowMs: number
+  activePolicy: SettlePolicy
+  override?: SettleDisposition
+  toggleKey: (key: string) => void
+  toggleDisposition: (key: string, decision: ReturnType<typeof resolveSessionSettleDisposition>) => void
+}) {
+  const React = getReact()
+  const renderWorkspaceCell = (item: ScannedSessionItem) => {
+    const ws = item.workspace
+    const status = ws?.status ?? 'nocwd'
+    const badgeKey = `workspace.${status}` as SessionImportLocaleKey
+    const primaryName = ws?.workspaceTitle ?? ws?.projectLabel ?? t(locale, 'workspace.ungrouped')
+    return React.createElement(
+      'div',
+      { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
+      React.createElement(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
+        React.createElement('span', { style: { fontWeight: 500 }, title: item.cwd ?? '' }, primaryName),
+        ws?.mergedFromWorktree
+          ? React.createElement(
+              'span',
+              { className: 'dsh-si-badge', 'data-tone': 'worktree' },
+              t(locale, 'workspace.worktreeMerged'),
+            )
+          : null,
+      ),
+      React.createElement(
+        'span',
+        { className: 'dsh-si-badge', 'data-tone': status, style: { alignSelf: 'flex-start' } },
+        t(locale, badgeKey),
+      ),
+    )
+  }
+
+  const isImported = item.status === 'imported'
+  const activityMs = resolveActivityMs(item)
+  const relAgeLabel = formatRelativeActivityLabel(locale, activityMs, policyNowMs)
+  const exactTimeTitle = activityMs !== null ? new Date(activityMs).toISOString() : ''
+  const decision = resolveSessionSettleDisposition(item, activePolicy, override ? { [item.key]: override } : {}, policyNowMs)
+  return React.createElement(
+    'tr',
+    { key: item.key, className: isImported ? 'dsh-si-row-imported' : undefined },
+    React.createElement(
+      'td',
+      null,
+      React.createElement('input', {
+        type: 'checkbox',
+        checked,
+        disabled: isImported,
+        onChange: () => toggleKey(item.key),
+      }),
+    ),
+    React.createElement('td', null, t(locale, sourceLabelKey(item.source))),
+    React.createElement('td', null, renderWorkspaceCell(item)),
+    React.createElement(
+      'td',
+      null,
+      React.createElement('div', { style: { fontWeight: 500 } }, item.title),
+      item.similar
+        ? React.createElement(
+            'span',
+            {
+              className: 'dsh-si-badge',
+              'data-tone': 'similar',
+              style: { marginTop: '3px' },
+              title: item.similar.matchedTitle,
+            },
+            t(locale, 'status.similar', { source: item.similar.matchedSource }),
+          )
+        : null,
+    ),
+    React.createElement(
+      'td',
+      {
+        style: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-secondary)' },
+        title: exactTimeTitle,
+      },
+      relAgeLabel,
+    ),
+    React.createElement(
+      'td',
+      null,
+      isImported
+        ? React.createElement('span', { style: { color: 'var(--dsw-alias-label-tertiary)' } }, '—')
+        : React.createElement(
+            'div',
+            { className: 'dsh-si-dest-wrap' },
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-si-dest-pill',
+                'data-disposition': decision.disposition,
+                'data-settle-toggle': item.key,
+                'data-settle-override': decision.overridden ? 'true' : undefined,
+                title: t(locale, 'disposition.toggleTitle'),
+                onClick: () => toggleDisposition(item.key, decision),
+              },
+              decision.disposition === 'active'
+                ? t(locale, 'disposition.active')
+                : t(locale, 'disposition.settled'),
+            ),
+            decision.overridden
+              ? React.createElement(
+                  'span',
+                  { className: 'dsh-si-manual-tag' },
+                  t(locale, 'disposition.manualTag'),
+                )
+              : null,
+          ),
+    ),
+    React.createElement(
+      'td',
+      { style: { fontVariantNumeric: 'tabular-nums' } },
+      String(item.messageCount),
+    ),
+    React.createElement('td', null, t(locale, statusLabelKey(item.status))),
+  )
+}
+
+function GroupCheckbox({ indeterminate, ...props }: Record<string, unknown>) {
+  const React = getReact()
+  const ref = React.useRef<HTMLInputElement | null>(null)
+  React.useEffect(() => {
+    if (ref.current) ref.current.indeterminate = Boolean(indeterminate)
+  }, [indeterminate])
+  return React.createElement('input', { ...props, ref })
+}
+
+function DirectoryInput({ initial, locale, scan, pick, disabled }: {
+  initial: string; locale: SupportedLocale; scan: (dir: string) => void; pick: () => void; disabled: boolean
+}) {
+  const React = getReact()
+  const [value, setValue] = React.useState(initial)
+  return React.createElement('div', { style: { display: 'contents' } },
+    React.createElement('input', {
+      className: 'dsh-si-input', value, type: 'text', placeholder: t(locale, 'customDir.placeholder'),
+      'aria-label': t(locale, 'customDir.label'),
+      onChange: (e: Event) => setValue((e.target as HTMLInputElement).value),
+    }),
+    React.createElement('button', { type: 'button', className: 'dsh-si-btn', disabled, onClick: pick }, t(locale, 'actions.pickDirectory')),
+    React.createElement('button', {
+      type: 'button', className: 'dsh-si-btn', disabled: disabled || !value.trim(),
+      onClick: () => scan(value.trim()),
+    }, t(locale, 'actions.scanCustomDir')),
+  )
+}
+
+function DaysInput({ initial, locale, onValue }: {
+  initial: string; locale: SupportedLocale; onValue: (value: string) => void
+}) {
+  const React = getReact()
+  const [value, setValue] = React.useState(initial)
+  return React.createElement('input', {
+    type: 'number', min: 1, max: 365, step: 1, value,
+    placeholder: t(locale, 'policy.customPlaceholder'),
+    'data-settle-custom-days': 'true',
+    'data-invalid': !parseCustomSettleDays(value).ok || undefined,
+    onChange: (e: Event) => {
+      const raw = (e.target as HTMLInputElement).value
+      setValue(raw)
+      onValue(raw)
+    },
+  })
+}
+
 function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: DesktopShellBridge) {
   return function SessionImportInteractivePanel(): unknown {
     const React = getReact()
@@ -946,14 +1132,18 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const [importing, setImporting] = React.useState(false)
     const [sourceFilter, setSourceFilter] = React.useState<ImportSourceId | 'all'>('all')
     const [viewMode, setViewMode] = React.useState<'grouped' | 'flat'>('grouped')
-    const [selectedKeys, setSelectedKeys] = React.useState<readonly string[]>([])
+    const [selectedKeys, setSelectedKeys] = React.useState<ReadonlySet<string>>(() => new Set())
     const [settlePreset, setSettlePreset] = React.useState<SettlePresetId>('7d')
     const [customDaysInput, setCustomDaysInput] = React.useState<string>(String(DEFAULT_SETTLE_DAYS))
     const [customDaysValue, setCustomDaysValue] = React.useState<number>(DEFAULT_SETTLE_DAYS)
-    const [customDaysInvalid, setCustomDaysInvalid] = React.useState<boolean>(false)
+    const [daysPending, setDaysPending] = React.useState(false)
+    const daysTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+    React.useEffect(() => () => clearTimeout(daysTimer.current), [])
     const [rowOverrides, setRowOverrides] = React.useState<Readonly<Record<string, SettleDisposition>>>({})
     const [policyNowMs, setPolicyNowMs] = React.useState<number>(() => Date.now())
     const [customDir, setCustomDir] = React.useState('')
+    const [pickerRevision, setPickerRevision] = React.useState(0)
+    const [limits, setLimits] = React.useState<Record<string, number>>({})
     const [savedDirs, setSavedDirs] = React.useState<readonly SavedDirEntry[]>([])
     const [canPickDirectory, setCanPickDirectory] = React.useState(false)
     const [fixedDrives, setFixedDrives] = React.useState<readonly string[]>([])
@@ -1054,7 +1244,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         setPolicyNowMs(Date.now())
         setRowOverrides({})
         const actionable = data.items.filter((it) => it.status !== 'imported').map((it) => it.key)
-        setSelectedKeys(actionable)
+        setSelectedKeys(new Set(actionable))
+        setLimits({})
       } catch (err) {
         setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
@@ -1080,6 +1271,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         }
         setBridgeNotice(false)
         setCustomDir(decision.path)
+        setPickerRevision(prev => prev + 1)
         await mutateSavedDir('add', decision.path, true)
         await runScan(decision.path)
       } catch (err) {
@@ -1234,6 +1426,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     }
 
     const hasInvalidCustomDays = isCustomDaysInputInvalid(settlePreset, customDaysInput)
+    const awaitingPolicy = settlePreset === 'custom' && daysPending
 
     const activePolicy: SettlePolicy = React.useMemo(
       () => policyFromPreset(settlePreset, customDaysValue),
@@ -1241,8 +1434,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     )
 
     const handleImport = async () => {
-      if (hasInvalidCustomDays) return
-      if (!canExecuteSessionImport({ importing, selectedCount: selectedKeys.length, settlePreset, customDaysInput })) return
+      if (hasInvalidCustomDays || awaitingPolicy || scanning) return
+      if (!canExecuteSessionImport({ importing, selectedCount: selectedKeys.size, settlePreset, customDaysInput })) return
       setImporting(true)
       setErrorMsg(null)
       setSettledCount(0)
@@ -1252,9 +1445,17 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           method: 'POST',
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ keys: selectedKeys }),
+          body: JSON.stringify({
+            keys: [...selectedKeys],
+            settleTargets: (scanResult?.items ?? []).flatMap(item => {
+              if (!selectedKeys.has(item.key)) return []
+              const { disposition } = resolveSessionSettleDisposition(item, activePolicy, rowOverrides, policyNowMs)
+              return disposition === 'settled' ? [{ key: item.key }]
+                : item.status === 'appendable' ? [{ key: item.key, active: true }] : []
+            }),
+          }),
         })
-        const data = (await resp.json()) as ImportBatchResult & { ok?: boolean; error?: string }
+        const data = (await resp.json()) as ImportBatchResult & { ok?: boolean; error?: string; settledCount?: number }
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
@@ -1271,14 +1472,13 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           Date.now(),
         )
         setActiveImportedCount(plan.keptActiveCount)
-        if (plan.settleTargets.length > 0 || plan.unsettleSessionIds.length > 0) {
-          const count = await settleImportedSessionsInTaskSidebar(
-            plan.settleTargets,
-            fetch,
-            plan.unsettleSessionIds,
-          )
-          setSettledCount(count)
-        }
+        setSettledCount(data.settledCount ?? 0)
+        setScanResult(prev => prev === scanResult && prev ? projectImportResult(prev, data) : prev)
+        setSelectedKeys(prev => {
+          const next = new Set(prev)
+          for (const r of data.results) if (r.action !== 'failed') next.delete(r.key)
+          return next
+        })
 
         // Immediately refresh DSH sessions & workspaces so imported groups appear without reload
         const sessionsSvc = safeGetService<SessionsRefreshLike>(ctx, 'sessions')
@@ -1288,7 +1488,6 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           typeof workspacesSvc?.refresh === 'function' ? workspacesSvc.refresh() : Promise.resolve(),
         ])
 
-        await runScan(safeTrim(customDir) || undefined)
       } catch (err) {
         setErrorMsg(t(locale, 'errors.importFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
@@ -1302,13 +1501,14 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       [allItems, sourceFilter],
     )
 
-    const selectedSet = React.useMemo(() => new Set(selectedKeys), [selectedKeys])
-
-    const toggleKey = (key: string) => {
-      setSelectedKeys((prev) =>
-        prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key],
-      )
-    }
+    const selectedSet = selectedKeys
+    const toggleKey = React.useMemo(() => (key: string) => {
+      setSelectedKeys(prev => {
+        const next = new Set(prev)
+        if (!next.delete(key)) next.add(key)
+        return next
+      })
+    }, [])
 
     const toggleGroupKeys = (keys: readonly string[], checked: boolean) => {
       setSelectedKeys((prev) => {
@@ -1317,7 +1517,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           if (checked) set.add(k)
           else set.delete(k)
         }
-        return [...set]
+        return set
       })
     }
 
@@ -1344,137 +1544,40 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       [allItems, selectedSet, activePolicy, rowOverrides, policyNowMs],
     )
 
-    const handleToggleRowDisposition = (item: ScannedSessionItem) => {
-      const decision = resolveSessionSettleDisposition(item, activePolicy, rowOverrides, policyNowMs)
-      setRowOverrides((prev) =>
-        toggleRowSettleOverride(prev, item.key, decision.defaultDisposition, decision.disposition),
-      )
-    }
+    const toggleDisposition = React.useMemo(() => (key: string, decision: ReturnType<typeof resolveSessionSettleDisposition>) => {
+      setRowOverrides(prev => toggleRowSettleOverride(prev, key, decision.defaultDisposition, decision.disposition))
+    }, [])
 
     const handleCustomDaysChange = (raw: string) => {
-      setCustomDaysInput(raw)
+      clearTimeout(daysTimer.current)
       const parsed = parseCustomSettleDays(raw)
-      if (parsed.ok) {
-        setCustomDaysValue(parsed.days)
-        setCustomDaysInvalid(false)
-      } else {
-        setCustomDaysInvalid(true)
+      if (!parsed.ok) {
+        setCustomDaysInput(raw)
+        setDaysPending(false)
+        return
       }
+      setDaysPending(true)
+      daysTimer.current = setTimeout(() => {
+        setCustomDaysInput(raw)
+        setCustomDaysValue(parsed.days)
+        setDaysPending(false)
+      }, 180)
     }
 
-    const renderWorkspaceCell = (item: ScannedSessionItem) => {
-      const ws = item.workspace
-      const status = ws?.status ?? 'nocwd'
-      const badgeKey = `workspace.${status}` as SessionImportLocaleKey
-      const primaryName = ws?.workspaceTitle ?? ws?.projectLabel ?? t(locale, 'workspace.ungrouped')
-      return React.createElement(
-        'div',
-        { style: { display: 'flex', flexDirection: 'column', gap: '3px' } },
-        React.createElement(
-          'div',
-          { style: { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
-          React.createElement('span', { style: { fontWeight: 500 }, title: item.cwd ?? '' }, primaryName),
-          ws?.mergedFromWorktree
-            ? React.createElement(
-                'span',
-                { className: 'dsh-si-badge', 'data-tone': 'worktree' },
-                t(locale, 'workspace.worktreeMerged'),
-              )
-            : null,
-        ),
-        React.createElement(
-          'span',
-          { className: 'dsh-si-badge', 'data-tone': status, style: { alignSelf: 'flex-start' } },
-          t(locale, badgeKey),
-        ),
-      )
-    }
-
-    const renderRow = (item: ScannedSessionItem) => {
-      const isImported = item.status === 'imported'
-      const checked = selectedSet.has(item.key)
-      const activityMs = resolveActivityMs(item)
-      const relAgeLabel = formatRelativeActivityLabel(locale, activityMs, policyNowMs)
-      const exactTimeTitle = activityMs !== null ? new Date(activityMs).toISOString() : ''
-      const decision = resolveSessionSettleDisposition(item, activePolicy, rowOverrides, policyNowMs)
-      return React.createElement(
-        'tr',
-        { key: item.key, className: isImported ? 'dsh-si-row-imported' : undefined },
-        React.createElement(
-          'td',
-          null,
-          React.createElement('input', {
-            type: 'checkbox',
-            checked,
-            disabled: isImported,
-            onChange: () => toggleKey(item.key),
-          }),
-        ),
-        React.createElement('td', null, t(locale, sourceLabelKey(item.source))),
-        React.createElement('td', null, renderWorkspaceCell(item)),
-        React.createElement(
-          'td',
-          null,
-          React.createElement('div', { style: { fontWeight: 500 } }, item.title),
-          item.similar
-            ? React.createElement(
-                'span',
-                {
-                  className: 'dsh-si-badge',
-                  'data-tone': 'similar',
-                  style: { marginTop: '3px' },
-                  title: item.similar.matchedTitle,
-                },
-                t(locale, 'status.similar', { source: item.similar.matchedSource }),
-              )
-            : null,
-        ),
-        React.createElement(
-          'td',
-          {
-            style: { fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-secondary)' },
-            title: exactTimeTitle,
-          },
-          relAgeLabel,
-        ),
-        React.createElement(
-          'td',
-          null,
-          isImported
-            ? React.createElement('span', { style: { color: 'var(--dsw-alias-label-tertiary)' } }, '—')
-            : React.createElement(
-                'div',
-                { className: 'dsh-si-dest-wrap' },
-                React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-si-dest-pill',
-                    'data-disposition': decision.disposition,
-                    'data-settle-toggle': item.key,
-                    'data-settle-override': decision.overridden ? 'true' : undefined,
-                    title: t(locale, 'disposition.toggleTitle'),
-                    onClick: () => handleToggleRowDisposition(item),
-                  },
-                  decision.disposition === 'active'
-                    ? t(locale, 'disposition.active')
-                    : t(locale, 'disposition.settled'),
-                ),
-                decision.overridden
-                  ? React.createElement(
-                      'span',
-                      { className: 'dsh-si-manual-tag' },
-                      t(locale, 'disposition.manualTag'),
-                    )
-                  : null,
-              ),
-        ),
-        React.createElement(
-          'td',
-          { style: { fontVariantNumeric: 'tabular-nums' } },
-          String(item.messageCount),
-        ),
-        React.createElement('td', null, t(locale, statusLabelKey(item.status))),
+    const Row = React.useMemo(() => React.memo ? React.memo(SessionRow) : SessionRow, [])
+    const renderRow = (item: ScannedSessionItem) => React.createElement(Row, {
+      key: item.key, item, checked: selectedSet.has(item.key), locale, policyNowMs, activePolicy,
+      override: rowOverrides[item.key], toggleKey, toggleDisposition,
+    })
+    const more = (key: string, count: number, page: number) => {
+      const limit = limits[key] ?? page
+      if (limit >= count) return null
+      const expand = (size: number) => setLimits(prev => ({ ...prev, [key]: size }))
+      return React.createElement('div', { className: 'dsh-si-toolbar' },
+        React.createElement('button', { type: 'button', className: 'dsh-si-btn', onClick: () => expand(limit + page) },
+          t(locale, 'actions.more') + ' (' + limit + '/' + count + ')'),
+        React.createElement('button', { type: 'button', className: 'dsh-si-btn', onClick: () => expand(count) },
+          t(locale, 'actions.expand')),
       )
     }
 
@@ -1973,7 +2076,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   {
                     type: 'button',
                     className: 'dsh-si-btn dsh-si-btn-primary',
-                    disabled: scanning,
+                    disabled: scanning || importing,
                     onClick: () => void runScan(''),
                   },
                   scanning ? t(locale, 'actions.scanning') : t(locale, 'actions.scanAll'),
@@ -1985,9 +2088,9 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                     className: 'dsh-si-btn',
                     disabled: visibleItems.length === 0,
                     onClick: () =>
-                      setSelectedKeys(
+                      setSelectedKeys(new Set(
                         visibleItems.filter((it) => it.status !== 'imported').map((it) => it.key),
-                      ),
+                      )),
                   },
                   t(locale, 'actions.selectActionable'),
                 ),
@@ -1996,8 +2099,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   {
                     type: 'button',
                     className: 'dsh-si-btn',
-                    disabled: selectedKeys.length === 0,
-                    onClick: () => setSelectedKeys([]),
+                    disabled: selectedKeys.size === 0,
+                    onClick: () => setSelectedKeys(new Set()),
                   },
                   t(locale, 'actions.clearSelection'),
                 ),
@@ -2010,29 +2113,10 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   className: 'dsh-si-custom-row',
                   'data-can-pick-directory': canPickDirectory ? 'true' : 'false',
                 },
-                React.createElement('input', {
-                  type: 'text',
-                  className: 'dsh-si-input',
-                  value: customDir,
-                  placeholder: t(locale, 'customDir.placeholder'),
-                  'aria-label': t(locale, 'customDir.label'),
-                  onChange: (e: Event) => setCustomDir((e.target as HTMLInputElement).value),
+                React.createElement(DirectoryInput, {
+                  key: pickerRevision, initial: customDir, locale, pick: handlePickDir, disabled: scanning || importing,
+                  scan: (dir: string) => { setCustomDir(dir); void runScan(dir) },
                 }),
-                React.createElement(
-                  'button',
-                  { type: 'button', className: 'dsh-si-btn', onClick: () => void handlePickDir() },
-                  t(locale, 'actions.pickDirectory'),
-                ),
-                React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-si-btn',
-                    disabled: scanning || !safeTrim(customDir),
-                    onClick: () => void runScan(safeTrim(customDir)),
-                  },
-                  t(locale, 'actions.scanCustomDir'),
-                ),
               ),
               bridgeNotice
                 ? React.createElement('div', { className: 'dsh-si-banner' }, t(locale, 'customDir.fallbackNotice'))
@@ -2196,17 +2280,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                     ? React.createElement(
                         'label',
                         { className: 'dsh-si-policy-custom' },
-                        React.createElement('input', {
-                          type: 'number',
-                          min: 1,
-                          max: 365,
-                          step: 1,
-                          value: customDaysInput,
-                          placeholder: t(locale, 'policy.customPlaceholder'),
-                          'data-settle-custom-days': 'true',
-                          'data-invalid': customDaysInvalid ? 'true' : undefined,
-                          onChange: (e: Event) => handleCustomDaysChange((e.target as HTMLInputElement).value),
-                        }),
+                        React.createElement(DaysInput, { initial: customDaysInput, locale, onValue: handleCustomDaysChange }),
                         React.createElement('span', null, t(locale, 'policy.customUnit')),
                       )
                     : null,
@@ -2216,8 +2290,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   { className: 'dsh-si-policy-meta' },
                   React.createElement(
                     'span',
-                    { style: customDaysInvalid && settlePreset === 'custom' ? { color: '#dc2626' } : undefined },
-                    customDaysInvalid && settlePreset === 'custom'
+                    { style: hasInvalidCustomDays ? { color: '#dc2626' } : undefined },
+                    hasInvalidCustomDays
                       ? t(locale, 'policy.customInvalid')
                       : activePolicy.mode === 'all-active'
                         ? t(locale, 'policy.hintAllActive')
@@ -2321,13 +2395,11 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                             React.createElement(
                               'label',
                               { className: 'dsh-si-check-label' },
-                              React.createElement('input', {
+                              React.createElement(GroupCheckbox, {
                                 type: 'checkbox',
                                 checked: allChecked,
                                 disabled: actionableKeys.length === 0,
-                                ref: (el: HTMLInputElement | null) => {
-                                  if (el) el.indeterminate = indeterminate
-                                },
+                                indeterminate,
                                 onChange: () => toggleGroupKeys(actionableKeys, !allChecked),
                               }),
                               React.createElement('span', null, group.label),
@@ -2357,8 +2429,9 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                                 React.createElement('th', null, t(locale, 'table.status')),
                               ),
                             ),
-                            React.createElement('tbody', null, ...group.items.map(renderRow)),
+                            React.createElement('tbody', null, ...group.items.slice(0, limits[gKey] ?? 20).map(renderRow)),
                           ),
+                          more(gKey, group.items.length, 20),
                         )
                       }),
                     )
@@ -2384,8 +2457,9 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                             React.createElement('th', null, t(locale, 'table.status')),
                           ),
                         ),
-                        React.createElement('tbody', null, ...visibleItems.map(renderRow)),
+                        React.createElement('tbody', null, ...visibleItems.slice(0, limits.flat ?? 50).map(renderRow)),
                       ),
+                      more('flat', visibleItems.length, 50),
                     ),
 
               // Warnings disclosure
@@ -2456,7 +2530,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                     className: 'dsh-si-btn dsh-si-btn-primary',
                     'data-import-submit': 'true',
                     'data-invalid-custom-days': hasInvalidCustomDays ? 'true' : undefined,
-                    disabled: !canExecuteSessionImport({
+                    disabled: scanning || awaitingPolicy || !canExecuteSessionImport({
                       importing,
                       selectedCount: selectedStats.total,
                       settlePreset,

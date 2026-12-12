@@ -106,6 +106,7 @@ export interface ScanResult {
 }
 
 export interface ProviderScanContext {
+  readonly activeSessionIds?: ReadonlySet<string>
   readonly homeDir: string
   readonly dshHome: string
   readonly env: Readonly<Record<string, string | undefined>>
@@ -148,7 +149,7 @@ export interface SessionFormatEventV4 {
 
 export interface HostSessionPersistence {
   createSession?(header: SessionFormatHeaderV4, events: readonly SessionFormatEventV4[]): Promise<void>
-  appendEvents?(sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void>
+  appendEvents?(sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void | number>
   attachSession?(sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void>
   hasSession?(sessionId: string): Promise<boolean>
   resolveWorkspaceCwd?(preferredCwd?: string): Promise<string | undefined>
@@ -190,6 +191,7 @@ export interface DedupIndexEntry {
   readonly targetSessionId: string
   readonly messageCount: number
   readonly prefixHash: string
+  readonly pendingAttach?: boolean
   readonly lastSeq: number
   readonly updatedAt: number
 }

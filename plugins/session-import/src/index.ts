@@ -45,7 +45,7 @@ import {
   type SkillImportSelection,
 } from './core/skills-import.ts'
 import {
-  classifyWorkspaceAssignment,
+  createWorkspaceMatcher,
   type ExistingWorkspaceInfo,
 } from './core/workspace-match.ts'
 import type {
@@ -54,6 +54,32 @@ import type {
   SessionFormatEventV4,
   SessionFormatHeaderV4,
 } from './core/types.ts'
+
+/** Rebase only event metadata. Never rewrite user messages or tool arguments. */
+export function rebaseAppendEvents(
+  existing: readonly SessionFormatEventV4[],
+  events: readonly SessionFormatEventV4[],
+): SessionFormatEventV4[] {
+  let maxTurn = 0
+  for (const ev of existing) {
+    const turn = (ev.data as { turn?: number } | undefined)?.turn
+    if (typeof turn === 'number' && Number.isSafeInteger(turn)) maxTurn = Math.max(maxTurn, turn)
+  }
+  const start = (existing.at(-1)?.seq ?? -1) + 1
+  const seqs = new Map(events.map((ev, i) => [ev.seq, start + i]))
+  const remap = (seq: number) => seqs.get(seq) ?? seq
+  return events.map((ev, i) => {
+    const data = { ...ev.data as Record<string, unknown> }
+    if (typeof data.turn === 'number') data.turn += maxTurn
+    for (const field of ['messageSeqs', 'sourceEventSeqs']) {
+      if (Array.isArray(data[field])) data[field] = data[field].map(remap)
+    }
+    return {
+      ...ev, seq: start + i, data,
+      ...(ev.sourceEventSeqs ? { sourceEventSeqs: ev.sourceEventSeqs.map(remap) } : {}),
+    }
+  })
+}
 
 export * from './core/types.ts'
 export * from './core/security.ts'
@@ -376,8 +402,9 @@ async function assertNoSymlinkStatePath(targetFile: string): Promise<void> {
 export async function persistSettleTargetsToTaskSidebarState(
   dshHome: string,
   targets: readonly SettleTarget[],
+  activeIds: readonly string[] = [],
 ): Promise<number> {
-  if (targets.length === 0) return 0
+  if (targets.length === 0 && !activeIds.length) return 0
   const statePath = resolve(dshHome, TASK_SIDEBAR_STATE_FILENAME)
   return withSharedTaskSidebarStateLock(statePath, async () => {
     await assertNoSymlinkStatePath(statePath)
@@ -433,7 +460,13 @@ export async function persistSettleTargetsToTaskSidebarState(
       sessions[target.sessionId] = { snoozedUntil: null, settledAt }
       applied += 1
     }
-    if (applied === 0) return 0
+    let cleared = false
+    for (const id of activeIds) {
+      if (!Object.hasOwn(sessions, id)) continue
+      delete sessions[id]
+      cleared = true
+    }
+    if (applied === 0 && !cleared) return 0
 
     const nextState = {
       ...current,
@@ -524,8 +557,13 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
      * - Existing local directory without workspace -> returns local realpath for dedicated creation
      * - Missing local directory or missing cwd -> returns `undefined` (NEVER attaches to `wsReg.list()[0]`)
      */
+    let matcher: ReturnType<typeof createWorkspaceMatcher> | undefined
+    const matchWorkspace = (cwd?: string) => {
+      matcher ??= createWorkspaceMatcher(listExistingWorkspaces())
+      return matcher(cwd)
+    }
     const resolveWorkspaceCwd = async (preferredCwd?: string): Promise<string | undefined> => {
-      const assignment = classifyWorkspaceAssignment(preferredCwd, listExistingWorkspaces())
+      const assignment = matchWorkspace(preferredCwd)
       if (assignment.status === 'matched' || assignment.status === 'create') {
         return assignment.resolvedCwd
       }
@@ -565,20 +603,15 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       : sp?.createSession?.bind(sp)
 
     const appendEvents = (hasNativePersistence && typeof sp?.open === 'function')
-      ? async (sessionId: string, events: readonly SessionFormatEventV4[]): Promise<void> => {
-          if (events.length === 0) return
+      ? async (sessionId: string, events: readonly SessionFormatEventV4[]): Promise<number> => {
           const handle = await sp!.open!(sessionId, 'write')
           try {
-            let nextSeq = events[0]!.seq
-            if (typeof handle.read === 'function') {
-              const existing = await handle.read()
-              nextSeq = existing.events.length > 0
-                ? existing.events[existing.events.length - 1]!.seq + 1
-                : 0
-            }
-            const renumbered = events.map((ev, idx) => ({ ...ev, seq: nextSeq + idx }))
-            await handle.append(renumbered)
+            if (!handle.read) throw new Error('Cannot read session tail from write handle')
+            const existing = await handle.read()
+            const appended = rebaseAppendEvents(existing.events, events)
+            if (appended.length) await handle.append(appended)
             await handle.flush()
+            return appended.at(-1)?.seq ?? existing.events.at(-1)?.seq ?? -1
           } finally {
             await handle.close()
           }
@@ -599,7 +632,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const attachSession = async (sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void> => {
       if (wsReg && typeof wsReg.create === 'function') {
         const cwdRaw = typeof metadata?.cwd === 'string' ? metadata.cwd : undefined
-        const assignment = classifyWorkspaceAssignment(cwdRaw, listExistingWorkspaces())
+        const assignment = matchWorkspace(cwdRaw)
         if (assignment.status === 'matched' && assignment.resolvedCwd) {
           const existingEntity = wsReg.list().find((w) => w.id === assignment.workspaceId)
             ?? (await wsReg.resolveByPath(assignment.resolvedCwd))
@@ -654,6 +687,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         : []
     const result = await engine.scan({
       dshHome,
+      hasSession: sourceCtx ? buildHostPersistence(sourceCtx)?.hasSession : undefined,
       maxFileBytes,
       existingWorkspaces,
       ...(sources ? { sources } : {}),
@@ -823,6 +857,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         .map((r) => [r.targetSessionId, r]),
     )
 
+    const activeIds: string[] = []
     const resolvedTargets = new Map<string, SettleTarget>()
     if (Array.isArray(body.settleTargets)) {
       for (const raw of body.settleTargets) {
@@ -832,6 +867,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         const sidStr = typeof rec.sessionId === 'string' ? rec.sessionId.trim() : ''
         const matched = (sidStr ? importedById.get(sidStr) : undefined)
           ?? (keyStr ? importedByKey.get(keyStr) : undefined)
+        if (rec.active === true) {
+          if (matched?.action === 'appended') activeIds.push(matched.targetSessionId)
+          continue
+        }
         const sessionId = sidStr || matched?.targetSessionId || ''
         if (!sessionId) continue
         const settledAt = isValidIsoUtcString(rec.settledAt)
@@ -865,8 +904,8 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
 
     const settleTargets = [...resolvedTargets.values()]
     let settledCount = 0
-    if (settleTargets.length > 0) {
-      settledCount = await persistSettleTargetsToTaskSidebarState(dshHome, settleTargets)
+    if (settleTargets.length > 0 || activeIds.length > 0) {
+      settledCount = await persistSettleTargetsToTaskSidebarState(dshHome, settleTargets, activeIds)
     }
 
     return {

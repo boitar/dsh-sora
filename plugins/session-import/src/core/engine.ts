@@ -14,8 +14,8 @@ import {
   deriveTargetSessionId,
   loadDedupIndex,
   makeDedupKey,
-  updateDedupIndexLocked,
-  upsertDedupEntry,
+  indexFilePath,
+  saveDedupIndex,
 } from './dedup.ts'
 import {
   partitionSavedDirs,
@@ -44,12 +44,13 @@ import type {
   SessionProvider,
 } from './types.ts'
 import {
-  classifyWorkspaceAssignment,
+  createWorkspaceMatcher,
   normalizePathForCompare,
   type ExistingWorkspaceInfo,
 } from './workspace-match.ts'
 import {
   appendV4SessionMessages,
+  artifactExists,
   listExistingTargetSessionIds,
   persistNewV4Session,
 } from './v4-writer.ts'
@@ -66,6 +67,7 @@ export interface EngineScanOptions {
   readonly maxFileBytes?: number
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
+  readonly hasSession?: (id: string) => Promise<boolean>
   readonly existingWorkspaces?: readonly ExistingWorkspaceInfo[]
 }
 
@@ -137,7 +139,11 @@ export class SessionImportEngine {
       }
     }
 
+    const index = await loadDedupIndex(dshHome)
+    const existingTargetIds = await listExistingTargetSessionIds(dshHome)
+    const match = createWorkspaceMatcher(options.existingWorkspaces ?? [])
     const ctx: ProviderScanContext = {
+      activeSessionIds: existingTargetIds,
       homeDir,
       dshHome,
       env,
@@ -199,9 +205,7 @@ export class SessionImportEngine {
       return isOmpPath ? s.source === 'omp' : s.source === 'pi'
     })
 
-    const index = await loadDedupIndex(dshHome)
-    const existingTargetIds = await listExistingTargetSessionIds(dshHome)
-    const existingWorkspaces = options.existingWorkspaces ?? []
+
 
     const countsBySource: Record<ImportSourceId, number> = {
       'pi': 0,
@@ -226,15 +230,19 @@ export class SessionImportEngine {
       return norm.length >= 8 ? norm : undefined
     }
 
-    this.lastDiscovered.clear()
+    const discovered = new Map<string, DiscoveredSession>()
+    let processed = 0
     const items: ScannedSessionItem[] = []
     const sigOwners = new Map<string, { readonly key: string; readonly title: string; readonly source: ImportSourceId; readonly status: ImportStatus }>()
 
     const classifiedList = []
     for (const session of allDiscovered) {
       const key = makeDedupKey(session.source, session.sourceSessionId)
-      if (this.lastDiscovered.has(key)) continue
-      this.lastDiscovered.set(key, session)
+      if (discovered.has(key)) continue
+      discovered.set(key, session)
+      if (++processed % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
+      const target = index.entries[key]?.targetSessionId
+      if (target && !existingTargetIds.has(target) && await options.hasSession?.(target)) existingTargetIds.add(target)
       const cls = classifySession(session, index, existingTargetIds)
       const sig = firstUserSig(session)
       if (sig) {
@@ -247,10 +255,11 @@ export class SessionImportEngine {
     }
 
     for (const { session, key, cls, sig } of classifiedList) {
+      if (++processed % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       countsBySource[session.source] += 1
       countsByStatus[cls.status] += 1
 
-      const workspace = classifyWorkspaceAssignment(session.cwd, existingWorkspaces)
+      const workspace = match(session.cwd)
       const owner = sig ? sigOwners.get(sig) : undefined
       const similar =
         cls.status === 'new' && owner && owner.key !== key
@@ -275,6 +284,7 @@ export class SessionImportEngine {
       })
     }
 
+    this.lastDiscovered = discovered
     items.sort((a, b) => b.updatedAt - a.updatedAt)
     return {
       items,
@@ -288,8 +298,7 @@ export class SessionImportEngine {
 
   /**
    * Import (or incrementally append) the selected keys from the most recent scan,
-   * or an explicit list of discovered sessions. Serializes critical sections per
-   * `(dshHome, dedupKey)` and updates the dedup index under an atomic path lock.
+   * or an explicit list of discovered sessions. Serializes batches per index so checkpoints cannot overwrite concurrent updates.
    */
   async importSessions(
     options: ImportBatchOptions,
@@ -305,147 +314,112 @@ export class SessionImportEngine {
               .filter((s): s is DiscoveredSession => s !== undefined)
           : [...this.lastDiscovered.values()])
 
-    const results: ImportItemResult[] = []
-    let imported = 0
-    let appended = 0
-    let skipped = 0
-    let failed = 0
+    const lock = 'dedup-index:' + resolve(indexFilePath(options.dshHome))
+    return withPathLock(lock, () => this.importBatch(options, targets, compression))
+  }
 
+  private async importBatch(
+    options: ImportBatchOptions,
+    targets: readonly DiscoveredSession[],
+    compression: 'zstd' | 'none',
+  ): Promise<ImportBatchResult> {
+    if (!targets.length) return { results: [], summary: { imported: 0, appended: 0, skipped: 0, failed: 0 } }
+    const index = await loadDedupIndex(options.dshHome)
+    const paths = new Map<string, string>()
+    const ids = await listExistingTargetSessionIds(options.dshHome, paths)
+    const host = options.hostPersistence
+    let dirty = false
+    const checkpoint = async () => {
+      if (!dirty) return
+      await saveDedupIndex(options.dshHome, index)
+      dirty = false
+    }
+    const results: ImportItemResult[] = []
+    const summary = { imported: 0, appended: 0, skipped: 0, failed: 0 }
     for (const session of targets) {
       const key = makeDedupKey(session.source, session.sourceSessionId)
-      const importKeyLock = `import:${resolve(options.dshHome)}:${key}`
-
-      const itemResult = await withPathLock(importKeyLock, async (): Promise<ImportItemResult> => {
-        const index = await loadDedupIndex(options.dshHome)
-        const existingTargetIds = await listExistingTargetSessionIds(options.dshHome)
-        const cls = classifySession(session, index, existingTargetIds)
-        const activityMs = resolveActivityMs(session)
-        const lastActivityAt = activityMs !== null ? resolveSettledAtIso(activityMs) : undefined
-
-        if (cls.status === 'imported') {
-          return {
-            key,
-            source: session.source,
-            sourceSessionId: session.sourceSessionId,
-            targetSessionId: cls.targetSessionId ?? session.sourceSessionId,
-            action: 'skipped',
-            addedMessages: 0,
-            totalMessages: session.messages.length,
-            ...(lastActivityAt ? { lastActivityAt } : {}),
-          }
+      const activity = resolveActivityMs(session)
+      const base = {
+        key, source: session.source, sourceSessionId: session.sourceSessionId,
+        totalMessages: session.messages.length,
+        ...(activity !== null ? { lastActivityAt: resolveSettledAtIso(activity) } : {}),
+      }
+      const prior = index.entries[key]
+      let targetSessionId = prior?.targetSessionId ?? deriveTargetSessionId(session.source, session.sourceSessionId)
+      const record = (lastSeq: number, pendingAttach = false, path?: string) => {
+        ids.add(targetSessionId)
+        if (path) paths.set(targetSessionId, path)
+        index.entries[key] = {
+          source: session.source, sourceSessionId: session.sourceSessionId, targetSessionId,
+          prefixHash: computePrefixFingerprint(session.messages), messageCount: session.messages.length,
+          lastSeq, updatedAt: Date.now(), ...(pendingAttach ? { pendingAttach: true } : {}),
         }
-
-        try {
-          if (cls.status === 'appendable' && cls.targetSessionId) {
-            const entry = index.entries[key]!
-            const delta = session.messages.slice(entry.messageCount)
-            const res = await appendV4SessionMessages({
-              dshHome: options.dshHome,
-              targetSessionId: cls.targetSessionId,
-              newMessages: delta,
-              startSeq: entry.lastSeq + 1,
-              compression,
-              cwd: session.cwd,
-              source: session.source,
-              hostPersistence: options.hostPersistence,
-            })
-            await updateDedupIndexLocked(options.dshHome, (cur) =>
-              upsertDedupEntry(cur, {
-                source: session.source,
-                sourceSessionId: session.sourceSessionId,
-                targetSessionId: cls.targetSessionId!,
-                messageCount: session.messages.length,
-                prefixHash: computePrefixFingerprint(session.messages, session.messages.length),
-                lastSeq: res.lastSeq,
-                updatedAt: Date.now(),
-              }),
-            )
-            return {
-              key,
-              source: session.source,
-              sourceSessionId: session.sourceSessionId,
-              targetSessionId: cls.targetSessionId,
-              action: 'appended',
-              addedMessages: delta.length,
-              totalMessages: session.messages.length,
-              ...(lastActivityAt ? { lastActivityAt } : {}),
-              ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
-            }
+        dirty = true
+      }
+      const importOne = async (): Promise<ImportItemResult> => {
+        const path = paths.get(targetSessionId)
+        if (path && !await artifactExists(path)) ids.delete(targetSessionId)
+        const mounted = host?.hasSession && await host.hasSession(targetSessionId)
+        if (mounted) {
+          ids.add(targetSessionId)
+          if (!prior) return { ...base, targetSessionId, action: 'skipped', addedMessages: 0 }
+        }
+        let recovered = false
+        if (prior?.pendingAttach && ids.has(targetSessionId)) {
+          if (!host?.attachSession) throw new Error('Session attachment service unavailable')
+          if (computePrefixFingerprint(session.messages, prior.messageCount) !== prior.prefixHash) {
+            throw new Error('Source changed before session attachment could be retried')
           }
-
-          // Brand-new (or diverged) session.
-          const divergedSuffix = cls.diverged ? String(Date.now()) : undefined
-          let targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, divergedSuffix)
-          if (existingTargetIds.has(targetSessionId)) {
-            targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, `${Date.now()}-${Math.random()}`)
-          }
-          if (options.hostPersistence?.hasSession && await options.hostPersistence.hasSession(targetSessionId)) {
-            return {
-              key,
-              source: session.source,
-              sourceSessionId: session.sourceSessionId,
-              targetSessionId,
-              action: 'skipped',
-              addedMessages: 0,
-              totalMessages: session.messages.length,
-              ...(lastActivityAt ? { lastActivityAt } : {}),
-            }
-          }
-
-          const res = await persistNewV4Session({
-            dshHome: options.dshHome,
-            targetSessionId,
-            session,
-            compression,
-            hostPersistence: options.hostPersistence,
+          const cwd = await host.resolveWorkspaceCwd?.(session.cwd) ?? session.cwd
+          await host.attachSession(targetSessionId, {
+            source: session.source, sourceSessionId: session.sourceSessionId,
+            title: session.title, cwd, ...(path ? { artifactPath: path } : {}),
           })
-          await updateDedupIndexLocked(options.dshHome, (cur) =>
-            upsertDedupEntry(cur, {
-              source: session.source,
-              sourceSessionId: session.sourceSessionId,
-              targetSessionId,
-              messageCount: session.messages.length,
-              prefixHash: computePrefixFingerprint(session.messages, session.messages.length),
-              lastSeq: res.lastSeq,
-              updatedAt: Date.now(),
-            }),
-          )
-          return {
-            key,
-            source: session.source,
-            sourceSessionId: session.sourceSessionId,
-            targetSessionId,
-            action: 'imported',
-            addedMessages: session.messages.length,
-            totalMessages: session.messages.length,
-            ...(lastActivityAt ? { lastActivityAt } : {}),
-            ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
-          }
-        } catch (err) {
-          return {
-            key,
-            source: session.source,
-            sourceSessionId: session.sourceSessionId,
-            targetSessionId: cls.targetSessionId ?? '',
-            action: 'failed',
-            addedMessages: 0,
-            totalMessages: session.messages.length,
-            ...(lastActivityAt ? { lastActivityAt } : {}),
-            error: err instanceof Error ? err.message : String(err),
-          }
+          index.entries[key] = { ...prior, pendingAttach: false }
+          dirty = recovered = true
         }
-      })
-
-      results.push(itemResult)
-      if (itemResult.action === 'imported') imported += 1
-      else if (itemResult.action === 'appended') appended += 1
-      else if (itemResult.action === 'skipped') skipped += 1
-      else failed += 1
+        const cls = classifySession(session, index, ids)
+        if (cls.status === 'imported') {
+          return { ...base, targetSessionId: cls.targetSessionId!, action: recovered ? 'imported' : 'skipped',
+            addedMessages: 0, ...(path ? { artifactPath: path } : {}) }
+        }
+        if (cls.status === 'appendable' && prior) {
+          const delta = session.messages.slice(prior.messageCount)
+          const res = await appendV4SessionMessages({
+            dshHome: options.dshHome, targetSessionId, newMessages: delta, startSeq: prior.lastSeq + 1,
+            compression, cwd: session.cwd, source: session.source, hostPersistence: host,
+          })
+          record(res.lastSeq, false, res.artifactPath)
+          return { ...base, targetSessionId, action: 'appended', addedMessages: delta.length,
+            ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}) }
+        }
+        if (cls.diverged || ids.has(targetSessionId)) {
+          targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, Date.now() + '-' + Math.random())
+        }
+        const res = await persistNewV4Session({
+          dshHome: options.dshHome, targetSessionId, session, compression, hostPersistence: host,
+          onPersisted: (seq, path) => record(seq, Boolean(host?.attachSession), path),
+        })
+        if (index.entries[key]?.pendingAttach) index.entries[key] = { ...index.entries[key]!, pendingAttach: false }
+        return { ...base, targetSessionId, action: 'imported', addedMessages: session.messages.length,
+          ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}) }
+      }
+      let result: ImportItemResult
+      try {
+        result = await importOne()
+      } catch (err) {
+        if (index.entries[key]?.pendingAttach) await checkpoint()
+        result = { ...base, targetSessionId, action: 'failed', addedMessages: 0,
+          error: err instanceof Error ? err.message : String(err) }
+      }
+      results.push(result)
+      summary[result.action]++
+      if (results.length % 20 === 0) {
+        await checkpoint()
+        await new Promise<void>(resolve => setImmediate(resolve))
+      }
     }
-
-    return {
-      results,
-      summary: { imported, appended, skipped, failed },
-    }
+    await checkpoint()
+    return { results, summary }
   }
 }

@@ -874,7 +874,17 @@ describe('@dsh-sora/dsh-session-import', () => {
                 async close() { closed = true },
               }
             },
-            async stat() { return null },
+            async stat(id) { return createdHeaders.find(h => h.id === id) },
+            async open(id, access) {
+              assert.equal(id, createdHeaders[0].id)
+              assert.equal(access, 'write')
+              return {
+                async read() { return { events: appendedBatches.flat() } },
+                async append(events) { appendedBatches.push(events) },
+                async flush() {},
+                async close() {},
+              }
+            },
           },
           workspaceRegistry: {
             list() { return [] },
@@ -918,6 +928,31 @@ describe('@dsh-sora/dsh-session-import', () => {
         assert.equal(closed, true)
         assert.equal(attachedToWs.length, 1)
         assert.equal(attachedToWs[0].sid, impResp.body.results[0].targetSessionId)
+        // The title fixture above includes two additional user-role metadata
+        // messages. Use a fresh one-turn source for the append regression.
+        const single = (await readFile(join(codexDir, 'rollout-live.jsonl'), 'utf8'))
+          .replace('cx-live', 'cx-turns').split('\n').filter((_, i) => i !== 1 && i !== 2).join('\n')
+        await writeFile(join(codexDir, 'rollout-live.jsonl'), single)
+        const oneTurn = await postJson(API_SCAN_PATH, { sources: ['codex'], customDir: codexDir })
+        createdHeaders.length = appendedBatches.length = 0
+        const key = oneTurn.body.items[0].key
+        assert.equal((await postJson(API_IMPORT_PATH, { keys: [key] })).body.summary.imported, 1)
+        appendedBatches.push([{ type: 'session/title', seq: 71, data: { title: 'local' } }])
+        const extra = [
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'second turn' }] },
+          { type: 'function_call', name: 'example', call_id: 'call-2', arguments: '{}' },
+          { type: 'function_call_output', call_id: 'call-2', output: 'ok' },
+        ].map((payload, i) => JSON.stringify({ type: 'response_item', timestamp: 1735006010000 + i, payload }))
+        await writeFile(join(codexDir, 'rollout-live.jsonl'), extra.join('\n') + '\n', { flag: 'a' })
+        await postJson(API_SCAN_PATH, { sources: ['codex'], customDir: codexDir })
+        const appended = await postJson(API_IMPORT_PATH, { keys: [key] })
+        assert.equal(appended.body.summary.appended, 1, JSON.stringify(appended.body))
+        const log = appendedBatches.flat()
+        assert.equal(appendedBatches[2][0].seq, 72)
+        assert.deepEqual(log.filter(e => e.type === 'turn/start').map(e => e.data.turn), [1, 2])
+        const call = log.find(e => e.type === 'tool/call')
+        assert.deepEqual(log.find(e => e.type === 'tool/result').sourceEventSeqs, [call.seq])
+        assert.equal((await loadDedupIndex(dshHome)).entries[key].lastSeq, log.at(-1).seq)
       } finally {
         dispose()
       }
@@ -2915,14 +2950,14 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
 
       // First render to initialize hooks, then select a mock item via state & click custom preset
       let tree = renderPanel()
-      // Seed a scanResult with 1 actionable item and select it (indices: scanResult=1, selectedKeys=5)
+      // Seed a scanResult with 1 actionable item and select it (indices: scanResult=1, selectedKeys=6)
       states[1] = {
         items: [{ key: 'k1', source: 'pi', title: 'Test', status: 'new', updatedAt: Date.now(), messageCount: 2 }],
         warnings: [],
         countsBySource: { pi: 1 },
         countsByStatus: { new: 1, appendable: 0, imported: 0 },
       }
-      states[5] = ['k1']
+      states[6] = new Set(['k1'])
       tree = renderPanel()
       let nodes = walk(tree)
 
@@ -2933,7 +2968,8 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
       nodes = walk(tree)
 
       for (const bad of ['', '0', '366', '-1', 'abc']) {
-        const inputEl = nodes.find((n) => n.props?.['data-settle-custom-days'] === 'true')
+        const child = nodes.find(n => n.type?.name === 'DaysInput')
+        const inputEl = child.type(child.props)
         assert.ok(inputEl)
         inputEl.props.onChange({ target: { value: bad } })
         tree = renderPanel()
@@ -2950,12 +2986,145 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
 
         // Directly invoking onClick MUST still be blocked by handleImport hard guard (zero fetch calls)
         await submitBtn.props.onClick()
-        assert.equal(fetchCalls, 0, `handleImport must block fetch for invalid custom days ${JSON.stringify(bad)}`)
+        assert.equal(fetchCalls, 0, 'invalid input must not submit')
       }
+
+      const items = Array.from({ length: 65 }, (_, i) => ({
+        key: 'pi:' + i, source: 'pi', title: 'Test', status: 'new', updatedAt: 1700000000000, messageCount: 2,
+      }))
+      states[1] = { ...states[1], items, countsByStatus: { new: 65, appendable: 0, imported: 0 } }
+      states[6] = new Set(items.map(it => it.key))
+      nodes.find(n => n.props?.['data-settle-preset'] === '7d').props.onClick()
+      nodes = walk(renderPanel())
+      const rows = () => nodes.filter(n => n.type?.name === 'SessionRow').length
+      assert.equal(rows(), 20)
+      nodes.find(n => n.children.includes('平铺列表')).props.onClick()
+      nodes = walk(renderPanel())
+      assert.equal(rows(), 50)
+      nodes.find(n => n.children.includes('展开全部')).props.onClick()
+      nodes = walk(renderPanel())
+      assert.equal(rows(), 65)
+      const requests = []
+      globalThis.fetch = async (url, init) => {
+        const body = JSON.parse(init.body)
+        requests.push({ url, body })
+        return Response.json({ ok: true, results: body.keys.map(key => ({ key, targetSessionId: key, action: 'imported', totalMessages: 2 })),
+          summary: { imported: 65 }, settledCount: 65 })
+      }
+      nodes.find(n => n.props?.['data-import-submit']).props.onClick()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(requests.length, 1)
+      assert.match(requests[0].url, /session-import\/import$/)
+      assert.equal(requests[0].body.keys.length, 65)
+      assert.equal(requests[0].body.settleTargets.length, 65)
+      assert.equal(states[1].countsByStatus.imported, 65)
+      assert.equal(states[6].size, 0)
     } finally {
       if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
       else globalThis.__DSH_TEST_REACT__ = prevReact
       globalThis.fetch = prevFetch
     }
   })
+})
+
+function sampleSession(n, cwd) {
+  return {
+    source: 'pi', sourceSessionId: 'test-' + n, title: 'Session ' + n, cwd,
+    createdAt: 1700000000000, updatedAt: 1700000000100, sourcePaths: [],
+    messages: [{ role: 'user', content: 'Hello ' + n, timestamp: 1700000000000 }],
+  }
+}
+
+it('retries only failed attachment and reimports after physical deletion', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  try {
+    let attempts = 0
+    const engine = new SessionImportEngine([{ id: 'pi', scan: async () => [sampleSession(1, homeDir)] }])
+    const opts = { dshHome, homeDir, sources: ['pi'], env: {}, fixedDrives: [] }
+    const hostPersistence = { async attachSession() { if (++attempts === 1) throw new Error('workspace unavailable') } }
+    const scan = await engine.scan(opts)
+    const key = scan.items[0].key
+    const first = await engine.importSessions({ dshHome, hostPersistence })
+    assert.equal(first.summary.failed, 1)
+    const entry = (await loadDedupIndex(dshHome)).entries[key]
+    assert.equal(entry.pendingAttach, true)
+    assert.equal(entry.targetSessionId, first.results[0].targetSessionId)
+    assert.equal((await engine.scan(opts)).items[0].status, 'new')
+    const retry = await engine.importSessions({ dshHome, hostPersistence })
+    assert.equal(retry.summary.imported, 1)
+    assert.equal(retry.results[0].targetSessionId, entry.targetSessionId)
+    assert.equal(attempts, 2)
+    assert.equal((await readdir(join(dshHome, 'sessions'), { recursive: true })).filter(p => p.endsWith('.zstd')).length, 1)
+    assert.equal((await engine.scan(opts)).items[0].status, 'imported')
+    await rm(retry.results[0].artifactPath)
+    assert.equal((await engine.scan(opts)).items[0].status, 'new')
+    const again = await engine.importSessions({ dshHome, hostPersistence })
+    assert.equal(again.summary.imported, 1)
+    assert.equal(again.summary.skipped, 0)
+    assert.equal(attempts, 3)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it('bounds workspace probes, directory enumerations and index checkpoints for 20 projects / 50 sessions', async t => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const fs = (await import('node:fs')).default
+  const fsp = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const workspaces = Array.from({ length: 20 }, (_, i) => ({ id: String(i), path: join(homeDir, 'project-' + i) }))
+  const sessions = Array.from({ length: 50 }, (_, i) => sampleSession(i, workspaces[i % 20].path))
+  const engine = new SessionImportEngine([{ id: 'pi', scan: async () => sessions }])
+  const originals = []
+  let reads = 0, writes = 0, probes = 0
+  const track = (obj, prop, count) => {
+    const fn = obj[prop]
+    originals.push(() => { obj[prop] = fn })
+    obj[prop] = Object.assign((...args) => { count(...args); return fn(...args) }, fn)
+  }
+  try {
+    for (const ws of workspaces) await mkdir(ws.path, { recursive: true })
+    track(fsp, 'readdir', () => reads++)
+    track(fsp, 'rename', (_, dest) => { if (dest.endsWith('session-import-index.json')) writes++ })
+    for (const name of ['lstatSync', 'realpathSync']) track(fs, name, () => probes++)
+    syncBuiltinESMExports()
+    const scan = await engine.scan({ homeDir, dshHome, env: {}, fixedDrives: [], existingWorkspaces: workspaces })
+    assert.equal(scan.items.length, 50)
+    assert.ok(probes < 50, String(probes))
+    reads = 0
+    const result = await engine.importSessions({ dshHome })
+    assert.equal(result.summary.imported, 50)
+    assert.equal(writes, 3)
+    assert.equal((await engine.importSessions({ dshHome })).summary.skipped, 50)
+    assert.equal(writes, 3)
+    assert.ok(reads < 100, String(reads))
+    t.diagnostic(JSON.stringify({ probes, reads, writes }))
+  } finally {
+    originals.forEach(fn => fn())
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('skips live v4 decompression but validates explicitly selected archives', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  try {
+    const engine = new SessionImportEngine()
+    const dir = join(dshHome, 'sessions', '_no-cwd', 'live')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'session.v4.jsonl.zstd'), 'invalid compressed frame')
+    const opts = { dshHome, homeDir, env: {}, sources: ['dsh'], fixedDrives: [] }
+    assert.equal((await engine.scan(opts)).warnings.length, 0)
+    assert.equal((await engine.scan({ ...opts, customDir: dir })).warnings.length, 1)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+it('projects only successful items, retaining failed rows for retry', async () => {
+  const { projectImportResult } = await import('../src/client/index.ts')
+  const scan = { countsByStatus: { new: 1, appendable: 1, imported: 0 }, items: [{ key: 'a', status: 'new' }, { key: 'b', status: 'appendable' }] }
+  const next = projectImportResult(scan, { results: [
+    { key: 'a', action: 'failed' }, { key: 'b', action: 'appended', targetSessionId: 'real', totalMessages: 7 },
+  ] })
+  assert.deepEqual(next.countsByStatus, { new: 1, appendable: 0, imported: 1 })
+  assert.equal(next.items[0], scan.items[0])
+  assert.equal(next.items[1].existingCount, 7)
+  assert.equal(next.items[1].targetSessionId, 'real')
 })

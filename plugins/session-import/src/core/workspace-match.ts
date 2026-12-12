@@ -263,73 +263,92 @@ export function classifyWorkspaceAssignment(
   rawCwd: string | undefined,
   existingWorkspaces: readonly ExistingWorkspaceInfo[] = [],
 ): WorkspaceAssignment {
-  if (!isCrossPlatformAbsolutePath(rawCwd)) {
-    return { status: 'nocwd' }
+  return createWorkspaceMatcher(existingWorkspaces)(rawCwd)
+}
+
+export function createWorkspaceMatcher(existingWorkspaces: readonly ExistingWorkspaceInfo[]) {
+  const directories = new Map<string, string | undefined>()
+  const localDir = (path: string) => {
+    if (!directories.has(path)) directories.set(path, isExistingLocalDirectory(path))
+    return directories.get(path)
   }
-
-  const trimmedCwd = rawCwd.trim()
-  const localReal = isExistingLocalDirectory(trimmedCwd)
-  let effectiveLocal = localReal
-  let mergedFromWorktree = false
-
-  if (localReal) {
-    const mainRepo = resolveGitWorktreeMainRepo(localReal)
-    if (mainRepo && normalizePathForCompare(mainRepo) !== normalizePathForCompare(localReal)) {
-      effectiveLocal = mainRepo
-      mergedFromWorktree = true
-    }
-  }
-
-  const targetCompare = normalizePathForCompare(effectiveLocal ?? trimmedCwd)
-
-  // Longest-prefix match against existing workspaces
-  let bestWs: ExistingWorkspaceInfo | undefined
-  let bestLen = -1
-  let bestWsPath: string | undefined
-
+  const roots = new Map<string, { ws: ExistingWorkspaceInfo; path: string }>()
   for (const ws of existingWorkspaces) {
     if (!isCrossPlatformAbsolutePath(ws.path)) continue
-    const wsLocalReal = isExistingLocalDirectory(ws.path)
-    const wsCompare = normalizePathForCompare(wsLocalReal ?? ws.path)
-    const isExact = targetCompare === wsCompare
-    const isChild =
-      wsCompare === '/'
-        ? targetCompare.startsWith('/')
-        : targetCompare.startsWith(`${wsCompare}/`)
-    if ((isExact || isChild) && wsCompare.length > bestLen) {
-      bestLen = wsCompare.length
-      bestWs = ws
-      bestWsPath = wsLocalReal ?? ws.path
-    }
+    const path = localDir(ws.path) ?? ws.path
+    const key = normalizePathForCompare(path)
+    if (!roots.has(key)) roots.set(key, { ws, path })
+  }
+  const assignments = new Map<string, WorkspaceAssignment>()
+  return (cwd?: string): WorkspaceAssignment => {
+    const key = cwd?.trim() ?? ''
+    if (!assignments.has(key)) assignments.set(key, classify(key))
+    return assignments.get(key)!
   }
 
-  if (bestWs) {
-    return {
-      status: 'matched',
-      workspaceId: bestWs.id,
-      workspaceTitle: bestWs.title || extractProjectBasename(bestWs.path) || bestWs.path,
-      resolvedCwd: bestWsPath ?? bestWs.path,
-      originalCwd: trimmedCwd,
-      ...(mergedFromWorktree ? { mergedFromWorktree: true } : {}),
-      projectLabel: bestWs.title || extractProjectBasename(bestWs.path),
+  function classify(rawCwd: string): WorkspaceAssignment {
+    if (!isCrossPlatformAbsolutePath(rawCwd)) {
+      return { status: 'nocwd' }
     }
-  }
 
-  if (effectiveLocal) {
-    const label = extractProjectBasename(effectiveLocal)
+    const trimmedCwd = rawCwd.trim()
+    const localReal = localDir(trimmedCwd)
+    let effectiveLocal = localReal
+    let mergedFromWorktree = false
+
+    if (localReal) {
+      const mainRepo = resolveGitWorktreeMainRepo(localReal)
+      if (mainRepo && normalizePathForCompare(mainRepo) !== normalizePathForCompare(localReal)) {
+        effectiveLocal = mainRepo
+        mergedFromWorktree = true
+      }
+    }
+
+    const targetCompare = normalizePathForCompare(effectiveLocal ?? trimmedCwd)
+
+    // Longest-prefix match against existing workspaces
+    let bestWs: ExistingWorkspaceInfo | undefined
+    let bestWsPath: string | undefined
+    let prefix = targetCompare
+    while (prefix) {
+      const match = roots.get(prefix)
+      if (match) {
+        bestWs = match.ws
+        bestWsPath = match.path
+        break
+      }
+      const slash = prefix.lastIndexOf('/')
+      if (slash < 0 || prefix === '/' || /^[a-z]:\/$/.test(prefix)) break
+      prefix = slash === 0 ? '/' : slash === 2 && prefix[1] === ':' ? prefix.slice(0, 3) : prefix.slice(0, slash)
+    }
+    if (bestWs) {
+      return {
+        status: 'matched',
+        workspaceId: bestWs.id,
+        workspaceTitle: bestWs.title || extractProjectBasename(bestWs.path) || bestWs.path,
+        resolvedCwd: bestWsPath ?? bestWs.path,
+        originalCwd: trimmedCwd,
+        ...(mergedFromWorktree ? { mergedFromWorktree: true } : {}),
+        projectLabel: bestWs.title || extractProjectBasename(bestWs.path),
+      }
+    }
+
+    if (effectiveLocal) {
+      const label = extractProjectBasename(effectiveLocal)
+      return {
+        status: 'create',
+        resolvedCwd: effectiveLocal,
+        originalCwd: trimmedCwd,
+        ...(mergedFromWorktree ? { mergedFromWorktree: true } : {}),
+        ...(label ? { projectLabel: label } : {}),
+      }
+    }
+
+    const label = extractProjectBasename(trimmedCwd)
     return {
-      status: 'create',
-      resolvedCwd: effectiveLocal,
+      status: 'missing',
       originalCwd: trimmedCwd,
-      ...(mergedFromWorktree ? { mergedFromWorktree: true } : {}),
       ...(label ? { projectLabel: label } : {}),
     }
-  }
-
-  const label = extractProjectBasename(trimmedCwd)
-  return {
-    status: 'missing',
-    originalCwd: trimmedCwd,
-    ...(label ? { projectLabel: label } : {}),
   }
 }
