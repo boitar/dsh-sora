@@ -202,17 +202,23 @@ export async function waitForDshHome(
   opId: string,
   fetchImpl: FetchLike = globalThis.fetch,
 ): Promise<void> {
-  for (;;) {
-    const response = await fetchImpl('/__dsh_sora/api/dsh-home/status?opId=' + encodeURIComponent(opId), {
-      headers: { [BRIDGE_HEADER_NAME]: '1', [CSRF_HEADER_NAME]: csrfToken },
-      cache: 'no-store',
-    }).catch(() => null)
-    // During relaunch the old proxy disconnects. Keep the restart hint visible.
-    if (!response) return
-    const op = await response.json().catch(() => null)
-    if (!op) return
-    if (!response.ok || op.status === 'failed') throw new Error(op.error || 'Directory change failed')
-    if (op.status !== 'running') return
-    await new Promise(resolve => setTimeout(resolve, 400))
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), 60_000)
+  try {
+    for (let attempt = 0; attempt < 150 && !controller.signal.aborted; attempt++) {
+      const response = await fetchImpl('/__dsh_sora/api/dsh-home/status?opId=' + encodeURIComponent(opId), {
+        headers: { [BRIDGE_HEADER_NAME]: '1', [CSRF_HEADER_NAME]: csrfToken },
+        cache: 'no-store',
+        signal: controller.signal,
+      }).catch(() => null)
+      // A replacement process has a new CSRF token and no record of this opId.
+      if (!response || response.status === 403 || response.status === 404) return
+      const op = await response.json().catch(() => null)
+      if (op?.status === 'failed') throw new Error(op.error || 'Directory change failed')
+      if (op?.status !== 'running') return
+      await new Promise(resolve => setTimeout(resolve, 400))
+    }
+  } finally {
+    clearTimeout(timeout)
   }
 }

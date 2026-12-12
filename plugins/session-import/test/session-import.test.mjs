@@ -2860,7 +2860,7 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
     assert.deepEqual(patches[0].sessions['sid-app-old'], { snoozedUntil: null, settledAt: null })
   })
 
-  it('Important 8: invalid custom settle days ("", "0", "366", "-1", "abc") block import button, guard submission, and hide stale stats', async () => {
+  it('Important 8: invalid custom settle days ("", "0", "366", "-1", "abc") block import button, guard submission, hide stale stats and cancel debounce on unmount', async t => {
     for (const bad of ['', '0', '366', '-1', 'abc', '7.5']) {
       assert.equal(isCustomDaysInputInvalid('custom', bad), true, `expected ${JSON.stringify(bad)} invalid in custom mode`)
       assert.equal(
@@ -2899,6 +2899,7 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
     const prevFetch = globalThis.fetch
     const states = []
     let cursor = 0
+    const effects = []
     let fetchCalls = 0
     const walk = (node, acc = []) => {
       if (!node || typeof node !== 'object') return acc
@@ -2936,7 +2937,7 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
         if (idx >= states.length) states.push({ current: init })
         return states[idx]
       },
-      useEffect() {},
+      useEffect(effect) { effects.push(effect) },
       useCallback(fn) { return fn },
     }
 
@@ -3019,6 +3020,19 @@ bearer_token_env_var = "MISSING_VAR_XYZ"
       assert.equal(requests[0].body.settleTargets.length, 65)
       assert.equal(states[1].countsByStatus.imported, 65)
       assert.equal(states[6].size, 0)
+
+      // Mount the effects once, then leave settings before the 180 ms debounce.
+      effects.length = 0
+      customPill.props.onClick()
+      const days = walk(renderPanel()).find(n => n.type?.name === 'DaysInput')
+      const cleanups = effects.map(effect => effect())
+      await new Promise(resolve => setImmediate(resolve))
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      days.props.onValue('42')
+      const beforeUnmount = states.slice()
+      for (const cleanup of cleanups) cleanup?.()
+      t.mock.timers.tick(200)
+      assert.deepEqual(states, beforeUnmount)
     } finally {
       if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
       else globalThis.__DSH_TEST_REACT__ = prevReact
@@ -3128,3 +3142,129 @@ it('projects only successful items, retaining failed rows for retry', async () =
   assert.equal(next.items[1].existingCount, 7)
   assert.equal(next.items[1].targetSessionId, 'real')
 })
+
+it('reuses a new parent workspace for a child in the same batch before registry refresh', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { Readable } = await import('node:stream')
+  const created = [], attached = [], headers = []
+  let handler
+  const dispose = apply({
+    webServer: { register(r) { handler = r.handler; return () => {} } },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+    sessionPersistence: { async createSession(header) { headers.push(header) } },
+    workspaceRegistry: {
+      list: () => [],
+      async resolveByPath() {},
+      async create(path) {
+        created.push(path)
+        return { id: 'ws-' + created.length, path: path + '/', async attachSession(id) { attached.push(id) } }
+      },
+    },
+  }, { dshHome })
+  const post = async (url, data) => {
+    const req = Readable.from([Buffer.from(JSON.stringify(data))])
+    req.method = 'POST'
+    req.url = url
+    req.headers = { host: '127.0.0.1:3080', 'content-type': 'application/json' }
+    let body
+    await handler(req, { writeHead(code) { assert.equal(code, 200) }, end(raw) { body = JSON.parse(raw) } })
+    return body
+  }
+  try {
+    const parent = join(homeDir, 'project')
+    const child = join(parent, 'child')
+    await mkdir(child, { recursive: true })
+    for (const [id, cwd] of [['parent', parent], ['child', child]]) {
+      await writeFile(join(homeDir, 'rollout-' + id + '.jsonl'), [
+        { type: 'session_meta', timestamp: 1735006000000, payload: { id, cwd } },
+        { type: 'response_item', timestamp: 1735006001000, payload: {
+          type: 'message', role: 'user', content: [{ type: 'input_text', text: id }],
+        } },
+      ].map(item => JSON.stringify(item)).join('\n') + '\n')
+    }
+    const { items } = await post(API_SCAN_PATH, { sources: ['codex'], customDir: homeDir })
+    const keys = [parent, child].map(path => items.find(item => item.cwd === path).key)
+    const result = await post(API_IMPORT_PATH, { keys })
+    assert.equal(result.summary.imported, 2)
+    const canonical = await realpath(parent)
+    assert.deepEqual(created, [canonical])
+    assert.deepEqual(headers.map(h => h.cwd), [canonical, canonical])
+    assert.deepEqual(attached, result.results.map(r => r.targetSessionId))
+  } finally {
+    dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('publishes exclusively without hard links and never overwrites an existing session', async t => {
+  const { root, dshHome } = await makeTempSandbox()
+  const fs = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const link = t.mock.method(fs, 'link', async () => { throw Object.assign(new Error(), { code: 'ENOTSUP' }) })
+  syncBuiltinESMExports()
+  try {
+    const params = { dshHome, session: sampleSession(1), targetSessionId: 'exclusive', compression: 'zstd' }
+    const { artifactPath } = await persistNewV4Session(params)
+    assert.equal((await readV4SessionFile(artifactPath)).header.id, 'exclusive')
+    const bytes = await readFile(artifactPath)
+    await assert.rejects(persistNewV4Session({ ...params, session: sampleSession(2) }), { code: 'EEXIST' })
+    assert.equal(link.mock.callCount(), 2)
+    assert.deepEqual(await readFile(artifactPath), bytes)
+    assert.ok(!(await readdir(dshHome, { recursive: true })).some(path => path.includes('.tmp-')))
+  } finally {
+    link.mock.restore()
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('adopts a mounted session without a dedup record and appends only subsequent messages', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  try {
+    const session = sampleSession(1)
+    const engine = new SessionImportEngine([{ id: 'pi', scan: async () => [session] }])
+    const hasSession = async () => true
+    const scan = async () => (await engine.scan({ dshHome, homeDir, sources: ['pi'], env: {}, fixedDrives: [], hasSession })).items[0]
+    const appended = []
+    const opts = { dshHome, hostPersistence: { hasSession, async appendEvents(id, events) { appended.push(...events) } } }
+    assert.equal((await scan()).status, 'new')
+    const adopted = (await engine.importSessions(opts)).results[0]
+    assert.equal(adopted.action, 'skipped')
+    const item = await scan()
+    assert.equal(item.status, 'imported')
+    assert.equal(item.targetSessionId, adopted.targetSessionId)
+    session.messages.push(...sampleSession(2).messages)
+    assert.equal((await scan()).status, 'appendable')
+    assert.equal((await engine.importSessions(opts)).results[0].addedMessages, 1)
+    assert.equal(appended.filter(e => e.type === 'user/message').length, 1)
+    assert.equal((await scan()).status, 'imported')
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+for (const rewritten of [false, true]) {
+  it('recovers pending attachment before ' + (rewritten ? 'forking rewritten history' : 'appending new messages'), async () => {
+    const { root, dshHome } = await makeTempSandbox()
+    try {
+      const engine = new SessionImportEngine()
+      const session = sampleSession(1)
+      const calls = []
+      const hostPersistence = { async attachSession(id, meta) {
+        calls.push(id)
+        if (calls.length === 1) throw new Error('offline')
+        if (calls.length === 2) assert.doesNotMatch(JSON.stringify(await readV4SessionFile(meta.artifactPath)), /Hello 2/)
+      } }
+      const run = async () => (await engine.importSessions({ dshHome, hostPersistence }, [session])).results[0]
+      const first = await run()
+      assert.equal(first.action, 'failed')
+      if (rewritten) session.messages.length = 0
+      session.messages.push(...sampleSession(2).messages)
+      const retry = await run()
+      assert.equal(retry.action, rewritten ? 'imported' : 'appended')
+      assert.equal(retry.addedMessages, 1)
+      assert.equal(retry.targetSessionId === first.targetSessionId, !rewritten)
+      assert.deepEqual(calls, [first.targetSessionId, first.targetSessionId, ...(rewritten ? [retry.targetSessionId] : [])])
+      assert.match(JSON.stringify(await readV4SessionFile(retry.artifactPath)), /Hello 2/)
+      assert.equal((await run()).action, 'skipped')
+    } finally { await rm(root, { recursive: true, force: true }) }
+  })
+}

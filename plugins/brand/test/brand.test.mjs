@@ -398,7 +398,7 @@ describe('@dsh-sora/dsh-brand', () => {
       },
     }
 
-    const states = [cfg, false, false, report, 'migrate', true, null]
+    const states = [cfg, false, false, report, 'migrate', true, false, null]
     let stateIdx = 0
     globalThis.__DSH_TEST_REACT__ = {
       createElement(type, props, ...children) {
@@ -440,4 +440,36 @@ it('surfaces failed directory transitions and tolerates restart disconnects', as
     return Response.json({ status: 'failed', error: 'copy failed' })
   }), /copy failed/)
   await waitForDshHome('test', 'two', async () => { throw new Error('restart') })
+})
+
+it('keeps the restart lock on token rotation and unknown operation IDs', async () => {
+  const { waitForDshHome } = await import('../src/client/dsh-home-bridge.ts')
+  for (const status of [403, 404, 503]) {
+    let requests = 0
+    await waitForDshHome('old', 'op', async () => {
+      requests++
+      return Response.json({ error: 'unavailable' }, { status })
+    })
+    assert.equal(requests, 1)
+  }
+})
+
+it('stops polling a running migration after one minute and aborts stalled fetches', async t => {
+  const { waitForDshHome } = await import('../src/client/dsh-home-bridge.ts')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let requests = 0
+  const pending = waitForDshHome('test', 'op', async () => {
+    requests++
+    return Response.json({ status: 'running' })
+  })
+  for (let i = 0; i < 150; i++) {
+    await new Promise(resolve => setImmediate(resolve))
+    t.mock.timers.tick(400)
+  }
+  await pending
+  assert.equal(requests, 150)
+  const stalled = waitForDshHome('test', 'op', (_, { signal }) =>
+    new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))))
+  t.mock.timers.tick(60_000)
+  await stalled
 })

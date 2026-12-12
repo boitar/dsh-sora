@@ -42,6 +42,22 @@ class BuildWindowsTests(unittest.TestCase):
             self.assertIn(r'Delete "$INSTDIR\runtime\node\node.exe"', script)
             self.assertLess(script.index(r'RMDir "$INSTDIR\runtime\node"'), script.index(r'RMDir "$INSTDIR\runtime"'))
 
+    def test_nsis_upgrade_requires_both_files_before_bypassing_abort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "My-App.exe").touch()
+            script = render_nsis_script("My App", "My-App.exe", root, root / "setup.exe")
+            guard = script.split("checkEntry:", 1)[1].split("nextEntry:", 1)[0]
+            self.assertIn(r"""FindClose $0
+    IfFileExists "$INSTDIR\Uninstall.exe" 0 reject
+    IfFileExists "$INSTDIR\Uninstall.exe\*.*" reject
+    IfFileExists "$INSTDIR\My-App.exe" 0 reject
+    IfFileExists "$INSTDIR\My-App.exe\*.*" reject ready
+  reject:
+    Abort "Please choose an empty""", guard)
+            self.assertIn(r'Delete "$INSTDIR\My-App.exe"', script)
+            self.assertNotIn("RMDir /r", script)
+
     def test_nsis_brand_validation_blocks_directive_injection(self) -> None:
         for evil in (
             'Evil"\nExecWait "calc.exe"\n"',

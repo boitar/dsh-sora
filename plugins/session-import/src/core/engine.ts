@@ -51,6 +51,8 @@ import {
 import {
   appendV4SessionMessages,
   artifactExists,
+  buildV4Events,
+  readV4SessionFile,
   listExistingTargetSessionIds,
   persistNewV4Session,
 } from './v4-writer.ts'
@@ -357,19 +359,31 @@ export class SessionImportEngine {
         dirty = true
       }
       const importOne = async (): Promise<ImportItemResult> => {
-        const path = paths.get(targetSessionId)
-        if (path && !await artifactExists(path)) ids.delete(targetSessionId)
+        let path = paths.get(targetSessionId)
+        if (path && !await artifactExists(path)) {
+          ids.delete(targetSessionId)
+          paths.delete(targetSessionId)
+          path = undefined
+        }
         const mounted = host?.hasSession && await host.hasSession(targetSessionId)
         if (mounted) {
           ids.add(targetSessionId)
-          if (!prior) return { ...base, targetSessionId, action: 'skipped', addedMessages: 0 }
+          if (!prior) {
+            // Host-only imports have no readable artifact. Native appends rebase
+            // this initial sequence estimate against the live write handle.
+            const lastSeq = path
+              ? (await readV4SessionFile(path)).events.at(-1)?.seq ?? -1
+              : buildV4Events(session.messages, {
+                  source: session.source, title: session.title, includeTitle: true, includeSystemHead: true,
+                }).nextSeq - 1
+            record(lastSeq)
+          }
         }
         let recovered = false
         if (prior?.pendingAttach && ids.has(targetSessionId)) {
           if (!host?.attachSession) throw new Error('Session attachment service unavailable')
-          if (computePrefixFingerprint(session.messages, prior.messageCount) !== prior.prefixHash) {
-            throw new Error('Source changed before session attachment could be retried')
-          }
+          // Restore visibility first, even if the source was rewritten. The
+          // original checkpoint below still governs append vs. divergence.
           const cwd = await host.resolveWorkspaceCwd?.(session.cwd) ?? session.cwd
           await host.attachSession(targetSessionId, {
             source: session.source, sourceSessionId: session.sourceSessionId,

@@ -122,7 +122,12 @@ Section "Install"
     StrCmp $1 "." nextEntry
     StrCmp $1 ".." nextEntry
     FindClose $0
-    Abort "Please choose an empty installation directory."
+    IfFileExists "$INSTDIR\\Uninstall.exe" 0 reject
+    IfFileExists "$INSTDIR\\Uninstall.exe\\*.*" reject
+    IfFileExists "$INSTDIR\\{safe_exe_name}" 0 reject
+    IfFileExists "$INSTDIR\\{safe_exe_name}\\*.*" reject ready
+  reject:
+    Abort "Please choose an empty directory or an existing {safe_app_name} installation."
   nextEntry:
     FindNext $0 $1
     Goto checkEntry

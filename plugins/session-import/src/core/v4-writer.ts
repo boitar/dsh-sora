@@ -14,7 +14,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { lstat, readdir, link, unlink, rename, stat, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { lstat, open, readdir, link, unlink, rename, stat, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { zstdCompressSync } from 'node:zlib'
 import { isCrossPlatformAbsolutePath } from './workspace-match.ts'
@@ -608,10 +609,31 @@ export async function readV4SessionFile(
 async function writeAtomicInRoot(rootDir: string, filePath: string, bytes: Buffer, exclusive = false): Promise<string> {
   const safePath = await ensureSafeWriteTarget(rootDir, filePath)
   const tmpPath = `${safePath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
-  await writeFile(tmpPath, bytes, { mode: 0o600 })
+  await writeFile(tmpPath, bytes, { mode: 0o600, flag: 'wx' })
   if (exclusive) {
     // Publish without replacing a target concurrently created after enumeration.
-    try { await link(tmpPath, safePath) } finally { await unlink(tmpPath) }
+    try {
+      await link(tmpPath, safePath)
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'EXDEV') throw err
+      // Some removable volumes have no hard links. Only clean up a file we created.
+      const flags = constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0)
+      const file = await open(safePath, flags, 0o600)
+      try {
+        try {
+          await file.writeFile(bytes)
+          await file.sync()
+        } finally {
+          await file.close()
+        }
+      } catch (writeError) {
+        await unlink(safePath)
+        throw writeError
+      }
+    } finally {
+      await unlink(tmpPath)
+    }
   } else {
     await rename(tmpPath, safePath)
   }

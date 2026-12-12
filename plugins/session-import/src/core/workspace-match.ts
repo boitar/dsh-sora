@@ -273,14 +273,20 @@ export function createWorkspaceMatcher(existingWorkspaces: readonly ExistingWork
     return directories.get(path)
   }
   const roots = new Map<string, { ws: ExistingWorkspaceInfo; path: string }>()
-  for (const ws of existingWorkspaces) {
-    if (!isCrossPlatformAbsolutePath(ws.path)) continue
+  const assignments = new Map<string, WorkspaceAssignment>()
+  function addWorkspace(ws: ExistingWorkspaceInfo) {
+    if (!isCrossPlatformAbsolutePath(ws.path)) return
     const path = localDir(ws.path) ?? ws.path
     const key = normalizePathForCompare(path)
-    if (!roots.has(key)) roots.set(key, { ws, path })
+    if (roots.has(key)) return
+    roots.set(key, { ws, path })
+    // A new root can change the longest prefix for cached descendants.
+    assignments.clear()
   }
-  const assignments = new Map<string, WorkspaceAssignment>()
-  return (cwd?: string): WorkspaceAssignment => {
+  existingWorkspaces.forEach(addWorkspace)
+  return Object.assign(match, { addWorkspace })
+
+  function match(cwd?: string): WorkspaceAssignment {
     const key = cwd?.trim() ?? ''
     if (!assignments.has(key)) assignments.set(key, classify(key))
     return assignments.get(key)!

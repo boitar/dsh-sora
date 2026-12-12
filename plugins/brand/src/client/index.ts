@@ -540,6 +540,7 @@ export function createDataDirectoryRow(localeSvc?: LocaleServiceLike) {
     const [report, setReport] = useState<DSHHomeInspectReport | null>(null)
     const [mode, setMode] = useState<DSHHomeApplyMode>('migrate')
     const [applying, setApplying] = useState(false)
+    const [reconnecting, setReconnecting] = useState(false)
     const [errorText, setErrorText] = useState<string | null>(null)
 
     if (typeof React.useEffect === 'function') {
@@ -594,6 +595,7 @@ export function createDataDirectoryRow(localeSvc?: LocaleServiceLike) {
       try {
         const { opId } = await applyDshHome(bridge.csrfToken, report.targetDir, mode)
         if (opId) await waitForDshHome(bridge.csrfToken, opId)
+        setReconnecting(true)
       } catch (err) {
         setApplying(false)
         const msg = err instanceof Error && err.message ? err.message : t(locale, 'dataDir.error.generic')
@@ -770,7 +772,8 @@ export function createDataDirectoryRow(localeSvc?: LocaleServiceLike) {
               h(
                 'h3',
                 { className: 'dsh-sora-datadir-overlay__title' },
-                t(locale, mode === 'migrate' ? 'dataDir.overlay.title' : 'dataDir.overlay.switchTitle'),
+                t(locale, reconnecting ? 'dataDir.overlay.reconnecting'
+                  : mode === 'migrate' ? 'dataDir.overlay.title' : 'dataDir.overlay.switchTitle'),
               ),
               h('p', { className: 'dsh-sora-datadir-overlay__sub' }, t(locale, 'dataDir.overlay.subtitle')),
             ),

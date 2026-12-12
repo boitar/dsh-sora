@@ -557,13 +557,11 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
      * - Existing local directory without workspace -> returns local realpath for dedicated creation
      * - Missing local directory or missing cwd -> returns `undefined` (NEVER attaches to `wsReg.list()[0]`)
      */
+    const batchWorkspaces = new Map<string, DshWorkspaceEntityLike>()
     let matcher: ReturnType<typeof createWorkspaceMatcher> | undefined
-    const matchWorkspace = (cwd?: string) => {
-      matcher ??= createWorkspaceMatcher(listExistingWorkspaces())
-      return matcher(cwd)
-    }
+    const getMatcher = () => matcher ??= createWorkspaceMatcher(listExistingWorkspaces())
     const resolveWorkspaceCwd = async (preferredCwd?: string): Promise<string | undefined> => {
-      const assignment = matchWorkspace(preferredCwd)
+      const assignment = getMatcher()(preferredCwd)
       if (assignment.status === 'matched' || assignment.status === 'create') {
         return assignment.resolvedCwd
       }
@@ -632,9 +630,11 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const attachSession = async (sessionId: string, metadata?: Readonly<Record<string, unknown>>): Promise<void> => {
       if (wsReg && typeof wsReg.create === 'function') {
         const cwdRaw = typeof metadata?.cwd === 'string' ? metadata.cwd : undefined
+        const matchWorkspace = getMatcher()
         const assignment = matchWorkspace(cwdRaw)
-        if (assignment.status === 'matched' && assignment.resolvedCwd) {
-          const existingEntity = wsReg.list().find((w) => w.id === assignment.workspaceId)
+        if (assignment.status === 'matched' && assignment.resolvedCwd && assignment.workspaceId) {
+          const existingEntity = batchWorkspaces.get(assignment.workspaceId)
+            ?? wsReg.list().find((w) => w.id === assignment.workspaceId)
             ?? (await wsReg.resolveByPath(assignment.resolvedCwd))
           if (existingEntity) {
             await existingEntity.attachSession(sessionId)
@@ -644,6 +644,8 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         if (assignment.status === 'create' && assignment.resolvedCwd) {
           const workspace = (await wsReg.resolveByPath(assignment.resolvedCwd))
             ?? (await wsReg.create(assignment.resolvedCwd))
+          batchWorkspaces.set(workspace.id, workspace)
+          matchWorkspace.addWorkspace(workspace)
           await workspace.attachSession(sessionId)
           return
         }
