@@ -57,8 +57,8 @@ describe('@dsh-sora/dsh-brand', () => {
     const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_SORA_BRAND__')
     assert.ok(globalRow)
     assert.equal(globalRow.value.name, 'Custom Brand')
-    assert.equal(globalRow.value.version, 'v0.2.2')
-    assert.equal(BRAND_RELEASE_VERSION, 'v0.2.2')
+    assert.equal(globalRow.value.version, 'v0.2.3')
+    assert.equal(BRAND_RELEASE_VERSION, 'v0.2.3')
     assert.equal(globalRow.value.defaultLocale, 'zh')
     assert.equal('feedback' in globalRow.value, false)
     assert.ok(globalRow.value.svgDataUri.startsWith('data:image/svg+xml'))
@@ -116,8 +116,8 @@ describe('@dsh-sora/dsh-brand', () => {
   it('client plugin registers sidebar/hero brand slots and bilingual About settings section', () => {
     assert.deepEqual(inject, ['slots', 'locale'])
     assert.deepEqual(Object.keys(BRAND_ABOUT_MESSAGES.zh).sort(), Object.keys(BRAND_ABOUT_MESSAGES.en).sort())
-    assert.equal(t('zh', 'about.versionValue'), 'v0.2.2')
-    assert.equal(t('en', 'about.versionValue'), 'v0.2.2')
+    assert.equal(t('zh', 'about.versionValue'), 'v0.2.3')
+    assert.equal(t('en', 'about.versionValue'), 'v0.2.3')
     assert.equal(t('zh', 'about.authorValue'), 'Gemini 4 Neon')
     assert.equal(t('zh', 'about.feedbackLabel'), '问题反馈')
     assert.equal(t('en', 'about.feedbackLabel'), 'Feedback')
@@ -126,7 +126,7 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.match(t('zh', 'about.highlight.3'), /会话导入.*7 天/)
     assert.match(t('zh', 'about.highlight.4'), /\.dsh.*迁移/)
     assert.match(t('zh', 'about.highlight.5'), /思考等级.*上下文/)
-    assert.match(t('zh', 'about.highlight.6'), /OKLab/)
+    assert.match(t('zh', 'about.highlight.6'), /背景图.*保存成功/)
 
     const registered = []
     const dicts = []

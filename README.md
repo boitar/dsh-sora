@@ -1,6 +1,13 @@
-# DSH Sora (`v0.2.2`)
+# DSH Sora (`v0.2.3`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
+
+## Changes in v0.2.3
+
+- Profile migration saves a timestamped backup before editing configuration. Moving the data directory requires confirmed shutdown and preserves project lockfiles.
+- Session Import checks on-disk targets, retries failed workspace attachment and appends using the actual session tail. Large lists show 20 rows per project or 50 flat. Selection covers hidden rows.
+- Prompt Stash protects concurrent edits and stops writes on index corruption. Sidebar sync ignores stale responses. Background changes commit settings before deleting the previous image.
+- The optional Windows installer requires an empty destination and uninstalls from its file manifest.
 
 ## Highlights
 
@@ -70,10 +77,7 @@ python3 scripts/typecheck_plugins.py
 node --test \
   runtime/patches/request_body_patch.test.mjs \
   runtime/skills/ui-ux-pro-max-node/search.test.mjs \
-  plugins/brand/test/brand.test.mjs \
-  plugins/offline-skins/test/offline-skins.test.mjs \
-  plugins/session-import/test/session-import.test.mjs \
-  plugins/task-sidebar/test/task-sidebar.test.mjs
+  plugins/*/test/*.test.mjs
 
 # 5. Python build/overlay/audit script unit tests
 python3 -m unittest discover -s scripts -p "test_*.py" -v

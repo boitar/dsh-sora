@@ -43,7 +43,7 @@ def render_info_plist(
     app_name: str,
     app_id: str,
     executable_name: str,
-    version: str = "0.2.2",
+    version: str = "0.2.3",
 ) -> bytes:
     plist_data = {
         "CFBundleDevelopmentRegion": "en",
