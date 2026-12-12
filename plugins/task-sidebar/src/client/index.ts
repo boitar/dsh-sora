@@ -436,6 +436,9 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
     React.useEffect(() => {
       if (typeof fetch !== 'function') return
+      const controller = syncControllerRef.current
+      if (!controller) return
+      const generation = controller.beginHydration()
       let cancelled = false
       ;(async () => {
         try {
@@ -445,15 +448,15 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
             headers: { accept: 'application/json' },
           })
           if (!resp.ok) {
-            if (!cancelled) syncControllerRef.current?.setReadOnly(true)
+            if (!cancelled && controller.acceptsHydration(generation)) controller.setReadOnly(true)
             return
           }
           const data = (await resp.json()) as TaskSidebarState
           if (!cancelled && data && typeof data === 'object' && data.version === 1) {
-            syncControllerRef.current?.hydrateFromServer(data)
+            controller.hydrateFromServer(data, generation)
           }
         } catch {
-          if (!cancelled) syncControllerRef.current?.setReadOnly(true)
+          if (!cancelled && controller.acceptsHydration(generation)) controller.setReadOnly(true)
         }
       })()
       return () => {
@@ -1475,16 +1478,18 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       }
 
       // Measure row vertical positions for 500ms background shift guard
-      const tops = measureRowTops(el)
+      const boxes = captureRowBoxes(el)
+      const tops = new Map<string, number>()
+      for (const [key, box] of boxes) tops.set(key, box.top)
       shiftGuardRef.current?.recordPositions(tops, Date.now())
 
       // Run lightweight 150ms FLIP animations (and gentle fade across Working)
       let cancelFlip: (() => void) | undefined
       if (prevBoxesRef.current.size > 0) {
-        cancelFlip = animateFlipRows(el, prevBoxesRef.current)
+        cancelFlip = animateFlipRows(el, prevBoxesRef.current, boxes)
       }
 
-      prevBoxesRef.current = captureRowBoxes(el)
+      prevBoxesRef.current = boxes
       prevScrollHeightRef.current = el.scrollHeight
       return () => {
         cancelFlip?.()

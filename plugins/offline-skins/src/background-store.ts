@@ -19,7 +19,7 @@
 
 import { randomBytes, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { chmod, lstat, mkdir, open, realpath, rename, unlink } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
 import { dirname, isAbsolute, join, parse, relative, resolve } from 'node:path'
 import {
@@ -29,7 +29,7 @@ import {
 } from './skin-loader.ts'
 
 export const MAX_BACKGROUND_IMAGE_BYTES = 16 * 1024 * 1024 // 16 MiB
-export const CUSTOM_BG_FILENAME_RE = /^custom-bg\.(png|jpg|webp|gif)$/
+export const CUSTOM_BG_FILENAME_RE = /^custom-bg(?:-[a-f0-9]{16})?\.(png|jpg|webp|gif)$/
 export const ALLOWED_BG_FILENAMES = [
   'custom-bg.png',
   'custom-bg.jpg',
@@ -58,7 +58,7 @@ export interface CustomBackgroundSettings {
 }
 
 export interface CustomBackgroundState extends CustomBackgroundSettings {
-  readonly fileName: (typeof ALLOWED_BG_FILENAMES)[number]
+  readonly fileName: string
   readonly mimeType: AllowedBackgroundMimeType
   readonly revision: string
 }
@@ -200,7 +200,7 @@ export function validatePersistedBackgroundState(raw: unknown): CustomBackground
     'custom-bg.webp': 'image/webp',
     'custom-bg.gif': 'image/gif',
   }
-  const expectedMime = expectedMimeByFile[obj.fileName]
+  const expectedMime = expectedMimeByFile[obj.fileName.replace(/-[a-f0-9]{16}\./, '.')]
   if (!expectedMime || obj.mimeType !== expectedMime) {
     return null
   }
@@ -521,13 +521,15 @@ export async function writeBackgroundImageAtomic(
   dshHome: string,
   buffer: Buffer,
   detected: DetectedImageType,
-): Promise<{ readonly fileName: DetectedImageType['fileName']; readonly mimeType: DetectedImageType['mimeType']; readonly revision: string }> {
+): Promise<{ readonly fileName: string; readonly mimeType: DetectedImageType['mimeType']; readonly revision: string }> {
   const verified = await verifyBackgroundDirChain(dshHome, true)
   if (!verified) {
     throw new Error('Unable to prepare backgrounds directory')
   }
   const { bgDir } = verified
-  const targetPath = join(bgDir, detected.fileName)
+  const revision = randomBytes(8).toString('hex')
+  const fileName = 'custom-bg-' + revision + '.' + detected.ext
+  const targetPath = join(bgDir, fileName)
 
   // Refuse if an existing target leaf is a symlink
   try {
@@ -570,12 +572,10 @@ export async function writeBackgroundImageAtomic(
     throw err
   }
 
-  await cleanupBackgroundFiles(dshHome, detected.fileName)
-
   return {
-    fileName: detected.fileName,
+    fileName,
     mimeType: detected.mimeType,
-    revision: randomBytes(8).toString('hex'),
+    revision,
   }
 }
 
@@ -590,7 +590,8 @@ export async function cleanupBackgroundFiles(
   const verified = await verifyBackgroundDirChain(dshHome, false)
   if (!verified) return
 
-  for (const name of ALLOWED_BG_FILENAMES) {
+  for (const name of await readdir(verified.bgDir)) {
+    if (!CUSTOM_BG_FILENAME_RE.test(name)) continue
     if (name === keepFileName) continue
     const full = join(verified.bgDir, name)
     try {

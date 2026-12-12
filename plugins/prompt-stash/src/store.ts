@@ -758,37 +758,24 @@ export async function atomicWriteFileNoFollow(
 }
 
 function sanitizeLoadedIndex(raw: unknown): PromptStashIndexFile {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
-  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Invalid index')
   const obj = raw as Record<string, unknown>
-  if (!Array.isArray(obj.items)) {
-    return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
+  if (obj.version !== PROMPT_STASH_SCHEMA_VERSION || !Array.isArray(obj.items) || obj.items.length > MAX_STASH_ITEMS) {
+    throw new Error('Unsupported index schema')
   }
   const items: PromptStashItem[] = []
   const seenIds = new Set<string>()
   for (const entry of obj.items) {
-    if (items.length >= MAX_STASH_ITEMS) break
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Invalid index entry')
     const rec = entry as Record<string, unknown>
     const id = typeof rec.id === 'string' && rec.id.trim().length > 0 ? rec.id.trim() : ''
-    if (!id || seenIds.has(id)) continue
+    if (!id || seenIds.has(id)) throw new Error('Invalid index entry')
     seenIds.add(id)
-    const text = typeof rec.text === 'string' ? rec.text : ''
-    let attachments: readonly PromptStashAttachment[] = []
-    try {
-      attachments = sanitizeAttachments(rec.attachments)
-    } catch {
-      attachments = []
-    }
-    let draftSnapshot: PromptStashDraftSnapshot | undefined
-    try {
-      draftSnapshot = sanitizeDraftSnapshot(rec.draftSnapshot)
-    } catch {
-      draftSnapshot = undefined
-    }
-    const createdAt = typeof rec.createdAt === 'string' ? rec.createdAt : new Date().toISOString()
-    const updatedAt = typeof rec.updatedAt === 'string' ? rec.updatedAt : createdAt
+    if (typeof rec.text !== 'string' || typeof rec.title !== 'string' || !Array.isArray(rec.attachments)
+        || typeof rec.createdAt !== 'string' || typeof rec.updatedAt !== 'string') throw new Error('Invalid item')
+    const { text, createdAt, updatedAt } = rec
+    const attachments = sanitizeAttachments(rec.attachments)
+    const draftSnapshot = sanitizeDraftSnapshot(rec.draftSnapshot)
     items.push({
       id,
       title: deriveTitle(rec.title, text, attachments, draftSnapshot?.command?.token),
@@ -928,9 +915,9 @@ export class PromptStashStore {
     }
     if (!buf) return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
     try {
-      return sanitizeLoadedIndex(JSON.parse(buf.toString('utf8')) as unknown)
+      return sanitizeLoadedIndex(JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(buf)))
     } catch {
-      return { version: PROMPT_STASH_SCHEMA_VERSION, items: [] }
+      throw new PromptStashError(500, 'INDEX_CORRUPTED', 'Invalid or incompatible prompt stash index.json. Original file preserved.')
     }
   }
 

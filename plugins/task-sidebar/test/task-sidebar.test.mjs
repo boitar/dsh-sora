@@ -1096,3 +1096,23 @@ test('TaskSidebar client registers Sidebar Navigation settings section at order 
     else globalThis.__DSH_TEST_REACT__ = prevReact
   }
 })
+
+test('late GET never rolls back a confirmed PATCH or overwrites a newer generation', async () => {
+  const initialState = createDefaultState('status')
+  const confirmed = { ...initialState, revision: 1, prefs: { ...initialState.prefs, autoNext: false } }
+  const ctrl = new TaskSidebarSyncController({ initialState, apiUrl: API_STATE_PATH, fetchImpl: async () => Response.json(confirmed) })
+  const generation = ctrl.beginHydration()
+  await ctrl.commitPatch({ prefs: { autoNext: false } })
+  ctrl.hydrateFromServer(initialState)
+  ctrl.hydrateFromServer({ ...initialState, revision: 1 }, generation)
+  assert.equal(ctrl.getState().revision, 1)
+  assert.equal(ctrl.getState().prefs.autoNext, false)
+  ctrl.dispose()
+})
+
+test('bulk changes skip FLIP without remeasuring rows', async () => {
+  const { animateFlipRows } = await import('../src/client/motion.ts')
+  const boxes = new Map(Array.from({ length: 21 }, (_, i) => [String(i), { top: i, height: 10, section: 'a' }]))
+  const prev = new Map([['old', { top: 0, height: 10, section: 'a' }]])
+  animateFlipRows({ querySelectorAll() { assert.fail('bulk animation') } }, prev, boxes)()
+})

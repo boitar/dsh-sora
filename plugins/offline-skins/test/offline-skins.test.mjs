@@ -1339,7 +1339,7 @@ describe('Offline custom background image routes & security gates', () => {
           cb(mockCtx)
         },
       }
-      applyHost(mockCtx, { dshHome: dir, maxBackgroundBytes: 1024 })
+      const { store } = applyHost(mockCtx, { dshHome: dir, maxBackgroundBytes: 1024 })
 
       server = http.createServer((req, res) => {
         const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
@@ -1411,7 +1411,7 @@ describe('Offline custom background image routes & security gates', () => {
       })
       assert.equal(upPng.status, 200)
       const state1 = await upPng.json()
-      assert.equal(state1.background.fileName, 'custom-bg.png')
+      assert.equal(state1.background.fileName, 'custom-bg-' + state1.background.revision + '.png')
       assert.equal(state1.background.mimeType, 'image/png')
       assert.equal(state1.background.blurPx, 0)
       assert.equal(state1.background.opacity, 0.18)
@@ -1479,7 +1479,7 @@ describe('Offline custom background image routes & security gates', () => {
       })
       assert.equal(clamped.status, 200)
       const clampedState = await clamped.json()
-      assert.equal(clampedState.background.fileName, 'custom-bg.png')
+      assert.equal(clampedState.background.fileName, state1.background.fileName)
       assert.equal(clampedState.background.mimeType, 'image/png')
       assert.equal(clampedState.background.revision, rev1)
       assert.equal(clampedState.background.opacity, 0.45)
@@ -1490,23 +1490,36 @@ describe('Offline custom background image routes & security gates', () => {
       const upWebp = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: WEBP_BYTES })
       assert.equal(upWebp.status, 200)
       const state2 = await upWebp.json()
-      assert.equal(state2.background.fileName, 'custom-bg.webp')
+      assert.equal(state2.background.fileName, 'custom-bg-' + state2.background.revision + '.webp')
       assert.equal(state2.background.mimeType, 'image/webp')
       assert.notEqual(state2.background.revision, rev1)
       assert.equal(state2.background.opacity, 0.45)
-      await assert.rejects(() => stat(join(dir, 'skins', 'backgrounds', 'custom-bg.png')))
-      assert.ok((await stat(join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))).isFile())
+      await assert.rejects(() => stat(join(dir, 'skins', 'backgrounds', state1.background.fileName)))
+      assert.ok((await stat(join(dir, 'skins', 'backgrounds', state2.background.fileName))).isFile())
 
       // 12. External deletion returns 404 on GET /background/current
-      await rm(join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))
+      await rm(join(dir, 'skins', 'backgrounds', state2.background.fileName))
       assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 404)
 
       // 13. Symlink leaf attack is rejected with 403
       const outsideImg = join(dir, 'outside.webp')
       await writeFile(outsideImg, WEBP_BYTES)
-      await symlink(outsideImg, join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))
+      await symlink(outsideImg, join(dir, 'skins', 'backgrounds', state2.background.fileName))
       assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`)).status, 403)
-      await rm(join(dir, 'skins', 'backgrounds', 'custom-bg.webp'))
+      await rm(join(dir, 'skins', 'backgrounds', state2.background.fileName))
+
+      assert.equal((await fetch(base + API_BACKGROUND_PATH, { method: 'PUT', body: GIF_BYTES })).status, 200)
+      const write = store.writeStateDirect
+      store.writeStateDirect = async () => { throw new Error('state write failed') }
+      try {
+        for (const method of ['DELETE', 'PUT']) {
+          const failed = await fetch(base + API_BACKGROUND_PATH, { method, body: method === 'PUT' ? Buffer.concat([GIF_BYTES, GIF_BYTES]) : undefined })
+          assert.equal(failed.status, 500)
+          const prior = await fetch(base + API_BACKGROUND_CURRENT_PATH)
+          assert.equal(prior.status, 200)
+          assert.deepEqual(Buffer.from(await prior.arrayBuffer()), GIF_BYTES)
+        }
+      } finally { store.writeStateDirect = write }
 
       // 14. DELETE /background clears state cleanly
       const delRes = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'DELETE' })

@@ -482,9 +482,7 @@ export function apply(
     requireRootfsHelper: config.requireRootfsHelper,
   })
 
-  const disposeStore = (): void => {
-    void store.close()
-  }
+  const disposeStore = () => store.close()
   if (typeof ctx.on === 'function') {
     ctx.on('dispose', disposeStore)
   }

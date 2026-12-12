@@ -838,6 +838,33 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
       }
     })
 
+    it('preserves truncated and incompatible indexes on list and create', async () => {
+      const home = await makeTempHome()
+      const store = new PromptStashStore(home, { rootfsHelperBin: helperBin, requireRootfsHelper: true })
+      try {
+        await store.createItem({ text: 'prior' })
+        for (const bad of ['{"version":', '{"version":99,"items":[]}', '{"version":1,"items":[{}]}']) {
+          await writeFile(store.indexPath, bad)
+          await assert.rejects(store.listItems(), { code: 'INDEX_CORRUPTED' })
+          await assert.rejects(store.createItem({ text: 'next' }), { code: 'INDEX_CORRUPTED' })
+          assert.equal(await readFile(store.indexPath, 'utf8'), bad)
+        }
+      } finally { await store.close(); await rm(home, { recursive: true }) }
+    })
+
+    it('close fences queued operations before first helper spawn', async () => {
+      const home = await makeTempHome()
+      const store = new PromptStashStore(home, { rootfsHelperBin: helperBin, requireRootfsHelper: true })
+      try {
+        const request = Promise.allSettled([store.listItems()])
+        await store.close()
+        await request
+        await assert.rejects(store.listItems())
+        assert.equal(store.helperPid, null)
+        assert.equal(store.lastHelperPid, null)
+      } finally { await store.close(); await rm(home, { recursive: true }) }
+    })
+
     it('supports full CRUD, 16 MiB index cap, orphan GC, and corrupted-blob self-healing via Go os.OpenRoot', async () => {
       const dshHome = await makeTempHome()
       const store = new PromptStashStore(dshHome, {
@@ -1171,4 +1198,31 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
       }
     })
   })
+})
+
+it('commits the initial snapshot and clears only the unchanged composer after delayed POST', async () => {
+  const { stashComposer } = await import('../src/client/index.ts')
+  for (const change of ['text', 'session', 'references', 'attachments', 'none']) {
+    const snapshot = { text: 'first', references: [] }
+    const ids = []
+    let sessionId = 'one'
+    let saved
+    const gate = Promise.withResolvers()
+    const pending = stashComposer(() => ({
+      sessionId, snapshot, ids, attachments: [], clear() { snapshot.text = ''; ids.length = 0 },
+    }), async (_, init) => {
+      saved = JSON.parse(init.body)
+      await gate.promise
+      return Response.json({ ok: true, item: saved })
+    })
+    if (change === 'text') snapshot.text = 'first and a new edit'
+    if (change === 'session') sessionId = 'two'
+    if (change === 'references') snapshot.references.push({ id: 'new' })
+    if (change === 'attachments') ids.push('new')
+    gate.resolve()
+    await pending
+    assert.equal(saved.text, 'first')
+    assert.equal(snapshot.text, change === 'none' ? '' : change === 'text' ? 'first and a new edit' : 'first')
+    if (change === 'attachments') assert.deepEqual(ids, ['new'])
+  }
 })

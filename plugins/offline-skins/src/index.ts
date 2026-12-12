@@ -803,7 +803,9 @@ export function apply(
               },
               updatedAt: new Date().toISOString(),
             }
-            return await store.writeStateDirect(nextState)
+            const committed = await store.writeStateDirect(nextState)
+            await cleanupBackgroundFiles(dshHome, committed.background?.fileName).catch(() => {})
+            return committed
           })
           sendJson(res, 200, saved)
           return
@@ -811,7 +813,6 @@ export function apply(
 
         if (method === 'DELETE') {
           const saved = await store.enqueueWrite(async () => {
-            await cleanupBackgroundFiles(dshHome)
             const existing = await store.getState()
             const nextState: PersistedAppearanceState = {
               version: 2,
@@ -820,7 +821,9 @@ export function apply(
               background: null,
               updatedAt: new Date().toISOString(),
             }
-            return await store.writeStateDirect(nextState)
+            const committed = await store.writeStateDirect(nextState)
+            await cleanupBackgroundFiles(dshHome, committed.background?.fileName).catch(() => {})
+            return committed
           })
           sendJson(res, 200, saved)
           return

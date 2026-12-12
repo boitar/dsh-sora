@@ -68,6 +68,7 @@ export interface TaskSidebarSyncControllerOptions {
 
 export class TaskSidebarSyncController {
   private state: TaskSidebarState
+  private generation = 0
   private lastConfirmedState: TaskSidebarState
   private pendingPatch: PendingSidebarPatch | null = null
   private syncStatus: TaskSidebarSyncStatus = { phase: 'idle' }
@@ -138,8 +139,18 @@ export class TaskSidebarSyncController {
     this.onReadOnlyChange?.(next)
   }
 
-  hydrateFromServer(serverState: TaskSidebarState): void {
-    if (this.disposed) return
+  beginHydration(): number {
+    return ++this.generation
+  }
+
+  acceptsHydration(generation: number): boolean {
+    return !this.disposed && !this.flushing && generation === this.generation
+  }
+
+  hydrateFromServer(serverState: TaskSidebarState, generation = this.generation): void {
+    if (!this.acceptsHydration(generation) || !Number.isSafeInteger(serverState.revision)
+        || serverState.revision < this.lastConfirmedState.revision) return
+    this.generation++
     this.lastConfirmedState = serverState
     if (this.pendingPatch) {
       const replayed = applyStatePatch(serverState, this.pendingPatch, false)
@@ -240,6 +251,7 @@ export class TaskSidebarSyncController {
     if (!fetchFn) return
 
     this.clearPendingTimer()
+    this.generation++
     this.flushing = true
     let needsImmediateReflush = false
 
@@ -264,6 +276,7 @@ export class TaskSidebarSyncController {
 
         if (resp.status === 200) {
           const serverState = (await resp.json()) as TaskSidebarState
+          this.generation++
           this.lastConfirmedState = serverState
           this.backoffIndex = 0
           this.setStatus({ phase: 'idle' })
@@ -284,6 +297,7 @@ export class TaskSidebarSyncController {
         if (resp.status === 409) {
           const conflict = (await resp.json().catch(() => null)) as { current?: TaskSidebarState } | null
           if (conflict?.current && conflict.current.version === 1) {
+            this.generation++
             this.lastConfirmedState = conflict.current
             const combined = mergePendingPatches(batch, this.pendingPatch ?? {})
             const replayed = applyStatePatch(conflict.current, combined, false)

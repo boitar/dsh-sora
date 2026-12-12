@@ -79,13 +79,21 @@ export function computeReleasePadding(
 export function animateFlipRows(
   container: HTMLElement | null,
   prevBoxes: ReadonlyMap<string, CapturedRowBox>,
+  measured?: ReadonlyMap<string, CapturedRowBox>,
 ): () => void {
   const noop = (): void => {}
   if (!container || prevBoxes.size === 0 || prefersReducedMotion()) return noop
   if (typeof container.querySelectorAll !== 'function') return noop
 
-  const containerRect = container.getBoundingClientRect()
-  const scrollTop = container.scrollTop || 0
+  const boxes = measured ?? captureRowBoxes(container)
+  let changed = 0
+  for (const key of prevBoxes.keys()) if (!boxes.has(key) && ++changed > 20) return noop
+  for (const [key, box] of boxes) {
+    const prev = prevBoxes.get(key)
+    if (!prev || prev.top !== box.top || prev.section !== box.section || prev.height !== box.height) {
+      if (++changed > 20) return noop
+    }
+  }
   const nodes = container.querySelectorAll<HTMLElement>('[data-row-key]')
   const animated: Array<{ el: HTMLElement; mode: 'flip' | 'fade' }> = []
 
@@ -95,10 +103,10 @@ export function animateFlipRows(
     const prev = prevBoxes.get(key)
     if (!prev) continue
 
-    const curSection = el.getAttribute('data-row-section') ?? ''
-    const rect = el.getBoundingClientRect()
-    const nextTop = rect.top - containerRect.top + scrollTop
-    const deltaY = prev.top - nextTop
+    const current = boxes.get(key)
+    if (!current) continue
+    const curSection = current.section
+    const deltaY = prev.top - current.top
     const crossedWorking =
       (prev.section === 'working' && curSection !== 'working') ||
       (prev.section !== 'working' && curSection === 'working')

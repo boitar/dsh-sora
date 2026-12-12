@@ -1052,6 +1052,72 @@ function StackedPaperIcon(React: ReactLike, size: number = 16): unknown {
   )
 }
 
+interface LiveComposer {
+  sessionId?: string
+  snapshot: PromptStashDraftSnapshot
+  ids: readonly string[]
+  attachments: readonly ComposerAttachmentLike[]
+  clear(ids: readonly string[]): void
+}
+
+export async function stashComposer(read: () => LiveComposer, fetchImpl = fetch): Promise<PromptStashItem | null> {
+  const start = read()
+  const fingerprint = JSON.stringify(start.snapshot)
+  const snapshot: PromptStashDraftSnapshot = JSON.parse(fingerprint)
+  const ids = [...start.ids]
+  const resolvedAttachments = start.attachments.map(({ id, file, kind }) => ({ id, file, kind }))
+  if (ids.length !== resolvedAttachments.length || ids.some((id, i) => id !== resolvedAttachments[i]?.id)) {
+    throw new Error('Draft attachments are unavailable')
+  }
+  if (!snapshot.text.trim() && !snapshot.references?.length && !snapshot.quotes?.length && !ids.length) return null
+
+  const uploadedAttachments: PromptStashAttachment[] = []
+  for (const att of resolvedAttachments) {
+    const bytes = await att.file.arrayBuffer()
+    const putResp = await fetchImpl(API_BLOBS_URL, {
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+    const putData = (await putResp.json()) as { ok?: boolean; sha256?: string; size?: number; error?: string }
+    if (!putResp.ok || !putData?.ok || !putData.sha256) {
+      throw new Error(putData?.error ?? `HTTP ${putResp.status}`)
+    }
+    uploadedAttachments.push({
+      id: att.id,
+      sha256: putData.sha256,
+      kind: att.kind === 'image' ? 'image' : 'file',
+      name: att.file.name || 'attachment',
+      mimeType: att.file.type || 'application/octet-stream',
+      size: typeof putData.size === 'number' ? putData.size : bytes.byteLength,
+    })
+  }
+
+  const postResp = await fetchImpl(API_ITEMS_URL, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      text: snapshot.text,
+      draftSnapshot: snapshot,
+      attachments: uploadedAttachments,
+    }),
+  })
+  const postData = (await postResp.json()) as { ok?: boolean; item?: PromptStashItem; error?: string }
+  if (!postResp.ok || !postData?.ok || !postData.item) {
+    throw new Error(postData?.error ?? `HTTP ${postResp.status}`)
+  }
+
+  const current = read()
+  if (current.sessionId === start.sessionId && JSON.stringify(current.snapshot) === fingerprint
+      && JSON.stringify(current.ids) === JSON.stringify(ids)
+      && resolvedAttachments.every((att, i) => current.attachments[i]?.id === att.id && current.attachments[i]?.file === att.file)) {
+    current.clear(uploadedAttachments.map(att => att.id))
+  }
+  return postData.item
+}
+
 function createPromptStashOverlay(ctx: PromptStashClientContext) {
   return function PromptStashOverlay(slotProps: OverlaySlotProps): unknown {
     const React = getReact()
@@ -1190,84 +1256,48 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
       }
     }, [])
 
+    const readComposer = (): LiveComposer => {
+      const { conversation, shell } = resolveServices()
+      const ids = inputState?.attachmentIds ?? []
+      const resolve = slotProps?.resolveDraftAttachments ?? conversation?.resolveDraftAttachments?.bind(conversation)
+      return {
+        sessionId,
+        snapshot: shell?.draftSnapshot ?? { text: inputState?.draft ?? '', references: inputState?.occurrences ?? [] },
+        ids,
+        attachments: ids.length && resolve ? resolve(ids) : [],
+        clear(uploaded) {
+          if (shell?.setDraft) shell.setDraft('')
+          else slotProps?.inputActions?.setDraft?.('')
+          for (const id of uploaded) {
+            if (shell?.removeAttachment) shell.removeAttachment(id)
+            else slotProps?.removeAttachment?.(id)
+            conversation?.releaseDraftAttachment?.(id)
+          }
+          slotProps?.inputActions?.persistDraft?.()
+        },
+      }
+    }
+    const composerRef = React.useRef(readComposer)
+    composerRef.current = readComposer
+    const mounted = React.useRef(true)
+    React.useEffect(() => {
+      mounted.current = true
+      return () => { mounted.current = false }
+    }, [])
+
     const handleStashCurrent = React.useCallback(async () => {
       if (stashing) return
       setStashing(true)
       try {
-        const { conversation, shell } = resolveServices()
-        const snapshot: PromptStashDraftSnapshot = shell?.draftSnapshot ?? {
-          text: inputState?.draft ?? '',
-          references: inputState?.occurrences ?? [],
-        }
-        const attachmentIds = inputState?.attachmentIds ?? []
-        const resolver = slotProps?.resolveDraftAttachments
-          ?? (conversation?.resolveDraftAttachments ? conversation.resolveDraftAttachments.bind(conversation) : undefined)
-        const resolvedAttachments = attachmentIds.length > 0 && resolver ? resolver(attachmentIds) : []
-
-        const hasText = snapshot.text.trim().length > 0
-        const hasRefs = (snapshot.references?.length ?? 0) > 0
-        const hasQuotes = (snapshot.quotes?.length ?? 0) > 0
-        const hasAttachments = resolvedAttachments.length > 0
-        if (!hasText && !hasRefs && !hasQuotes && !hasAttachments) {
+        const item = await stashComposer(() => {
+          const live = composerRef.current()
+          return mounted.current ? live : { ...live, clear() {} }
+        })
+        if (!item) {
           showToast(t(locale, 'toast.stashedEmpty'))
           return
         }
-
-        const uploadedAttachments: PromptStashAttachment[] = []
-        for (const att of resolvedAttachments) {
-          const bytes = await att.file.arrayBuffer()
-          const putResp = await fetch(API_BLOBS_URL, {
-            method: 'PUT',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/octet-stream' },
-            body: bytes,
-          })
-          const putData = (await putResp.json()) as { ok?: boolean; sha256?: string; size?: number; error?: string }
-          if (!putResp.ok || !putData?.ok || !putData.sha256) {
-            throw new Error(putData?.error ?? `HTTP ${putResp.status}`)
-          }
-          uploadedAttachments.push({
-            id: att.id,
-            sha256: putData.sha256,
-            kind: att.kind === 'image' ? 'image' : 'file',
-            name: att.file.name || 'attachment',
-            mimeType: att.file.type || 'application/octet-stream',
-            size: typeof putData.size === 'number' ? putData.size : bytes.byteLength,
-          })
-        }
-
-        const postResp = await fetch(API_ITEMS_URL, {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json', accept: 'application/json' },
-          body: JSON.stringify({
-            text: snapshot.text,
-            draftSnapshot: snapshot,
-            attachments: uploadedAttachments,
-          }),
-        })
-        const postData = (await postResp.json()) as { ok?: boolean; item?: PromptStashItem; error?: string }
-        if (!postResp.ok || !postData?.ok || !postData.item) {
-          throw new Error(postData?.error ?? `HTTP ${postResp.status}`)
-        }
-
-        // Clear current composer text & stashed attachments after durable commit
-        if (shell?.setDraft) {
-          shell.setDraft('')
-        } else {
-          slotProps?.inputActions?.setDraft?.('')
-        }
-        slotProps?.inputActions?.persistDraft?.()
-        for (const id of attachmentIds) {
-          if (shell?.removeAttachment) {
-            shell.removeAttachment(id)
-          } else {
-            slotProps?.removeAttachment?.(id)
-          }
-          conversation?.releaseDraftAttachment?.(id)
-        }
-
-        setItems((prev) => [postData.item!, ...prev.filter((it) => it.id !== postData.item!.id)])
+        setItems(prev => [item, ...prev.filter(it => it.id !== item.id)])
         setOpen(true)
         showToast(t(locale, 'toast.stashed'))
       } catch (err) {

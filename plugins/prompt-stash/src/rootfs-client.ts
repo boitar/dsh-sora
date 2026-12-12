@@ -94,6 +94,7 @@ export class RootFSHelperClient {
   private pending: PendingCall | null = null
   private fatalError: RootFSProtocolError | null = null
   private seq = 0
+  private lifecycle: 'open' | 'closing' | 'closed' = 'open'
   private queue: Promise<void> = Promise.resolve()
   private closePromise: Promise<void> | null = null
   private lastPid: number | null = null
@@ -121,6 +122,7 @@ export class RootFSHelperClient {
   }
 
   private ensureChild(): ChildProcess {
+    if (this.lifecycle !== 'open') throw new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper closed')
     if (this.child && this.child.exitCode === null && !this.child.killed) {
       return this.child
     }
@@ -264,6 +266,7 @@ export class RootFSHelperClient {
   }
 
   private async send(reqBody: Omit<HelperRequest, 'id'>): Promise<HelperResponse> {
+    if (this.lifecycle !== 'open') throw new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper closed')
     const prev = this.queue
     let release!: () => void
     const next = new Promise<void>((res) => {
@@ -389,16 +392,19 @@ export class RootFSHelperClient {
    * Gracefully shuts down the helper by closing stdin (triggering clean EOF exit 0)
    * and waiting for process exit so zero helper processes linger.
    */
-  async close(): Promise<void> {
-    if (this.closePromise) {
-      await this.closePromise
-      return
-    }
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise
+    this.lifecycle = 'closing'
+    this.closePromise = this.queue.then(() => this.shutdown()).finally(() => { this.lifecycle = 'closed' })
+    return this.closePromise
+  }
+
+  private async shutdown(): Promise<void> {
     const proc = this.child
     if (!proc) {
       return
     }
-    this.closePromise = new Promise<void>((resolve) => {
+    await new Promise<void>((resolve) => {
       let settled = false
       const finish = (): void => {
         if (settled) return
@@ -407,13 +413,11 @@ export class RootFSHelperClient {
         if (this.child === proc) {
           this.child = null
         }
-        this.closePromise = null
         resolve()
       }
 
       const killTimer = setTimeout(() => {
         try { proc.kill('SIGKILL') } catch { /* ignore */ }
-        finish()
       }, 2000)
       killTimer.unref?.()
 
@@ -431,7 +435,5 @@ export class RootFSHelperClient {
         try { proc.kill('SIGTERM') } catch { /* ignore */ }
       }
     })
-
-    await this.closePromise
   }
 }
