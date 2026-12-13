@@ -3677,13 +3677,17 @@ it('v0.2.4 Wave 2: Node Worker runs cleanly from compiled lib/*.js bundle and ca
       assert.equal((await callRoute('GET', `${API_SCAN_PROGRESS_PATH}?scanId=s1`)).status, 403)
       assert.equal((await callRoute('POST', API_SCAN_CANCEL_PATH, {}, { scanId: 's1' })).status, 403)
 
-      // Authenticated scan records progress and cancel responds cleanly
+      // Authenticated scan records progress (under both clientScanId and server snapshot credential) and cancel responds cleanly
       const scanRes = await callRoute('POST', API_SCAN_PATH, { 'x-role': 'owner' }, { scanId: 'test-scan-42', customDir: sampleDir })
       assert.equal(scanRes.status, 200)
-      assert.equal(scanRes.body.scanId, 'test-scan-42')
-      const progRes = await callRoute('GET', `${API_SCAN_PROGRESS_PATH}?scanId=test-scan-42`, { 'x-role': 'owner' })
-      assert.equal(progRes.status, 200)
-      assert.equal(progRes.body.progress?.phase, 'done')
+      assert.notEqual(scanRes.body.scanId, 'test-scan-42', 'server must mint an independent snapshot credential')
+      assert.match(scanRes.body.scanId, /^snap-\d+-[0-9a-f]{24}$/)
+      const progClientRes = await callRoute('GET', `${API_SCAN_PROGRESS_PATH}?scanId=test-scan-42`, { 'x-role': 'owner' })
+      assert.equal(progClientRes.status, 200)
+      assert.equal(progClientRes.body.progress?.phase, 'done')
+      const progSnapRes = await callRoute('GET', `${API_SCAN_PROGRESS_PATH}?scanId=${encodeURIComponent(scanRes.body.scanId)}`, { 'x-role': 'owner' })
+      assert.equal(progSnapRes.status, 200)
+      assert.equal(progSnapRes.body.progress?.phase, 'done')
       const cancelRes = await callRoute('POST', API_SCAN_CANCEL_PATH, { 'x-role': 'owner' }, { scanId: 'test-scan-42' })
       assert.equal(cancelRes.status, 200)
       assert.equal(cancelRes.body.cancelled, false)
@@ -4529,7 +4533,7 @@ it('R2-B1 regression: HTTP POST /scan rejects duplicate scanId with 409 DUPLICAT
     const { port } = server.address()
     const base = `http://127.0.0.1:${port}`
 
-    // 1. Scan directory A with scanId='repeat' -> 200
+    // 1. Scan directory A with scanId='repeat' -> 200 + server-minted snapshot credential !== 'repeat'
     const scanARes = await fetch(`${base}${API_SCAN_PATH}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -4538,7 +4542,8 @@ it('R2-B1 regression: HTTP POST /scan rejects duplicate scanId with 409 DUPLICAT
     assert.equal(scanARes.status, 200)
     const scanA = await scanARes.json()
     assert.equal(scanA.ok, true)
-    assert.equal(scanA.scanId, 'repeat')
+    assert.notEqual(scanA.scanId, 'repeat')
+    assert.match(scanA.scanId, /^snap-\d+-[0-9a-f]{24}$/)
     assert.equal(scanA.items.length, 1)
     assert.equal(scanA.items[0].sourceSessionId, 'http-src-1')
 
@@ -4553,11 +4558,20 @@ it('R2-B1 regression: HTTP POST /scan rejects duplicate scanId with 409 DUPLICAT
     assert.equal(scanB.ok, false)
     assert.equal(scanB.code, 'DUPLICATE_SCAN_ID')
 
-    // 3. Import using scanId='repeat' -> MUST still import directory A's HTTP_SOURCE_one
-    const impRes = await fetch(`${base}${API_IMPORT_PATH}`, {
+    // 2b. Submitting bare clientScanId='repeat' to POST /import MUST reject with 409 SCAN_SNAPSHOT_EXPIRED
+    const bareImpRes = await fetch(`${base}${API_IMPORT_PATH}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ scanId: 'repeat' }),
+    })
+    assert.equal(bareImpRes.status, 409)
+    assert.equal((await bareImpRes.json()).code, 'SCAN_SNAPSHOT_EXPIRED')
+
+    // 3. Import using server-minted credential scanA.scanId -> MUST import directory A's HTTP_SOURCE_one
+    const impRes = await fetch(`${base}${API_IMPORT_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scanId: scanA.scanId }),
     })
     assert.equal(impRes.status, 200)
     const imp = await impRes.json()
@@ -4801,6 +4815,164 @@ it('R2-I2 regression: SQLite import stream-consumes in chunks of <= 50 and relea
     assert.equal(targetIds.size, totalSessions)
   } finally {
     await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('R3-B1 regression: evicted snapshot credential can never re-bind to another directory after reusing client scanId', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const http = await import('node:http')
+  const {
+    apply,
+    API_SCAN_PATH,
+    API_SCAN_PROGRESS_PATH,
+    API_IMPORT_PATH,
+    listExistingTargetSessionIds,
+    readV4SessionFile,
+  } = await import('../src/index.ts')
+  let server = null
+  let disposePlugin = null
+  try {
+    const dirA = join(root, 'r3b1-dir-a')
+    const dirB = join(root, 'r3b1-dir-b')
+    const dirFiller = join(root, 'r3b1-dir-filler')
+    await mkdir(dirA, { recursive: true })
+    await mkdir(dirB, { recursive: true })
+    await mkdir(dirFiller, { recursive: true })
+
+    await writeFile(
+      join(dirA, 'rollout-a.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735730000000, payload: { id: 'r3b1-shared-sid', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735730000100, payload: { type: 'user_message', message: 'R3B1_DIR_A_SECRET_BODY' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dirB, 'rollout-b.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735730001000, payload: { id: 'r3b1-shared-sid', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735730001100, payload: { type: 'user_message', message: 'R3B1_DIR_B_SECRET_BODY' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dirFiller, 'rollout-f.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735730002000, payload: { id: 'r3b1-filler-sid', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735730002100, payload: { type: 'user_message', message: 'R3B1_FILLER_BODY' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    let prefixHandler = null
+    disposePlugin = apply(
+      {
+        webServer: {
+          register(route) {
+            prefixHandler = route.handler
+            return () => { prefixHandler = null }
+          },
+        },
+        connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+      },
+      { dshHome },
+    )
+
+    server = http.createServer((req, res) => {
+      if (!prefixHandler) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      void prefixHandler(req, res)
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address()
+    const base = `http://127.0.0.1:${port}`
+
+    const postJson = async (path, body) => {
+      const resp = await fetch(`${base}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      return { status: resp.status, body: await resp.json() }
+    }
+
+    // Step 1: Scan Dir A with client scanId='repeat' -> 200 + unique server-minted credential credA !== 'repeat'
+    const scanA = await postJson(API_SCAN_PATH, { scanId: 'repeat', customDir: dirA, sources: ['codex'] })
+    assert.equal(scanA.status, 200)
+    assert.equal(scanA.body.ok, true)
+    const credA = scanA.body.scanId
+    assert.equal(typeof credA, 'string')
+    assert.notEqual(credA, 'repeat', 'server snapshot credential must be decoupled from raw clientScanId')
+    assert.match(credA, /^snap-\d+-[0-9a-f]{24}$/)
+
+    // Progress is queryable via both clientScanId and server credential
+    const progClient = await fetch(`${base}${API_SCAN_PROGRESS_PATH}?scanId=repeat`).then((r) => r.json())
+    assert.equal(progClient.ok, true)
+    assert.equal(progClient.progress?.phase, 'done')
+
+    // Step 2: Run 7 distinct scans (total 8 retained: A + 7 fillers) -> Dir B reusing 'repeat' STILL returns 409 DUPLICATE_SCAN_ID
+    for (let i = 1; i <= 7; i += 1) {
+      const filler = await postJson(API_SCAN_PATH, { scanId: `filler-${i}`, customDir: dirFiller, sources: ['codex'] })
+      assert.equal(filler.status, 200)
+      assert.notEqual(filler.body.scanId, `filler-${i}`)
+    }
+    const dupBeforeEvict = await postJson(API_SCAN_PATH, { scanId: 'repeat', customDir: dirB, sources: ['codex'] })
+    assert.equal(dupBeforeEvict.status, 409)
+    assert.equal(dupBeforeEvict.body.code, 'DUPLICATE_SCAN_ID')
+
+    // Step 3: 8th new scan evicts A -> submitting credA returns 409 SCAN_SNAPSHOT_EXPIRED
+    const filler8 = await postJson(API_SCAN_PATH, { scanId: 'filler-8', customDir: dirFiller, sources: ['codex'] })
+    assert.equal(filler8.status, 200)
+
+    const impEvictedA = await postJson(API_IMPORT_PATH, { scanId: credA, keys: ['codex:r3b1-shared-sid'] })
+    assert.equal(impEvictedA.status, 409)
+    assert.equal(impEvictedA.body.code, 'SCAN_SNAPSHOT_EXPIRED')
+
+    // Step 4: Dir B reuses client scanId='repeat' -> returns 200 with a brand-new server credential credB !== credA
+    const scanB = await postJson(API_SCAN_PATH, { scanId: 'repeat', customDir: dirB, sources: ['codex'] })
+    assert.equal(scanB.status, 200)
+    assert.equal(scanB.body.ok, true)
+    const credB = scanB.body.scanId
+    assert.equal(typeof credB, 'string')
+    assert.notEqual(credB, 'repeat')
+    assert.notEqual(credB, credA, 'new scan reusing clientScanId must mint a brand-new server credential')
+    assert.match(credB, /^snap-\d+-[0-9a-f]{24}$/)
+
+    // Step 5: Submitting old credA OR bare 'repeat' MUST continue returning 409 SCAN_SNAPSHOT_EXPIRED and NEVER import Dir B
+    const impStaleCredA = await postJson(API_IMPORT_PATH, { scanId: credA, keys: ['codex:r3b1-shared-sid'] })
+    assert.equal(impStaleCredA.status, 409)
+    assert.equal(impStaleCredA.body.code, 'SCAN_SNAPSHOT_EXPIRED')
+
+    const impBareRepeat = await postJson(API_IMPORT_PATH, { scanId: 'repeat', keys: ['codex:r3b1-shared-sid'] })
+    assert.equal(impBareRepeat.status, 409)
+    assert.equal(impBareRepeat.body.code, 'SCAN_SNAPSHOT_EXPIRED')
+
+    // Even trying to pass the evicted credA as a clientScanId on a fresh scan cannot re-bind credA
+    const scanRebindAttempt = await postJson(API_SCAN_PATH, { scanId: credA, customDir: dirB, sources: ['codex'] })
+    assert.equal(scanRebindAttempt.status, 200)
+    assert.notEqual(scanRebindAttempt.body.scanId, credA)
+    const impAfterRebindAttempt = await postJson(API_IMPORT_PATH, { scanId: credA, keys: ['codex:r3b1-shared-sid'] })
+    assert.equal(impAfterRebindAttempt.status, 409)
+    assert.equal(impAfterRebindAttempt.body.code, 'SCAN_SNAPSHOT_EXPIRED')
+
+    // Confirm zero sessions were written to DSH_HOME by any rejected request
+    assert.equal((await listExistingTargetSessionIds(dshHome)).size, 0, 'rejected imports must write zero sessions')
+
+    // Legitimate import using credB works cleanly and writes Dir B's payload
+    const impLegitB = await postJson(API_IMPORT_PATH, { scanId: credB, keys: ['codex:r3b1-shared-sid'] })
+    assert.equal(impLegitB.status, 200)
+    assert.equal(impLegitB.body.summary.imported, 1)
+    const decodedB = await readV4SessionFile(impLegitB.body.results[0].artifactPath)
+    const serializedB = JSON.stringify(decodedB.events)
+    assert.ok(serializedB.includes('R3B1_DIR_B_SECRET_BODY'))
+    assert.ok(!serializedB.includes('R3B1_DIR_A_SECRET_BODY'))
+  } finally {
+    if (server) await new Promise((r) => server.close(r))
+    if (disposePlugin) disposePlugin()
     await rm(root, { recursive: true, force: true })
   }
 })

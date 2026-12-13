@@ -98,7 +98,7 @@ async function createOpenCodeDb(dbPath, sessions = 500, msgsPerSession = 10) {
   db.close()
 }
 
-async function benchSyscalls500(dir, dshHome, homeDir) {
+async function benchSyscalls500(dir, dshHome, homeDir, expectedCount = 500) {
   const originals = []
   let openCalls = 0
   let realpathCalls = 0
@@ -116,6 +116,9 @@ async function benchSyscalls500(dir, dshHome, homeDir) {
   const engine = new SessionImportEngine()
   try {
     const res = await engine.scan({ dshHome, homeDir, env: {}, customDir: dir, useWorker: false })
+    if (res.items.length !== expectedCount) {
+      throw new Error(`Syscall 500 scan count mismatch: expected ${expectedCount}, got ${res.items.length}`)
+    }
     return { items: res.items.length, openCalls, realpathCalls, lstatCalls }
   } finally {
     await engine.dispose()
@@ -124,17 +127,18 @@ async function benchSyscalls500(dir, dshHome, homeDir) {
   }
 }
 
-async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
+async function benchWorkerScan(dir, dshHome, homeDir, runs = 5, expectedCount) {
   const engine = new SessionImportEngine()
   const coldTimes = []
   const warmTimes = []
+  const coldCounts = []
+  const warmCounts = []
   let maxElDelayMs = 0
   let peakRssBytes = process.memoryUsage().rss
   let items = 0
 
   try {
-    // Prime worker startup once outside timed cold scans? No — measure realistic cold scans with cache cleared between runs
-    // and also measure warm cache hits!
+    // Measure realistic cold scans with cache cleared between runs and immediate warm cache hits.
     for (let r = 0; r < runs; r += 1) {
       engine.clearCache()
       const h = monitorEventLoopDelay({ resolution: 1 })
@@ -149,18 +153,28 @@ async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
       if (rssNow > peakRssBytes) peakRssBytes = rssNow
       coldTimes.push(elapsed)
       items = res.items.length
+      coldCounts.push(items)
+      if (expectedCount !== undefined && items !== expectedCount) {
+        throw new Error(`Worker cold scan round ${r + 1}/${runs} count mismatch: expected ${expectedCount}, got ${items}`)
+      }
 
       // Immediate warm cache hit
       const t1 = performance.now()
       const warmRes = await engine.scan({ dshHome, homeDir, env: {}, customDir: dir, useWorker: true })
       const warmElapsed = performance.now() - t1
       warmTimes.push(warmElapsed)
+      warmCounts.push(warmRes.items.length)
+      if (expectedCount !== undefined && warmRes.items.length !== expectedCount) {
+        throw new Error(`Worker warm scan round ${r + 1}/${runs} count mismatch: expected ${expectedCount}, got ${warmRes.items.length}`)
+      }
       if (res.items.length !== warmRes.items.length) {
-        throw new Error(`Count mismatch cold=${res.items.length} warm=${warmRes.items.length}`)
+        throw new Error(`Count mismatch round ${r + 1}/${runs}: cold=${res.items.length} warm=${warmRes.items.length}`)
       }
     }
     return {
       items,
+      coldCounts,
+      warmCounts,
       coldP50Ms: Number(median(coldTimes).toFixed(2)),
       coldAllMs: coldTimes.map((v) => Number(v.toFixed(1))),
       warmP50Ms: Number(median(warmTimes).toFixed(2)),
@@ -173,7 +187,7 @@ async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
   }
 }
 
-function measureIsolatedColdScan(dir, dshHome, homeDir, runs = 3) {
+function measureIsolatedColdScan(dir, dshHome, homeDir, runs = 3, expectedCount) {
   const snippet = `
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { SessionImportEngine } from './plugins/session-import/src/index.ts'
@@ -202,6 +216,7 @@ console.log(JSON.stringify({
 }))
 `
   const times = []
+  const allCounts = []
   let maxEl = 0
   let maxRss = 0
   let items = 0
@@ -212,12 +227,17 @@ console.log(JSON.stringify({
     })
     const parsed = JSON.parse(out.trim())
     items = parsed.items
+    allCounts.push(items)
+    if (expectedCount !== undefined && items !== expectedCount) {
+      throw new Error(`Isolated cold scan round ${i + 1}/${runs} count mismatch: expected ${expectedCount}, got ${items}`)
+    }
     times.push(parsed.elapsedMs)
     if (parsed.maxEventLoopDelayMs > maxEl) maxEl = parsed.maxEventLoopDelayMs
     if (parsed.peakRssMiB > maxRss) maxRss = parsed.peakRssMiB
   }
   return {
     items,
+    allCounts,
     p50Ms: Number(median(times).toFixed(2)),
     allMs: times,
     maxEventLoopDelayMs: Number(maxEl.toFixed(2)),
@@ -289,7 +309,7 @@ try {
   }
 }
 
-async function benchImportedOpenCodeRescan(ocDir, dbPath, homeDir, root) {
+async function benchImportedOpenCodeRescan(ocDir, dbPath, homeDir, root, expectedCount = 500) {
   const ocDshHome = join(root, 'opencode-imported-dsh-home')
   await mkdir(ocDshHome, { recursive: true })
   const engine = new SessionImportEngine()
@@ -302,9 +322,14 @@ async function benchImportedOpenCodeRescan(ocDir, dbPath, homeDir, root) {
       customDir: ocDir,
       useWorker: true,
     })
+    if (first.items.length !== expectedCount || first.countsBySource.opencode !== expectedCount) {
+      throw new Error(
+        `OpenCode pre-import scan count mismatch: expected ${expectedCount}, got items=${first.items.length} opencode=${first.countsBySource.opencode}`,
+      )
+    }
     const imp = await engine.importSessions({ dshHome: ocDshHome, scanId: first.scanId })
-    if (imp.summary.imported !== 500) {
-      throw new Error(`Expected 500 imported OpenCode sessions, got ${imp.summary.imported}`)
+    if (imp.summary.imported !== expectedCount) {
+      throw new Error(`Expected ${expectedCount} imported OpenCode sessions, got ${imp.summary.imported}`)
     }
 
     // Mutate 1 row's time_updated in the 500-session OpenCode DB and rescan with event-loop monitoring
@@ -328,14 +353,26 @@ async function benchImportedOpenCodeRescan(ocDir, dbPath, homeDir, root) {
     })
     const elapsedMs = performance.now() - t0
     h.disable()
+    if (
+      rescan.items.length !== expectedCount
+      || rescan.countsBySource.opencode !== expectedCount
+      || rescan.countsByStatus.imported !== expectedCount
+    ) {
+      throw new Error(
+        `OpenCode imported rescan count mismatch: expected ${expectedCount}, got items=${rescan.items.length} opencode=${rescan.countsBySource.opencode} imported=${rescan.countsByStatus.imported}`,
+      )
+    }
     const maxElDelayMs = Number((h.max / 1e6).toFixed(2))
     return {
       sessions: rescan.items.length,
+      initialScanCount: first.items.length,
+      importedCount: imp.summary.imported,
+      rescanAllCounts: [rescan.items.length],
       importedStatusCount: rescan.countsByStatus.imported,
       rescanMs: Number(elapsedMs.toFixed(2)),
       maxEventLoopDelayMs: maxElDelayMs,
       elDelayTargetMs: 25,
-      pass: maxElDelayMs <= 25 && rescan.countsByStatus.imported === 500,
+      pass: maxElDelayMs <= 25 && rescan.items.length === expectedCount && rescan.countsByStatus.imported === expectedCount,
     }
   } finally {
     await engine.dispose()
@@ -444,18 +481,15 @@ async function main() {
     // 1. 500 sessions dataset (true fresh-process cold scan + syscalls + warm cache)
     const dir500 = join(root, 'codex-500')
     await createCodexDataset(dir500, 500, 10)
-    const syscalls500 = await benchSyscalls500(dir500, dshHome, homeDir)
-    const cold500 = measureIsolatedColdScan(dir500, dshHome, homeDir, 3)
-    const worker500 = await benchWorkerScan(dir500, dshHome, homeDir, 5)
+    const syscalls500 = await benchSyscalls500(dir500, dshHome, homeDir, 500)
+    const cold500 = measureIsolatedColdScan(dir500, dshHome, homeDir, 3, 500)
+    const worker500 = await benchWorkerScan(dir500, dshHome, homeDir, 5, 500)
 
     // 2. 2,000 sessions dataset (true fresh-process cold scan + RSS + 5-run warm cache & event loop delay)
     const dir2000 = join(root, 'codex-2000')
     await createCodexDataset(dir2000, 2000, 10)
-    const cold2000 = measureIsolatedColdScan(dir2000, dshHome, homeDir, 3)
-    const worker2000 = await benchWorkerScan(dir2000, dshHome, homeDir, 5)
-    if (cold2000.items !== 2000 || worker2000.items !== 2000) {
-      throw new Error(`Expected 2000 scanned sessions, got isolatedCold=${cold2000.items} worker=${worker2000.items}`)
-    }
+    const cold2000 = measureIsolatedColdScan(dir2000, dshHome, homeDir, 3, 2000)
+    const worker2000 = await benchWorkerScan(dir2000, dshHome, homeDir, 5, 2000)
 
     // 3. OpenCode SQLite 500 sessions / 5,000 messages / 5,000 parts (unindexed)
     const ocDir = join(root, 'opencode-500')
@@ -464,6 +498,7 @@ async function main() {
     await createOpenCodeDb(ocDbPath, 500, 10)
     const ocEngine = new SessionImportEngine()
     const ocTimes = []
+    const ocCounts = []
     let ocCount = 0
     try {
       for (let i = 0; i < 5; i += 1) {
@@ -472,13 +507,17 @@ async function main() {
         const r = await ocEngine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: true })
         ocTimes.push(performance.now() - t0)
         ocCount = r.countsBySource.opencode
+        ocCounts.push(ocCount)
+        if (r.items.length !== 500 || ocCount !== 500) {
+          throw new Error(`OpenCode scan round ${i + 1}/5 count mismatch: expected 500, got items=${r.items.length} opencode=${ocCount}`)
+        }
       }
     } finally {
       await ocEngine.dispose()
     }
 
     // 3b. Already-imported 500-session OpenCode DB rescan after mutating 1 row (I2/M3 gate <= 25ms EL delay)
-    const ocImportedRescan = await benchImportedOpenCodeRescan(ocDir, ocDbPath, homeDir, root)
+    const ocImportedRescan = await benchImportedOpenCodeRescan(ocDir, ocDbPath, homeDir, root, 500)
 
     // 4. Prompt Stash 16 MiB attachment read via REAL Go os.OpenRoot helper (5 rounds, gate <= 120ms)
     const stash16m = await benchPromptStash16MiBRealGoHelper(root, 5)
@@ -495,10 +534,18 @@ async function main() {
         sessions: syscalls500.items,
         isolatedColdP50Ms: cold500.p50Ms,
         isolatedColdAllMs: cold500.allMs,
+        isolatedColdAllCounts: cold500.allCounts,
         warmWorkerColdP50Ms: worker500.coldP50Ms,
+        warmWorkerColdAllCounts: worker500.coldCounts,
+        warmAllCounts: worker500.warmCounts,
         p50Ms: cold500.p50Ms,
         targetMs: 250,
-        pass: cold500.p50Ms <= 250,
+        pass:
+          syscalls500.items === 500
+          && cold500.allCounts.every((c) => c === 500)
+          && worker500.coldCounts.every((c) => c === 500)
+          && worker500.warmCounts.every((c) => c === 500)
+          && cold500.p50Ms <= 250,
         openCalls: syscalls500.openCalls,
         realpathCalls: syscalls500.realpathCalls,
         lstatCalls: syscalls500.lstatCalls,
@@ -510,13 +557,19 @@ async function main() {
         sessions: cold2000.items,
         isolatedColdP50Ms: cold2000.p50Ms,
         isolatedColdAllMs: cold2000.allMs,
+        isolatedColdAllCounts: cold2000.allCounts,
         warmWorkerColdP50Ms: worker2000.coldP50Ms,
+        warmWorkerColdAllCounts: worker2000.coldCounts,
+        warmAllCounts: worker2000.warmCounts,
         coldP50Ms: cold2000.p50Ms,
         coldTargetMs: 900,
-        coldPass: cold2000.items === 2000 && cold2000.p50Ms <= 900,
+        coldPass: cold2000.allCounts.every((c) => c === 2000) && cold2000.p50Ms <= 900,
         warmP50Ms: worker2000.warmP50Ms,
         warmTargetMs: 300,
-        warmPass: worker2000.items === 2000 && worker2000.warmP50Ms <= 300,
+        warmPass:
+          worker2000.coldCounts.every((c) => c === 2000)
+          && worker2000.warmCounts.every((c) => c === 2000)
+          && worker2000.warmP50Ms <= 300,
         maxEventLoopDelayMs: maxElDelay2000,
         elDelayTargetMs: 25,
         elDelayPass: maxElDelay2000 <= 25,
@@ -526,6 +579,7 @@ async function main() {
       },
       sqliteOpenCode500: {
         sessions: ocCount,
+        allCounts: ocCounts,
         messages: 5000,
         parts: 5000,
         p50Ms: Number(median(ocTimes).toFixed(2)),

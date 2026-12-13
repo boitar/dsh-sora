@@ -10,7 +10,7 @@
  * @module @dsh-sora/dsh-session-import
  */
 
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -678,35 +678,58 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
 
   const MAX_PROGRESS_HISTORY = 32
   const scanProgressMap = new Map<string, ScanProgress>()
-  let activeScan: { readonly scanId: string; readonly controller: AbortController } | null = null
+  let activeScan: {
+    readonly clientScanId?: string
+    snapshotId?: string
+    readonly controller: AbortController
+  } | null = null
 
-  const recordProgress = (progress: ScanProgress): void => {
-    if (scanProgressMap.has(progress.scanId)) {
-      scanProgressMap.delete(progress.scanId)
-    } else if (scanProgressMap.size >= MAX_PROGRESS_HISTORY) {
-      const oldest = scanProgressMap.keys().next().value
-      if (oldest !== undefined) scanProgressMap.delete(oldest)
+  const recordProgress = (progress: ScanProgress, aliasKey?: string): void => {
+    const store = (key: string, entry: ScanProgress): void => {
+      if (scanProgressMap.has(key)) {
+        scanProgressMap.delete(key)
+      } else if (scanProgressMap.size >= MAX_PROGRESS_HISTORY) {
+        const oldest = scanProgressMap.keys().next().value
+        if (oldest !== undefined) scanProgressMap.delete(oldest)
+      }
+      scanProgressMap.set(key, entry)
     }
-    scanProgressMap.set(progress.scanId, progress)
+    store(progress.scanId, progress)
+    if (aliasKey && aliasKey !== progress.scanId) {
+      store(aliasKey, { ...progress, scanId: aliasKey })
+    }
   }
 
   const cancelActiveScan = (targetScanId?: string): boolean => {
     if (!activeScan) return false
-    if (targetScanId && activeScan.scanId !== targetScanId) return false
+    if (
+      targetScanId
+      && activeScan.clientScanId !== targetScanId
+      && activeScan.snapshotId !== targetScanId
+    ) {
+      return false
+    }
     const current = activeScan
     activeScan = null
     current.controller.abort()
-    const prev = scanProgressMap.get(current.scanId)
-    recordProgress({
-      scanId: current.scanId,
-      phase: 'cancelled',
-      scannedFiles: prev?.scannedFiles ?? 0,
-      ...(prev?.totalFiles !== undefined ? { totalFiles: prev.totalFiles } : {}),
-      discoveredSessions: prev?.discoveredSessions ?? 0,
-      ...(prev?.cachedHits !== undefined ? { cachedHits: prev.cachedHits } : {}),
-      startedAt: prev?.startedAt ?? Date.now(),
-      updatedAt: Date.now(),
-    })
+    const primaryId = current.snapshotId ?? current.clientScanId
+    if (primaryId) {
+      const prev = scanProgressMap.get(primaryId)
+        ?? (current.clientScanId ? scanProgressMap.get(current.clientScanId) : undefined)
+      recordProgress(
+        {
+          scanId: primaryId,
+          phase: 'cancelled',
+          scannedFiles: prev?.scannedFiles ?? 0,
+          ...(prev?.totalFiles !== undefined ? { totalFiles: prev.totalFiles } : {}),
+          discoveredSessions: prev?.discoveredSessions ?? 0,
+          ...(prev?.cachedHits !== undefined ? { cachedHits: prev.cachedHits } : {}),
+          startedAt: prev?.startedAt ?? Date.now(),
+          updatedAt: Date.now(),
+        },
+        current.clientScanId,
+      )
+    }
     return true
   }
 
@@ -721,15 +744,21 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
       : undefined
-    const explicitScanId = typeof body.scanId === 'string' && body.scanId.trim().length > 0
-      ? body.scanId.trim().slice(0, 128)
+    const rawClientScanId = typeof body.clientScanId === 'string' && body.clientScanId.trim().length > 0
+      ? body.clientScanId
+      : body.scanId
+    const clientScanId = typeof rawClientScanId === 'string' && rawClientScanId.trim().length > 0
+      ? rawClientScanId.trim().slice(0, 128)
       : undefined
-    if (explicitScanId !== undefined && (activeScan?.scanId === explicitScanId || engine.hasScanId(explicitScanId))) {
-      throw new DuplicateScanIdError(explicitScanId)
-    }
-    let scanId = explicitScanId ?? randomUUID()
-    while (explicitScanId === undefined && (activeScan?.scanId === scanId || engine.hasScanId(scanId))) {
-      scanId = randomUUID()
+    if (
+      clientScanId !== undefined
+      && (
+        activeScan?.clientScanId === clientScanId
+        || activeScan?.snapshotId === clientScanId
+        || engine.hasScanId(clientScanId)
+      )
+    ) {
+      throw new DuplicateScanIdError(clientScanId)
     }
     const fixedDrives = sanitizeNonSystemFixedDrives(body.fixedDrives, process.env)
     const wsReg = sourceCtx ? safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry') : undefined
@@ -745,7 +774,14 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     // Supersede any prior in-flight scan so stale requests never contend on disk or overwrite state.
     cancelActiveScan()
     const controller = new AbortController()
-    const myScan = { scanId, controller }
+    const myScan: {
+      readonly clientScanId?: string
+      snapshotId?: string
+      readonly controller: AbortController
+    } = {
+      ...(clientScanId !== undefined ? { clientScanId } : {}),
+      controller,
+    }
     activeScan = myScan
     const onExternalAbort = (): void => controller.abort()
     if (externalSignal) {
@@ -754,14 +790,16 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
 
     const startedAt = Date.now()
-    recordProgress({
-      scanId,
-      phase: 'preparing',
-      scannedFiles: 0,
-      discoveredSessions: 0,
-      startedAt,
-      updatedAt: startedAt,
-    })
+    if (clientScanId !== undefined) {
+      recordProgress({
+        scanId: clientScanId,
+        phase: 'preparing',
+        scannedFiles: 0,
+        discoveredSessions: 0,
+        startedAt,
+        updatedAt: startedAt,
+      })
+    }
 
     try {
       const result = await engine.scan({
@@ -769,46 +807,79 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         hasSession: sourceCtx ? buildHostPersistence(sourceCtx)?.hasSession : undefined,
         maxFileBytes,
         existingWorkspaces,
-        scanId,
+        ...(clientScanId !== undefined ? { clientScanId } : {}),
         signal: controller.signal,
-        onProgress: (p) => recordProgress(p),
+        onSnapshotId: (snapshotId) => {
+          myScan.snapshotId = snapshotId
+          recordProgress(
+            {
+              scanId: snapshotId,
+              phase: 'preparing',
+              scannedFiles: 0,
+              discoveredSessions: 0,
+              startedAt,
+              updatedAt: Date.now(),
+            },
+            clientScanId,
+          )
+        },
+        onProgress: (p) => recordProgress(p, clientScanId),
         ...(sources ? { sources } : {}),
         ...(customDir ? { customDir } : {}),
         ...(fixedDrives.length > 0 ? { fixedDrives } : {}),
       })
-      recordProgress({
-        scanId,
-        phase: 'done',
-        scannedFiles: scanProgressMap.get(scanId)?.scannedFiles ?? result.items.length,
-        discoveredSessions: result.items.length,
-        cachedHits: result.cacheHits ?? 0,
-        startedAt,
-        updatedAt: Date.now(),
-      })
-      return { ok: true, ...result }
-    } catch (err) {
-      if (err instanceof ScanAbortedError || controller.signal.aborted) {
-        const prev = scanProgressMap.get(scanId)
-        recordProgress({
-          scanId,
-          phase: 'cancelled',
-          scannedFiles: prev?.scannedFiles ?? 0,
-          discoveredSessions: prev?.discoveredSessions ?? 0,
+      const snapshotId = result.scanId!
+      const prev = scanProgressMap.get(snapshotId)
+        ?? (clientScanId ? scanProgressMap.get(clientScanId) : undefined)
+      recordProgress(
+        {
+          scanId: snapshotId,
+          phase: 'done',
+          scannedFiles: prev?.scannedFiles ?? result.items.length,
+          discoveredSessions: result.items.length,
+          cachedHits: result.cacheHits ?? 0,
           startedAt,
           updatedAt: Date.now(),
-        })
+        },
+        clientScanId,
+      )
+      return { ok: true, ...result }
+    } catch (err) {
+      const primaryId = myScan.snapshotId ?? clientScanId
+      if (err instanceof ScanAbortedError || controller.signal.aborted) {
+        if (primaryId) {
+          const prev = scanProgressMap.get(primaryId)
+            ?? (clientScanId ? scanProgressMap.get(clientScanId) : undefined)
+          recordProgress(
+            {
+              scanId: primaryId,
+              phase: 'cancelled',
+              scannedFiles: prev?.scannedFiles ?? 0,
+              discoveredSessions: prev?.discoveredSessions ?? 0,
+              startedAt,
+              updatedAt: Date.now(),
+            },
+            clientScanId,
+          )
+        }
         throw new ScanAbortedError()
       }
-      const prev = scanProgressMap.get(scanId)
-      recordProgress({
-        scanId,
-        phase: 'error',
-        scannedFiles: prev?.scannedFiles ?? 0,
-        discoveredSessions: prev?.discoveredSessions ?? 0,
-        startedAt,
-        updatedAt: Date.now(),
-        error: err instanceof Error ? err.message : String(err),
-      })
+      if (primaryId) {
+        const prev = scanProgressMap.get(primaryId)
+          ?? (clientScanId ? scanProgressMap.get(clientScanId) : undefined)
+        recordProgress(
+          {
+            scanId: primaryId,
+            phase: 'error',
+            scannedFiles: prev?.scannedFiles ?? 0,
+            discoveredSessions: prev?.discoveredSessions ?? 0,
+            startedAt,
+            updatedAt: Date.now(),
+            error: err instanceof Error ? err.message : String(err),
+          },
+          clientScanId,
+        )
+      }
       throw err
     } finally {
       if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
@@ -819,7 +890,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   const handleGetScanProgress = (scanId?: string) => {
     const id = scanId && scanId.trim().length > 0
       ? scanId.trim()
-      : activeScan?.scanId
+      : (activeScan?.snapshotId ?? activeScan?.clientScanId)
     const progress = id ? (scanProgressMap.get(id) ?? null) : null
     return { ok: true, progress }
   }

@@ -7,7 +7,7 @@
  * @module @dsh-sora/dsh-session-import/core/engine
  */
 
-import { randomUUID } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ALL_PROVIDERS, ALL_SOURCES } from '../providers/index.ts'
@@ -97,6 +97,7 @@ export class DuplicateScanIdError extends Error {
 
 interface ScanSnapshot {
   readonly scanId: string
+  readonly clientScanId?: string
   readonly createdAt: number
   readonly maxFileBytes: number
   readonly descriptors: Map<string, ScannedSessionDescriptor>
@@ -119,9 +120,14 @@ export interface EngineScanOptions {
   readonly walkDeadlineMs?: number
   readonly hasSession?: (id: string) => Promise<boolean>
   readonly existingWorkspaces?: readonly ExistingWorkspaceInfo[]
+  /** Optional client correlation ID for progress polling/cancel; never used as the snapshot import credential. */
+  readonly clientScanId?: string
+  /** Alias for `clientScanId`; never used as the snapshot import credential. */
   readonly scanId?: string
   readonly signal?: AbortSignal
   readonly onProgress?: (progress: ScanProgress) => void
+  /** Optional synchronous callback invoked with the server-minted snapshot credential as soon as a scan starts. */
+  readonly onSnapshotId?: (snapshotId: string) => void
   readonly useWorker?: boolean
 }
 
@@ -172,7 +178,9 @@ export class SessionImportEngine {
   private readonly usesBuiltInProviders: boolean
   private readonly workerHost = new ScanWorkerHost()
   private readonly scanSnapshots = new Map<string, ScanSnapshot>()
-  private readonly activeScanIds = new Set<string>()
+  private readonly activeSnapshotIds = new Set<string>()
+  private readonly activeClientScanIds = new Set<string>()
+  private snapshotSeq = 0
   private latestScanId: string | undefined
   private lastMaxFileBytes: number = DEFAULT_MAX_FILE_BYTES
 
@@ -181,9 +189,30 @@ export class SessionImportEngine {
     this.usesBuiltInProviders = providers.length > 0 && providers.every((p) => BUILTIN_PROVIDER_SET.has(p))
   }
 
-  /** Return true if `scanId` is currently in flight or still retained in the snapshot table. */
+  private hasRetainedClientScanId(clientScanId: string): boolean {
+    for (const snap of this.scanSnapshots.values()) {
+      if (snap.clientScanId === clientScanId) return true
+    }
+    return false
+  }
+
+  private mintSnapshotId(): string {
+    let id: string
+    do {
+      this.snapshotSeq += 1
+      id = `snap-${this.snapshotSeq}-${randomBytes(12).toString('hex')}`
+    } while (this.hasScanId(id))
+    return id
+  }
+
+  /** Return true if `scanId` matches an in-flight or retained snapshot credential or client scan ID. */
   hasScanId(scanId: string): boolean {
-    return this.scanSnapshots.has(scanId) || this.activeScanIds.has(scanId)
+    return (
+      this.scanSnapshots.has(scanId)
+      || this.activeSnapshotIds.has(scanId)
+      || this.activeClientScanIds.has(scanId)
+      || this.hasRetainedClientScanId(scanId)
+    )
   }
 
   /** Clear cached scan summaries (both in worker and fallback cache). */
@@ -194,7 +223,8 @@ export class SessionImportEngine {
   /** Cleanly terminate the reusable background scan Worker and release cached state. */
   async dispose(): Promise<void> {
     this.scanSnapshots.clear()
-    this.activeScanIds.clear()
+    this.activeSnapshotIds.clear()
+    this.activeClientScanIds.clear()
     this.latestScanId = undefined
     await this.workerHost.dispose()
   }
@@ -202,6 +232,9 @@ export class SessionImportEngine {
   private recordScanSnapshot(snapshot: ScanSnapshot): void {
     if (this.scanSnapshots.has(snapshot.scanId)) {
       throw new DuplicateScanIdError(snapshot.scanId)
+    }
+    if (snapshot.clientScanId !== undefined && this.hasRetainedClientScanId(snapshot.clientScanId)) {
+      throw new DuplicateScanIdError(snapshot.clientScanId)
     }
     if (this.scanSnapshots.size >= MAX_SCAN_SNAPSHOTS) {
       const oldest = this.scanSnapshots.keys().next().value
@@ -217,25 +250,34 @@ export class SessionImportEngine {
       throw new ScanAbortedError()
     }
 
-    const explicitScanId = typeof options.scanId === 'string' && options.scanId.trim().length > 0
-      ? options.scanId.trim().slice(0, 128)
+    const rawClientId = options.clientScanId ?? options.scanId
+    const clientScanId = typeof rawClientId === 'string' && rawClientId.trim().length > 0
+      ? rawClientId.trim().slice(0, 128)
       : undefined
-    if (explicitScanId !== undefined && this.hasScanId(explicitScanId)) {
-      throw new DuplicateScanIdError(explicitScanId)
+    if (clientScanId !== undefined && this.hasScanId(clientScanId)) {
+      throw new DuplicateScanIdError(clientScanId)
     }
-    let scanId = explicitScanId ?? randomUUID()
-    while (explicitScanId === undefined && this.hasScanId(scanId)) {
-      scanId = randomUUID()
+    const snapshotId = this.mintSnapshotId()
+    this.activeSnapshotIds.add(snapshotId)
+    if (clientScanId !== undefined) {
+      this.activeClientScanIds.add(clientScanId)
     }
-    this.activeScanIds.add(scanId)
+    options.onSnapshotId?.(snapshotId)
     try {
-      return await this.scanWithId(scanId, options)
+      return await this.scanWithId(snapshotId, clientScanId, options)
     } finally {
-      this.activeScanIds.delete(scanId)
+      this.activeSnapshotIds.delete(snapshotId)
+      if (clientScanId !== undefined) {
+        this.activeClientScanIds.delete(clientScanId)
+      }
     }
   }
 
-  private async scanWithId(scanId: string, options: EngineScanOptions): Promise<ScanResult> {
+  private async scanWithId(
+    scanId: string,
+    clientScanId: string | undefined,
+    options: EngineScanOptions,
+  ): Promise<ScanResult> {
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
     const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
@@ -553,6 +595,7 @@ export class SessionImportEngine {
 
     this.recordScanSnapshot({
       scanId,
+      ...(clientScanId !== undefined ? { clientScanId } : {}),
       createdAt: Date.now(),
       maxFileBytes,
       descriptors: discovered,

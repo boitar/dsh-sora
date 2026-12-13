@@ -1347,12 +1347,14 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       }
       const controller = new AbortController()
       scanAbortRef.current = controller
-      const scanId = `scan-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
-      activeScanIdRef.current = scanId
+      // Client correlation key for in-flight progress polling / cancel only;
+      // POST /import always submits the server-minted snapshot credential `data.scanId`.
+      const clientScanId = `scan-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+      activeScanIdRef.current = clientScanId
 
       setScanning(true)
       setScanProgress({
-        scanId,
+        scanId: clientScanId,
         phase: 'preparing',
         scannedFiles: 0,
         discoveredSessions: 0,
@@ -1362,8 +1364,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setErrorMsg(null)
 
       scanPollTimerRef.current = setInterval(() => {
-        if (controller.signal.aborted || activeScanIdRef.current !== scanId) return
-        void fetch(`./api/dsh-sora/session-import/scan/progress?scanId=${encodeURIComponent(scanId)}`, {
+        if (controller.signal.aborted || activeScanIdRef.current !== clientScanId) return
+        void fetch(`./api/dsh-sora/session-import/scan/progress?scanId=${encodeURIComponent(clientScanId)}`, {
           method: 'GET',
           credentials: 'same-origin',
           headers: { accept: 'application/json' },
@@ -1371,7 +1373,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         })
           .then((r) => (r.ok ? r.json() : null))
           .then((d: { ok?: boolean; progress?: ScanProgress | null } | null) => {
-            if (d?.ok && d.progress && activeScanIdRef.current === scanId) {
+            if (d?.ok && d.progress && activeScanIdRef.current === clientScanId) {
               setScanProgress(d.progress)
             }
           })
@@ -1380,7 +1382,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
 
       try {
         const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
-        const payload: Record<string, unknown> = { scanId }
+        const payload: Record<string, unknown> = { scanId: clientScanId }
         if (dirToUse) payload.customDir = dirToUse
         if (fixedDrives.length > 0) payload.fixedDrives = fixedDrives
         const resp = await fetch('./api/dsh-sora/session-import/scan', {
@@ -1397,18 +1399,24 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
+        const serverScanId = typeof data.scanId === 'string' && data.scanId.trim().length > 0
+          ? data.scanId.trim()
+          : undefined
+        const normalizedScanResult: ScanResult = serverScanId
+          ? { ...data, scanId: serverScanId }
+          : data
         const nowMs = Date.now()
-        const actionable = data.items.filter((it) => it.status !== 'imported').map((it) => it.key)
-        setScanResult(data)
+        const actionable = normalizedScanResult.items.filter((it) => it.status !== 'imported').map((it) => it.key)
+        setScanResult(normalizedScanResult)
         setPolicyNowMs(nowMs)
         setRowOverrides({})
         setSelectedKeys(new Set(actionable))
         setLimits({})
         setCachedClientScan({
           cacheKey: buildClientScanCacheKey(dirToUse, savedDirs, fixedDrives),
-          ...(data.scanId ? { scanId: data.scanId } : {}),
+          ...(serverScanId ? { scanId: serverScanId } : {}),
           customDir: dirToUse,
-          scanResult: data,
+          scanResult: normalizedScanResult,
           selectedKeys: actionable,
           policyNowMs: nowMs,
           cachedAt: nowMs,
@@ -1419,7 +1427,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         }
         setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
-        if (activeScanIdRef.current === scanId) {
+        if (activeScanIdRef.current === clientScanId) {
           stopProgressPolling()
           activeScanIdRef.current = null
           scanAbortRef.current = null
