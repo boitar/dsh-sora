@@ -651,7 +651,7 @@ function sessionLockKey(dshHome: string, sessionId: string): string {
  * target session with symlink-safe directory validation and read-back verification.
  */
 export async function persistNewV4Session(params: {
-  readonly onPersisted?: (lastSeq: number, path?: string) => void
+  readonly onPersisted?: (lastSeq: number, path?: string) => void | Promise<void>
   readonly dshHome: string
   readonly targetSessionId: string
   readonly session: DiscoveredSession
@@ -677,7 +677,7 @@ export async function persistNewV4Session(params: {
 
     if (params.hostPersistence?.createSession) {
       await params.hostPersistence.createSession(header, events)
-      params.onPersisted?.(nextSeq - 1)
+      await params.onPersisted?.(nextSeq - 1)
       if (params.hostPersistence.attachSession) {
         await params.hostPersistence.attachSession(params.targetSessionId, {
           source: params.session.source,
@@ -700,7 +700,7 @@ export async function persistNewV4Session(params: {
       throw new Error(`Read-back verification failed for ${safeOutPath}`)
     }
 
-    params.onPersisted?.(nextSeq - 1, safeOutPath)
+    await params.onPersisted?.(nextSeq - 1, safeOutPath)
     if (params.hostPersistence?.attachSession) {
       await params.hostPersistence.attachSession(params.targetSessionId, {
         source: params.session.source,

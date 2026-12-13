@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -3268,3 +3268,75 @@ for (const rewritten of [false, true]) {
     } finally { await rm(root, { recursive: true, force: true }) }
   })
 }
+
+it('persists pendingAttach checkpoint inside onPersisted before attachSession so crash before batch flush never duplicates sessions', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const crashedHome = join(root, 'crashed-dsh-home')
+  try {
+    const session = sampleSession(42, homeDir)
+    const key = `pi:${session.sourceSessionId}`
+    let persistedIdBeforeAttach = null
+
+    const engine1 = new SessionImportEngine()
+    const hostBeforeCrash = {
+      async attachSession(id) {
+        // Snapshot disk state BEFORE attachSession completes (simulating SIGKILL prior to
+        // attach completion / catch block / batch-end checkpoint flush).
+        const onDisk = await loadDedupIndex(dshHome)
+        assert.equal(onDisk.entries[key]?.pendingAttach, true, 'onPersisted must flush pendingAttach=true before attachSession')
+        assert.equal(onDisk.entries[key]?.targetSessionId, id)
+        persistedIdBeforeAttach = id
+        await cp(dshHome, crashedHome, { recursive: true })
+      },
+    }
+
+    const first = await engine1.importSessions({ dshHome, hostPersistence: hostBeforeCrash }, [session])
+    assert.equal(first.summary.imported, 1)
+    assert.equal((await loadDedupIndex(dshHome)).entries[key]?.pendingAttach, false, 'normal completion must clear pendingAttach on disk')
+
+    // Now restart a brand-new engine against the pre-attach crash snapshot (which never ran catch or batch-end flush)
+    const crashedIndex = await loadDedupIndex(crashedHome)
+    assert.equal(crashedIndex.entries[key]?.pendingAttach, true)
+    assert.equal(crashedIndex.entries[key]?.targetSessionId, persistedIdBeforeAttach)
+
+    const attachedAfterRestart = []
+    const engine2 = new SessionImportEngine()
+    const retry = await engine2.importSessions(
+      {
+        dshHome: crashedHome,
+        hostPersistence: {
+          async attachSession(id) {
+            attachedAfterRestart.push(id)
+          },
+        },
+      },
+      [session],
+    )
+    assert.equal(retry.summary.imported, 1)
+    assert.equal(retry.results[0].targetSessionId, persistedIdBeforeAttach)
+    assert.deepEqual(attachedAfterRestart, [persistedIdBeforeAttach])
+
+    // Strictly 1 v4 session artifact on disk (zero duplicate sessions!)
+    const artifacts = (await readdir(join(crashedHome, 'sessions'), { recursive: true }))
+      .filter((p) => String(p).endsWith('.zstd'))
+    assert.equal(artifacts.length, 1)
+    assert.equal((await loadDedupIndex(crashedHome)).entries[key]?.pendingAttach, false)
+
+    // Subsequent retry is idempotently skipped
+    const third = await engine2.importSessions(
+      {
+        dshHome: crashedHome,
+        hostPersistence: {
+          async attachSession(id) {
+            attachedAfterRestart.push(id)
+          },
+        },
+      },
+      [session],
+    )
+    assert.equal(third.summary.skipped, 1)
+    assert.deepEqual(attachedAfterRestart, [persistedIdBeforeAttach])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

@@ -2,10 +2,14 @@ package harness
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -351,5 +355,106 @@ func TestPreserveCustomizedSetupRow(t *testing.T) {
 				t.Fatalf("%v %+v %s", err, out, data)
 			}
 		})
+	}
+}
+
+func TestMigrationBackupRotationKeepsLatestFiveAndProtectsUnrelatedFiles(t *testing.T) {
+	tmp := t.TempDir()
+	dshHome := filepath.Join(tmp, "dsh-home")
+	webDir := filepath.Join(dshHome, "profiles", "web")
+	if err := os.MkdirAll(webDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unrelated user files and an outside symlink target that must NEVER be touched
+	unrelatedPath := filepath.Join(webDir, "notes.txt")
+	if err := os.WriteFile(unrelatedPath, []byte("keep-me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	otherBackupPath := filepath.Join(webDir, "cordis.patch.yml.backup-1000")
+	if err := os.WriteFile(otherBackupPath, []byte("other-target-backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(tmp, "outside-secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("outside-intact"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkBackup := filepath.Join(webDir, "package.json.backup-1")
+	symlinkCreated := os.Symlink(outsideFile, symlinkBackup) == nil
+
+	pkgPath := filepath.Join(webDir, "package.json")
+	for i := 1; i <= 8; i++ {
+		legacyPkg := fmt.Sprintf(`{"name":"web-%d","dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}`, i)
+		if err := os.WriteFile(pkgPath, []byte(legacyPkg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		changed, err := EnsureProfileDeploymentBundle(dshHome)
+		if err != nil {
+			t.Fatalf("iteration %d EnsureProfileDeploymentBundle error = %v", i, err)
+		}
+		if !changed {
+			t.Fatalf("iteration %d expected changed=true", i)
+		}
+		// Backdate earlier backups into the past so each subsequent iteration is strictly newer
+		backups, _ := filepath.Glob(pkgPath + ".backup-*")
+		baseTime := time.Now().Add(time.Duration(i-20) * time.Second)
+		for _, b := range backups {
+			info, lerr := os.Lstat(b)
+			if lerr == nil && info.Mode().IsRegular() {
+				if raw, rerr := os.ReadFile(b); rerr == nil && string(raw) == legacyPkg {
+					_ = os.Chtimes(b, baseTime, baseTime)
+				}
+			}
+		}
+	}
+
+	// Collect remaining regular package.json.backup-* snapshots
+	matches, err := filepath.Glob(pkgPath + ".backup-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retainedContents []string
+	for _, m := range matches {
+		info, lerr := os.Lstat(m)
+		if lerr != nil {
+			t.Fatal(lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Fatalf("backup %s perm = %o, want 0600", m, info.Mode().Perm())
+		}
+		raw, rerr := os.ReadFile(m)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		retainedContents = append(retainedContents, string(raw))
+	}
+	if len(retainedContents) != maxMigrationBackups {
+		t.Fatalf("retained regular backups = %d, want %d", len(retainedContents), maxMigrationBackups)
+	}
+	sort.Strings(retainedContents)
+	for i, expectedIdx := range []int{4, 5, 6, 7, 8} {
+		want := fmt.Sprintf(`{"name":"web-%d","dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base"]}}}`, expectedIdx)
+		if retainedContents[i] != want {
+			t.Fatalf("retained[%d] = %q, want %q", i, retainedContents[i], want)
+		}
+	}
+
+	// Verify unrelated files, other target's backup, and symlink target remain 100% intact
+	if got, err := os.ReadFile(unrelatedPath); err != nil || string(got) != "keep-me" {
+		t.Fatalf("unrelated file altered: %v %q", err, got)
+	}
+	if got, err := os.ReadFile(otherBackupPath); err != nil || string(got) != "other-target-backup" {
+		t.Fatalf("other target backup altered: %v %q", err, got)
+	}
+	if symlinkCreated {
+		if _, err := os.Lstat(symlinkBackup); err != nil {
+			t.Fatalf("symlink entry should not have been removed: %v", err)
+		}
+		if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "outside-intact" {
+			t.Fatalf("outside symlink target altered: %v %q", err, got)
+		}
 	}
 }

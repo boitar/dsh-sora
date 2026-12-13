@@ -4,7 +4,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,5 +182,123 @@ func TestPhysicalDirectoryAliases(t *testing.T) {
 	if other, err := Acquire("alias", alias, nil); !errors.Is(err, ErrAlreadyRunning) {
 		other.Close()
 		t.Fatal(err)
+	}
+}
+
+func TestWindowsLegacyMutexInteropAndDeterministicOrder(t *testing.T) {
+	const appID = "io.github.dsh-sora"
+	rawAbs := `C:\Users\Alice\.dsh`
+	physDir := `C:\Users\Alice\.dsh`
+	canonicalKey := rawInstanceKey(appID, normalizeWindowsKeyPath(physDir))
+	v022Key := rawInstanceKey(appID, filepath.Clean(rawAbs))
+
+	keys := legacyWindowsInstanceKeys(appID, rawAbs, physDir, canonicalKey)
+	if !sort.StringsAreSorted(keys) {
+		t.Fatalf("legacy keys must be deterministically sorted, got %v", keys)
+	}
+	hasCanonical := false
+	hasLegacy := false
+	for _, k := range keys {
+		if k == canonicalKey {
+			hasCanonical = true
+		}
+		if k == v022Key {
+			hasLegacy = true
+		}
+	}
+	if !hasCanonical || !hasLegacy {
+		t.Fatalf("expected both canonical (%s) and v0.2.2 (%s) keys, got %v", canonicalKey, v022Key, keys)
+	}
+	if got := windowsLegacyMutexName(v022Key); got != `Local\DSHSora_`+v022Key {
+		t.Fatalf("unexpected mutex name: %q", got)
+	}
+
+	// 1. Happy path: acquires file lock first, then legacy mutexes in fixed order; releases in strict reverse order.
+	var events []string
+	fileLock, mutexes, err := acquireWindowsOrderedLocks(canonicalKey, keys, windowsLockHooks[string, string]{
+		acquireFileLock: func() (string, error) {
+			events = append(events, "acq:file")
+			return "file-handle", nil
+		},
+		closeFileLock: func(h string) error {
+			events = append(events, "rel:"+h)
+			return nil
+		},
+		acquireMutex: func(k string) (string, error) {
+			events = append(events, "acq:mutex:"+k)
+			return "mutex:" + k, nil
+		},
+		closeMutex: func(h string) error {
+			events = append(events, "rel:"+h)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("acquireWindowsOrderedLocks error = %v", err)
+	}
+	if err := releaseWindowsOrderedLocks(
+		fileLock,
+		mutexes,
+		func(h string) error {
+			events = append(events, "rel:"+h)
+			return nil
+		},
+		func(h string) error {
+			events = append(events, "rel:"+h)
+			return nil
+		},
+	); err != nil {
+		t.Fatalf("releaseWindowsOrderedLocks error = %v", err)
+	}
+
+	wantEvents := []string{"acq:file"}
+	for _, k := range keys {
+		wantEvents = append(wantEvents, "acq:mutex:"+k)
+	}
+	for i := len(keys) - 1; i >= 0; i-- {
+		wantEvents = append(wantEvents, "rel:mutex:"+keys[i])
+	}
+	wantEvents = append(wantEvents, "rel:file-handle")
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("lock/unlock sequence = %v, want %v", events, wantEvents)
+	}
+
+	// 2. Simulated running v0.2.2 holding the second legacy mutex:
+	//    must roll back earlier mutex(es) + file lock in reverse order, notify wake, and return ErrAlreadyRunning.
+	var rollbackEvents []string
+	var wokenKeys []string
+	contestedKey := keys[len(keys)-1]
+	_, _, err = acquireWindowsOrderedLocks(canonicalKey, keys, windowsLockHooks[string, string]{
+		acquireFileLock: func() (string, error) {
+			rollbackEvents = append(rollbackEvents, "acq:file")
+			return "file-handle", nil
+		},
+		closeFileLock: func(h string) error {
+			rollbackEvents = append(rollbackEvents, "rel:"+h)
+			return nil
+		},
+		acquireMutex: func(k string) (string, error) {
+			rollbackEvents = append(rollbackEvents, "acq:mutex:"+k)
+			if k == contestedKey {
+				return "", ErrAlreadyRunning
+			}
+			return "mutex:" + k, nil
+		},
+		closeMutex: func(h string) error {
+			rollbackEvents = append(rollbackEvents, "rel:"+h)
+			return nil
+		},
+		notifyWake: func(wakeKeys []string) {
+			wokenKeys = append([]string(nil), wakeKeys...)
+		},
+	})
+	if !errors.Is(err, ErrAlreadyRunning) {
+		t.Fatalf("expected ErrAlreadyRunning when legacy v0.2.2 mutex is held, got %v", err)
+	}
+	if len(wokenKeys) == 0 || wokenKeys[0] != contestedKey {
+		t.Fatalf("expected wake notification starting with contested key %s, got %v", contestedKey, wokenKeys)
+	}
+	if rollbackEvents[len(rollbackEvents)-1] != "rel:file-handle" {
+		t.Fatalf("expected primary file lock released last during rollback, got %v", rollbackEvents)
 	}
 }

@@ -412,9 +412,16 @@ export class SessionImportEngine {
         }
         const res = await persistNewV4Session({
           dshHome: options.dshHome, targetSessionId, session, compression, hostPersistence: host,
-          onPersisted: (seq, path) => record(seq, Boolean(host?.attachSession), path),
+          onPersisted: async (seq, path) => {
+            const pendingAttach = Boolean(host?.attachSession)
+            record(seq, pendingAttach, path)
+            if (pendingAttach) await checkpoint()
+          },
         })
-        if (index.entries[key]?.pendingAttach) index.entries[key] = { ...index.entries[key]!, pendingAttach: false }
+        if (index.entries[key]?.pendingAttach) {
+          index.entries[key] = { ...index.entries[key]!, pendingAttach: false }
+          dirty = true
+        }
         return { ...base, targetSessionId, action: 'imported', addedMessages: session.messages.length,
           ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}) }
       }

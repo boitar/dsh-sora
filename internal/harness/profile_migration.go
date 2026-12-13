@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +27,8 @@ const (
 	// MigrationKeyDeploymentBundleModelsV1 marks the v0.2.0 -> two-layer bundle
 	// provider patch migration as completed.
 	MigrationKeyDeploymentBundleModelsV1 = "deployment_bundle_models_v1"
+	// maxMigrationBackups bounds retained per-file `.backup-*` snapshots.
+	maxMigrationBackups = 5
 )
 
 // MigrationOutcome describes what MigrateLegacyProviderPatch performed.
@@ -179,7 +183,7 @@ func EnsureProfileDeploymentBundle(dshHome string) (bool, error) {
 		return false, fmt.Errorf("encode %s: %w", pkgPath, err)
 	}
 	encoded = append(encoded, '\n')
-	if err := atomicWriteFileSecure(dshHome, pkgPath+".backup-"+fmt.Sprint(time.Now().UnixNano()), raw, 0o600); err != nil {
+	if err := writeBackupAndRotate(dshHome, pkgPath, raw); err != nil {
 		return false, fmt.Errorf("backup before migration: %w", err)
 	}
 	if err := atomicWriteFileSecure(dshHome, pkgPath, encoded, 0o600); err != nil {
@@ -394,7 +398,7 @@ func MigrateLegacyProviderPatch(dshHome, runtimeDir string) (MigrationOutcome, e
 		if err != nil {
 			return MigrationOutcome{}, fmt.Errorf("encode migrated %s: %w", patchPath, err)
 		}
-		if err := atomicWriteFileSecure(dshHome, patchPath+".backup-"+fmt.Sprint(time.Now().UnixNano()), raw, 0o600); err != nil {
+		if err := writeBackupAndRotate(dshHome, patchPath, raw); err != nil {
 			return MigrationOutcome{}, fmt.Errorf("backup before migration: %w", err)
 		}
 		if err := atomicWriteFileSecure(dshHome, patchPath, encoded, 0o600); err != nil {
@@ -762,6 +766,113 @@ func atomicWriteFileSecure(baseDir, targetPath string, data []byte, mode os.File
 		return fmt.Errorf("rename temp file to %s: %w", targetPath, err)
 	}
 	cleanup = false
+	return nil
+}
+
+func writeBackupAndRotate(baseDir, targetPath string, raw []byte) error {
+	if err := verifyNoSymlinksFromBase(baseDir, targetPath); err != nil {
+		return err
+	}
+	ts := time.Now().UnixNano()
+	backupPath := targetPath + ".backup-" + strconv.FormatInt(ts, 10)
+	for i := 0; i < 64; i++ {
+		if _, err := os.Lstat(backupPath); os.IsNotExist(err) {
+			break
+		}
+		ts++
+		backupPath = targetPath + ".backup-" + strconv.FormatInt(ts, 10)
+	}
+	if err := atomicWriteFileSecure(baseDir, backupPath, raw, 0o600); err != nil {
+		return err
+	}
+	return pruneMigrationBackups(baseDir, targetPath, maxMigrationBackups)
+}
+
+// pruneMigrationBackups retains at most `keep` newest regular `.backup-*`
+// snapshots for targetPath inside a symlink-verified os.Root directory handle,
+// never touching unrelated files, directories, or symlinks.
+func pruneMigrationBackups(baseDir, targetPath string, keep int) error {
+	if keep < 0 {
+		keep = 0
+	}
+	dir := filepath.Dir(targetPath)
+	if err := verifyNoSymlinksFromBase(baseDir, dir); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("open backup dir %s: %w", dir, err)
+	}
+	defer root.Close()
+
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("open backup dir handle %s: %w", dir, err)
+	}
+	entries, readErr := dirFile.ReadDir(-1)
+	_ = dirFile.Close()
+	if readErr != nil {
+		return fmt.Errorf("list backup dir %s: %w", dir, readErr)
+	}
+
+	prefix := filepath.Base(targetPath) + ".backup-"
+	type backupCandidate struct {
+		name      string
+		modTime   time.Time
+		parsedTS  int64
+		hasParsed bool
+	}
+	var backups []backupCandidate
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+			continue
+		}
+		info, lerr := root.Lstat(name)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				continue
+			}
+			return lerr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		suffix := name[len(prefix):]
+		parsed, perr := strconv.ParseInt(suffix, 10, 64)
+		backups = append(backups, backupCandidate{
+			name:      name,
+			modTime:   info.ModTime(),
+			parsedTS:  parsed,
+			hasParsed: perr == nil,
+		})
+	}
+
+	if len(backups) <= keep {
+		return nil
+	}
+
+	sort.Slice(backups, func(i, j int) bool {
+		if !backups[i].modTime.Equal(backups[j].modTime) {
+			return backups[i].modTime.After(backups[j].modTime)
+		}
+		if backups[i].hasParsed != backups[j].hasParsed {
+			return backups[i].hasParsed
+		}
+		if backups[i].hasParsed && backups[i].parsedTS != backups[j].parsedTS {
+			return backups[i].parsedTS > backups[j].parsedTS
+		}
+		return backups[i].name > backups[j].name
+	})
+
+	for _, stale := range backups[keep:] {
+		if err := root.Remove(stale.name); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("prune stale backup %s: %w", stale.name, err)
+		}
+	}
 	return nil
 }
 

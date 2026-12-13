@@ -24,31 +24,98 @@ type wakeInfo struct {
 	Token string `json:"token"`
 }
 
-func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
+func acquirePlatform(key, lockDir string, legacyKeys []string, onWake func()) (*Guard, error) {
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("singleinstance: create lock dir: %w", err)
 	}
 
-	// A fixed file in the physical directory also excludes other logon
-	// sessions, mapped drive aliases and alternate volume spellings.
+	// Acquire in fixed order matching Unix (home lock -> keyed legacy locks):
+	// 1. Primary invariant file lock (.singleinstance.lock via LockFileEx) excludes
+	//    other logon sessions, mapped drives, symlinks, and alternate volume spellings.
+	// 2. Legacy Local\DSHSora_<key> named Mutexes keep v0.2.2 <-> v0.2.4 upgrade
+	//    transition windows mutually exclusive for the same .dsh data directory.
 	wakePath := filepath.Join(lockDir, ".dsh-sora-"+key+".wake.json")
-	lock, err := os.OpenFile(filepath.Join(lockDir, ".singleinstance.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	lockPath := filepath.Join(lockDir, ".singleinstance.lock")
+
+	lock, mutexes, err := acquireWindowsOrderedLocks(key, legacyKeys, windowsLockHooks[*os.File, windows.Handle]{
+		acquireFileLock: func() (*os.File, error) {
+			f, openErr := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+			if openErr != nil {
+				return nil, openErr
+			}
+			lockErr := windows.LockFileEx(
+				windows.Handle(f.Fd()),
+				windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+				0,
+				1,
+				0,
+				&windows.Overlapped{},
+			)
+			if lockErr != nil {
+				_ = f.Close()
+				if errors.Is(lockErr, windows.ERROR_LOCK_VIOLATION) {
+					return nil, ErrAlreadyRunning
+				}
+				return nil, fmt.Errorf("singleinstance: LockFileEx: %w", lockErr)
+			}
+			return f, nil
+		},
+		closeFileLock: func(f *os.File) error {
+			return f.Close()
+		},
+		acquireMutex: func(mutexKey string) (windows.Handle, error) {
+			mutexName, nameErr := windows.UTF16PtrFromString(windowsLegacyMutexName(mutexKey))
+			if nameErr != nil {
+				return 0, fmt.Errorf("singleinstance: utf16 mutex name: %w", nameErr)
+			}
+			handle, mutexErr := windows.CreateMutex(nil, false, mutexName)
+			if errors.Is(mutexErr, windows.ERROR_ALREADY_EXISTS) {
+				if handle != 0 {
+					_ = windows.CloseHandle(handle)
+				}
+				return 0, ErrAlreadyRunning
+			}
+			if mutexErr != nil {
+				return 0, fmt.Errorf("singleinstance: CreateMutex: %w", mutexErr)
+			}
+			return handle, nil
+		},
+		closeMutex: func(h windows.Handle) error {
+			if h == 0 {
+				return nil
+			}
+			return windows.CloseHandle(h)
+		},
+		notifyWake: func(keys []string) {
+			for _, k := range keys {
+				candidate := filepath.Join(lockDir, ".dsh-sora-"+k+".wake.json")
+				if notifyWindowsPrimary(candidate) == nil {
+					return
+				}
+			}
+		},
+	})
 	if err != nil {
 		return nil, err
 	}
-	err = windows.LockFileEx(windows.Handle(lock.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
-	if err != nil {
-		_ = lock.Close()
-		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
-			_ = notifyWindowsPrimary(wakePath)
-			return nil, ErrAlreadyRunning
-		}
-		return nil, fmt.Errorf("singleinstance: LockFileEx: %w", err)
+
+	closeLocks := func() error {
+		return releaseWindowsOrderedLocks(
+			lock,
+			mutexes,
+			func(f *os.File) error { return f.Close() },
+			func(h windows.Handle) error {
+				if h == 0 {
+					return nil
+				}
+				return windows.CloseHandle(h)
+			},
+		)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		_ = lock.Close()
+		_ = closeLocks()
 		return nil, fmt.Errorf("singleinstance: listen loopback wake port: %w", err)
 	}
 
@@ -75,8 +142,8 @@ func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
 					closeErr = err
 				}
 				_ = os.Remove(wakePath)
-				if err := lock.Close(); err != nil && closeErr == nil {
-					closeErr = err
+				if err := closeLocks(); err != nil {
+					closeErr = errors.Join(closeErr, err)
 				}
 			})
 			return closeErr

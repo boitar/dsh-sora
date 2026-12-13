@@ -16,7 +16,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func acquirePlatform(key, lockDir string, onWake func()) (*Guard, error) {
+func acquirePlatform(key, lockDir string, _ []string, onWake func()) (*Guard, error) {
 	// Keep the keyed lock for interoperability with older shells, and use a
 	// second invariant inode for case aliases, bind mounts and other app IDs.
 	home, err := os.OpenFile(filepath.Join(lockDir, ".singleinstance.lock"), os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
