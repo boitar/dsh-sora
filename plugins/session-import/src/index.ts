@@ -10,13 +10,13 @@
  * @module @dsh-sora/dsh-session-import
  */
 
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { SessionImportEngine } from './core/engine.ts'
+import { ScanAbortedError, SessionImportEngine } from './core/engine.ts'
 import { sanitizeNonSystemFixedDrives } from './core/discovery.ts'
 import {
   McpImportManager,
@@ -51,6 +51,7 @@ import {
 import type {
   HostSessionPersistence,
   ImportSourceId,
+  ScanProgress,
   SessionFormatEventV4,
   SessionFormatHeaderV4,
 } from './core/types.ts'
@@ -102,6 +103,9 @@ export {
   type WorkspaceAssignment,
 } from './core/workspace-match.ts'
 export * from './core/v4-writer.ts'
+export * from './core/summary-cache.ts'
+export * from './core/scan-coordinator.ts'
+export * from './core/scan-worker-host.ts'
 export * from './core/engine.ts'
 export * from './providers/index.ts'
 
@@ -205,6 +209,8 @@ export interface CordisHostContext {
 
 export const API_PREFIX_PATH = '/api/dsh-sora/session-import'
 export const API_SCAN_PATH = `${API_PREFIX_PATH}/scan`
+export const API_SCAN_PROGRESS_PATH = `${API_PREFIX_PATH}/scan/progress`
+export const API_SCAN_CANCEL_PATH = `${API_PREFIX_PATH}/scan/cancel`
 export const API_IMPORT_PATH = `${API_PREFIX_PATH}/import`
 export const API_SAVED_DIRS_PATH = `${API_PREFIX_PATH}/saved-dirs`
 export const API_SKILLS_SCAN_PATH = `${API_PREFIX_PATH}/skills/scan`
@@ -670,13 +676,54 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
   }
 
-  const handleScan = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext) => {
+  const MAX_PROGRESS_HISTORY = 32
+  const scanProgressMap = new Map<string, ScanProgress>()
+  let activeScan: { readonly scanId: string; readonly controller: AbortController } | null = null
+
+  const recordProgress = (progress: ScanProgress): void => {
+    if (scanProgressMap.has(progress.scanId)) {
+      scanProgressMap.delete(progress.scanId)
+    } else if (scanProgressMap.size >= MAX_PROGRESS_HISTORY) {
+      const oldest = scanProgressMap.keys().next().value
+      if (oldest !== undefined) scanProgressMap.delete(oldest)
+    }
+    scanProgressMap.set(progress.scanId, progress)
+  }
+
+  const cancelActiveScan = (targetScanId?: string): boolean => {
+    if (!activeScan) return false
+    if (targetScanId && activeScan.scanId !== targetScanId) return false
+    const current = activeScan
+    activeScan = null
+    current.controller.abort()
+    const prev = scanProgressMap.get(current.scanId)
+    recordProgress({
+      scanId: current.scanId,
+      phase: 'cancelled',
+      scannedFiles: prev?.scannedFiles ?? 0,
+      ...(prev?.totalFiles !== undefined ? { totalFiles: prev.totalFiles } : {}),
+      discoveredSessions: prev?.discoveredSessions ?? 0,
+      ...(prev?.cachedHits !== undefined ? { cachedHits: prev.cachedHits } : {}),
+      startedAt: prev?.startedAt ?? Date.now(),
+      updatedAt: Date.now(),
+    })
+    return true
+  }
+
+  const handleScan = async (
+    body: Record<string, unknown>,
+    sourceCtx?: CordisHostContext,
+    externalSignal?: AbortSignal,
+  ) => {
     const sources = Array.isArray(body.sources)
       ? body.sources.filter((s): s is ImportSourceId => typeof s === 'string')
       : undefined
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
       : undefined
+    const scanId = typeof body.scanId === 'string' && body.scanId.trim().length > 0
+      ? body.scanId.trim().slice(0, 128)
+      : randomUUID()
     const fixedDrives = sanitizeNonSystemFixedDrives(body.fixedDrives, process.env)
     const wsReg = sourceCtx ? safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry') : undefined
     const existingWorkspaces: ExistingWorkspaceInfo[] =
@@ -687,16 +734,94 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             ...(w.title ? { title: w.title } : {}),
           }))
         : []
-    const result = await engine.scan({
-      dshHome,
-      hasSession: sourceCtx ? buildHostPersistence(sourceCtx)?.hasSession : undefined,
-      maxFileBytes,
-      existingWorkspaces,
-      ...(sources ? { sources } : {}),
-      ...(customDir ? { customDir } : {}),
-      ...(fixedDrives.length > 0 ? { fixedDrives } : {}),
+
+    // Supersede any prior in-flight scan so stale requests never contend on disk or overwrite state.
+    cancelActiveScan()
+    const controller = new AbortController()
+    const myScan = { scanId, controller }
+    activeScan = myScan
+    const onExternalAbort = (): void => controller.abort()
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort()
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+
+    const startedAt = Date.now()
+    recordProgress({
+      scanId,
+      phase: 'preparing',
+      scannedFiles: 0,
+      discoveredSessions: 0,
+      startedAt,
+      updatedAt: startedAt,
     })
-    return { ok: true, ...result }
+
+    try {
+      const result = await engine.scan({
+        dshHome,
+        hasSession: sourceCtx ? buildHostPersistence(sourceCtx)?.hasSession : undefined,
+        maxFileBytes,
+        existingWorkspaces,
+        scanId,
+        signal: controller.signal,
+        onProgress: (p) => recordProgress(p),
+        ...(sources ? { sources } : {}),
+        ...(customDir ? { customDir } : {}),
+        ...(fixedDrives.length > 0 ? { fixedDrives } : {}),
+      })
+      recordProgress({
+        scanId,
+        phase: 'done',
+        scannedFiles: scanProgressMap.get(scanId)?.scannedFiles ?? result.items.length,
+        discoveredSessions: result.items.length,
+        cachedHits: result.cacheHits ?? 0,
+        startedAt,
+        updatedAt: Date.now(),
+      })
+      return { ok: true, ...result }
+    } catch (err) {
+      if (err instanceof ScanAbortedError || controller.signal.aborted) {
+        const prev = scanProgressMap.get(scanId)
+        recordProgress({
+          scanId,
+          phase: 'cancelled',
+          scannedFiles: prev?.scannedFiles ?? 0,
+          discoveredSessions: prev?.discoveredSessions ?? 0,
+          startedAt,
+          updatedAt: Date.now(),
+        })
+        throw new ScanAbortedError()
+      }
+      const prev = scanProgressMap.get(scanId)
+      recordProgress({
+        scanId,
+        phase: 'error',
+        scannedFiles: prev?.scannedFiles ?? 0,
+        discoveredSessions: prev?.discoveredSessions ?? 0,
+        startedAt,
+        updatedAt: Date.now(),
+        error: err instanceof Error ? err.message : String(err),
+      })
+      throw err
+    } finally {
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort)
+      if (activeScan === myScan) activeScan = null
+    }
+  }
+
+  const handleGetScanProgress = (scanId?: string) => {
+    const id = scanId && scanId.trim().length > 0
+      ? scanId.trim()
+      : activeScan?.scanId
+    const progress = id ? (scanProgressMap.get(id) ?? null) : null
+    return { ok: true, progress }
+  }
+
+  const handleCancelScan = (body: Record<string, unknown>) => {
+    const scanId = typeof body.scanId === 'string' && body.scanId.trim().length > 0
+      ? body.scanId.trim()
+      : undefined
+    return { ok: true, cancelled: cancelActiveScan(scanId) }
   }
 
   const handleGetSavedDirs = async () => {
@@ -935,7 +1060,8 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             return
           }
 
-          const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+          const parsedUrl = new URL(req.url ?? '/', 'http://127.0.0.1')
+          const pathname = parsedUrl.pathname
           if (req.method === 'GET' && pathname === `${API_PREFIX_PATH}/health`) {
             sendJson(res, 200, { ok: true, plugin: name })
             return
@@ -944,13 +1070,32 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 200, await handleGetSavedDirs())
             return
           }
+          if (req.method === 'GET' && pathname === API_SCAN_PROGRESS_PATH) {
+            const scanId = parsedUrl.searchParams.get('scanId') ?? undefined
+            sendJson(res, 200, handleGetScanProgress(scanId))
+            return
+          }
           if (req.method !== 'POST') {
             sendJson(res, 405, { ok: false, error: 'Method Not Allowed' })
             return
           }
           const body = await readJsonBody(req, MAX_API_BODY_BYTES, bodyReadTimeoutMs)
           if (pathname === API_SCAN_PATH) {
-            sendJson(res, 200, await handleScan(body, wsCtx))
+            const reqAbort = new AbortController()
+            const onResClose = (): void => {
+              if (!res.writableEnded) reqAbort.abort()
+            }
+            if (typeof res.on === 'function') res.on('close', onResClose)
+            try {
+              sendJson(res, 200, await handleScan(body, wsCtx, reqAbort.signal))
+            } finally {
+              if (typeof res.off === 'function') res.off('close', onResClose)
+              else if (typeof res.removeListener === 'function') res.removeListener('close', onResClose)
+            }
+            return
+          }
+          if (pathname === API_SCAN_CANCEL_PATH) {
+            sendJson(res, 200, handleCancelScan(body))
             return
           }
           if (pathname === API_IMPORT_PATH) {
@@ -983,6 +1128,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           }
           sendJson(res, 404, { ok: false, error: `Unknown session-import endpoint: ${pathname}` })
         } catch (err) {
+          if (err instanceof ScanAbortedError) {
+            sendJson(res, 499, { ok: false, aborted: true, error: err.message })
+            return
+          }
           const status = err instanceof HttpBodyError ? err.status : 400
           sendJson(res, status, {
             ok: false,
@@ -1105,8 +1254,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
 
       registerLegacy('GET', `${API_PREFIX_PATH}/health`, async () => ({ ok: true, plugin: name }), false)
       registerLegacy('GET', API_SAVED_DIRS_PATH, async () => await handleGetSavedDirs(), false)
+      registerLegacy('GET', API_SCAN_PROGRESS_PATH, async () => handleGetScanProgress(), false)
       registerLegacy('POST', API_SAVED_DIRS_PATH, (body) => handleMutateSavedDirs(body))
       registerLegacy('POST', API_SCAN_PATH, (body) => handleScan(body, ctx))
+      registerLegacy('POST', API_SCAN_CANCEL_PATH, async (body) => handleCancelScan(body))
       registerLegacy('POST', API_IMPORT_PATH, (body) => handleImport(body, ctx))
       registerLegacy('POST', API_SKILLS_SCAN_PATH, (body) => handleSkillsScan(body))
       registerLegacy('POST', API_SKILLS_IMPORT_PATH, (body) => handleSkillsImport(body))
@@ -1116,7 +1267,18 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
   }
 
+  const disposeEngine = (): void => {
+    cancelActiveScan()
+    void engine.dispose().catch(() => {})
+  }
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => disposeEngine, 'dsh-sora-session-import: scan worker')
+  } else if (typeof ctx.on === 'function') {
+    ctx.on('dispose', disposeEngine)
+  }
+
   return () => {
+    disposeEngine()
     for (const dispose of disposers) {
       dispose()
     }

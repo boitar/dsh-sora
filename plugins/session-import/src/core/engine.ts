@@ -1,27 +1,39 @@
 /**
  * Multi-source session import engine: orchestrates read-only scanning across
- * all 6 providers, SHA-256 prefix deduplication, incremental appending, and
- * DSH v4 `.jsonl.zstd` / host persistence commits.
+ * all 7 providers (isolated in a reusable Node Worker with shared traversal,
+ * two-phase lazy summary parsing, LRU summary cache, and batched SQLite reads),
+ * SHA-256 prefix deduplication, incremental appending, and DSH v4 `.jsonl.zstd`
+ * / host persistence commits.
  * @module @dsh-sora/dsh-session-import/core/engine
  */
 
+import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { ALL_PROVIDERS, ALL_SOURCES } from '../providers/index.ts'
 import {
   classifySession,
+  classifySessionSummary,
   computePrefixFingerprint,
   deriveTargetSessionId,
   loadDedupIndex,
   makeDedupKey,
   indexFilePath,
   saveDedupIndex,
+  type ClassificationResult,
 } from './dedup.ts'
 import {
+  DEFAULT_L4_DRIVE_TIMEOUT_MS,
   partitionSavedDirs,
   probeNonSystemFixedDrives,
 } from './discovery.ts'
 import { loadSavedDirs } from './saved-dirs.ts'
+import {
+  loadFullSessionForDescriptor,
+  loadSqliteBatchMap,
+  type CoordinatedScanRequest,
+} from './scan-coordinator.ts'
+import { ScanAbortedError, ScanWorkerHost } from './scan-worker-host.ts'
 import {
   assertSafeScanRoot,
   DEFAULT_MAX_FILE_BYTES,
@@ -38,7 +50,9 @@ import type {
   ImportStatus,
   ProviderScanContext,
   ScanDiscoveredRoot,
+  ScannedSessionDescriptor,
   ScannedSessionItem,
+  ScanProgress,
   ScanResult,
   ScanWarning,
   SessionProvider,
@@ -57,6 +71,8 @@ import {
   persistNewV4Session,
 } from './v4-writer.ts'
 
+export { ScanAbortedError } from './scan-worker-host.ts'
+
 export interface EngineScanOptions {
   readonly dshHome?: string
   readonly homeDir?: string
@@ -66,28 +82,79 @@ export interface EngineScanOptions {
   readonly customDir?: string
   readonly fixedDrives?: readonly string[]
   readonly driveRootMapper?: (driveRoot: string) => string | undefined
+  readonly driveProbeTimeoutMs?: number
   readonly maxFileBytes?: number
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
   readonly hasSession?: (id: string) => Promise<boolean>
   readonly existingWorkspaces?: readonly ExistingWorkspaceInfo[]
+  readonly scanId?: string
+  readonly signal?: AbortSignal
+  readonly onProgress?: (progress: ScanProgress) => void
+  readonly useWorker?: boolean
+}
+
+const BUILTIN_PROVIDER_SET = new Set<SessionProvider>(ALL_PROVIDERS)
+
+function firstUserSigFromText(rawText: string | undefined): string | undefined {
+  if (!rawText) return undefined
+  const norm = rawText.trim().replace(/\s+/g, ' ').slice(0, 160).toLowerCase()
+  return norm.length >= 8 ? norm : undefined
+}
+
+function descriptorFromFullSession(session: DiscoveredSession): ScannedSessionDescriptor {
+  const firstUser = session.messages.find((m) => m.role === 'user' && m.content.trim().length > 0)
+  return {
+    source: session.source,
+    sourceSessionId: session.sourceSessionId,
+    title: session.title,
+    ...(session.cwd ? { cwd: session.cwd } : {}),
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+    messageCount: session.messages.length,
+    ...(firstUser ? { firstUserText: firstUser.content.trim().slice(0, 256), firstUserTimestamp: firstUser.timestamp } : {}),
+    sourcePaths: session.sourcePaths,
+    ...(session.metadata ? { metadata: session.metadata } : {}),
+    fullSession: session,
+  }
 }
 
 export class SessionImportEngine {
   private readonly providers: readonly SessionProvider[]
-  private lastDiscovered = new Map<string, DiscoveredSession>()
+  private readonly usesBuiltInProviders: boolean
+  private readonly workerHost = new ScanWorkerHost()
+  private lastDiscovered = new Map<string, ScannedSessionDescriptor>()
+  private lastMaxFileBytes: number = DEFAULT_MAX_FILE_BYTES
 
   constructor(providers: readonly SessionProvider[] = ALL_PROVIDERS) {
     this.providers = providers
+    this.usesBuiltInProviders = providers.length > 0 && providers.every((p) => BUILTIN_PROVIDER_SET.has(p))
+  }
+
+  /** Clear cached scan summaries (both in worker and fallback cache). */
+  clearCache(): void {
+    this.workerHost.clearCache()
+  }
+
+  /** Cleanly terminate the reusable background scan Worker and release cached state. */
+  async dispose(): Promise<void> {
+    this.lastDiscovered.clear()
+    await this.workerHost.dispose()
   }
 
   /** Scan all enabled sources (or a user-selected custom directory) strictly read-only. */
   async scan(options: EngineScanOptions = {}): Promise<ScanResult> {
+    if (options.signal?.aborted) {
+      throw new ScanAbortedError()
+    }
+
+    const scanId = options.scanId ?? randomUUID()
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
     const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
     const platform = options.platform ?? process.platform
     const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
+    this.lastMaxFileBytes = maxFileBytes
 
     let safeCustomDir: string | undefined
     if (options.customDir !== undefined) {
@@ -97,6 +164,8 @@ export class SessionImportEngine {
     const enabledSources = options.sources && options.sources.length > 0
       ? new Set<ImportSourceId>(options.sources)
       : new Set<ImportSourceId>(ALL_SOURCES)
+    const activeProviders = this.providers.filter((p) => enabledSources.has(p.id))
+    const activeSourceIds = activeProviders.map((p) => p.id)
 
     const warnings: ScanWarning[] = []
     const discoveredRoots: ScanDiscoveredRoot[] = []
@@ -123,12 +192,21 @@ export class SessionImportEngine {
         recordDiscoveredRoot({ source: 'all', path: p, layer: 'L3' })
       }
 
-      // L4: O(1) fixed-anchor probing on validated non-system Windows fixed drives
+      // L4: O(1) fixed-anchor probing on validated non-system Windows fixed drives (1.5s budget per drive)
       const l4Hits = await probeNonSystemFixedDrives({
         fixedDrives: options.fixedDrives,
         homeDir,
         env,
         disabledPathKeys: disabledKeys,
+        driveTimeoutMs: options.driveProbeTimeoutMs ?? DEFAULT_L4_DRIVE_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+        onDriveTimeout: (drive, timeoutMs) => {
+          warnings.push({
+            source: 'codex',
+            path: drive,
+            message: `Skipped slow drive ${drive} after ${timeoutMs}ms timeout budget`,
+          })
+        },
         ...(options.driveRootMapper ? { driveRootMapper: options.driveRootMapper } : {}),
       })
       for (const hit of l4Hits) {
@@ -141,73 +219,129 @@ export class SessionImportEngine {
       }
     }
 
-    const index = await loadDedupIndex(dshHome)
-    const existingTargetIds = await listExistingTargetSessionIds(dshHome)
-    const match = createWorkspaceMatcher(options.existingWorkspaces ?? [])
-    const ctx: ProviderScanContext = {
-      activeSessionIds: existingTargetIds,
-      homeDir,
-      dshHome,
-      env,
-      platform,
-      ...(safeCustomDir ? { customDir: safeCustomDir } : {}),
-      maxFileBytes,
-      warnings,
-      extraRootsBySource,
-      sharedExtraRoots,
-      onDiscoveredRoot: recordDiscoveredRoot,
-      onTruncated: () => {
-        truncated = true
-      },
-      ...(options.walkMaxFiles !== undefined ? { walkMaxFiles: options.walkMaxFiles } : {}),
-      ...(options.walkDeadlineMs !== undefined ? { walkDeadlineMs: options.walkDeadlineMs } : {}),
+    if (options.signal?.aborted) {
+      throw new ScanAbortedError()
     }
 
-    const activeProviders = this.providers.filter((p) => enabledSources.has(p.id))
-    const discoveredLists = await Promise.all(
-      activeProviders.map(async (provider) => {
-        try {
-          if (typeof provider.resolveRoots === 'function') {
-            const roots = await provider.resolveRoots(ctx)
-            for (const r of roots) {
-              recordDiscoveredRoot({
-                source: provider.id,
-                path: r,
-                layer: safeCustomDir ? 'custom' : 'default',
-              })
+    const [index, existingTargetIds] = await Promise.all([
+      loadDedupIndex(dshHome),
+      listExistingTargetSessionIds(dshHome),
+    ])
+
+    let rawDescriptors: ScannedSessionDescriptor[] = []
+    let cacheHits = 0
+
+    if (this.usesBuiltInProviders) {
+      // Serialize env as a plain object for structured clone into the Node Worker.
+      const plainEnv: Record<string, string | undefined> = {}
+      for (const [k, v] of Object.entries(env)) {
+        if (typeof v === 'string') plainEnv[k] = v
+      }
+
+      const coordRequest: CoordinatedScanRequest = {
+        scanId,
+        homeDir,
+        dshHome,
+        env: plainEnv,
+        platform,
+        sources: activeSourceIds,
+        ...(safeCustomDir ? { customDir: safeCustomDir } : {}),
+        extraRootsBySource,
+        sharedExtraRoots,
+        activeSessionIds: [...existingTargetIds],
+        maxFileBytes,
+        ...(options.walkMaxFiles !== undefined ? { walkMaxFiles: options.walkMaxFiles } : {}),
+        ...(options.walkDeadlineMs !== undefined ? { walkDeadlineMs: options.walkDeadlineMs } : {}),
+        existingWorkspaces: [...(options.existingWorkspaces ?? [])],
+      }
+
+      const coordRes = await this.workerHost.runScan(coordRequest, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+        ...(options.useWorker !== undefined ? { useWorker: options.useWorker } : {}),
+      })
+
+      if (coordRes.truncated) truncated = true
+      cacheHits = coordRes.cacheHits
+      for (const r of coordRes.discoveredRoots) recordDiscoveredRoot(r)
+      warnings.push(...coordRes.warnings)
+      rawDescriptors = coordRes.descriptors
+    } else {
+      // Custom/mock providers injected by unit tests execute directly on the main thread.
+      const ctx: ProviderScanContext = {
+        activeSessionIds: existingTargetIds,
+        homeDir,
+        dshHome,
+        env,
+        platform,
+        ...(safeCustomDir ? { customDir: safeCustomDir } : {}),
+        maxFileBytes,
+        warnings,
+        extraRootsBySource,
+        sharedExtraRoots,
+        onDiscoveredRoot: recordDiscoveredRoot,
+        onTruncated: () => {
+          truncated = true
+        },
+        ...(options.walkMaxFiles !== undefined ? { walkMaxFiles: options.walkMaxFiles } : {}),
+        ...(options.walkDeadlineMs !== undefined ? { walkDeadlineMs: options.walkDeadlineMs } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      }
+
+      const discoveredLists = await Promise.all(
+        activeProviders.map(async (provider) => {
+          try {
+            let resolvedRoots: string[] | undefined
+            if (typeof provider.resolveRoots === 'function') {
+              resolvedRoots = await provider.resolveRoots(ctx)
+              for (const r of resolvedRoots) {
+                recordDiscoveredRoot({
+                  source: provider.id,
+                  path: r,
+                  layer: safeCustomDir ? 'custom' : 'default',
+                })
+              }
             }
+            const providerCtx: ProviderScanContext = resolvedRoots
+              ? { ...ctx, resolvedRoots }
+              : ctx
+            return await provider.scan(providerCtx)
+          } catch (err) {
+            warnings.push({
+              source: provider.id,
+              message: err instanceof Error ? err.message : String(err),
+            })
+            return [] as DiscoveredSession[]
           }
-          return await provider.scan(ctx)
-        } catch (err) {
-          warnings.push({
-            source: provider.id,
-            message: err instanceof Error ? err.message : String(err),
-          })
-          return [] as DiscoveredSession[]
-        }
-      }),
-    )
+        }),
+      )
 
-    const rawDiscovered = discoveredLists.flat()
-    // When scanning a shared customDir with both `pi` and `omp` enabled, avoid emitting
-    // duplicate records for the exact same JSONL file: `.omp` paths belong to `omp`, others to `pi`.
-    const ompFileSet = new Set<string>()
-    const piFileSet = new Set<string>()
-    for (const s of rawDiscovered) {
-      const p0 = s.sourcePaths[0]
-      if (!p0) continue
-      if (s.source === 'omp') ompFileSet.add(p0)
-      if (s.source === 'pi') piFileSet.add(p0)
+      const rawDiscovered = discoveredLists.flat()
+      const ompFileSet = new Set<string>()
+      const piFileSet = new Set<string>()
+      for (const s of rawDiscovered) {
+        const p0 = s.sourcePaths[0]
+        if (!p0) continue
+        if (s.source === 'omp') ompFileSet.add(p0)
+        if (s.source === 'pi') piFileSet.add(p0)
+      }
+      const filtered = rawDiscovered.filter((s) => {
+        const p0 = s.sourcePaths[0]
+        if (!p0 || (s.source !== 'pi' && s.source !== 'omp')) return true
+        if (!ompFileSet.has(p0) || !piFileSet.has(p0)) return true
+        const isOmpPath = /(?:^|[/\\])\.omp(?:[/\\]|$)/i.test(p0)
+        return isOmpPath ? s.source === 'omp' : s.source === 'pi'
+      })
+      const match = createWorkspaceMatcher(options.existingWorkspaces ?? [])
+      rawDescriptors = filtered.map((s) => ({
+        ...descriptorFromFullSession(s),
+        workspace: match(s.cwd),
+      }))
     }
-    const allDiscovered = rawDiscovered.filter((s) => {
-      const p0 = s.sourcePaths[0]
-      if (!p0 || (s.source !== 'pi' && s.source !== 'omp')) return true
-      if (!ompFileSet.has(p0) || !piFileSet.has(p0)) return true
-      const isOmpPath = /(?:^|[/\\])\.omp(?:[/\\]|$)/i.test(p0)
-      return isOmpPath ? s.source === 'omp' : s.source === 'pi'
-    })
 
-
+    if (options.signal?.aborted) {
+      throw new ScanAbortedError()
+    }
 
     const countsBySource: Record<ImportSourceId, number> = {
       'pi': 0,
@@ -224,44 +358,79 @@ export class SessionImportEngine {
       imported: 0,
     }
 
-    // Track first-user-message fingerprints to surface `similar` cross-source hints.
-    const firstUserSig = (session: DiscoveredSession): string | undefined => {
-      const firstUser = session.messages.find((m) => m.role === 'user' && m.content.trim().length > 0)
-      if (!firstUser) return undefined
-      const norm = firstUser.content.trim().replace(/\s+/g, ' ').slice(0, 160).toLowerCase()
-      return norm.length >= 8 ? norm : undefined
-    }
-
-    const discovered = new Map<string, DiscoveredSession>()
+    const discovered = new Map<string, ScannedSessionDescriptor>()
     let processed = 0
     const items: ScannedSessionItem[] = []
-    const sigOwners = new Map<string, { readonly key: string; readonly title: string; readonly source: ImportSourceId; readonly status: ImportStatus }>()
+    const sigOwners = new Map<
+      string,
+      { readonly key: string; readonly title: string; readonly source: ImportSourceId; readonly status: ImportStatus }
+    >()
 
-    const classifiedList = []
-    for (const session of allDiscovered) {
-      const key = makeDedupKey(session.source, session.sourceSessionId)
+    const classifiedList: Array<{
+      readonly descriptor: ScannedSessionDescriptor
+      readonly key: string
+      readonly cls: ClassificationResult
+      readonly sig?: string
+      readonly messageCount: number
+    }> = []
+
+    let fallbackMatcher: ReturnType<typeof createWorkspaceMatcher> | undefined
+    const getFallbackMatcher = () => fallbackMatcher ??= createWorkspaceMatcher(options.existingWorkspaces ?? [])
+
+    for (const descriptor of rawDescriptors) {
+      if (options.signal?.aborted) {
+        throw new ScanAbortedError()
+      }
+      const key = makeDedupKey(descriptor.source, descriptor.sourceSessionId)
       if (discovered.has(key)) continue
-      discovered.set(key, session)
-      if (++processed % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
+      discovered.set(key, descriptor)
+      if (++processed % 128 === 0) {
+        await new Promise<void>((res) => setImmediate(res))
+      }
+
       const target = index.entries[key]?.targetSessionId
-      if (target && !existingTargetIds.has(target) && await options.hasSession?.(target)) existingTargetIds.add(target)
-      const cls = classifySession(session, index, existingTargetIds)
-      const sig = firstUserSig(session)
+      if (target && !existingTargetIds.has(target) && await options.hasSession?.(target)) {
+        existingTargetIds.add(target)
+      }
+
+      let cls: ClassificationResult
+      let effectiveMessageCount = descriptor.messageCount
+      if (descriptor.fullSession) {
+        cls = classifySession(descriptor.fullSession, index, existingTargetIds)
+      } else {
+        const fast = classifySessionSummary(descriptor, index, existingTargetIds)
+        if (fast.resolved) {
+          cls = fast.result
+        } else {
+          // Modified or legacy already-imported session: load ONLY this session for exact SHA-256 verification.
+          const full = await loadFullSessionForDescriptor(descriptor, maxFileBytes)
+          if (full) {
+            cls = classifySession(full, index, existingTargetIds)
+            effectiveMessageCount = full.messages.length
+          } else {
+            cls = { status: 'new', existingCount: 0, diverged: false }
+          }
+        }
+      }
+
+      const sig = firstUserSigFromText(descriptor.firstUserText)
       if (sig) {
         const prev = sigOwners.get(sig)
         if (!prev || (prev.status !== 'imported' && cls.status === 'imported')) {
-          sigOwners.set(sig, { key, title: session.title, source: session.source, status: cls.status })
+          sigOwners.set(sig, { key, title: descriptor.title, source: descriptor.source, status: cls.status })
         }
       }
-      classifiedList.push({ session, key, cls, sig })
+      classifiedList.push({ descriptor, key, cls, sig, messageCount: effectiveMessageCount })
     }
 
-    for (const { session, key, cls, sig } of classifiedList) {
-      if (++processed % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
-      countsBySource[session.source] += 1
+    for (const { descriptor, key, cls, sig, messageCount } of classifiedList) {
+      if (++processed % 256 === 0) {
+        await new Promise<void>((res) => setImmediate(res))
+      }
+      countsBySource[descriptor.source] += 1
       countsByStatus[cls.status] += 1
 
-      const workspace = match(session.cwd)
+      const workspace = descriptor.workspace ?? getFallbackMatcher()(descriptor.cwd)
       const owner = sig ? sigOwners.get(sig) : undefined
       const similar =
         cls.status === 'new' && owner && owner.key !== key
@@ -270,18 +439,18 @@ export class SessionImportEngine {
 
       items.push({
         key,
-        source: session.source,
-        sourceSessionId: session.sourceSessionId,
-        title: session.title,
-        ...(session.cwd ? { cwd: session.cwd } : {}),
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        messageCount: session.messages.length,
+        source: descriptor.source,
+        sourceSessionId: descriptor.sourceSessionId,
+        title: descriptor.title,
+        ...(descriptor.cwd ? { cwd: descriptor.cwd } : {}),
+        createdAt: descriptor.createdAt,
+        updatedAt: descriptor.updatedAt,
+        messageCount,
         existingCount: cls.existingCount,
         status: cls.status,
         ...(cls.targetSessionId ? { targetSessionId: cls.targetSessionId } : {}),
-        sourcePaths: session.sourcePaths,
-        workspace,
+        sourcePaths: descriptor.sourcePaths,
+        ...(workspace ? { workspace } : {}),
         ...(similar ? { similar } : {}),
       })
     }
@@ -295,12 +464,15 @@ export class SessionImportEngine {
       countsByStatus,
       discoveredRoots,
       truncated,
+      scanId,
+      cacheHits,
     }
   }
 
   /**
    * Import (or incrementally append) the selected keys from the most recent scan,
-   * or an explicit list of discovered sessions. Serializes batches per index so checkpoints cannot overwrite concurrent updates.
+   * or an explicit list of discovered sessions. Phase-2 lazily loads full message
+   * payloads ONLY for the selected targets and releases memory after each session.
    */
   async importSessions(
     options: ImportBatchOptions,
@@ -308,12 +480,12 @@ export class SessionImportEngine {
   ): Promise<ImportBatchResult> {
     const compression = options.compression ?? 'zstd'
 
-    const targets: DiscoveredSession[] = explicitSessions
-      ? [...explicitSessions]
+    const targets: ScannedSessionDescriptor[] = explicitSessions
+      ? explicitSessions.map((s) => descriptorFromFullSession(s))
       : (options.keys && options.keys.length > 0
           ? options.keys
               .map((k) => this.lastDiscovered.get(k))
-              .filter((s): s is DiscoveredSession => s !== undefined)
+              .filter((s): s is ScannedSessionDescriptor => s !== undefined)
           : [...this.lastDiscovered.values()])
 
     const lock = 'dedup-index:' + resolve(indexFilePath(options.dshHome))
@@ -322,7 +494,7 @@ export class SessionImportEngine {
 
   private async importBatch(
     options: ImportBatchOptions,
-    targets: readonly DiscoveredSession[],
+    targets: readonly ScannedSessionDescriptor[],
     compression: 'zstd' | 'none',
   ): Promise<ImportBatchResult> {
     if (!targets.length) return { results: [], summary: { imported: 0, appended: 0, skipped: 0, failed: 0 } }
@@ -336,28 +508,86 @@ export class SessionImportEngine {
       await saveDedupIndex(options.dshHome, index)
       dirty = false
     }
+
+    // Batch-load selected SQLite sessions up front in chunks (eliminating per-session DB opens).
+    const preloadedSqlite = await loadSqliteBatchMap(targets)
+
     const results: ImportItemResult[] = []
     const summary = { imported: 0, appended: 0, skipped: 0, failed: 0 }
-    for (const session of targets) {
-      const key = makeDedupKey(session.source, session.sourceSessionId)
+
+    for (const descriptor of targets) {
+      const key = makeDedupKey(descriptor.source, descriptor.sourceSessionId)
+      const prior = index.entries[key]
+      let targetSessionId = prior?.targetSessionId ?? deriveTargetSessionId(descriptor.source, descriptor.sourceSessionId)
+
+      // Phase-2 lazy full load: only holds this single session's messages in RAM while importing it.
+      let loadedSession: DiscoveredSession | undefined
+      try {
+        loadedSession = descriptor.fullSession
+          ?? preloadedSqlite.get(key)
+          ?? await loadFullSessionForDescriptor(descriptor, this.lastMaxFileBytes)
+        preloadedSqlite.delete(key)
+      } catch (err) {
+        results.push({
+          key,
+          source: descriptor.source,
+          sourceSessionId: descriptor.sourceSessionId,
+          targetSessionId,
+          action: 'failed',
+          addedMessages: 0,
+          totalMessages: descriptor.messageCount,
+          error: err instanceof Error ? err.message : String(err),
+        })
+        summary.failed++
+        continue
+      }
+
+      if (!loadedSession) {
+        results.push({
+          key,
+          source: descriptor.source,
+          sourceSessionId: descriptor.sourceSessionId,
+          targetSessionId,
+          action: 'failed',
+          addedMessages: 0,
+          totalMessages: descriptor.messageCount,
+          error: 'Source session could not be loaded for import',
+        })
+        summary.failed++
+        continue
+      }
+
+      const session = loadedSession
       const activity = resolveActivityMs(session)
       const base = {
-        key, source: session.source, sourceSessionId: session.sourceSessionId,
+        key,
+        source: session.source,
+        sourceSessionId: session.sourceSessionId,
         totalMessages: session.messages.length,
         ...(activity !== null ? { lastActivityAt: resolveSettledAtIso(activity) } : {}),
       }
-      const prior = index.entries[key]
-      let targetSessionId = prior?.targetSessionId ?? deriveTargetSessionId(session.source, session.sourceSessionId)
+
+      const singleFileMeta = descriptor.sourceFiles && descriptor.sourceFiles.length === 1
+        ? descriptor.sourceFiles[0]
+        : undefined
       const record = (lastSeq: number, pendingAttach = false, path?: string) => {
         ids.add(targetSessionId)
         if (path) paths.set(targetSessionId, path)
         index.entries[key] = {
-          source: session.source, sourceSessionId: session.sourceSessionId, targetSessionId,
-          prefixHash: computePrefixFingerprint(session.messages), messageCount: session.messages.length,
-          lastSeq, updatedAt: Date.now(), ...(pendingAttach ? { pendingAttach: true } : {}),
+          source: session.source,
+          sourceSessionId: session.sourceSessionId,
+          targetSessionId,
+          prefixHash: computePrefixFingerprint(session.messages),
+          messageCount: session.messages.length,
+          lastSeq,
+          updatedAt: Date.now(),
+          ...(pendingAttach ? { pendingAttach: true } : {}),
+          ...(singleFileMeta ? { sourceSize: singleFileMeta.size, sourceMtimeMs: singleFileMeta.mtimeMs } : {}),
+          ...(descriptor.headSignature ? { headSignature: descriptor.headSignature } : {}),
         }
         dirty = true
       }
+
       const importOne = async (): Promise<ImportItemResult> => {
         let path = paths.get(targetSessionId)
         if (path && !await artifactExists(path)) {
@@ -369,8 +599,6 @@ export class SessionImportEngine {
         if (mounted) {
           ids.add(targetSessionId)
           if (!prior) {
-            // Host-only imports have no readable artifact. Native appends rebase
-            // this initial sequence estimate against the live write handle.
             const lastSeq = path
               ? (await readV4SessionFile(path)).events.at(-1)?.seq ?? -1
               : buildV4Events(session.messages, {
@@ -382,8 +610,6 @@ export class SessionImportEngine {
         let recovered = false
         if (prior?.pendingAttach && ids.has(targetSessionId)) {
           if (!host?.attachSession) throw new Error('Session attachment service unavailable')
-          // Restore visibility first, even if the source was rewritten. The
-          // original checkpoint below still governs append vs. divergence.
           const cwd = await host.resolveWorkspaceCwd?.(session.cwd) ?? session.cwd
           await host.attachSession(targetSessionId, {
             source: session.source, sourceSessionId: session.sourceSessionId,
@@ -394,8 +620,13 @@ export class SessionImportEngine {
         }
         const cls = classifySession(session, index, ids)
         if (cls.status === 'imported') {
-          return { ...base, targetSessionId: cls.targetSessionId!, action: recovered ? 'imported' : 'skipped',
-            addedMessages: 0, ...(path ? { artifactPath: path } : {}) }
+          return {
+            ...base,
+            targetSessionId: cls.targetSessionId!,
+            action: recovered ? 'imported' : 'skipped',
+            addedMessages: 0,
+            ...(path ? { artifactPath: path } : {}),
+          }
         }
         if (cls.status === 'appendable' && prior) {
           const delta = session.messages.slice(prior.messageCount)
@@ -404,17 +635,26 @@ export class SessionImportEngine {
             compression, cwd: session.cwd, source: session.source, hostPersistence: host,
           })
           record(res.lastSeq, false, res.artifactPath)
-          return { ...base, targetSessionId, action: 'appended', addedMessages: delta.length,
-            ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}) }
+          return {
+            ...base,
+            targetSessionId,
+            action: 'appended',
+            addedMessages: delta.length,
+            ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
+          }
         }
         if (cls.diverged || ids.has(targetSessionId)) {
           targetSessionId = deriveTargetSessionId(session.source, session.sourceSessionId, Date.now() + '-' + Math.random())
         }
         const res = await persistNewV4Session({
-          dshHome: options.dshHome, targetSessionId, session, compression, hostPersistence: host,
-          onPersisted: async (seq, path) => {
+          dshHome: options.dshHome,
+          targetSessionId,
+          session,
+          compression,
+          hostPersistence: host,
+          onPersisted: async (seq, p) => {
             const pendingAttach = Boolean(host?.attachSession)
-            record(seq, pendingAttach, path)
+            record(seq, pendingAttach, p)
             if (pendingAttach) await checkpoint()
           },
         })
@@ -422,22 +662,33 @@ export class SessionImportEngine {
           index.entries[key] = { ...index.entries[key]!, pendingAttach: false }
           dirty = true
         }
-        return { ...base, targetSessionId, action: 'imported', addedMessages: session.messages.length,
-          ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}) }
+        return {
+          ...base,
+          targetSessionId,
+          action: 'imported',
+          addedMessages: session.messages.length,
+          ...(res.artifactPath ? { artifactPath: res.artifactPath } : {}),
+        }
       }
+
       let result: ImportItemResult
       try {
         result = await importOne()
       } catch (err) {
         if (index.entries[key]?.pendingAttach) await checkpoint()
-        result = { ...base, targetSessionId, action: 'failed', addedMessages: 0,
-          error: err instanceof Error ? err.message : String(err) }
+        result = {
+          ...base,
+          targetSessionId,
+          action: 'failed',
+          addedMessages: 0,
+          error: err instanceof Error ? err.message : String(err),
+        }
       }
       results.push(result)
       summary[result.action]++
       if (results.length % 20 === 0) {
         await checkpoint()
-        await new Promise<void>(resolve => setImmediate(resolve))
+        await new Promise<void>((res) => setImmediate(res))
       }
     }
     await checkpoint()

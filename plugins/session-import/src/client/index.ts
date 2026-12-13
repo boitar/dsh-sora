@@ -17,6 +17,7 @@ import type {
   ImportBatchResult,
   ImportSourceId,
   ScannedSessionItem,
+  ScanProgress,
   ScanResult,
 } from '../core/types.ts'
 import {
@@ -1119,29 +1120,116 @@ function DaysInput({ initial, locale, onValue }: {
   })
 }
 
+const CLIENT_SCAN_CACHE_LIMIT = 16
+
+interface CachedClientScanState {
+  readonly cacheKey: string
+  readonly customDir: string
+  readonly scanResult: ScanResult
+  readonly selectedKeys: readonly string[]
+  readonly policyNowMs: number
+  readonly cachedAt: number
+}
+
+const clientScanCache = new Map<string, CachedClientScanState>()
+let lastClientScanKey: string | undefined
+
+export function buildClientScanCacheKey(
+  customDir: string,
+  savedDirs: readonly SavedDirEntry[] = [],
+  fixedDrives: readonly string[] = [],
+): string {
+  const normDir = customDir.trim()
+  const enabledDirs = savedDirs
+    .filter((d) => d.enabled)
+    .map((d) => d.path.trim())
+    .sort()
+    .join('|')
+  const drives = [...fixedDrives].sort().join(',')
+  return `${normDir}::${enabledDirs}::${drives}`
+}
+
+export function getCachedClientScan(cacheKey?: string): CachedClientScanState | undefined {
+  const key = cacheKey ?? lastClientScanKey
+  if (!key) return undefined
+  return clientScanCache.get(key)
+}
+
+export function setCachedClientScan(state: CachedClientScanState): void {
+  if (clientScanCache.has(state.cacheKey)) {
+    clientScanCache.delete(state.cacheKey)
+  } else if (clientScanCache.size >= CLIENT_SCAN_CACHE_LIMIT) {
+    const oldest = clientScanCache.keys().next().value
+    if (oldest !== undefined) clientScanCache.delete(oldest)
+  }
+  clientScanCache.set(state.cacheKey, state)
+  lastClientScanKey = state.cacheKey
+}
+
+export function clearClientScanCache(): void {
+  clientScanCache.clear()
+  lastClientScanKey = undefined
+}
+
+function formatScanProgressLabel(locale: SupportedLocale, progress: ScanProgress | null): string {
+  if (!progress) return t(locale, 'actions.scanning')
+  switch (progress.phase) {
+    case 'preparing':
+      return t(locale, 'scan.phase.preparing')
+    case 'walking':
+      return t(locale, 'scan.phase.walking')
+    case 'parsing':
+      return t(locale, 'scan.phase.parsing', {
+        files: progress.scannedFiles,
+        count: progress.discoveredSessions,
+      })
+    case 'sqlite':
+      return t(locale, 'scan.phase.sqlite')
+    case 'matching':
+      return t(locale, 'scan.phase.matching', { count: progress.discoveredSessions })
+    case 'cancelled':
+      return t(locale, 'scan.phase.cancelled')
+    case 'done':
+      return t(locale, 'scan.phase.done')
+    case 'error':
+      return t(locale, 'scan.phase.error')
+  }
+}
+
 function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: DesktopShellBridge) {
   return function SessionImportInteractivePanel(): unknown {
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
 
+    const initialCached = React.useMemo(() => getCachedClientScan(), [])
+
     const [activeTab, setActiveTab] = React.useState<'sessions' | 'skills' | 'mcp'>('sessions')
 
-    // Session tab state
-    const [scanResult, setScanResult] = React.useState<ScanResult | null>(null)
+    // Session tab state (hydrated instantaneously from module-level cache on reopen)
+    const [scanResult, setScanResult] = React.useState<ScanResult | null>(initialCached?.scanResult ?? null)
     const [scanning, setScanning] = React.useState(false)
     const [importing, setImporting] = React.useState(false)
     const [sourceFilter, setSourceFilter] = React.useState<ImportSourceId | 'all'>('all')
     const [viewMode, setViewMode] = React.useState<'grouped' | 'flat'>('grouped')
-    const [selectedKeys, setSelectedKeys] = React.useState<ReadonlySet<string>>(() => new Set())
+    const [selectedKeys, setSelectedKeys] = React.useState<ReadonlySet<string>>(
+      () => new Set(initialCached?.selectedKeys ?? []),
+    )
     const [settlePreset, setSettlePreset] = React.useState<SettlePresetId>('7d')
     const [customDaysInput, setCustomDaysInput] = React.useState<string>(String(DEFAULT_SETTLE_DAYS))
     const [customDaysValue, setCustomDaysValue] = React.useState<number>(DEFAULT_SETTLE_DAYS)
     const [daysPending, setDaysPending] = React.useState(false)
     const daysTimer = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-    React.useEffect(() => () => clearTimeout(daysTimer.current), [])
+    const scanAbortRef = React.useRef<AbortController | null>(null)
+    const scanPollTimerRef = React.useRef<ReturnType<typeof setInterval> | undefined>(undefined)
+    const activeScanIdRef = React.useRef<string | null>(null)
+    React.useEffect(() => () => {
+      clearTimeout(daysTimer.current)
+      if (scanPollTimerRef.current !== undefined) clearInterval(scanPollTimerRef.current)
+      scanAbortRef.current?.abort()
+    }, [])
     const [rowOverrides, setRowOverrides] = React.useState<Readonly<Record<string, SettleDisposition>>>({})
-    const [policyNowMs, setPolicyNowMs] = React.useState<number>(() => Date.now())
-    const [customDir, setCustomDir] = React.useState('')
+    const [policyNowMs, setPolicyNowMs] = React.useState<number>(() => initialCached?.policyNowMs ?? Date.now())
+    const [customDir, setCustomDir] = React.useState(initialCached?.customDir ?? '')
     const [pickerRevision, setPickerRevision] = React.useState(0)
     const [limits, setLimits] = React.useState<Record<string, number>>({})
     const [savedDirs, setSavedDirs] = React.useState<readonly SavedDirEntry[]>([])
@@ -1171,6 +1259,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const [mcpImportResult, setMcpImportResult] = React.useState<McpImportBatchResult | null>(null)
     const [probingServer, setProbingServer] = React.useState<string | null>(null)
     const [probeBanner, setProbeBanner] = React.useState<string | null>(null)
+    const [scanProgress, setScanProgress] = React.useState<ScanProgress | null>(null)
 
     const refreshSavedDirs = async () => {
       try {
@@ -1222,12 +1311,75 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       }
     }, [])
 
+    const stopProgressPolling = () => {
+      if (scanPollTimerRef.current !== undefined) {
+        clearInterval(scanPollTimerRef.current)
+        scanPollTimerRef.current = undefined
+      }
+    }
+
+    const cancelCurrentScan = () => {
+      const scanId = activeScanIdRef.current
+      stopProgressPolling()
+      if (scanAbortRef.current) {
+        scanAbortRef.current.abort()
+        scanAbortRef.current = null
+      }
+      activeScanIdRef.current = null
+      setScanning(false)
+      setScanProgress(null)
+      if (scanId) {
+        void fetch('./api/dsh-sora/session-import/scan/cancel', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ scanId }),
+        }).catch(() => {})
+      }
+    }
+
     const runScan = async (overrideCustomDir?: string) => {
+      // Cancel any prior in-flight scan cleanly before launching a new one.
+      stopProgressPolling()
+      if (scanAbortRef.current) {
+        scanAbortRef.current.abort()
+      }
+      const controller = new AbortController()
+      scanAbortRef.current = controller
+      const scanId = `scan-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
+      activeScanIdRef.current = scanId
+
       setScanning(true)
+      setScanProgress({
+        scanId,
+        phase: 'preparing',
+        scannedFiles: 0,
+        discoveredSessions: 0,
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      })
       setErrorMsg(null)
+
+      scanPollTimerRef.current = setInterval(() => {
+        if (controller.signal.aborted || activeScanIdRef.current !== scanId) return
+        void fetch(`./api/dsh-sora/session-import/scan/progress?scanId=${encodeURIComponent(scanId)}`, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+          signal: controller.signal,
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d: { ok?: boolean; progress?: ScanProgress | null } | null) => {
+            if (d?.ok && d.progress && activeScanIdRef.current === scanId) {
+              setScanProgress(d.progress)
+            }
+          })
+          .catch(() => {})
+      }, 250)
+
       try {
         const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
-        const payload: Record<string, unknown> = {}
+        const payload: Record<string, unknown> = { scanId }
         if (dirToUse) payload.customDir = dirToUse
         if (fixedDrives.length > 0) payload.fixedDrives = fixedDrives
         const resp = await fetch('./api/dsh-sora/session-import/scan', {
@@ -1235,21 +1387,43 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(payload),
+          signal: controller.signal,
         })
-        const data = (await resp.json()) as ScanResult & { ok?: boolean; error?: string }
+        const data = (await resp.json()) as ScanResult & { ok?: boolean; aborted?: boolean; error?: string }
+        if (controller.signal.aborted || data.aborted) {
+          return
+        }
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
-        setScanResult(data)
-        setPolicyNowMs(Date.now())
-        setRowOverrides({})
+        const nowMs = Date.now()
         const actionable = data.items.filter((it) => it.status !== 'imported').map((it) => it.key)
+        setScanResult(data)
+        setPolicyNowMs(nowMs)
+        setRowOverrides({})
         setSelectedKeys(new Set(actionable))
         setLimits({})
+        setCachedClientScan({
+          cacheKey: buildClientScanCacheKey(dirToUse, savedDirs, fixedDrives),
+          customDir: dirToUse,
+          scanResult: data,
+          selectedKeys: actionable,
+          policyNowMs: nowMs,
+          cachedAt: nowMs,
+        })
       } catch (err) {
+        if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+          return
+        }
         setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
-        setScanning(false)
+        if (activeScanIdRef.current === scanId) {
+          stopProgressPolling()
+          activeScanIdRef.current = null
+          scanAbortRef.current = null
+          setScanning(false)
+          setScanProgress(null)
+        }
       }
     }
 
@@ -1473,7 +1647,20 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         )
         setActiveImportedCount(plan.keptActiveCount)
         setSettledCount(data.settledCount ?? 0)
-        setScanResult(prev => prev === scanResult && prev ? projectImportResult(prev, data) : prev)
+        setScanResult(prev => {
+          if (prev !== scanResult || !prev) return prev
+          const projected = projectImportResult(prev, data)
+          const remaining = [...selectedKeys].filter((k) => !data.results.some((r) => r.key === k && r.action !== 'failed'))
+          setCachedClientScan({
+            cacheKey: buildClientScanCacheKey(customDir, savedDirs, fixedDrives),
+            customDir,
+            scanResult: projected,
+            selectedKeys: remaining,
+            policyNowMs,
+            cachedAt: Date.now(),
+          })
+          return projected
+        })
         setSelectedKeys(prev => {
           const next = new Set(prev)
           for (const r of data.results) if (r.action !== 'failed') next.delete(r.key)
@@ -2081,6 +2268,17 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   },
                   scanning ? t(locale, 'actions.scanning') : t(locale, 'actions.scanAll'),
                 ),
+                scanning
+                  ? React.createElement(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-si-btn',
+                        onClick: cancelCurrentScan,
+                      },
+                      t(locale, 'actions.cancelScan'),
+                    )
+                  : null,
                 React.createElement(
                   'button',
                   {
@@ -2107,6 +2305,13 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
               ),
 
               // Custom directory picker
+              scanning && scanProgress
+                ? React.createElement(
+                    'div',
+                    { className: 'dsh-si-banner', 'data-scan-phase': scanProgress.phase },
+                    formatScanProgressLabel(locale, scanProgress),
+                  )
+                : null,
               React.createElement(
                 'div',
                 {

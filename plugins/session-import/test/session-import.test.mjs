@@ -3340,3 +3340,424 @@ it('persists pendingAttach checkpoint inside onPersisted before attachSession so
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('v0.2.4 Wave 2: shared traversal eliminates 5x duplicate open/realpath/lstat and LRU summary cache yields 0 opens on repeat scan', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const fsp = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { SummaryLruCache } = await import('../src/index.ts')
+  const originals = []
+  let openCount = 0
+  let realpathCount = 0
+  let lstatCount = 0
+  const track = (prop, cb) => {
+    const orig = fsp[prop]
+    originals.push(() => { fsp[prop] = orig })
+    fsp[prop] = Object.assign((...args) => { cb(...args); return orig(...args) }, orig)
+  }
+
+  try {
+    const sharedDir = join(root, 'shared-50')
+    await mkdir(sharedDir, { recursive: true })
+    for (let i = 0; i < 50; i += 1) {
+      const lines = [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735100000000 + i * 1000, payload: { id: `cx-s-${i}`, cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735100000100 + i * 1000, payload: { type: 'user_message', message: `Question number ${i} about performance` } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735100000200 + i * 1000, payload: { type: 'agent_message', message: `Answer number ${i}` } }),
+      ]
+      await writeFile(join(sharedDir, `rollout-${String(i).padStart(3, '0')}.jsonl`), `${lines.join('\n')}\n`, 'utf8')
+    }
+
+    const engine = new SessionImportEngine()
+    track('open', () => { openCount += 1 })
+    track('realpath', () => { realpathCount += 1 })
+    track('lstat', () => { lstatCount += 1 })
+    syncBuiltinESMExports()
+
+    // First scan across ALL 7 sources on a shared customDir (in-process mode to instrument fs/promises directly)
+    const first = await engine.scan({ dshHome, homeDir, env: {}, customDir: sharedDir, useWorker: false })
+    assert.equal(first.items.length, 50)
+    assert.equal(first.cacheHits, 0)
+    // Previously 50 files x 5 providers = 250 open, ~1000 realpath, ~600 lstat.
+    assert.ok(openCount <= 55, `Expected <= 55 opens (1x), got ${openCount}`)
+    assert.ok(realpathCount <= 15, `Expected <= 15 realpath calls, got ${realpathCount}`)
+    assert.ok(lstatCount <= 60, `Expected <= 60 lstat calls, got ${lstatCount}`)
+
+    // Second scan hits LRU summary cache -> 0 file opens!
+    openCount = 0
+    const second = await engine.scan({ dshHome, homeDir, env: {}, customDir: sharedDir, useWorker: false })
+    assert.equal(second.items.length, 50)
+    assert.equal(second.cacheHits, 50)
+    assert.equal(openCount, 0, `Expected 0 opens on cache hit, got ${openCount}`)
+
+    // Mutate 1 file -> invalidates only that 1 entry
+    await writeFile(
+      join(sharedDir, 'rollout-000.jsonl'),
+      `${JSON.stringify({ type: 'event_msg', timestamp: 1735100999000, payload: { type: 'user_message', message: 'Follow-up turn' } })}\n`,
+      { flag: 'a' },
+    )
+    openCount = 0
+    const third = await engine.scan({ dshHome, homeDir, env: {}, customDir: sharedDir, useWorker: false })
+    assert.equal(third.cacheHits, 49)
+    assert.equal(openCount, 1)
+
+    // Switch dshHome -> automatically invalidates cache
+    const altDshHome = join(root, 'alt-dsh-home')
+    await mkdir(altDshHome, { recursive: true })
+    openCount = 0
+    const fourth = await engine.scan({ dshHome: altDshHome, homeDir, env: {}, customDir: sharedDir, useWorker: false })
+    assert.equal(fourth.cacheHits, 0)
+    assert.equal(fourth.items.length, 50)
+
+    // LRU cap eviction check
+    const lru = new SummaryLruCache(2)
+    const id = { size: 10, mtimeNs: 1n, dev: 1n, ino: 1n }
+    lru.set('/a', id, 'A')
+    lru.set('/b', id, 'B')
+    assert.equal(lru.get('/a', id)?.payload, 'A') // /a becomes MRU
+    lru.set('/c', id, 'C') // evicts /b
+    assert.equal(lru.get('/b', id), undefined)
+    assert.equal(lru.get('/a', id)?.payload, 'A')
+    assert.equal(lru.get('/c', id)?.payload, 'C')
+
+    await engine.dispose()
+  } finally {
+    originals.forEach((fn) => fn())
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('v0.2.4 Wave 2: two-phase lazy scan handles >128 KiB JSONL via head/tail windows and imports & appends accurately on demand', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  try {
+    const dir = join(root, 'large-codex')
+    await mkdir(dir, { recursive: true })
+    const filePath = join(dir, 'rollout-big.jsonl')
+    const lines = [
+      JSON.stringify({ type: 'session_meta', timestamp: 1735200000000, payload: { id: 'cx-big', cwd: homeDir } }),
+    ]
+    // Build > 256 KiB JSONL (~600 messages)
+    const pad = 'x'.repeat(350)
+    for (let i = 0; i < 300; i += 1) {
+      lines.push(JSON.stringify({
+        type: 'event_msg',
+        timestamp: 1735200001000 + i * 2000,
+        payload: { type: 'user_message', message: i === 0 ? 'Analyze large session lazy scan' : `User turn ${i} ${pad}` },
+      }))
+      lines.push(JSON.stringify({
+        type: 'event_msg',
+        timestamp: 1735200002000 + i * 2000,
+        payload: { type: 'agent_message', message: `Assistant reply ${i} ${pad}` },
+      }))
+    }
+    await writeFile(filePath, `${lines.join('\n')}\n`, 'utf8')
+
+    const engine = new SessionImportEngine()
+    const scan1 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir })
+    assert.equal(scan1.items.length, 1)
+    assert.equal(scan1.items[0].title, 'Analyze large session lazy scan')
+    assert.equal(scan1.items[0].messageCount, 600)
+    assert.equal(scan1.items[0].status, 'new')
+
+    // Phase-2 on-demand import parses all 600 messages and writes dedup source metadata
+    const imp1 = await engine.importSessions({ dshHome, keys: [scan1.items[0].key] })
+    assert.equal(imp1.summary.imported, 1)
+    assert.equal(imp1.results[0].addedMessages, 600)
+    const idx = await loadDedupIndex(dshHome)
+    assert.ok(idx.entries[scan1.items[0].key].sourceSize > 128 * 1024)
+    assert.ok(idx.entries[scan1.items[0].key].headSignature)
+
+    // Repeat scan classifies unchanged large file as imported without false positive
+    const scan2 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir })
+    assert.equal(scan2.items[0].status, 'imported')
+
+    // Append 2 new messages -> accurately classifies as appendable and appends ONLY 2 messages
+    const extra = [
+      JSON.stringify({ type: 'event_msg', timestamp: 1735209000000, payload: { type: 'user_message', message: 'Late follow-up' } }),
+      JSON.stringify({ type: 'event_msg', timestamp: 1735209001000, payload: { type: 'agent_message', message: 'Late response' } }),
+    ]
+    await writeFile(filePath, `${extra.join('\n')}\n`, { flag: 'a' })
+    const scan3 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir })
+    assert.equal(scan3.items[0].status, 'appendable')
+    assert.equal(scan3.items[0].messageCount, 602)
+
+    const imp2 = await engine.importSessions({ dshHome, keys: [scan3.items[0].key] })
+    assert.equal(imp2.summary.appended, 1)
+    assert.equal(imp2.results[0].addedMessages, 2)
+    assert.equal(imp2.results[0].totalMessages, 602)
+
+    await engine.dispose()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('v0.2.4 Wave 2: SQLite batched scanning (OpenCode & Pi Desktop) handles unindexed tables without N+1 amplification', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { DatabaseSync } = await import('node:sqlite')
+  const { loadOpenCodeSessions } = await import('../src/providers/opencode.ts')
+  const { loadPiDesktopSessions } = await import('../src/providers/pi-desktop.ts')
+  try {
+    const dbDir = join(root, 'sqlite-batch')
+    await mkdir(dbDir, { recursive: true })
+    const ocDbPath = join(dbDir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    // Intentionally NO secondary indexes on message.session_id or part.message_id
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, type TEXT, data TEXT, time_created INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, type TEXT, data TEXT, time_created INTEGER);
+    `)
+    const insS = ocDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)')
+    const insM = ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+    const insP = ocDb.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)')
+    ocDb.exec('BEGIN')
+    for (let s = 0; s < 60; s += 1) {
+      const sid = `oc-s-${s}`
+      insS.run(sid, null, `OC Session ${s}`, homeDir, 1735300000000 + s * 1000, 1735300000500 + s * 1000)
+      for (let m = 0; m < 10; m += 1) {
+        const mid = `m-${s}-${m}`
+        const role = m % 2 === 0 ? 'user' : 'assistant'
+        insM.run(mid, sid, role, 'chat', JSON.stringify({ role }), 1735300000000 + s * 1000 + m * 10)
+        insP.run(`p-${s}-${m}`, mid, 'text', JSON.stringify({ type: 'text', text: `${role} msg ${s}:${m}` }), 1735300000000 + s * 1000 + m * 10)
+      }
+      // Subagent child session should be ignored
+      insS.run(`oc-child-${s}`, sid, 'child', homeDir, 1735300000000, 1735300000100)
+    }
+    ocDb.exec('COMMIT')
+    ocDb.close()
+
+    const pdDbPath = join(dbDir, 'pi-desktop.sqlite')
+    const pdDb = new DatabaseSync(pdDbPath)
+    pdDb.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, task_type TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, created_at INTEGER, seq INTEGER);
+    `)
+    const insPs = pdDb.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)')
+    const insPm = pdDb.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)')
+    pdDb.exec('BEGIN')
+    for (let s = 0; s < 30; s += 1) {
+      const sid = `pd-s-${s}`
+      insPs.run(sid, `PD Session ${s}`, homeDir, 'main', 1735310000000 + s * 1000, 1735310000500 + s * 1000)
+      insPm.run(`pm-${s}-0`, sid, 'user', `Hello desktop ${s}`, 1735310000000 + s * 1000, 0)
+      insPm.run(`pm-${s}-1`, sid, 'assistant', `Reply desktop ${s}`, 1735310000100 + s * 1000, 1)
+    }
+    insPs.run('pd-sub-0', 'Sub', homeDir, 'subagent_child', 1735310000000, 1735310000100)
+    pdDb.exec('COMMIT')
+    pdDb.close()
+
+    const engine = new SessionImportEngine()
+    const scan = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode', 'pi-desktop'], customDir: dbDir })
+    assert.equal(scan.countsBySource.opencode, 60)
+    assert.equal(scan.countsBySource['pi-desktop'], 30)
+    assert.equal(scan.items.find((i) => i.sourceSessionId === 'oc-s-0')?.messageCount, 10)
+    assert.equal(scan.items.find((i) => i.sourceSessionId === 'pd-s-0')?.messageCount, 2)
+
+    // Phase-2 selective batch load fetches only requested session IDs
+    const loadedOc = await loadOpenCodeSessions(ocDbPath, { sessionIds: ['oc-s-0', 'oc-s-5'] })
+    assert.equal(loadedOc.length, 2)
+    assert.equal(loadedOc[0].messages.length, 10)
+    const loadedPd = await loadPiDesktopSessions(pdDbPath, { sessionIds: ['pd-s-1'] })
+    assert.equal(loadedPd.length, 1)
+    assert.equal(loadedPd[0].messages.length, 2)
+
+    // Full import of selected keys from both SQLite sources
+    const imp = await engine.importSessions({ dshHome, keys: ['opencode:oc-s-0', 'pi-desktop:pd-s-0'] })
+    assert.equal(imp.summary.imported, 2)
+
+    await engine.dispose()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('v0.2.4 Wave 2: Node Worker runs cleanly from compiled lib/*.js bundle and cancels via AbortSignal + HTTP progress/cancel routes', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { stripTypeScriptTypes } = await import('node:module')
+  const { dirname, resolve } = await import('node:path')
+  const { pathToFileURL } = await import('node:url')
+  const { Readable } = await import('node:stream')
+  const {
+    API_SCAN_PROGRESS_PATH,
+    API_SCAN_CANCEL_PATH,
+    ScanAbortedError,
+  } = await import('../src/index.ts')
+  try {
+    // 1. Compile plugins/session-import/src -> temp lib/ using exact build_runtime.py transform
+    const srcRoot = resolve(import.meta.dirname, '..', 'src')
+    const libRoot = join(root, 'compiled-pkg', 'lib')
+    await mkdir(libRoot, { recursive: true })
+    await writeFile(join(root, 'compiled-pkg', 'package.json'), JSON.stringify({ type: 'module' }), 'utf8')
+    async function stripTree(dir) {
+      for (const ent of await readdir(dir, { withFileTypes: true })) {
+        const full = join(dir, ent.name)
+        if (ent.isDirectory()) {
+          await stripTree(full)
+        } else if (ent.name.endsWith('.ts') && !ent.name.endsWith('.d.ts')) {
+          const rel = full.slice(srcRoot.length + 1).replace(/\.ts$/, '.js')
+          const target = join(libRoot, rel)
+          await mkdir(dirname(target), { recursive: true })
+          const raw = await readFile(full, 'utf8')
+          const out = stripTypeScriptTypes(raw).replace(/((?:from|import)\s+['"][^'"]+)\.ts(['"])/g, '$1.js$2')
+          await writeFile(target, out, 'utf8')
+        }
+      }
+    }
+    await stripTree(srcRoot)
+
+    const sampleDir = join(root, 'worker-fixtures')
+    await mkdir(sampleDir, { recursive: true })
+    await writeFile(
+      join(sampleDir, 'rollout-w1.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735400000000, payload: { id: 'w-1', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735400001000, payload: { type: 'user_message', message: 'Worker compiled lib check' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const compiledMod = await import(pathToFileURL(join(libRoot, 'index.js')).href)
+    const workerUrl = compiledMod.resolveScanWorkerUrl()
+    assert.ok(workerUrl && workerUrl.href.endsWith('/scan-worker.js'), `Expected compiled scan-worker.js, got ${workerUrl?.href}`)
+
+    const compiledEngine = new compiledMod.SessionImportEngine()
+    const phases = []
+    const res = await compiledEngine.scan({
+      dshHome,
+      homeDir,
+      env: {},
+      customDir: sampleDir,
+      useWorker: true,
+      onProgress: (p) => phases.push(p.phase),
+    })
+    assert.equal(res.items.length, 1)
+    assert.equal(res.items[0].title, 'Worker compiled lib check')
+    assert.ok(phases.includes('done'))
+    await compiledEngine.dispose()
+
+    // 2. AbortSignal cancels scan cleanly with ScanAbortedError
+    const abortEngine = new SessionImportEngine()
+    const ac = new AbortController()
+    ac.abort()
+    await assert.rejects(
+      () => abortEngine.scan({ dshHome, homeDir, env: {}, customDir: sampleDir, signal: ac.signal }),
+      (err) => err instanceof ScanAbortedError,
+    )
+    await abortEngine.dispose()
+
+    // 3. HTTP /scan/progress and /scan/cancel enforce fail-closed owner admission
+    let handler
+    const dispose = apply(
+      {
+        webServer: { register(r) { handler = r.handler; return () => {} } },
+        connection: {
+          admit(req) {
+            return req.headers['x-role'] === 'owner'
+              ? { peer: { principal: { kind: 'owner' } } }
+              : { rejection: 403 }
+          },
+        },
+      },
+      { dshHome },
+    )
+    try {
+      const callRoute = async (method, url, headers = {}, bodyObj) => {
+        const req = Readable.from(bodyObj ? [Buffer.from(JSON.stringify(bodyObj))] : [])
+        req.method = method
+        req.url = url
+        req.headers = { host: '127.0.0.1:3080', 'content-type': 'application/json', ...headers }
+        let status = 0
+        let raw = ''
+        await handler(req, { writeHead(c) { status = c }, end(ch) { raw += ch ? String(ch) : '' } })
+        return { status, body: JSON.parse(raw) }
+      }
+
+      // Unauthenticated progress/cancel MUST fail closed (403)
+      assert.equal((await callRoute('GET', `${API_SCAN_PROGRESS_PATH}?scanId=s1`)).status, 403)
+      assert.equal((await callRoute('POST', API_SCAN_CANCEL_PATH, {}, { scanId: 's1' })).status, 403)
+
+      // Authenticated scan records progress and cancel responds cleanly
+      const scanRes = await callRoute('POST', API_SCAN_PATH, { 'x-role': 'owner' }, { scanId: 'test-scan-42', customDir: sampleDir })
+      assert.equal(scanRes.status, 200)
+      assert.equal(scanRes.body.scanId, 'test-scan-42')
+      const progRes = await callRoute('GET', `${API_SCAN_PROGRESS_PATH}?scanId=test-scan-42`, { 'x-role': 'owner' })
+      assert.equal(progRes.status, 200)
+      assert.equal(progRes.body.progress?.phase, 'done')
+      const cancelRes = await callRoute('POST', API_SCAN_CANCEL_PATH, { 'x-role': 'owner' }, { scanId: 'test-scan-42' })
+      assert.equal(cancelRes.status, 200)
+      assert.equal(cancelRes.body.cancelled, false)
+    } finally {
+      dispose()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('v0.2.4 Wave 2: Windows L4 drive probing enforces independent per-drive timeout budget without blocking healthy drives', async () => {
+  const { root, homeDir } = await makeTempSandbox()
+  try {
+    const fastDriveDir = join(root, 'drive-e')
+    const codexSessions = join(fastDriveDir, '.codex', 'sessions')
+    await mkdir(codexSessions, { recursive: true })
+    const timedOutDrives = []
+    const t0 = performance.now()
+    const hits = await probeNonSystemFixedDrives({
+      fixedDrives: ['C:\\', 'D:\\', 'E:\\'],
+      homeDir,
+      env: { SystemDrive: 'C:' },
+      driveTimeoutMs: 60,
+      onDriveTimeout: (drive) => timedOutDrives.push(drive),
+      driveRootMapper: (drive) => (drive === 'D:\\' ? join(root, 'drive-d') : fastDriveDir),
+      probeDriveImpl: async (drive) => {
+        if (drive === 'D:\\') {
+          await new Promise((res) => {
+            const timer = setTimeout(res, 600)
+            timer.unref()
+          })
+          return [{ source: 'codex', path: join(root, 'drive-d', '.codex', 'sessions') }]
+        }
+        return [{ source: 'codex', path: codexSessions }]
+      },
+    })
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 350, `Expected slow drive timeout to return fast, took ${elapsedMs.toFixed(1)}ms`)
+    assert.deepEqual(timedOutDrives, ['D:\\'])
+    assert.equal(hits.length, 1)
+    assert.equal(hits[0].path, codexSessions)
+    assert.equal(hits[0].layer, 'L4')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('v0.2.4 Wave 2: frontend module-level scan cache hydrates instantly across remounts', async () => {
+  const {
+    buildClientScanCacheKey,
+    clearClientScanCache,
+    getCachedClientScan,
+    setCachedClientScan,
+  } = await import('../src/client/index.ts')
+  clearClientScanCache()
+  assert.equal(getCachedClientScan(), undefined)
+  const key = buildClientScanCacheKey('/tmp/demo', [{ path: '/a', enabled: true, addedAt: 1 }], ['D:\\'])
+  const sampleScan = {
+    items: [],
+    warnings: [],
+    countsBySource: { pi: 0, omp: 0, 'pi-desktop': 0, opencode: 0, 'claude-code': 0, codex: 0, dsh: 0 },
+    countsByStatus: { new: 0, appendable: 0, imported: 0 },
+  }
+  setCachedClientScan({
+    cacheKey: key,
+    customDir: '/tmp/demo',
+    scanResult: sampleScan,
+    selectedKeys: [],
+    policyNowMs: 1735500000000,
+    cachedAt: 1735500000000,
+  })
+  assert.equal(getCachedClientScan(key)?.customDir, '/tmp/demo')
+  assert.equal(getCachedClientScan()?.cacheKey, key)
+  clearClientScanCache()
+  assert.equal(getCachedClientScan(), undefined)
+})

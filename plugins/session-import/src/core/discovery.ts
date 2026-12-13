@@ -24,6 +24,7 @@ import { normalizePathForCompare } from './workspace-match.ts'
 
 export const MAX_CONFIG_FILE_BYTES = 1024 * 1024 // 1 MiB
 export const MAX_OMP_PROFILE_DIRS = 32
+export const DEFAULT_L4_DRIVE_TIMEOUT_MS = 1_500
 const FIXED_DRIVE_RE = /^[A-Za-z]:\\$/
 
 export type DiscoveryLayer = 'L1' | 'L2' | 'L3' | 'L4' | 'default' | 'custom'
@@ -313,16 +314,28 @@ async function probeL4AnchorSafe(
 
 /**
  * L4: Perform O(1) fixed-anchor `lstat` probing on non-system fixed drives.
- * Strictly NEVER walks directories recursively and honors L3 `disabledPathKeys`.
+ * Strictly NEVER walks directories recursively, honors L3 `disabledPathKeys`,
+ * and enforces an independent per-drive timeout budget (`DEFAULT_L4_DRIVE_TIMEOUT_MS` = 1.5s)
+ * so a sleeping or slow VDI drive can never stall global discovery.
  */
 export async function probeNonSystemFixedDrives(options: {
   readonly fixedDrives?: unknown
   readonly homeDir: string
   readonly env: Readonly<Record<string, string | undefined>>
   readonly disabledPathKeys?: ReadonlySet<string>
+  readonly driveTimeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly onDriveTimeout?: (drive: string, timeoutMs: number) => void
   /** Test-only hook mapping e.g. `D:\` to a local temporary fixture root. */
   readonly driveRootMapper?: (driveRoot: string) => string | undefined
+  /** Test-only hook overriding per-drive anchor probing for deterministic slow-drive tests. */
+  readonly probeDriveImpl?: (
+    drive: string,
+    mappedRoot: string,
+    anchors: readonly L4AnchorSpec[],
+  ) => Promise<Array<{ readonly source: ImportSourceId; readonly path: string }>>
 }): Promise<DiscoveredRootInfo[]> {
+  if (options.signal?.aborted) return []
   const drives = sanitizeNonSystemFixedDrives(options.fixedDrives, options.env)
   if (drives.length === 0) return []
 
@@ -331,29 +344,84 @@ export async function probeNonSystemFixedDrives(options: {
     ?? basename(options.homeDir)
   const anchors = buildL4Anchors(username)
   const disabled = options.disabledPathKeys ?? new Set<string>()
+  const driveTimeoutMs = Math.max(1, options.driveTimeoutMs ?? DEFAULT_L4_DRIVE_TIMEOUT_MS)
+
+  const probeOneDrive = async (
+    drive: string,
+  ): Promise<Array<{ readonly source: ImportSourceId; readonly path: string }>> => {
+    if (options.signal?.aborted) return []
+    const mappedRoot = options.driveRootMapper ? options.driveRootMapper(drive) : drive
+    if (!mappedRoot) return []
+
+    const work = async (): Promise<Array<{ readonly source: ImportSourceId; readonly path: string }>> => {
+      if (options.probeDriveImpl) {
+        return await options.probeDriveImpl(drive, mappedRoot, anchors)
+      }
+      let realDriveRoot: string
+      try {
+        realDriveRoot = await realpath(mappedRoot)
+      } catch {
+        return []
+      }
+      const probed = await Promise.all(
+        anchors.map(async (anchor) => {
+          const hitPath = await probeL4AnchorSafe(realDriveRoot, anchor.segments, anchor.kind)
+          return hitPath ? { source: anchor.source, path: hitPath } : undefined
+        }),
+      )
+      return probed.filter((h): h is { readonly source: ImportSourceId; readonly path: string } => h !== undefined)
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    try {
+      const outcome = await Promise.race<
+        | { readonly kind: 'ok'; readonly hits: Array<{ readonly source: ImportSourceId; readonly path: string }> }
+        | { readonly kind: 'timeout' }
+        | { readonly kind: 'aborted' }
+      >([
+        work().then((hits) => ({ kind: 'ok' as const, hits })),
+        new Promise<{ readonly kind: 'timeout' }>((res) => {
+          timer = setTimeout(() => res({ kind: 'timeout' }), driveTimeoutMs)
+          if (typeof timer.unref === 'function') timer.unref()
+        }),
+        ...(options.signal
+          ? [
+              new Promise<{ readonly kind: 'aborted' }>((res) => {
+                if (options.signal!.aborted) {
+                  res({ kind: 'aborted' })
+                  return
+                }
+                onAbort = () => res({ kind: 'aborted' })
+                options.signal!.addEventListener('abort', onAbort, { once: true })
+              }),
+            ]
+          : []),
+      ])
+      if (outcome.kind === 'timeout') {
+        options.onDriveTimeout?.(drive, driveTimeoutMs)
+        return []
+      }
+      if (outcome.kind === 'aborted') {
+        return []
+      }
+      return outcome.hits
+    } catch {
+      return []
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      if (onAbort && options.signal) {
+        options.signal.removeEventListener('abort', onAbort)
+      }
+    }
+  }
+
+  const perDriveResults = await Promise.all(drives.map((drive) => probeOneDrive(drive)))
 
   const hits: DiscoveredRootInfo[] = []
   const seen = new Set<string>()
-
-  for (const drive of drives) {
-    const mappedRoot = options.driveRootMapper ? options.driveRootMapper(drive) : drive
-    if (!mappedRoot) continue
-    let realDriveRoot: string
-    try {
-      realDriveRoot = await realpath(mappedRoot)
-    } catch {
-      continue
-    }
-
-    const probed = await Promise.all(
-      anchors.map(async (anchor) => {
-        const hitPath = await probeL4AnchorSafe(realDriveRoot, anchor.segments, anchor.kind)
-        return hitPath ? { source: anchor.source, path: hitPath } : undefined
-      }),
-    )
-
-    for (const hit of probed) {
-      if (!hit) continue
+  for (const driveHits of perDriveResults) {
+    for (const hit of driveHits) {
       const cmpKey = normalizePathForCompare(hit.path)
       if (disabled.has(cmpKey)) continue
       const dedupKey = `${hit.source}:${cmpKey}`
