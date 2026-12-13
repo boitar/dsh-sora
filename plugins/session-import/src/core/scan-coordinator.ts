@@ -20,18 +20,24 @@
  */
 
 import { createHash } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
+import {
+  classifySession,
+  classifySessionSummary,
+  makeDedupKey,
+} from './dedup.ts'
 import {
   DEFAULT_FULL_READ_THRESHOLD_BYTES,
   DEFAULT_MAX_FILE_BYTES,
-  DEFAULT_WINDOW_HEAD_BYTES,
-  DEFAULT_WINDOW_TAIL_BYTES,
   decompressZstdBounded,
-  isValidSqliteFile,
   readFileBounded,
   readFileWindowedBounded,
+  SecurityError,
+  statSqliteSidecarSignature,
+  verifySqliteFileForRead,
   walkDirectoryTreeShared,
+  type ExpectedFileIdentity,
   type SharedWalkedFile,
 } from './security.ts'
 import {
@@ -40,9 +46,11 @@ import {
   type FileIdentityKey,
 } from './summary-cache.ts'
 import type {
+  DedupIndexFile,
   DiscoveredSession,
   ImportSourceId,
   NormalizedMessage,
+  PrecomputedSessionClassification,
   ProviderScanContext,
   ScanDiscoveredRoot,
   ScannedSessionDescriptor,
@@ -78,11 +86,13 @@ import {
 } from '../providers/helpers.ts'
 import { resolveOmpRoots } from '../providers/omp.ts'
 import {
+  forEachOpenCodeSessionBatch,
   loadOpenCodeSessions,
   resolveOpenCodeRoots,
   scanOpenCodeDbSummaries,
 } from '../providers/opencode.ts'
 import {
+  forEachPiDesktopSessionBatch,
   loadPiDesktopSessions,
   resolvePiDesktopRoots,
   scanPiDesktopDbSummaries,
@@ -106,6 +116,7 @@ export interface CoordinatedScanRequest {
   readonly extraRootsBySource: Readonly<Partial<Record<ImportSourceId, readonly string[]>>>
   readonly sharedExtraRoots: readonly string[]
   readonly activeSessionIds: readonly string[]
+  readonly dedupIndex?: DedupIndexFile
   readonly maxFileBytes: number
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
@@ -223,101 +234,280 @@ function computeContentSignature(buf: Buffer): string {
   return createHash('sha256').update(buf).digest('hex')
 }
 
-function computeWindowedSignature(head: Buffer, tail: Buffer, size: number): string {
-  const hash = createHash('sha256')
-  hash.update(`windowed:${size}:`)
-  hash.update(head.subarray(0, Math.min(head.length, 32 * 1024)))
-  hash.update(':')
-  hash.update(tail.subarray(Math.max(0, tail.length - 32 * 1024)))
-  return hash.digest('hex')
-}
-
-function parseCompleteLines(buf: Buffer, mode: 'head' | 'tail'): {
-  readonly records: Record<string, unknown>[]
-  readonly badLines: number
-} {
-  let text = buf.toString('utf8')
-  if (mode === 'head') {
-    const lastNl = text.lastIndexOf('\n')
-    if (lastNl > 0) text = text.slice(0, lastNl)
-  } else {
-    const firstNl = text.indexOf('\n')
-    if (firstNl >= 0 && firstNl + 1 < text.length) text = text.slice(firstNl + 1)
+function buildSourceFileMeta(file: SharedWalkedFile, sidecarSignature?: string): SourceFileMeta {
+  return {
+    path: file.path,
+    size: file.size,
+    mtimeMs: file.mtimeMs,
+    mtimeNs: file.mtimeNs.toString(),
+    ctimeNs: file.ctimeNs.toString(),
+    dev: file.dev.toString(),
+    ino: file.ino.toString(),
+    authorizedRoot: file.authorizedRoot,
+    ...(sidecarSignature !== undefined ? { sidecarSignature } : {}),
   }
-  return parseJsonlRecords(text)
 }
 
-interface StreamLineCounters {
+const STREAM_NORMAL_LINE_MAX_BYTES = 128 * 1024 // 128 KiB
+const STREAM_LONG_LINE_PREFIX_BYTES = 16 * 1024 // 16 KiB
+const STREAM_HEAD_SAMPLE_LIMIT = 40
+const STREAM_TAIL_SAMPLE_LIMIT = 12
+
+interface StreamingJsonlState {
+  readonly fileHash: ReturnType<typeof createHash>
+  readonly headRecords: Record<string, unknown>[]
+  readonly tailRecords: Record<string, unknown>[]
+  readonly oversizedPrefixes: string[]
   nonEmptyLines: number
+  badLines: number
+  sawOversizedLine: boolean
   codexMessageLines: number
   claudeMessageLines: number
   piMessageLines: number
   dshMessageLines: number
-  carry: string
+  // Per-format incremental metadata captured across ALL normal lines (never dropped in the middle)
+  codexId?: string
+  codexParentId?: string
+  codexRootHint?: string
+  codexCwd?: string
+  codexTitle?: string
+  codexCreatedAt?: number
+  codexUpdatedAt: number
+  codexFirstUser?: { readonly text: string; readonly timestamp: number }
+  codexSawMeta: boolean
+  claudeSessionIds: Set<string>
+  // Current line buffer assembly state (byte-exact newline splitting so UTF-8 multi-byte chars never split)
+  lineChunks: Buffer[]
+  lineBytes: number
+  lineOverflowed: boolean
+  longPrefixChunks: Buffer[]
+  longPrefixBytes: number
 }
 
-function feedStreamChunk(state: StreamLineCounters, chunk: Buffer): void {
-  const text = state.carry + chunk.toString('utf8')
-  let start = 0
-  while (true) {
-    const nl = text.indexOf('\n', start)
-    if (nl === -1) break
-    const line = text.slice(start, nl).trim()
-    start = nl + 1
-    if (line.length === 0) continue
+function createStreamingJsonlState(): StreamingJsonlState {
+  return {
+    fileHash: createHash('sha256'),
+    headRecords: [],
+    tailRecords: [],
+    oversizedPrefixes: [],
+    nonEmptyLines: 0,
+    badLines: 0,
+    sawOversizedLine: false,
+    codexMessageLines: 0,
+    claudeMessageLines: 0,
+    piMessageLines: 0,
+    dshMessageLines: 0,
+    codexUpdatedAt: 0,
+    codexSawMeta: false,
+    claudeSessionIds: new Set<string>(),
+    lineChunks: [],
+    lineBytes: 0,
+    lineOverflowed: false,
+    longPrefixChunks: [],
+    longPrefixBytes: 0,
+  }
+}
+
+function recordStreamedLine(state: StreamingJsonlState, rawLine: Buffer, overflowed: boolean): void {
+  const decoder = new TextDecoder('utf-8', { fatal: false })
+  if (overflowed) {
     state.nonEmptyLines += 1
-    if (
-      line.includes('"user_message"')
-      || line.includes('"agent_message"')
-      || (line.includes('"response_item"')
-        && (line.includes('"message"') || line.includes('"function_call"')))
-    ) {
-      state.codexMessageLines += 1
+    state.sawOversizedLine = true
+    const prefix = decoder.decode(rawLine).trim()
+    if (prefix.length > 0 && state.oversizedPrefixes.length < 16) {
+      state.oversizedPrefixes.push(prefix)
     }
-    if (
-      !line.includes('"isSidechain":true')
-      && !line.includes('"isMeta":true')
-      && (line.includes('"type":"user"')
-        || line.includes('"type": "user"')
-        || line.includes('"type":"assistant"')
-        || line.includes('"type": "assistant"')
-        || line.includes('"type":"system"')
-        || line.includes('"type": "system"'))
-    ) {
-      state.claudeMessageLines += 1
+    return
+  }
+
+  const trimmed = decoder.decode(rawLine).trim()
+  if (trimmed.length === 0) return
+  state.nonEmptyLines += 1
+
+  let rec: Record<string, unknown>
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      state.badLines += 1
+      return
     }
-    if (
-      line.includes('"type":"message"')
-      || line.includes('"type": "message"')
-      || line.includes('"role":"user"')
-      || line.includes('"role": "user"')
-      || line.includes('"role":"assistant"')
-      || line.includes('"role": "assistant"')
-      || line.includes('"role":"toolResult"')
-      || line.includes('"role":"tool_result"')
-      || line.includes('"type":"tool_result"')
-    ) {
-      state.piMessageLines += 1
+    rec = parsed as Record<string, unknown>
+  } catch {
+    state.badLines += 1
+    return
+  }
+
+  if (state.headRecords.length < STREAM_HEAD_SAMPLE_LIMIT) {
+    state.headRecords.push(rec)
+  }
+  state.tailRecords.push(rec)
+  if (state.tailRecords.length > STREAM_TAIL_SAMPLE_LIMIT) {
+    state.tailRecords.shift()
+  }
+
+  const recType = typeof rec.type === 'string' ? rec.type : ''
+  const payload = (rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload))
+    ? (rec.payload as Record<string, unknown>)
+    : rec
+
+  // Codex incremental metadata & exact message counting on normal lines
+  if (recType === 'session_meta') {
+    state.codexSawMeta = true
+    if (typeof payload.id === 'string' && payload.id.length > 0) state.codexId = payload.id
+    const parentRaw = payload.parent_id ?? payload.parentSessionId ?? payload.forked_from ?? payload.forked_from_id
+    if (typeof parentRaw === 'string' && parentRaw.length > 0) state.codexParentId = parentRaw
+    const rootRaw = payload.root_id ?? payload.rootSessionId ?? payload.genealogy_root
+    if (typeof rootRaw === 'string' && rootRaw.length > 0) state.codexRootHint = rootRaw
+    if (typeof payload.cwd === 'string' && payload.cwd.trim().length > 0) state.codexCwd = payload.cwd.trim()
+    if (typeof payload.title === 'string' && payload.title.length > 0) state.codexTitle = payload.title
+    const ts = normalizeTimestamp(payload.timestamp ?? rec.timestamp, Date.now())
+    if (state.codexCreatedAt === undefined || ts < state.codexCreatedAt) state.codexCreatedAt = ts
+  } else if (recType === 'turn_context') {
+    const ctxCwd = payload.cwd ?? rec.cwd
+    if (!state.codexCwd && typeof ctxCwd === 'string' && ctxCwd.trim().length > 0) {
+      state.codexCwd = ctxCwd.trim()
     }
-    if (
-      line.includes('"user/message"')
-      || line.includes('"assistant/message"')
-      || line.includes('"system/message"')
-      || line.includes('"tool/result"')
-    ) {
-      state.dshMessageLines += 1
+  } else if (recType === 'event_msg') {
+    const evType = typeof payload.type === 'string' ? payload.type : ''
+    if (evType === 'user_message' || evType === 'agent_message') {
+      const text = String(payload.message ?? payload.text ?? '').trim()
+      if (text.length > 0) {
+        const ts = normalizeTimestamp(rec.timestamp ?? payload.timestamp, state.codexCreatedAt ?? Date.now())
+        state.codexMessageLines += 1
+        if (state.codexCreatedAt === undefined) state.codexCreatedAt = ts
+        if (ts > state.codexUpdatedAt) state.codexUpdatedAt = ts
+        if (evType === 'user_message' && !state.codexFirstUser) {
+          state.codexFirstUser = { text: text.slice(0, 256), timestamp: ts }
+        }
+      }
+    }
+  } else if (recType === 'response_item') {
+    const itemType = typeof payload.type === 'string' ? payload.type : ''
+    if (itemType === 'message' || itemType === 'function_call' || itemType === 'function_call_output') {
+      const parsedSingle = parseCodexRollout([rec], 'stream.jsonl')
+      if (parsedSingle && parsedSingle.messages.length > 0) {
+        state.codexMessageLines += parsedSingle.messages.length
+        for (const m of parsedSingle.messages) {
+          if (state.codexCreatedAt === undefined) state.codexCreatedAt = m.timestamp
+          if (m.timestamp > state.codexUpdatedAt) state.codexUpdatedAt = m.timestamp
+          if (m.role === 'user' && m.content.trim().length > 0 && !state.codexFirstUser) {
+            state.codexFirstUser = { text: m.content.trim().slice(0, 256), timestamp: m.timestamp }
+          }
+        }
+      }
     }
   }
-  // Keep trailing partial line capped to avoid unbounded memory on giant single-line payloads.
-  const tailSlice = text.slice(start)
-  state.carry = tailSlice.length <= 4096 ? tailSlice : tailSlice.slice(tailSlice.length - 4096)
+
+  // Claude Code counting & multi-session detection
+  if (typeof rec.sessionId === 'string' && rec.sessionId.length > 0) {
+    state.claudeSessionIds.add(rec.sessionId)
+  }
+  if (
+    rec.isSidechain !== true
+    && rec.isMeta !== true
+    && (recType === 'user' || recType === 'assistant' || recType === 'system')
+  ) {
+    state.claudeMessageLines += 1
+  }
+
+  // Pi / OMP counting
+  if (
+    recType === 'message'
+    || rec.role === 'user'
+    || rec.role === 'assistant'
+    || rec.role === 'toolResult'
+    || rec.role === 'tool_result'
+    || recType === 'tool_result'
+  ) {
+    state.piMessageLines += 1
+  }
+
+  // DSH event counting
+  if (
+    recType === 'user/message'
+    || recType === 'assistant/message'
+    || recType === 'system/message'
+    || recType === 'tool/result'
+  ) {
+    state.dshMessageLines += 1
+  }
 }
 
-function flushStreamCarry(state: StreamLineCounters): void {
-  if (state.carry.trim().length > 0) {
-    feedStreamChunk(state, Buffer.from('\n', 'utf8'))
+function appendBytesToCurrentLine(state: StreamingJsonlState, slice: Buffer): void {
+  if (slice.length === 0) return
+  if (state.lineOverflowed) {
+    if (state.longPrefixBytes < STREAM_LONG_LINE_PREFIX_BYTES) {
+      const remain = STREAM_LONG_LINE_PREFIX_BYTES - state.longPrefixBytes
+      const take = slice.length <= remain ? slice : slice.subarray(0, remain)
+      state.longPrefixChunks.push(Buffer.from(take))
+      state.longPrefixBytes += take.length
+    }
+    return
   }
-  state.carry = ''
+
+  const nextBytes = state.lineBytes + slice.length
+  if (nextBytes > STREAM_NORMAL_LINE_MAX_BYTES) {
+    // Transition this line into oversized mode while preserving the leading 16 KiB prefix
+    // (never truncating away the leading type/metadata fields!).
+    state.lineOverflowed = true
+    const combined = state.lineChunks.length > 0
+      ? Buffer.concat([...state.lineChunks, slice], Math.min(nextBytes, STREAM_LONG_LINE_PREFIX_BYTES))
+      : Buffer.from(slice.subarray(0, Math.min(slice.length, STREAM_LONG_LINE_PREFIX_BYTES)))
+    state.lineChunks = []
+    state.lineBytes = 0
+    state.longPrefixChunks = combined.length > 0 ? [combined] : []
+    state.longPrefixBytes = combined.length
+    return
+  }
+
+  state.lineChunks.push(Buffer.from(slice))
+  state.lineBytes = nextBytes
+}
+
+function finishCurrentLine(state: StreamingJsonlState): void {
+  if (state.lineOverflowed) {
+    const prefixBuf = state.longPrefixChunks.length === 1
+      ? state.longPrefixChunks[0]!
+      : Buffer.concat(state.longPrefixChunks, state.longPrefixBytes)
+    state.longPrefixChunks = []
+    state.longPrefixBytes = 0
+    state.lineOverflowed = false
+    recordStreamedLine(state, prefixBuf, true)
+    return
+  }
+
+  if (state.lineBytes === 0) return
+  let lineBuf = state.lineChunks.length === 1
+    ? state.lineChunks[0]!
+    : Buffer.concat(state.lineChunks, state.lineBytes)
+  state.lineChunks = []
+  state.lineBytes = 0
+  if (lineBuf.length > 0 && lineBuf[lineBuf.length - 1] === 0x0d) {
+    lineBuf = lineBuf.subarray(0, lineBuf.length - 1)
+  }
+  recordStreamedLine(state, lineBuf, false)
+}
+
+function feedStreamChunk(state: StreamingJsonlState, chunk: Buffer): void {
+  state.fileHash.update(chunk)
+  let offset = 0
+  while (offset < chunk.length) {
+    const nl = chunk.indexOf(0x0a, offset)
+    if (nl === -1) {
+      appendBytesToCurrentLine(state, offset === 0 ? chunk : chunk.subarray(offset))
+      return
+    }
+    if (nl > offset) {
+      appendBytesToCurrentLine(state, chunk.subarray(offset, nl))
+    }
+    finishCurrentLine(state)
+    offset = nl + 1
+  }
+}
+
+function flushStreamCarry(state: StreamingJsonlState): string {
+  finishCurrentLine(state)
+  return state.fileHash.digest('hex')
 }
 
 function hasDshEvents(records: readonly Record<string, unknown>[]): boolean {
@@ -366,7 +556,7 @@ function parseFullJsonlToOutcome(
   warnings: ScanWarning[],
 ): CachedFileParseOutcome {
   const { records, badLines } = parseJsonlRecords(text)
-  const sourceFileMeta: SourceFileMeta = { path: file.path, size: file.size, mtimeMs: file.mtimeMs }
+  const sourceFileMeta = buildSourceFileMeta(file)
 
   const wantCodex = interested.has('codex') && file.name.startsWith('rollout-')
   const wantClaude = interested.has('claude-code')
@@ -514,30 +704,53 @@ function parseFullJsonlToOutcome(
   }
 }
 
-function parseWindowedJsonlToOutcome(
+function parseStreamedJsonlToOutcome(
   file: SharedWalkedFile,
-  head: Buffer,
-  tail: Buffer,
-  counters: StreamLineCounters,
+  streamState: StreamingJsonlState,
   headSignature: string,
   interested: ReadonlySet<ImportSourceId>,
-): CachedFileParseOutcome {
-  const { records: headRecords } = parseCompleteLines(head, 'head')
-  const { records: tailRecords } = parseCompleteLines(tail, 'tail')
-  if (headRecords.length === 0 && tailRecords.length === 0) {
-    return { coveredMask: computeSourceMask(interested) }
+  warnings: ScanWarning[],
+): { readonly needsFullFallback: boolean; readonly outcome?: CachedFileParseOutcome } {
+  // Whenever any line exceeded 128 KiB (oversized `session_meta`, giant message,
+  // or oversized child record), fall back to bounded full parsing so metadata,
+  // genealogy (`parentId`), and message counts are 100% exact with zero silent drops.
+  if (streamState.sawOversizedLine) {
+    return { needsFullFallback: true }
   }
 
-  const sourceFileMeta: SourceFileMeta = { path: file.path, size: file.size, mtimeMs: file.mtimeMs }
+  const headRecords = streamState.headRecords
+  const tailRecords = streamState.tailRecords
+  if (headRecords.length === 0 && tailRecords.length === 0) {
+    return { needsFullFallback: false, outcome: { coveredMask: computeSourceMask(interested) } }
+  }
+
+  const sourceFileMeta = buildSourceFileMeta(file)
   const wantCodex = interested.has('codex') && file.name.startsWith('rollout-')
   const wantClaude = interested.has('claude-code')
   const wantPiOrOmp = interested.has('pi') || interested.has('omp')
   const wantDsh = interested.has('dsh')
 
   const detectedDsh = wantDsh && hasDshEvents(headRecords)
-  const detectedCodex = wantCodex && headRecords.length > 0
-  const detectedClaude = wantClaude && !detectedDsh && hasClaudeMarkers(headRecords)
+  const detectedCodex = wantCodex && (headRecords.length > 0 || streamState.codexMessageLines > 0)
+  const detectedClaude = wantClaude && !detectedDsh && (hasClaudeMarkers(headRecords) || streamState.claudeSessionIds.size > 0)
   const detectedPiTree = wantPiOrOmp && !detectedDsh && hasPiTreeMarkers(headRecords)
+
+  // Multi-session Claude files or Pi tree files with branching need full parsing
+  // for exact per-session bucket counts / main-chain tracing.
+  if (detectedClaude && streamState.claudeSessionIds.size > 1) {
+    return { needsFullFallback: true }
+  }
+
+  if (streamState.badLines > 0) {
+    const warnSource: ImportSourceId = detectedCodex
+      ? 'codex'
+      : (detectedDsh ? 'dsh' : (detectedClaude ? 'claude-code' : (interested.has('pi') ? 'pi' : 'omp')))
+    warnings.push({
+      source: warnSource,
+      path: file.path,
+      message: `Skipped ${streamState.badLines} malformed JSONL line(s)`,
+    })
+  }
 
   let codex: CodexRolloutSummary | undefined
   let claude: ClaudeBucketSummary[] | undefined
@@ -548,29 +761,40 @@ function parseWindowedJsonlToOutcome(
     const headParsed = parseCodexRollout(headRecords, file.path)
     const tailParsed = parseCodexRollout(tailRecords, file.path)
     const primary = headParsed ?? tailParsed
-    if (primary) {
-      const firstUser = firstNonEmptyUser(primary.messages)
-      const tailLastTs = tailParsed?.messages[tailParsed.messages.length - 1]?.timestamp
+    const id = streamState.codexId ?? primary?.id ?? basename(file.path, '.jsonl')
+    const messageCount = Math.max(streamState.codexMessageLines, primary?.messages.length ?? 0)
+    if (messageCount > 0) {
+      const firstUser = streamState.codexFirstUser ?? (primary ? firstNonEmptyUser(primary.messages) : undefined)
+      const tailLastTs = tailParsed?.messages[tailParsed.messages.length - 1]?.timestamp ?? 0
+      const createdAt = streamState.codexCreatedAt ?? primary?.createdAt ?? Date.now()
       const updatedAt = Math.max(
-        primary.messages[primary.messages.length - 1]!.timestamp,
-        tailLastTs ?? 0,
+        streamState.codexUpdatedAt,
+        primary?.messages[primary.messages.length - 1]?.timestamp ?? 0,
+        tailLastTs,
+        createdAt,
       )
-      const estimatedCount = Math.max(primary.messages.length, counters.codexMessageLines)
-      const derivedTitle = deriveTitle(primary.title ?? tailParsed?.title, primary.messages, primary.id)
+      const firstUserMsgs: NormalizedMessage[] = firstUser
+        ? [{ role: 'user', content: firstUser.text, timestamp: firstUser.timestamp }]
+        : (primary?.messages ?? [])
+      const title = streamState.codexTitle ?? primary?.title ?? tailParsed?.title
+      const derivedTitle = deriveTitle(title, firstUserMsgs, id)
+      const parentId = streamState.codexParentId ?? primary?.parentId
+      const rootHint = streamState.codexRootHint ?? primary?.rootHint
+      const cwd = streamState.codexCwd ?? primary?.cwd ?? tailParsed?.cwd
       codex = {
-        id: primary.id,
-        ...(primary.parentId ? { parentId: primary.parentId } : {}),
-        ...(primary.rootHint ? { rootHint: primary.rootHint } : {}),
-        ...(primary.cwd ?? tailParsed?.cwd ? { cwd: primary.cwd ?? tailParsed?.cwd } : {}),
-        title: primary.title ?? tailParsed?.title ?? derivedTitle,
-        createdAt: primary.createdAt,
+        id,
+        ...(parentId ? { parentId } : {}),
+        ...(rootHint ? { rootHint } : {}),
+        ...(cwd ? { cwd } : {}),
+        title: title ?? derivedTitle,
+        createdAt,
         updatedAt,
-        messageCount: estimatedCount,
+        messageCount,
         ...(firstUser ? { firstUserText: firstUser.text, firstUserTimestamp: firstUser.timestamp } : {}),
         filePath: file.path,
         headSignature,
         sourceFileMeta,
-        rootDir: file.rootDir,
+        rootDir: file.authorizedRoot,
       }
     }
   }
@@ -583,7 +807,7 @@ function parseWindowedJsonlToOutcome(
       const ver = typeof parsed.metadata?.sourceFormatVersion === 'number'
         ? parsed.metadata.sourceFormatVersion
         : 0
-      const estimatedCount = Math.max(parsed.messages.length, counters.dshMessageLines)
+      const estimatedCount = Math.max(parsed.messages.length, streamState.dshMessageLines)
       dsh = {
         version: ver,
         descriptor: {
@@ -598,7 +822,7 @@ function parseWindowedJsonlToOutcome(
           sourcePaths: [file.path],
           headSignature,
           sourceFiles: [sourceFileMeta],
-          rootDir: file.rootDir,
+          rootDir: file.authorizedRoot,
           ...(parsed.metadata ? { metadata: parsed.metadata } : {}),
         },
       }
@@ -620,7 +844,7 @@ function parseWindowedJsonlToOutcome(
         const createdAt = b.messages[0]!.timestamp
         const updatedAt = Math.max(b.messages[b.messages.length - 1]!.timestamp, tailMaxTs)
         const estimatedCount = headBuckets.length === 1
-          ? Math.max(b.messages.length, counters.claudeMessageLines)
+          ? Math.max(b.messages.length, streamState.claudeMessageLines)
           : b.messages.length
         return {
           sessionId: b.sessionId,
@@ -633,7 +857,7 @@ function parseWindowedJsonlToOutcome(
           filePath: file.path,
           headSignature,
           sourceFileMeta,
-          rootDir: file.rootDir,
+          rootDir: file.authorizedRoot,
         }
       })
     }
@@ -656,7 +880,7 @@ function parseWindowedJsonlToOutcome(
       const updatedAt = Math.max(sampleMessages[sampleMessages.length - 1]!.timestamp, tailLastTs)
       const title = deriveTitle(header?.title ?? header?.name, sampleMessages, sessionId)
       const firstUser = firstNonEmptyUser(sampleMessages)
-      const estimatedCount = Math.max(sampleMessages.length, counters.piMessageLines)
+      const estimatedCount = Math.max(sampleMessages.length, streamState.piMessageLines)
       piTree = {
         sessionId,
         title,
@@ -668,18 +892,21 @@ function parseWindowedJsonlToOutcome(
         filePath: file.path,
         headSignature,
         sourceFileMeta,
-        rootDir: file.rootDir,
+        rootDir: file.authorizedRoot,
         formatVersion: header?.version ?? 1,
       }
     }
   }
 
   return {
-    coveredMask: computeSourceMask(interested),
-    ...(codex ? { codex } : {}),
-    ...(claude && claude.length > 0 ? { claude } : {}),
-    ...(piTree ? { piTree } : {}),
-    ...(dsh ? { dsh } : {}),
+    needsFullFallback: false,
+    outcome: {
+      coveredMask: computeSourceMask(interested),
+      ...(codex ? { codex } : {}),
+      ...(claude && claude.length > 0 ? { claude } : {}),
+      ...(piTree ? { piTree } : {}),
+      ...(dsh ? { dsh } : {}),
+    },
   }
 }
 
@@ -940,7 +1167,6 @@ export async function runCoordinatedScan(
 
   // Add direct SQLite files (from OPENCODE_DB / PI_DESKTOP_DB / default file paths).
   if (directSqliteFiles.size > 0) {
-    const { lstat } = await import('node:fs/promises')
     await Promise.all(
       [...directSqliteFiles.values()].map(async ({ path: dbPath, sources }) => {
         const cmp = normalizePathForCompare(dbPath)
@@ -952,19 +1178,27 @@ export async function runCoordinatedScan(
         try {
           const lst = await lstat(dbPath, { bigint: true })
           if (lst.isSymbolicLink() || !lst.isFile()) return
+          const parentReal = await realpath(dirname(dbPath))
+          const parentLst = await lstat(parentReal, { bigint: true })
+          if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) return
+          const safeDbPath = join(parentReal, basename(dbPath))
           fileEntries.set(cmp, {
             file: {
-              path: dbPath,
-              rootDir: dirname(dbPath),
-              name: basename(dbPath),
+              path: safeDbPath,
+              rootDir: parentReal,
+              authorizedRoot: parentReal,
+              name: basename(safeDbPath),
               size: Number(lst.size),
               mtimeMs: Number(lst.mtimeMs),
               mtimeNs: lst.mtimeNs,
+              ctimeNs: lst.ctimeNs,
               dev: lst.dev,
               ino: lst.ino,
+              parentDev: parentLst.dev,
+              parentIno: parentLst.ino,
             },
             sources: new Set(sources),
-            verifiedRealDirs: new Set([dirname(dbPath)]),
+            verifiedRealDirs: new Set([parentReal]),
           })
         } catch {
           // Ignore missing/unreadable direct DB files
@@ -1030,19 +1264,53 @@ export async function runCoordinatedScan(
       return
     }
 
+    const isDb = isSqliteName(file.name)
+    const effectiveMaxBytes = isDb ? request.maxFileBytes * 8 : request.maxFileBytes
+
+    // Policy check BEFORE consulting summary cache (I3): lowering `maxFileBytes`
+    // must immediately reject oversized files instead of hitting stale cached entries.
+    if (file.size > effectiveMaxBytes) {
+      const errSource: ImportSourceId = isDb
+        ? (effectiveSources.has('opencode') ? 'opencode' : 'pi-desktop')
+        : (file.name.startsWith('rollout-') && effectiveSources.has('codex')
+          ? 'codex'
+          : (file.name.endsWith('.zstd') && effectiveSources.has('dsh')
+            ? 'dsh'
+            : ([...effectiveSources][0] ?? 'codex')))
+      warnings.push({
+        source: errSource,
+        path: file.path,
+        message: `File exceeds safety size limit (${file.size} > ${effectiveMaxBytes} bytes): ${file.path}`,
+      })
+      scannedFiles += 1
+      return
+    }
+
+    let sidecarSignature: string | undefined
+    if (isDb) {
+      try {
+        sidecarSignature = await statSqliteSidecarSignature(file.path, file.authorizedRoot)
+      } catch (err) {
+        const errSource: ImportSourceId = effectiveSources.has('opencode') ? 'opencode' : 'pi-desktop'
+        warnings.push({
+          source: errSource,
+          path: file.path,
+          message: err instanceof Error ? err.message : String(err),
+        })
+        scannedFiles += 1
+        return
+      }
+    }
+
     const identity: FileIdentityKey = {
       size: file.size,
       mtimeNs: file.mtimeNs,
+      ctimeNs: file.ctimeNs,
       dev: file.dev,
       ino: file.ino,
+      ...(sidecarSignature !== undefined ? { sidecarSignature } : {}),
     }
 
-    // Check LRU summary cache BEFORE opening the file!
-    // Include interested format category in cache key? No — cache stores parsed outcome across all detected formats,
-    // except if a narrower source subset ran earlier and a new source was enabled later we re-parse if needed.
-    // Using a single cache entry per file that parses all relevant formats for that file extension guarantees
-    // cache hits even across source filter toggles!
-    const isDb = isSqliteName(file.name)
     const neededMask = computeSourceMask(effectiveSources)
     const cached = runtime.cache.get(file.path, identity, SUMMARY_CACHE_PARSER_VERSION)
     let outcome: CachedFileParseOutcome | undefined
@@ -1059,14 +1327,42 @@ export async function runCoordinatedScan(
       const fileWarnings: ScanWarning[] = []
       try {
         if (isDb) {
-          const valid = await isValidSqliteFile(file.path, request.maxFileBytes * 8, request.customDir)
-          if (valid) {
-            const sourceFileMeta: SourceFileMeta = { path: file.path, size: file.size, mtimeMs: file.mtimeMs }
+          let verifiedDb
+          try {
+            verifiedDb = await verifySqliteFileForRead(file.path, {
+              maxBytes: effectiveMaxBytes,
+              allowedRoot: file.authorizedRoot,
+              expectedIdentity: { dev: file.dev, ino: file.ino },
+            })
+          } catch (err) {
+            if (err instanceof SecurityError && err.code === 'INVALID_SQLITE') {
+              verifiedDb = undefined
+            } else {
+              throw err
+            }
+          }
+          if (verifiedDb) {
+            const sourceFileMeta = buildSourceFileMeta(file, verifiedDb.sidecarSignature)
+            const expectedIdentity: ExpectedFileIdentity = { dev: verifiedDb.dev, ino: verifiedDb.ino }
             const opencodeList = effectiveSources.has('opencode')
-              ? await scanOpenCodeDbSummaries(file.path, { warnings: fileWarnings, signal: runtime.signal, sourceFileMeta })
+              ? await scanOpenCodeDbSummaries(file.path, {
+                  warnings: fileWarnings,
+                  signal: runtime.signal,
+                  sourceFileMeta,
+                  allowedRoot: file.authorizedRoot,
+                  expectedIdentity,
+                  maxBytes: effectiveMaxBytes,
+                })
               : []
             const piDesktopList = effectiveSources.has('pi-desktop')
-              ? await scanPiDesktopDbSummaries(file.path, { warnings: fileWarnings, signal: runtime.signal, sourceFileMeta })
+              ? await scanPiDesktopDbSummaries(file.path, {
+                  warnings: fileWarnings,
+                  signal: runtime.signal,
+                  sourceFileMeta,
+                  allowedRoot: file.authorizedRoot,
+                  expectedIdentity,
+                  maxBytes: effectiveMaxBytes,
+                })
               : []
             outcome = {
               coveredMask: neededMask,
@@ -1083,10 +1379,16 @@ export async function runCoordinatedScan(
             const readRes = await readFileWindowedBounded(file.path, {
               maxBytes: request.maxFileBytes,
               fullReadThresholdBytes: request.maxFileBytes,
-              allowedRoot: file.rootDir,
-              verifiedRealRoot: file.rootDir,
+              allowedRoot: file.authorizedRoot,
+              verifiedRealRoot: file.authorizedRoot,
               verifiedRealDirs,
-              preStat: { dev: file.dev, ino: file.ino, size: BigInt(file.size) },
+              preStat: {
+                dev: file.dev,
+                ino: file.ino,
+                size: BigInt(file.size),
+                parentDev: file.parentDev,
+                parentIno: file.parentIno,
+              },
             })
             if (readRes.mode === 'full') {
               const plain = decompressZstdBounded(readRes.buffer, request.maxFileBytes)
@@ -1097,25 +1399,26 @@ export async function runCoordinatedScan(
             }
           }
         } else {
-          // Regular `.jsonl` file: single open, windowed if > 128 KiB, full if <= 128 KiB.
-          const counters: StreamLineCounters = {
-            nonEmptyLines: 0,
-            codexMessageLines: 0,
-            claudeMessageLines: 0,
-            piMessageLines: 0,
-            dshMessageLines: 0,
-            carry: '',
-          }
+          // Regular `.jsonl` file: single open; full read if <= 128 KiB, or single-pass
+          // streaming newline-bounded scan + full-file SHA-256 if > 128 KiB.
+          // Automatically falls back to bounded full parse whenever oversized (>128 KiB)
+          // lines could obscure metadata/genealogy/message counts (B1).
+          const streamState = createStreamingJsonlState()
           const readRes = await readFileWindowedBounded(file.path, {
             maxBytes: request.maxFileBytes,
             fullReadThresholdBytes: DEFAULT_FULL_READ_THRESHOLD_BYTES,
-            headBytes: DEFAULT_WINDOW_HEAD_BYTES,
-            tailBytes: DEFAULT_WINDOW_TAIL_BYTES,
-            allowedRoot: file.rootDir,
-            verifiedRealRoot: file.rootDir,
+            allowedRoot: file.authorizedRoot,
+            verifiedRealRoot: file.authorizedRoot,
             verifiedRealDirs,
-            preStat: { dev: file.dev, ino: file.ino, size: BigInt(file.size) },
-            onStreamChunk: (chunk) => feedStreamChunk(counters, chunk),
+            preStat: {
+              dev: file.dev,
+              ino: file.ino,
+              size: BigInt(file.size),
+              parentDev: file.parentDev,
+              parentIno: file.parentIno,
+            },
+            streamOnly: true,
+            onStreamChunk: (chunk) => feedStreamChunk(streamState, chunk),
           })
 
           if (readRes.mode === 'full') {
@@ -1125,9 +1428,23 @@ export async function runCoordinatedScan(
             const sig = computeContentSignature(readRes.buffer)
             outcome = parseFullJsonlToOutcome(file, plain.toString('utf8'), sig, effectiveSources, fileWarnings)
           } else {
-            flushStreamCarry(counters)
-            const sig = computeWindowedSignature(readRes.head, readRes.tail, readRes.size)
-            outcome = parseWindowedJsonlToOutcome(file, readRes.head, readRes.tail, counters, sig, effectiveSources)
+            const fullDigest = flushStreamCarry(streamState)
+            const streamed = parseStreamedJsonlToOutcome(file, streamState, fullDigest, effectiveSources, fileWarnings)
+            if (streamed.needsFullFallback) {
+              const fullBuf = await readFileBounded(
+                file.path,
+                request.maxFileBytes,
+                file.authorizedRoot,
+                { dev: file.dev, ino: file.ino },
+              )
+              const plain = isZstdBuffer(fullBuf)
+                ? decompressZstdBounded(fullBuf, request.maxFileBytes)
+                : fullBuf
+              const sig = computeContentSignature(fullBuf)
+              outcome = parseFullJsonlToOutcome(file, plain.toString('utf8'), sig, effectiveSources, fileWarnings)
+            } else {
+              outcome = streamed.outcome
+            }
           }
         }
         // Only cache when not aborted mid-parse
@@ -1368,7 +1685,7 @@ export async function runCoordinatedScan(
   }
   rawDescriptors.push(...sqliteDescriptors)
 
-  // Phase 4: Workspace matching (off-main-thread when running inside Worker!).
+  // Phase 4: Workspace matching & off-main-thread dedup verification (inside Worker!).
   emitProgress('matching', scannedFiles, rawDescriptors.length, cacheHits, totalFiles, true)
   const match = createWorkspaceMatcher(request.existingWorkspaces)
   const descriptors: ScannedSessionDescriptor[] = new Array(rawDescriptors.length)
@@ -1378,6 +1695,133 @@ export async function runCoordinatedScan(
     descriptors[i] = { ...d, workspace }
     if (runtime.yieldToEventLoop && (i & 63) === 63) {
       await new Promise<void>((res) => setImmediate(res))
+    }
+  }
+
+  // Phase 5: Exact classification of already-imported modified/legacy sessions inside
+  // the Worker thread using batched bounded-memory SQLite queries (chunkSize=50) so
+  // the host main event loop never runs synchronous SQL prepares (I2).
+  if (request.dedupIndex && descriptors.length > 0 && !checkAborted()) {
+    const dedupIndex = request.dedupIndex
+    const existingTargetSet = activeSessionIdSet
+    const unresolvedSqliteByDb = new Map<
+      string,
+      {
+        readonly source: 'opencode' | 'pi-desktop'
+        readonly dbPath: string
+        readonly allowedRoot?: string
+        readonly expectedIdentity?: ExpectedFileIdentity
+        readonly indicesBySessionId: Map<string, number>
+      }
+    >()
+    const unresolvedFileIndices: number[] = []
+
+    for (let i = 0; i < descriptors.length; i += 1) {
+      const d = descriptors[i]!
+      const fast = classifySessionSummary(d, dedupIndex, existingTargetSet)
+      if (fast.resolved) {
+        descriptors[i] = { ...d, precomputedClassification: fast.result }
+      } else if (d.source === 'opencode' || d.source === 'pi-desktop') {
+        const dbPath = d.sourcePaths[0]
+        if (!dbPath) {
+          descriptors[i] = {
+            ...d,
+            precomputedClassification: { status: 'new', existingCount: 0, diverged: false },
+          }
+          continue
+        }
+        const meta = resolveFileMetaForPath(d, dbPath)
+        const groupKey = `${d.source}:${dbPath}:${meta.allowedRoot ?? ''}:${meta.expectedIdentity?.dev.toString() ?? ''}:${meta.expectedIdentity?.ino.toString() ?? ''}`
+        let group = unresolvedSqliteByDb.get(groupKey)
+        if (!group) {
+          group = {
+            source: d.source,
+            dbPath,
+            ...(meta.allowedRoot ? { allowedRoot: meta.allowedRoot } : {}),
+            ...(meta.expectedIdentity ? { expectedIdentity: meta.expectedIdentity } : {}),
+            indicesBySessionId: new Map(),
+          }
+          unresolvedSqliteByDb.set(groupKey, group)
+        }
+        group.indicesBySessionId.set(d.sourceSessionId, i)
+      } else {
+        unresolvedFileIndices.push(i)
+      }
+    }
+
+    for (const group of unresolvedSqliteByDb.values()) {
+      if (checkAborted()) break
+      const idsToCheck = [...group.indicesBySessionId.keys()]
+      const matchedIds = new Set<string>()
+      const onBatch = (batch: readonly DiscoveredSession[]): void => {
+        for (const full of batch) {
+          const idx = group.indicesBySessionId.get(full.sourceSessionId)
+          if (idx === undefined) continue
+          matchedIds.add(full.sourceSessionId)
+          const cls = classifySession(full, dedupIndex, existingTargetSet)
+          descriptors[idx] = {
+            ...descriptors[idx]!,
+            messageCount: full.messages.length,
+            precomputedClassification: cls,
+          }
+        }
+      }
+      try {
+        if (group.source === 'opencode') {
+          await forEachOpenCodeSessionBatch(group.dbPath, idsToCheck, onBatch, {
+            batchSize: 50,
+            ...(group.allowedRoot ? { allowedRoot: group.allowedRoot } : {}),
+            ...(group.expectedIdentity ? { expectedIdentity: group.expectedIdentity } : {}),
+            maxBytes: request.maxFileBytes * 8,
+            warnings,
+            signal: runtime.signal,
+          })
+        } else {
+          await forEachPiDesktopSessionBatch(group.dbPath, idsToCheck, onBatch, {
+            batchSize: 50,
+            ...(group.allowedRoot ? { allowedRoot: group.allowedRoot } : {}),
+            ...(group.expectedIdentity ? { expectedIdentity: group.expectedIdentity } : {}),
+            maxBytes: request.maxFileBytes * 8,
+            warnings,
+            signal: runtime.signal,
+          })
+        }
+      } catch (err) {
+        warnings.push({
+          source: group.source,
+          path: group.dbPath,
+          message: err instanceof Error ? err.message : String(err),
+        })
+      }
+      for (const [sid, idx] of group.indicesBySessionId.entries()) {
+        if (!matchedIds.has(sid)) {
+          descriptors[idx] = {
+            ...descriptors[idx]!,
+            precomputedClassification: { status: 'new', existingCount: 0, diverged: false },
+          }
+        }
+      }
+    }
+
+    for (const idx of unresolvedFileIndices) {
+      if (checkAborted()) break
+      const d = descriptors[idx]!
+      let cls: PrecomputedSessionClassification = { status: 'new', existingCount: 0, diverged: false }
+      let msgCount = d.messageCount
+      try {
+        const full = await loadFullSessionForDescriptor(d, request.maxFileBytes)
+        if (full) {
+          cls = classifySession(full, dedupIndex, existingTargetSet)
+          msgCount = full.messages.length
+        }
+      } catch (err) {
+        warnings.push({
+          source: d.source,
+          path: d.sourcePaths[0],
+          message: err instanceof Error ? err.message : String(err),
+        })
+      }
+      descriptors[idx] = { ...d, messageCount: msgCount, precomputedClassification: cls }
     }
   }
 
@@ -1392,10 +1836,32 @@ export async function runCoordinatedScan(
   }
 }
 
+function resolveFileMetaForPath(
+  descriptor: ScannedSessionDescriptor,
+  filePath: string,
+): { readonly allowedRoot?: string; readonly expectedIdentity?: ExpectedFileIdentity } {
+  const matched = descriptor.sourceFiles?.find((f) => f.path === filePath)
+    ?? (descriptor.sourceFiles?.length === 1 ? descriptor.sourceFiles[0] : undefined)
+  const allowedRoot = matched?.authorizedRoot ?? descriptor.rootDir
+  let expectedIdentity: ExpectedFileIdentity | undefined
+  if (matched?.dev !== undefined && matched?.ino !== undefined) {
+    try {
+      expectedIdentity = { dev: BigInt(matched.dev), ino: BigInt(matched.ino) }
+    } catch {
+      expectedIdentity = undefined
+    }
+  }
+  return {
+    ...(allowedRoot ? { allowedRoot } : {}),
+    ...(expectedIdentity ? { expectedIdentity } : {}),
+  }
+}
+
 /**
  * Phase-2 On-Demand Full-Session Loader for a single descriptor (JSONL/Zstd/SQLite).
- * Reads ONLY the files belonging to `descriptor` with full security bounds and returns
- * a complete `DiscoveredSession` ready for SHA-256 verification and v4 persistence.
+ * Enforces per-file authorized root containment (I3), `(dev, ino)` identity binding (B2),
+ * strict `sourceSessionId` verification (B3), and explicit failure on unparseable
+ * constituent files (B1).
  */
 export async function loadFullSessionForDescriptor(
   descriptor: ScannedSessionDescriptor,
@@ -1406,27 +1872,64 @@ export async function loadFullSessionForDescriptor(
   if (descriptor.source === 'opencode') {
     const dbPath = descriptor.sourcePaths[0]
     if (!dbPath) return undefined
-    const loaded = await loadOpenCodeSessions(dbPath, { sessionIds: [descriptor.sourceSessionId] })
-    return loaded.find((s) => s.sourceSessionId === descriptor.sourceSessionId)
+    const { allowedRoot, expectedIdentity } = resolveFileMetaForPath(descriptor, dbPath)
+    const loaded = await loadOpenCodeSessions(dbPath, {
+      sessionIds: [descriptor.sourceSessionId],
+      ...(allowedRoot ? { allowedRoot } : {}),
+      ...(expectedIdentity ? { expectedIdentity } : {}),
+      maxBytes: maxFileBytes * 8,
+    })
+    const exact = loaded.find((s) => s.sourceSessionId === descriptor.sourceSessionId)
+    if (!exact) {
+      throw new SecurityError(
+        'SESSION_IDENTITY_MISMATCH',
+        `Expected OpenCode session "${descriptor.sourceSessionId}" not found in ${dbPath}`,
+      )
+    }
+    return exact
   }
 
   if (descriptor.source === 'pi-desktop') {
     const dbPath = descriptor.sourcePaths[0]
     if (!dbPath) return undefined
-    const loaded = await loadPiDesktopSessions(dbPath, { sessionIds: [descriptor.sourceSessionId] })
-    return loaded.find((s) => s.sourceSessionId === descriptor.sourceSessionId)
+    const { allowedRoot, expectedIdentity } = resolveFileMetaForPath(descriptor, dbPath)
+    const loaded = await loadPiDesktopSessions(dbPath, {
+      sessionIds: [descriptor.sourceSessionId],
+      ...(allowedRoot ? { allowedRoot } : {}),
+      ...(expectedIdentity ? { expectedIdentity } : {}),
+      maxBytes: maxFileBytes * 8,
+    })
+    const exact = loaded.find((s) => s.sourceSessionId === descriptor.sourceSessionId)
+    if (!exact) {
+      throw new SecurityError(
+        'SESSION_IDENTITY_MISMATCH',
+        `Expected Pi Desktop session "${descriptor.sourceSessionId}" not found in ${dbPath}`,
+      )
+    }
+    return exact
   }
 
   if (descriptor.source === 'codex') {
     const rollouts: CodexRollout[] = []
     for (const filePath of descriptor.sourcePaths) {
-      const raw = await readFileBounded(filePath, maxFileBytes, descriptor.rootDir)
+      const { allowedRoot, expectedIdentity } = resolveFileMetaForPath(descriptor, filePath)
+      const raw = await readFileBounded(filePath, maxFileBytes, allowedRoot, expectedIdentity)
       const { records } = parseJsonlRecords(raw.toString('utf8'))
       const parsed = parseCodexRollout(records, filePath)
-      if (parsed) rollouts.push(parsed)
+      if (!parsed) {
+        throw new Error(`Failed to parse constituent Codex rollout file: ${filePath}`)
+      }
+      rollouts.push(parsed)
     }
     const merged = mergeCodexRollouts(rollouts)
-    return merged.find((s) => s.sourceSessionId === descriptor.sourceSessionId) ?? merged[0]
+    const exact = merged.find((s) => s.sourceSessionId === descriptor.sourceSessionId)
+    if (!exact) {
+      throw new SecurityError(
+        'SESSION_IDENTITY_MISMATCH',
+        `Codex source identity mismatch: expected "${descriptor.sourceSessionId}", found [${merged.map((s) => s.sourceSessionId).join(', ')}]`,
+      )
+    }
+    return exact
   }
 
   if (descriptor.source === 'claude-code') {
@@ -1434,14 +1937,23 @@ export async function loadFullSessionForDescriptor(
     let cwd: string | undefined = descriptor.cwd
     let title: string | undefined
     for (const filePath of descriptor.sourcePaths) {
-      const raw = await readFileBounded(filePath, maxFileBytes, descriptor.rootDir)
+      const { allowedRoot, expectedIdentity } = resolveFileMetaForPath(descriptor, filePath)
+      const raw = await readFileBounded(filePath, maxFileBytes, allowedRoot, expectedIdentity)
       const { records } = parseJsonlRecords(raw.toString('utf8'))
       const parsed = parseClaudeRecords(records, filePath)
+      let matchedInFile = 0
       for (const b of parsed) {
         if (b.sessionId !== descriptor.sourceSessionId) continue
         if (!cwd && b.cwd) cwd = b.cwd
         if (!title && b.title) title = b.title
         allMessages.push(...b.messages)
+        matchedInFile += b.messages.length
+      }
+      if (matchedInFile === 0) {
+        throw new SecurityError(
+          'SESSION_IDENTITY_MISMATCH',
+          `Claude Code constituent file no longer contains session "${descriptor.sourceSessionId}": ${filePath}`,
+        )
       }
     }
     if (allMessages.length === 0) return undefined
@@ -1462,7 +1974,8 @@ export async function loadFullSessionForDescriptor(
   if (descriptor.source === 'pi' || descriptor.source === 'omp') {
     const filePath = descriptor.sourcePaths[0]
     if (!filePath) return undefined
-    const raw = await readFileBounded(filePath, maxFileBytes, descriptor.rootDir)
+    const { allowedRoot, expectedIdentity } = resolveFileMetaForPath(descriptor, filePath)
+    const raw = await readFileBounded(filePath, maxFileBytes, allowedRoot, expectedIdentity)
     const { records } = parseJsonlRecords(raw.toString('utf8'))
     const { header, chain } = tracePiMainChain(records)
     const messages = parsePiMessages(chain)
@@ -1472,6 +1985,12 @@ export async function loadFullSessionForDescriptor(
     const sourceSessionId = (typeof header?.id === 'string' && header.id.length > 0)
       ? header.id
       : basename(filePath, '.jsonl')
+    if (sourceSessionId !== descriptor.sourceSessionId) {
+      throw new SecurityError(
+        'SESSION_IDENTITY_MISMATCH',
+        `${descriptor.source} source identity mismatch: expected "${descriptor.sourceSessionId}", found "${sourceSessionId}"`,
+      )
+    }
     const createdAt = normalizeTimestamp(header?.timestamp ?? header?.createdAt, messages[0]!.timestamp)
     const updatedAt = messages[messages.length - 1]!.timestamp
     const title = deriveTitle(header?.title ?? header?.name, messages, sourceSessionId)
@@ -1493,48 +2012,96 @@ export async function loadFullSessionForDescriptor(
   if (descriptor.source === 'dsh') {
     const filePath = descriptor.sourcePaths[0]
     if (!filePath) return undefined
-    const raw = await readFileBounded(filePath, maxFileBytes, descriptor.rootDir)
+    const { allowedRoot, expectedIdentity } = resolveFileMetaForPath(descriptor, filePath)
+    const raw = await readFileBounded(filePath, maxFileBytes, allowedRoot, expectedIdentity)
     const plain = (filePath.endsWith('.zstd') || isZstdBuffer(raw))
       ? decompressZstdBounded(raw, maxFileBytes)
       : raw
     const { records } = parseJsonlRecords(plain.toString('utf8'))
-    return parseDshLogRecords(records, filePath)
+    const parsed = parseDshLogRecords(records, filePath)
+    if (!parsed) return undefined
+    if (parsed.sourceSessionId !== descriptor.sourceSessionId) {
+      throw new SecurityError(
+        'SESSION_IDENTITY_MISMATCH',
+        `DSH source identity mismatch: expected "${descriptor.sourceSessionId}", found "${parsed.sourceSessionId}"`,
+      )
+    }
+    return parsed
   }
 
   return undefined
 }
 
 /**
- * Batch-load SQLite sessions grouped by `(source, dbPath)` in chunks to avoid
- * reopening SQLite databases per session during bulk imports, while keeping
- * non-SQLite JSONL sessions loaded lazily one-by-one.
+ * Batch-load SQLite sessions grouped by `(source, dbPath, authorizedRoot, dev, ino)`
+ * in chunks, enforcing full symlink + `(dev, ino)` identity verification per DB.
+ * Security errors are captured per-key so callers fail closed on compromised DBs.
  */
 export async function loadSqliteBatchMap(
   descriptors: readonly ScannedSessionDescriptor[],
   chunkSize: number = 50,
-): Promise<Map<string, DiscoveredSession>> {
-  const result = new Map<string, DiscoveredSession>()
-  const byDb = new Map<string, { readonly source: 'opencode' | 'pi-desktop'; readonly dbPath: string; readonly ids: string[] }>()
+  maxFileBytes: number = DEFAULT_MAX_FILE_BYTES,
+): Promise<{
+  readonly sessions: Map<string, DiscoveredSession>
+  readonly errors: Map<string, Error>
+}> {
+  const sessions = new Map<string, DiscoveredSession>()
+  const errors = new Map<string, Error>()
+  const byDb = new Map<
+    string,
+    {
+      readonly source: 'opencode' | 'pi-desktop'
+      readonly dbPath: string
+      readonly allowedRoot?: string
+      readonly expectedIdentity?: ExpectedFileIdentity
+      readonly ids: string[]
+    }
+  >()
   for (const d of descriptors) {
     if (d.fullSession) continue
     if (d.source !== 'opencode' && d.source !== 'pi-desktop') continue
     const dbPath = d.sourcePaths[0]
     if (!dbPath) continue
-    const k = `${d.source}:${dbPath}`
-    const group = byDb.get(k) ?? { source: d.source, dbPath, ids: [] }
+    const meta = resolveFileMetaForPath(d, dbPath)
+    const k = `${d.source}:${dbPath}:${meta.allowedRoot ?? ''}:${meta.expectedIdentity?.dev.toString() ?? ''}:${meta.expectedIdentity?.ino.toString() ?? ''}`
+    const group = byDb.get(k) ?? {
+      source: d.source,
+      dbPath,
+      ...(meta.allowedRoot ? { allowedRoot: meta.allowedRoot } : {}),
+      ...(meta.expectedIdentity ? { expectedIdentity: meta.expectedIdentity } : {}),
+      ids: [],
+    }
     group.ids.push(d.sourceSessionId)
     byDb.set(k, group)
   }
-  for (const { source, dbPath, ids } of byDb.values()) {
-    for (let i = 0; i < ids.length; i += chunkSize) {
-      const slice = ids.slice(i, i + chunkSize)
-      const loaded = source === 'opencode'
-        ? await loadOpenCodeSessions(dbPath, { sessionIds: slice })
-        : await loadPiDesktopSessions(dbPath, { sessionIds: slice })
-      for (const s of loaded) {
-        result.set(`${s.source}:${s.sourceSessionId}`, s)
+  for (const group of byDb.values()) {
+    try {
+      const onBatch = (batch: readonly DiscoveredSession[]): void => {
+        for (const s of batch) {
+          sessions.set(makeDedupKey(s.source, s.sourceSessionId), s)
+        }
+      }
+      if (group.source === 'opencode') {
+        await forEachOpenCodeSessionBatch(group.dbPath, group.ids, onBatch, {
+          batchSize: chunkSize,
+          ...(group.allowedRoot ? { allowedRoot: group.allowedRoot } : {}),
+          ...(group.expectedIdentity ? { expectedIdentity: group.expectedIdentity } : {}),
+          maxBytes: maxFileBytes * 8,
+        })
+      } else {
+        await forEachPiDesktopSessionBatch(group.dbPath, group.ids, onBatch, {
+          batchSize: chunkSize,
+          ...(group.allowedRoot ? { allowedRoot: group.allowedRoot } : {}),
+          ...(group.expectedIdentity ? { expectedIdentity: group.expectedIdentity } : {}),
+          maxBytes: maxFileBytes * 8,
+        })
+      }
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err))
+      for (const sid of group.ids) {
+        errors.set(makeDedupKey(group.source, sid), error)
       }
     }
   }
-  return result
+  return { sessions, errors }
 }

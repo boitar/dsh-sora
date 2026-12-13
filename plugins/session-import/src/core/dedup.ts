@@ -102,6 +102,9 @@ export function classifySession(
   const entry = index.entries[key]
 
   if (entry && existingTargetIds.has(entry.targetSessionId)) {
+    if (entry.inProgress) {
+      return { status: 'new', existingCount: 0, targetSessionId: entry.targetSessionId, diverged: false }
+    }
     if (entry.pendingAttach) {
       return { status: 'new', existingCount: entry.messageCount, targetSessionId: entry.targetSessionId, diverged: false }
     }
@@ -189,6 +192,17 @@ export function classifySessionSummary(
   const entry = index.entries[key]
 
   if (entry && existingTargetIds.has(entry.targetSessionId)) {
+    if (entry.inProgress) {
+      return {
+        resolved: true,
+        result: {
+          status: 'new',
+          existingCount: 0,
+          targetSessionId: entry.targetSessionId,
+          diverged: false,
+        },
+      }
+    }
     if (entry.pendingAttach) {
       return {
         resolved: true,
@@ -224,9 +238,32 @@ export function classifySessionSummary(
       }
     }
 
-    // Fast path 2: unchanged source file metadata + head signature
+    // Fast path 2a: SQLite per-session full-content signature (immune to unrelated sessions
+    // changing the shared `.db` file size/mtime/WAL).
     if (
-      entry.sourceSize !== undefined
+      (descriptor.source === 'opencode' || descriptor.source === 'pi-desktop')
+      && entry.headSignature !== undefined
+      && descriptor.headSignature !== undefined
+      && descriptor.headSignature.startsWith('full:')
+      && descriptor.headSignature === entry.headSignature
+      && descriptor.messageCount === entry.messageCount
+    ) {
+      return {
+        resolved: true,
+        result: {
+          status: 'imported',
+          existingCount: entry.messageCount,
+          targetSessionId: entry.targetSessionId,
+          diverged: false,
+        },
+      }
+    }
+
+    // Fast path 2b: unchanged single-file JSONL/Zstd metadata + full-file SHA-256 signature
+    if (
+      descriptor.source !== 'opencode'
+      && descriptor.source !== 'pi-desktop'
+      && entry.sourceSize !== undefined
       && entry.sourceMtimeMs !== undefined
       && entry.headSignature !== undefined
       && descriptor.headSignature !== undefined

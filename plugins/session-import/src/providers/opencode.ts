@@ -10,6 +10,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import { lstat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -19,7 +20,10 @@ import {
 import {
   getEnvCaseInsensitive,
   isValidSqliteFile,
+  SecurityError,
+  verifySqliteFileForRead,
   walkFilesSafelyWithMeta,
+  type ExpectedFileIdentity,
 } from '../core/security.ts'
 import type {
   DiscoveredSession,
@@ -344,6 +348,28 @@ function buildMessagesFromGroupedRows(
   return messages
 }
 
+async function openVerifiedSqliteReadOnly(
+  dbPath: string,
+  options: {
+    readonly allowedRoot?: string
+    readonly expectedIdentity?: ExpectedFileIdentity
+    readonly maxBytes?: number
+  },
+): Promise<{ readonly db: DatabaseSync; readonly safePath: string }> {
+  const verified = await verifySqliteFileForRead(dbPath, options)
+  const db = new DatabaseSync(verified.safePath, { readOnly: true })
+  try {
+    const postLst = await lstat(verified.safePath, { bigint: true })
+    if (postLst.isSymbolicLink() || postLst.dev !== verified.dev || postLst.ino !== verified.ino) {
+      throw new SecurityError('SYMLINK_ESCAPE', `SQLite database identity changed during open: ${verified.safePath}`)
+    }
+  } catch (err) {
+    try { db.close() } catch { /* ignore */ }
+    throw err
+  }
+  return { db, safePath: verified.safePath }
+}
+
 /**
  * Scan-phase O(S + M + P) single-pass lightweight summary reader for OpenCode SQLite DBs.
  * Never retains full message bodies in memory and executes at most 3 sequential queries
@@ -355,22 +381,30 @@ export async function scanOpenCodeDbSummaries(
     readonly warnings: ScanWarning[]
     readonly signal?: AbortSignal
     readonly sourceFileMeta?: SourceFileMeta
+    readonly allowedRoot?: string
+    readonly expectedIdentity?: ExpectedFileIdentity
+    readonly maxBytes?: number
   },
 ): Promise<ScannedSessionDescriptor[]> {
   let db: DatabaseSync | undefined
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true })
+    const opened = await openVerifiedSqliteReadOnly(dbPath, {
+      ...(options.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
+      ...(options.expectedIdentity ? { expectedIdentity: options.expectedIdentity } : {}),
+      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    })
+    db = opened.db
     const schema = inspectOpenCodeSchema(db)
     if (!schema) return []
 
     interface SessionAccum {
       readonly row: Record<string, unknown>
+      readonly contentHash: ReturnType<typeof createHash>
       messageCount: number
       firstMsgTs?: number
       lastMsgTs?: number
       firstUserText?: string
       firstUserTimestamp?: number
-      sigSamples: string[]
     }
 
     const sessionMap = new Map<string, SessionAccum>()
@@ -383,7 +417,9 @@ export async function scanOpenCodeDbSummaries(
       if (options.signal?.aborted) return []
       const id = String(sRow.id ?? '')
       if (!id) continue
-      sessionMap.set(id, { row: sRow, messageCount: 0, sigSamples: [] })
+      const contentHash = createHash('sha256')
+      contentHash.update(`opencode:${id}\n`)
+      sessionMap.set(id, { row: sRow, contentHash, messageCount: 0 })
       sessionOrder.push(id)
     }
     if (sessionMap.size === 0) return []
@@ -415,7 +451,8 @@ export async function scanOpenCodeDbSummaries(
     for (const mRow of msgIter) {
       if (options.signal?.aborted) return []
       const sid = String(mRow.session_id ?? '')
-      if (!sessionMap.has(sid)) continue
+      const sessionAcc = sessionMap.get(sid)
+      if (!sessionAcc) continue
 
       const msgData = safeJsonParse(mRow.data)
       const role = String(mRow.role ?? msgData.role ?? '').toLowerCase()
@@ -427,6 +464,10 @@ export async function scanOpenCodeDbSummaries(
         || Boolean(mRow.summary)
         || Boolean(msgData.compaction)
       if (isCompactionMsg) continue
+
+      sessionAcc.contentHash.update(
+        `m:${String(mRow.id ?? '')}:${role}:${msgType}:${String(mRow.data ?? '')}:${String(mRow.content ?? '')}\n`,
+      )
 
       const ts = normalizeTimestamp(
         mRow.time_created ?? mRow.created_at ?? (msgData.time as { created?: unknown } | undefined)?.created,
@@ -476,6 +517,11 @@ export async function scanOpenCodeDbSummaries(
           mState.sawCompactionPart = true
           continue
         }
+
+        const sessionAcc = sessionMap.get(mState.sessionId)
+        sessionAcc?.contentHash.update(
+          `p:${mState.id}:${String(pRow.id ?? '')}:${pType}:${String(pRow.text ?? '')}:${String(pRow.data ?? '')}\n`,
+        )
 
         if (pType === 'text') {
           const text = String(pData.text ?? pRow.text ?? '')
@@ -531,12 +577,10 @@ export async function scanOpenCodeDbSummaries(
         acc.firstUserText = mState.firstTextSnippet
         acc.firstUserTimestamp = mState.ts
       }
-      if (acc.sigSamples.length < 4) {
-        acc.sigSamples.push(`${mState.id}:${mState.role}:${added}`)
-      }
     }
 
     const descriptors: ScannedSessionDescriptor[] = []
+    const rootDir = options.allowedRoot ?? options.sourceFileMeta?.authorizedRoot
     for (const sid of sessionOrder) {
       const acc = sessionMap.get(sid)!
       if (acc.messageCount === 0) continue
@@ -548,9 +592,8 @@ export async function scanOpenCodeDbSummaries(
         ? [{ role: 'user', content: acc.firstUserText, timestamp: acc.firstUserTimestamp ?? createdAt }]
         : []
       const title = deriveTitle(sRow.title, firstUserMessages, sid)
-      const headSignature = createHash('sha256')
-        .update(`opencode:${sid}:${acc.messageCount}:${updatedAt}:${acc.sigSamples.join(',')}`)
-        .digest('hex')
+      acc.contentHash.update(`meta:${acc.messageCount}:${updatedAt}`)
+      const headSignature = `full:${acc.contentHash.digest('hex')}`
 
       descriptors.push({
         source: 'opencode',
@@ -564,11 +607,13 @@ export async function scanOpenCodeDbSummaries(
         sourcePaths: [dbPath],
         headSignature,
         ...(options.sourceFileMeta ? { sourceFiles: [options.sourceFileMeta] } : {}),
+        ...(rootDir ? { rootDir } : {}),
       })
     }
 
     return descriptors
   } catch (err) {
+    if (err instanceof SecurityError) throw err
     options.warnings.push({
       source: 'opencode',
       path: dbPath,
@@ -584,142 +629,215 @@ export async function scanOpenCodeDbSummaries(
   }
 }
 
-/**
- * Import-phase batched loader: loads full normalized messages ONLY for the requested
- * `sessionIds` (or all top-level sessions if `sessionIds` is undefined) using batched
- * `IN (...)` queries with zero N+1 round-trips.
- */
-export async function loadOpenCodeSessions(
+function loadOpenCodeSessionsChunkFromDb(
+  db: DatabaseSync,
+  schema: OpenCodeSchema,
   dbPath: string,
-  options: {
-    readonly sessionIds?: readonly string[]
-    readonly warnings?: ScanWarning[]
-  } = {},
-): Promise<DiscoveredSession[]> {
-  let db: DatabaseSync | undefined
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true })
-    const schema = inspectOpenCodeSchema(db)
-    if (!schema) return []
-
-    const sessionRows: Record<string, unknown>[] = []
-    if (options.sessionIds && options.sessionIds.length > 0) {
-      const uniqueIds = [...new Set(options.sessionIds)]
-      for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
-        const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
-        const placeholders = chunk.map(() => '?').join(', ')
-        const extraWhere = schema.whereClause
-          ? `${schema.whereClause} AND s.id IN (${placeholders})`
-          : `WHERE s.id IN (${placeholders})`
-        const rows = db
-          .prepare(`SELECT ${schema.sessionSelect} ${schema.fromClause} ${extraWhere} ORDER BY ${schema.orderCol} DESC`)
-          .all(...chunk) as Record<string, unknown>[]
-        sessionRows.push(...rows)
-      }
-    } else {
+  sessionIds?: readonly string[],
+): DiscoveredSession[] {
+  const sessionRows: Record<string, unknown>[] = []
+  if (sessionIds && sessionIds.length > 0) {
+    const uniqueIds = [...new Set(sessionIds)]
+    for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const extraWhere = schema.whereClause
+        ? `${schema.whereClause} AND s.id IN (${placeholders})`
+        : `WHERE s.id IN (${placeholders})`
       const rows = db
-        .prepare(`SELECT ${schema.sessionSelect} ${schema.fromClause} ${schema.whereClause} ORDER BY ${schema.orderCol} DESC`)
-        .all() as Record<string, unknown>[]
+        .prepare(`SELECT ${schema.sessionSelect} ${schema.fromClause} ${extraWhere} ORDER BY ${schema.orderCol} DESC`)
+        .all(...chunk) as Record<string, unknown>[]
       sessionRows.push(...rows)
     }
+  } else {
+    const rows = db
+      .prepare(`SELECT ${schema.sessionSelect} ${schema.fromClause} ${schema.whereClause} ORDER BY ${schema.orderCol} DESC`)
+      .all() as Record<string, unknown>[]
+    sessionRows.push(...rows)
+  }
 
-    if (sessionRows.length === 0) return []
+  if (sessionRows.length === 0) return []
 
-    const validSessionIds = new Set<string>(sessionRows.map((r) => String(r.id ?? '')).filter(Boolean))
-    const msgsBySession = new Map<string, Record<string, unknown>[]>()
-    const loadedMsgIds: string[] = []
+  const validSessionIds = new Set<string>(sessionRows.map((r) => String(r.id ?? '')).filter(Boolean))
+  const msgsBySession = new Map<string, Record<string, unknown>[]>()
+  const loadedMsgIds: string[] = []
 
-    if (options.sessionIds && options.sessionIds.length > 0) {
-      const idList = [...validSessionIds]
-      for (let i = 0; i < idList.length; i += SQLITE_IN_CHUNK_SIZE) {
-        const chunk = idList.slice(i, i + SQLITE_IN_CHUNK_SIZE)
-        const placeholders = chunk.map(() => '?').join(', ')
-        const rows = db
-          .prepare(`SELECT * FROM message WHERE session_id IN (${placeholders}) ORDER BY ${schema.msgOrderCol} ASC, rowid ASC`)
-          .all(...chunk) as Record<string, unknown>[]
-        for (const mRow of rows) {
-          const sid = String(mRow.session_id ?? '')
-          const list = msgsBySession.get(sid) ?? []
-          list.push(mRow)
-          msgsBySession.set(sid, list)
-          loadedMsgIds.push(String(mRow.id))
-        }
-      }
-    } else {
-      const msgIter = db
-        .prepare(`SELECT * FROM message ORDER BY ${schema.msgOrderCol} ASC, rowid ASC`)
-        .iterate() as Iterable<Record<string, unknown>>
-      for (const mRow of msgIter) {
+  if (sessionIds && sessionIds.length > 0) {
+    const idList = [...validSessionIds]
+    for (let i = 0; i < idList.length; i += SQLITE_IN_CHUNK_SIZE) {
+      const chunk = idList.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+      const placeholders = chunk.map(() => '?').join(', ')
+      const rows = db
+        .prepare(`SELECT * FROM message WHERE session_id IN (${placeholders}) ORDER BY ${schema.msgOrderCol} ASC, rowid ASC`)
+        .all(...chunk) as Record<string, unknown>[]
+      for (const mRow of rows) {
         const sid = String(mRow.session_id ?? '')
-        if (!validSessionIds.has(sid)) continue
         const list = msgsBySession.get(sid) ?? []
         list.push(mRow)
         msgsBySession.set(sid, list)
         loadedMsgIds.push(String(mRow.id))
       }
     }
+  } else {
+    const msgIter = db
+      .prepare(`SELECT * FROM message ORDER BY ${schema.msgOrderCol} ASC, rowid ASC`)
+      .iterate() as Iterable<Record<string, unknown>>
+    for (const mRow of msgIter) {
+      const sid = String(mRow.session_id ?? '')
+      if (!validSessionIds.has(sid)) continue
+      const list = msgsBySession.get(sid) ?? []
+      list.push(mRow)
+      msgsBySession.set(sid, list)
+      loadedMsgIds.push(String(mRow.id))
+    }
+  }
 
-    let partsByMsgId: Map<string, Record<string, unknown>[]> | undefined
-    if (schema.hasPartTable) {
-      partsByMsgId = new Map<string, Record<string, unknown>[]>()
-      if (options.sessionIds && options.sessionIds.length > 0) {
-        for (let i = 0; i < loadedMsgIds.length; i += SQLITE_IN_CHUNK_SIZE) {
-          const chunk = loadedMsgIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
-          const placeholders = chunk.map(() => '?').join(', ')
-          const pRows = db
-            .prepare(`SELECT * FROM part WHERE message_id IN (${placeholders}) ORDER BY ${schema.partOrderCol} ASC, rowid ASC`)
-            .all(...chunk) as Record<string, unknown>[]
-          for (const pRow of pRows) {
-            const mid = String(pRow.message_id ?? '')
-            const list = partsByMsgId.get(mid) ?? []
-            list.push(pRow)
-            partsByMsgId.set(mid, list)
-          }
-        }
-      } else {
-        const validMsgSet = new Set(loadedMsgIds)
-        const partIter = db
-          .prepare(`SELECT * FROM part ORDER BY ${schema.partOrderCol} ASC, rowid ASC`)
-          .iterate() as Iterable<Record<string, unknown>>
-        for (const pRow of partIter) {
+  let partsByMsgId: Map<string, Record<string, unknown>[]> | undefined
+  if (schema.hasPartTable) {
+    partsByMsgId = new Map<string, Record<string, unknown>[]>()
+    if (sessionIds && sessionIds.length > 0) {
+      for (let i = 0; i < loadedMsgIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+        const chunk = loadedMsgIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const pRows = db
+          .prepare(`SELECT * FROM part WHERE message_id IN (${placeholders}) ORDER BY ${schema.partOrderCol} ASC, rowid ASC`)
+          .all(...chunk) as Record<string, unknown>[]
+        for (const pRow of pRows) {
           const mid = String(pRow.message_id ?? '')
-          if (!validMsgSet.has(mid)) continue
           const list = partsByMsgId.get(mid) ?? []
           list.push(pRow)
           partsByMsgId.set(mid, list)
         }
       }
+    } else {
+      const validMsgSet = new Set(loadedMsgIds)
+      const partIter = db
+        .prepare(`SELECT * FROM part ORDER BY ${schema.partOrderCol} ASC, rowid ASC`)
+        .iterate() as Iterable<Record<string, unknown>>
+      for (const pRow of partIter) {
+        const mid = String(pRow.message_id ?? '')
+        if (!validMsgSet.has(mid)) continue
+        const list = partsByMsgId.get(mid) ?? []
+        list.push(pRow)
+        partsByMsgId.set(mid, list)
+      }
     }
+  }
 
-    const sessions: DiscoveredSession[] = []
-    for (const sRow of sessionRows) {
-      const sessionId = String(sRow.id ?? '')
-      if (!sessionId) continue
-      const msgRows = msgsBySession.get(sessionId) ?? []
-      if (msgRows.length === 0) continue
+  const sessions: DiscoveredSession[] = []
+  for (const sRow of sessionRows) {
+    const sessionId = String(sRow.id ?? '')
+    if (!sessionId) continue
+    const msgRows = msgsBySession.get(sessionId) ?? []
+    if (msgRows.length === 0) continue
 
-      const messages = buildMessagesFromGroupedRows(msgRows, partsByMsgId)
-      if (messages.length === 0) continue
+    const messages = buildMessagesFromGroupedRows(msgRows, partsByMsgId)
+    if (messages.length === 0) continue
 
-      const cwd = extractSessionCwd(sRow)
-      const createdAt = normalizeTimestamp(sRow.time_created ?? sRow.created_at, messages[0]!.timestamp)
-      const updatedAt = normalizeTimestamp(sRow.time_updated ?? sRow.updated_at, messages[messages.length - 1]!.timestamp)
-      const title = deriveTitle(sRow.title, messages, sessionId)
+    const cwd = extractSessionCwd(sRow)
+    const createdAt = normalizeTimestamp(sRow.time_created ?? sRow.created_at, messages[0]!.timestamp)
+    const updatedAt = normalizeTimestamp(sRow.time_updated ?? sRow.updated_at, messages[messages.length - 1]!.timestamp)
+    const title = deriveTitle(sRow.title, messages, sessionId)
 
-      sessions.push({
-        source: 'opencode',
-        sourceSessionId: sessionId,
-        title,
-        ...(cwd ? { cwd } : {}),
-        createdAt,
-        updatedAt,
-        sourcePaths: [dbPath],
-        messages,
-      })
+    sessions.push({
+      source: 'opencode',
+      sourceSessionId: sessionId,
+      title,
+      ...(cwd ? { cwd } : {}),
+      createdAt,
+      updatedAt,
+      sourcePaths: [dbPath],
+      messages,
+    })
+  }
+  return sessions
+}
+
+/**
+ * Bounded-memory batched loader: opens the verified SQLite DB once, processes
+ * `sessionIds` in slices of `batchSize` (default 50), and invokes `onBatch` so
+ * callers can compute fingerprints or import each slice and immediately release
+ * message payloads before loading the next batch.
+ */
+export async function forEachOpenCodeSessionBatch(
+  dbPath: string,
+  sessionIds: readonly string[],
+  onBatch: (sessions: readonly DiscoveredSession[]) => void | Promise<void>,
+  options: {
+    readonly batchSize?: number
+    readonly allowedRoot?: string
+    readonly expectedIdentity?: ExpectedFileIdentity
+    readonly maxBytes?: number
+    readonly warnings?: ScanWarning[]
+    readonly signal?: AbortSignal
+  } = {},
+): Promise<void> {
+  if (sessionIds.length === 0) return
+  const batchSize = Math.max(1, Math.min(options.batchSize ?? 50, SQLITE_IN_CHUNK_SIZE))
+  let db: DatabaseSync | undefined
+  try {
+    const opened = await openVerifiedSqliteReadOnly(dbPath, {
+      ...(options.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
+      ...(options.expectedIdentity ? { expectedIdentity: options.expectedIdentity } : {}),
+      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    })
+    db = opened.db
+    const schema = inspectOpenCodeSchema(db)
+    if (!schema) return
+
+    const uniqueIds = [...new Set(sessionIds)]
+    for (let i = 0; i < uniqueIds.length; i += batchSize) {
+      if (options.signal?.aborted) return
+      const slice = uniqueIds.slice(i, i + batchSize)
+      const batch = loadOpenCodeSessionsChunkFromDb(db, schema, dbPath, slice)
+      if (batch.length > 0) {
+        await onBatch(batch)
+      }
     }
-
-    return sessions
   } catch (err) {
+    if (err instanceof SecurityError) throw err
+    options.warnings?.push({
+      source: 'opencode',
+      path: dbPath,
+      message: err instanceof Error ? err.message : String(err),
+    })
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+/**
+ * Import-phase batched loader: loads full normalized messages ONLY for the requested
+ * `sessionIds` (or all top-level sessions if `sessionIds` is undefined) using batched
+ * `IN (...)` queries with zero N+1 round-trips and strict path/identity verification.
+ */
+export async function loadOpenCodeSessions(
+  dbPath: string,
+  options: {
+    readonly sessionIds?: readonly string[]
+    readonly warnings?: ScanWarning[]
+    readonly allowedRoot?: string
+    readonly expectedIdentity?: ExpectedFileIdentity
+    readonly maxBytes?: number
+  } = {},
+): Promise<DiscoveredSession[]> {
+  let db: DatabaseSync | undefined
+  try {
+    const opened = await openVerifiedSqliteReadOnly(dbPath, {
+      ...(options.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
+      ...(options.expectedIdentity ? { expectedIdentity: options.expectedIdentity } : {}),
+      ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+    })
+    db = opened.db
+    const schema = inspectOpenCodeSchema(db)
+    if (!schema) return []
+    return loadOpenCodeSessionsChunkFromDb(db, schema, dbPath, options.sessionIds)
+  } catch (err) {
+    if (err instanceof SecurityError) throw err
     options.warnings?.push({
       source: 'opencode',
       path: dbPath,

@@ -10,21 +10,25 @@
 import type { ScanWarning } from './types.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
 
-export const SUMMARY_CACHE_PARSER_VERSION = 1
+export const SUMMARY_CACHE_PARSER_VERSION = 2
 export const DEFAULT_SUMMARY_CACHE_MAX_ENTRIES = 5_000
 
 export interface FileIdentityKey {
   readonly size: number
   readonly mtimeNs: bigint
+  readonly ctimeNs?: bigint
   readonly dev: bigint
   readonly ino: bigint
+  readonly sidecarSignature?: string
 }
 
 export interface SummaryCacheRecord<T> {
   readonly size: number
   readonly mtimeNs: bigint
+  readonly ctimeNs?: bigint
   readonly dev: bigint
   readonly ino: bigint
+  readonly sidecarSignature?: string
   readonly parserVersion: number
   readonly payload: T
   readonly warnings: readonly ScanWarning[]
@@ -72,8 +76,10 @@ export class SummaryLruCache<T = unknown> {
       entry.parserVersion !== parserVersion
       || entry.size !== identity.size
       || entry.mtimeNs !== identity.mtimeNs
+      || entry.ctimeNs !== identity.ctimeNs
       || entry.dev !== identity.dev
       || entry.ino !== identity.ino
+      || entry.sidecarSignature !== identity.sidecarSignature
     ) {
       this.map.delete(key)
       return undefined
@@ -104,8 +110,10 @@ export class SummaryLruCache<T = unknown> {
     this.map.set(key, {
       size: identity.size,
       mtimeNs: identity.mtimeNs,
+      ...(identity.ctimeNs !== undefined ? { ctimeNs: identity.ctimeNs } : {}),
       dev: identity.dev,
       ino: identity.ino,
+      ...(identity.sidecarSignature !== undefined ? { sidecarSignature: identity.sidecarSignature } : {}),
       parserVersion,
       payload,
       warnings: warnings.length > 0 ? [...warnings] : [],

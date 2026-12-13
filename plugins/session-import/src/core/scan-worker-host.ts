@@ -62,6 +62,8 @@ export function resolveScanWorkerUrl(): URL | undefined {
 
 interface PendingJob {
   readonly scanId: string
+  readonly worker: Worker
+  readonly generation: number
   readonly abortView?: Int32Array
   readonly onProgress?: (progress: ScanProgress) => void
   readonly resolve: (resp: CoordinatedScanResponse) => void
@@ -73,6 +75,7 @@ export class ScanWorkerHost {
   private readonly idleTimeoutMs: number
   private readonly fallbackCache = new SummaryLruCache<CachedFileParseOutcome>()
   private worker: Worker | null = null
+  private workerGeneration = 0
   private idleTimer: ReturnType<typeof setTimeout> | null = null
   private disposed = false
   private workerDisabled = false
@@ -121,21 +124,45 @@ export class ScanWorkerHost {
     }
 
     try {
+      // Only forward a strict allowlist of Worker-safe flags (never `--input-type`,
+      // `--test-*`, `--secure-heap`, `--node-snapshot`, etc., which cause
+      // `ERR_WORKER_INVALID_EXEC_ARGV` and silent main-thread fallback).
       const sanitizedExecArgv: string[] = []
       for (let i = 0; i < process.execArgv.length; i += 1) {
         const arg = process.execArgv[i]!
-        if (arg === '--input-type') {
+        if (
+          arg === '--experimental-strip-types'
+          || arg === '--no-experimental-strip-types'
+          || arg === '--no-warnings'
+          || arg.startsWith('--conditions=')
+        ) {
+          sanitizedExecArgv.push(arg)
+        } else if (arg === '--conditions' && i + 1 < process.execArgv.length) {
+          sanitizedExecArgv.push(arg, process.execArgv[i + 1]!)
           i += 1
-          continue
         }
-        if (arg.startsWith('--input-type=')) continue
-        sanitizedExecArgv.push(arg)
       }
       const worker = new Worker(workerUrl, { execArgv: sanitizedExecArgv })
+      const generation = ++this.workerGeneration
+
+      const failPendingForWorker = (targetWorker: Worker, targetGen: number, err: Error): void => {
+        const toFail: PendingJob[] = []
+        for (const [id, job] of this.pending.entries()) {
+          if (job.worker === targetWorker && job.generation === targetGen) {
+            this.pending.delete(id)
+            toFail.push(job)
+          }
+        }
+        for (const job of toFail) {
+          job.cleanupAbortListener?.()
+          job.reject(err)
+        }
+      }
+
       worker.on('message', (msg: WorkerOutboundMessage) => {
         if (!msg || typeof msg !== 'object') return
         const job = this.pending.get(msg.scanId)
-        if (!job) return
+        if (!job || job.worker !== worker || job.generation !== generation) return
 
         if (msg.type === 'progress') {
           job.onProgress?.(msg.progress)
@@ -144,7 +171,7 @@ export class ScanWorkerHost {
 
         this.pending.delete(msg.scanId)
         job.cleanupAbortListener?.()
-        if (this.pending.size === 0) {
+        if (this.pending.size === 0 && this.worker === worker) {
           this.scheduleIdleShutdown()
         }
 
@@ -157,21 +184,12 @@ export class ScanWorkerHost {
         }
       })
 
-      const failAllPending = (err: Error): void => {
-        const jobs = [...this.pending.values()]
-        this.pending.clear()
-        for (const job of jobs) {
-          job.cleanupAbortListener?.()
-          job.reject(err)
-        }
-      }
-
       worker.on('error', (err) => {
         if (this.worker === worker) {
           this.worker = null
           this.clearIdleTimer()
         }
-        failAllPending(err instanceof Error ? err : new Error(String(err)))
+        failPendingForWorker(worker, generation, err instanceof Error ? err : new Error(String(err)))
       })
 
       worker.on('exit', (code) => {
@@ -179,9 +197,7 @@ export class ScanWorkerHost {
           this.worker = null
           this.clearIdleTimer()
         }
-        if (this.pending.size > 0) {
-          failAllPending(new Error(`Scan worker exited unexpectedly (code=${code})`))
-        }
+        failPendingForWorker(worker, generation, new Error(`Scan worker exited unexpectedly (code=${code})`))
       })
 
       this.worker = worker
@@ -235,6 +251,7 @@ export class ScanWorkerHost {
       // SharedArrayBuffer unavailable; fall back to cancel message only.
     }
 
+    const generation = this.workerGeneration
     return await new Promise<CoordinatedScanResponse>((resolvePromise, rejectPromise) => {
       let cleanupAbortListener: (() => void) | undefined
       if (options.signal) {
@@ -246,11 +263,24 @@ export class ScanWorkerHost {
             // Worker already closed
           }
           const job = this.pending.get(request.scanId)
-          if (job) {
+          if (job && job.worker === worker && job.generation === generation) {
             this.pending.delete(request.scanId)
             job.cleanupAbortListener?.()
-            if (this.pending.size === 0) {
-              this.scheduleIdleShutdown()
+            // Immediately terminate the cancelled worker when no other active job
+            // shares it so synchronous work stops immediately with zero residue.
+            let hasOtherJobsOnWorker = false
+            for (const other of this.pending.values()) {
+              if (other.worker === worker && other.generation === generation) {
+                hasOtherJobsOnWorker = true
+                break
+              }
+            }
+            if (!hasOtherJobsOnWorker) {
+              if (this.worker === worker) {
+                this.worker = null
+                this.clearIdleTimer()
+              }
+              void worker.terminate().catch(() => {})
             }
             rejectPromise(new ScanAbortedError())
           }
@@ -261,6 +291,8 @@ export class ScanWorkerHost {
 
       this.pending.set(request.scanId, {
         scanId: request.scanId,
+        worker,
+        generation,
         abortView,
         onProgress: options.onProgress,
         resolve: resolvePromise,

@@ -10,8 +10,9 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { lstat, mkdir, open, readdir, realpath, stat } from 'node:fs/promises'
+import { lstat, mkdir, open, opendir, readdir, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -82,13 +83,16 @@ export function normalizeUserPath(rawPath: string): string {
   if (trimmed.length === 0) {
     throw new SecurityError('INVALID_PATH', 'Path must not be empty')
   }
-  if (/^(?:\\\\|\/\/)[?.](?:\\|\/|$)/.test(trimmed)) {
+  // Normalize all forward slashes to backslashes before inspecting Windows UNC,
+  // Win32 device namespaces (`\\?\`, `\\.\`, mixed `/\`, `\/?`, `\\?/`), or drive prefixes.
+  const normalizedSlashes = trimmed.replace(/\//g, '\\')
+  if (/^\\\\[?.](?:\\|$)/.test(normalizedSlashes)) {
     throw new SecurityError('UNSAFE_PATH', `Refusing Win32 device path: ${trimmed}`)
   }
-  if (trimmed.startsWith('\\\\') || trimmed.startsWith('//')) {
+  if (normalizedSlashes.startsWith('\\\\')) {
     throw new SecurityError('UNSAFE_PATH', `Refusing UNC network path: ${trimmed}`)
   }
-  if (/^[A-Za-z]:(?![\\/])/.test(trimmed)) {
+  if (/^[A-Za-z]:(?!\\)/.test(normalizedSlashes)) {
     throw new SecurityError('UNSAFE_PATH', `Windows drive path must include root separator (e.g. D:\\): ${trimmed}`)
   }
   return trimmed
@@ -338,6 +342,11 @@ export function sanitizeSessionDirName(sessionId: string): string {
   return cleaned.slice(0, 128)
 }
 
+export interface ExpectedFileIdentity {
+  readonly dev: bigint
+  readonly ino: bigint
+}
+
 /**
  * Read a file in strict read-only mode while eliminating symlink TOCTOU and
  * enforcing a hard byte limit on the already-opened file handle.
@@ -346,6 +355,7 @@ export async function readFileBounded(
   filePath: string,
   maxBytes: number = DEFAULT_MAX_FILE_BYTES,
   allowedRoot?: string,
+  expectedIdentity?: ExpectedFileIdentity,
 ): Promise<Buffer> {
   if (!Number.isFinite(maxBytes) || maxBytes < 0) {
     throw new SecurityError('INVALID_LIMIT', `Invalid maxBytes limit: ${String(maxBytes)}`)
@@ -407,6 +417,12 @@ export async function readFileBounded(
     if (postLst.dev !== st.dev || postLst.ino !== st.ino) {
       throw new SecurityError('SYMLINK_ESCAPE', `File identity changed during open: ${safePath}`)
     }
+    if (expectedIdentity && (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)) {
+      throw new SecurityError(
+        'SOURCE_IDENTITY_CHANGED',
+        `Source file identity changed since scan (rescan required): ${safePath}`,
+      )
+    }
 
     if (st.size > BigInt(maxBytes)) {
       throw new SecurityError(
@@ -445,6 +461,8 @@ export interface PreStatIdentity {
   readonly dev: bigint
   readonly ino: bigint
   readonly size: bigint
+  readonly parentDev?: bigint
+  readonly parentIno?: bigint
 }
 
 export interface WindowedFileReadOptions {
@@ -458,6 +476,8 @@ export interface WindowedFileReadOptions {
   readonly preStat?: PreStatIdentity
   /** Optional streaming callback for large files (> fullReadThresholdBytes); receives chunks without retaining full file. */
   readonly onStreamChunk?: (chunk: Buffer) => void
+  /** When true and file exceeds `fullReadThresholdBytes`, perform a single sequential streaming pass without extra head/tail reads. */
+  readonly streamOnly?: boolean
 }
 
 export type WindowedFileReadResult =
@@ -467,6 +487,7 @@ export type WindowedFileReadResult =
       readonly size: number
       readonly mtimeMs: number
       readonly mtimeNs: bigint
+      readonly ctimeNs: bigint
       readonly dev: bigint
       readonly ino: bigint
     }
@@ -477,6 +498,16 @@ export type WindowedFileReadResult =
       readonly size: number
       readonly mtimeMs: number
       readonly mtimeNs: bigint
+      readonly ctimeNs: bigint
+      readonly dev: bigint
+      readonly ino: bigint
+    }
+  | {
+      readonly mode: 'streamed'
+      readonly size: number
+      readonly mtimeMs: number
+      readonly mtimeNs: bigint
+      readonly ctimeNs: bigint
       readonly dev: bigint
       readonly ino: bigint
     }
@@ -511,7 +542,12 @@ export async function readFileWindowedBounded(
   const parentDir = dirname(resolve(filePath))
 
   if (options.allowedRoot) {
-    if (realRoot !== null && options.verifiedRealDirs?.has(parentDir)) {
+    if (
+      realRoot !== null
+      && options.verifiedRealDirs?.has(parentDir)
+      && options.preStat?.parentDev !== undefined
+      && options.preStat?.parentIno !== undefined
+    ) {
       safePath = resolve(filePath)
       const lexRel = relative(realRoot, safePath)
       if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
@@ -560,13 +596,25 @@ export async function readFileWindowedBounded(
       throw new SecurityError('NOT_A_FILE', `Expected regular file: ${safePath}`)
     }
 
-    if (realRoot !== null && !options.verifiedRealDirs?.has(dirname(safePath))) {
-      const realParent = await realpath(dirname(safePath))
-      const parentRel = relative(realRoot, realParent)
-      if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
-        throw new SecurityError('SYMLINK_ESCAPE', `File parent directory escaped allowed root: ${safePath}`)
+    if (realRoot !== null) {
+      const safeParent = dirname(safePath)
+      const trustedByWalkIdentity =
+        noFollowFlag !== 0
+        && options.preStat !== undefined
+        && options.preStat.dev === st.dev
+        && options.preStat.ino === st.ino
+        && options.verifiedRealDirs?.has(safeParent)
+      if (!trustedByWalkIdentity) {
+        const parentLst = await lstat(safeParent, { bigint: true })
+        if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) {
+          throw new SecurityError('SYMLINK_ESCAPE', `File parent directory is not a real directory: ${safePath}`)
+        }
+        const realParent = await realpath(safeParent)
+        const parentRel = relative(realRoot, realParent)
+        if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
+          throw new SecurityError('SYMLINK_ESCAPE', `File parent directory escaped allowed root: ${safePath}`)
+        }
       }
-      options.verifiedRealDirs?.add(realParent)
     }
 
     if (options.preStat && noFollowFlag !== 0) {
@@ -593,6 +641,7 @@ export async function readFileWindowedBounded(
     const sizeNum = Number(st.size)
     const mtimeMs = Number(st.mtimeMs)
     const mtimeNs = st.mtimeNs
+    const ctimeNs = st.ctimeNs
 
     if (sizeNum <= fullThreshold) {
       const targetLen = Math.min(maxBytes + 1, sizeNum + 1)
@@ -632,6 +681,7 @@ export async function readFileWindowedBounded(
           size: totalRead,
           mtimeMs,
           mtimeNs,
+          ctimeNs,
           dev: st.dev,
           ino: st.ino,
         }
@@ -642,6 +692,34 @@ export async function readFileWindowedBounded(
         size: totalRead,
         mtimeMs,
         mtimeNs,
+        ctimeNs,
+        dev: st.dev,
+        ino: st.ino,
+      }
+    }
+
+    if (options.streamOnly && options.onStreamChunk) {
+      const scratch = Buffer.allocUnsafe(BOUNDED_READ_CHUNK_BYTES)
+      let totalRead = 0
+      while (totalRead <= maxBytes) {
+        const toRead = Math.min(BOUNDED_READ_CHUNK_BYTES, maxBytes + 1 - totalRead)
+        const { bytesRead } = await fh.read(scratch, 0, toRead, totalRead)
+        if (bytesRead === 0) break
+        totalRead += bytesRead
+        if (totalRead > maxBytes) {
+          throw new SecurityError(
+            'FILE_TOO_LARGE',
+            `File exceeds safety size limit (>${maxBytes} bytes): ${safePath}`,
+          )
+        }
+        options.onStreamChunk(bytesRead === scratch.length ? scratch : scratch.subarray(0, bytesRead))
+      }
+      return {
+        mode: 'streamed',
+        size: totalRead,
+        mtimeMs,
+        mtimeNs,
+        ctimeNs,
         dev: st.dev,
         ino: st.ino,
       }
@@ -691,8 +769,229 @@ export async function readFileWindowedBounded(
       size: sizeNum,
       mtimeMs,
       mtimeNs,
+      ctimeNs,
       dev: st.dev,
       ino: st.ino,
+    }
+  } finally {
+    await fh.close()
+  }
+}
+
+export interface VerifiedSqliteFile {
+  readonly safePath: string
+  readonly realRoot: string | null
+  readonly size: number
+  readonly mtimeMs: number
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
+  readonly dev: bigint
+  readonly ino: bigint
+  readonly sidecarSignature: string
+}
+
+async function inspectSqliteSidecarFile(
+  sidecarPath: string,
+  realRoot: string | null,
+  hashContent: boolean,
+): Promise<string> {
+  let lst
+  try {
+    lst = await lstat(sidecarPath, { bigint: true })
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 'missing'
+    throw err
+  }
+  if (lst.isSymbolicLink()) {
+    throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink SQLite sidecar file: ${sidecarPath}`)
+  }
+  if (!lst.isFile()) {
+    throw new SecurityError('NOT_A_FILE', `SQLite sidecar is not a regular file: ${sidecarPath}`)
+  }
+  if (realRoot !== null) {
+    const realSidecar = await realpath(sidecarPath)
+    const rel = relative(realRoot, realSidecar)
+    if (rel.startsWith('..') || isAbsolute(rel)) {
+      throw new SecurityError('SYMLINK_ESCAPE', `SQLite sidecar escaped allowed root: ${sidecarPath}`)
+    }
+  }
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  let contentTag = ''
+  if (hashContent) {
+    let fh: Awaited<ReturnType<typeof open>>
+    try {
+      fh = await open(sidecarPath, fsConstants.O_RDONLY | noFollowFlag)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink SQLite sidecar file: ${sidecarPath}`)
+      }
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return 'missing'
+      throw err
+    }
+    try {
+      const fstat = await fh.stat({ bigint: true })
+      if (!fstat.isFile()) {
+        throw new SecurityError('NOT_A_FILE', `SQLite sidecar is not a regular file: ${sidecarPath}`)
+      }
+      const postLst = await lstat(sidecarPath, { bigint: true })
+      if (postLst.isSymbolicLink() || postLst.dev !== fstat.dev || postLst.ino !== fstat.ino) {
+        throw new SecurityError('SYMLINK_ESCAPE', `SQLite sidecar identity changed during open: ${sidecarPath}`)
+      }
+      const sizeNum = Number(fstat.size)
+      const hash = createHash('sha256')
+      hash.update(`${sizeNum}:`)
+      const maxFullHash = 4 * 1024 * 1024
+      if (sizeNum <= maxFullHash) {
+        const scratch = Buffer.allocUnsafe(Math.min(BOUNDED_READ_CHUNK_BYTES, Math.max(1, sizeNum)))
+        let pos = 0
+        while (pos < sizeNum) {
+          const toRead = Math.min(scratch.length, sizeNum - pos)
+          const { bytesRead } = await fh.read(scratch, 0, toRead, pos)
+          if (bytesRead === 0) break
+          hash.update(bytesRead === scratch.length ? scratch : scratch.subarray(0, bytesRead))
+          pos += bytesRead
+        }
+      } else {
+        const sampleLen = 64 * 1024
+        const head = Buffer.allocUnsafe(sampleLen)
+        const { bytesRead: hRead } = await fh.read(head, 0, sampleLen, 0)
+        hash.update(head.subarray(0, hRead))
+        const tail = Buffer.allocUnsafe(sampleLen)
+        const { bytesRead: tRead } = await fh.read(tail, 0, sampleLen, Math.max(0, sizeNum - sampleLen))
+        hash.update(tail.subarray(0, tRead))
+      }
+      contentTag = `:${hash.digest('hex')}`
+    } finally {
+      await fh.close()
+    }
+  }
+  return `present:${lst.dev.toString()}:${lst.ino.toString()}:${lst.size.toString()}:${lst.mtimeNs.toString()}:${lst.ctimeNs.toString()}${contentTag}`
+}
+
+/**
+ * Inspect SQLite `-wal` and `-shm` sidecar metadata without opening the main DB,
+ * rejecting any symlink sidecars and returning a deterministic cache signature so
+ * active WAL commits immediately invalidate cached scan summaries.
+ */
+export async function statSqliteSidecarSignature(
+  dbPath: string,
+  allowedRoot?: string,
+): Promise<string> {
+  const realRoot = allowedRoot ? await realpath(resolve(allowedRoot)) : null
+  const walSig = await inspectSqliteSidecarFile(`${dbPath}-wal`, realRoot, true)
+  const shmSig = await inspectSqliteSidecarFile(`${dbPath}-shm`, realRoot, false)
+  return `wal(${walSig})|shm(${shmSig})`
+}
+
+/**
+ * Strictly validate a SQLite database file and its `-wal`/`-shm` sidecars prior
+ * to opening via `DatabaseSync`: enforces `allowedRoot` containment, `O_NOFOLLOW`,
+ * `fstat` vs `lstat` `(dev, ino)` match, SQLite 3 magic header, size limit, and
+ * optional `(dev, ino)` identity binding against the initial scan.
+ */
+export async function verifySqliteFileForRead(
+  filePath: string,
+  options: {
+    readonly allowedRoot?: string
+    readonly expectedIdentity?: ExpectedFileIdentity
+    readonly maxBytes?: number
+  } = {},
+): Promise<VerifiedSqliteFile> {
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_FILE_BYTES * 8
+  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.includes('\0')) {
+    throw new SecurityError('INVALID_PATH', 'SQLite path must be a non-empty string without NUL bytes')
+  }
+
+  let safePath: string
+  let realRoot: string | null = null
+  if (options.allowedRoot) {
+    const checked = await assertSafeSubpathInternal(options.allowedRoot, filePath)
+    safePath = checked.safePath
+    realRoot = checked.realRoot
+  } else {
+    safePath = resolve(filePath)
+  }
+
+  const preLst = await lstat(safePath, { bigint: true })
+  if (preLst.isSymbolicLink()) {
+    throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink SQLite file: ${safePath}`)
+  }
+  if (!preLst.isFile()) {
+    throw new SecurityError('NOT_A_FILE', `Expected regular SQLite file: ${safePath}`)
+  }
+
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  let fh: Awaited<ReturnType<typeof open>>
+  try {
+    fh = await open(safePath, fsConstants.O_RDONLY | noFollowFlag)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ELOOP') {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink SQLite file: ${safePath}`)
+    }
+    throw err
+  }
+
+  try {
+    const st = await fh.stat({ bigint: true })
+    if (!st.isFile()) {
+      throw new SecurityError('NOT_A_FILE', `Expected regular SQLite file: ${safePath}`)
+    }
+    if (st.size < BigInt(SQLITE_MAGIC.length) || st.size > BigInt(maxBytes)) {
+      throw new SecurityError(
+        'INVALID_SQLITE',
+        `SQLite file size out of allowed bounds (${st.size.toString()} bytes): ${safePath}`,
+      )
+    }
+
+    if (realRoot !== null) {
+      const realParent = await realpath(dirname(safePath))
+      const parentRel = relative(realRoot, realParent)
+      if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
+        throw new SecurityError('SYMLINK_ESCAPE', `SQLite parent directory escaped allowed root: ${safePath}`)
+      }
+      const realFile = await realpath(safePath)
+      const fileRel = relative(realRoot, realFile)
+      if (fileRel.startsWith('..') || isAbsolute(fileRel)) {
+        throw new SecurityError('SYMLINK_ESCAPE', `SQLite file escaped allowed root: ${safePath}`)
+      }
+    }
+
+    const postLst = await lstat(safePath, { bigint: true })
+    if (postLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink SQLite file: ${safePath}`)
+    }
+    if (postLst.dev !== st.dev || postLst.ino !== st.ino) {
+      throw new SecurityError('SYMLINK_ESCAPE', `SQLite file identity changed during open: ${safePath}`)
+    }
+
+    if (
+      options.expectedIdentity
+      && (st.dev !== options.expectedIdentity.dev || st.ino !== options.expectedIdentity.ino)
+    ) {
+      throw new SecurityError(
+        'SOURCE_IDENTITY_CHANGED',
+        `SQLite database identity changed since scan (rescan required): ${safePath}`,
+      )
+    }
+
+    const header = Buffer.alloc(SQLITE_MAGIC.length)
+    const { bytesRead } = await fh.read(header, 0, SQLITE_MAGIC.length, 0)
+    if (bytesRead !== SQLITE_MAGIC.length || !header.equals(SQLITE_MAGIC)) {
+      throw new SecurityError('INVALID_SQLITE', `File does not have a valid SQLite 3 header: ${safePath}`)
+    }
+
+    const sidecarSignature = await statSqliteSidecarSignature(safePath, realRoot ?? undefined)
+
+    return {
+      safePath,
+      realRoot,
+      size: Number(st.size),
+      mtimeMs: Number(st.mtimeMs),
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      dev: st.dev,
+      ino: st.ino,
+      sidecarSignature,
     }
   } finally {
     await fh.close()
@@ -706,24 +1005,8 @@ export async function isValidSqliteFile(
   allowedRoot?: string,
 ): Promise<boolean> {
   try {
-    const safePath = allowedRoot ? await assertSafeSubpath(allowedRoot, filePath) : resolve(filePath)
-    const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
-    if (noFollowFlag === 0) {
-      const preLst = await lstat(safePath)
-      if (preLst.isSymbolicLink() || !preLst.isFile()) return false
-    }
-    const fh = await open(safePath, fsConstants.O_RDONLY | noFollowFlag)
-    try {
-      const st = await fh.stat()
-      if (!st.isFile() || st.size < SQLITE_MAGIC.length || st.size > maxBytes) {
-        return false
-      }
-      const header = Buffer.alloc(SQLITE_MAGIC.length)
-      const { bytesRead } = await fh.read(header, 0, SQLITE_MAGIC.length, 0)
-      return bytesRead === SQLITE_MAGIC.length && header.equals(SQLITE_MAGIC)
-    } finally {
-      await fh.close()
-    }
+    await verifySqliteFileForRead(filePath, { maxBytes, ...(allowedRoot ? { allowedRoot } : {}) })
+    return true
   } catch {
     return false
   }
@@ -735,6 +1018,8 @@ export interface WalkFilesOptions {
   readonly deadlineMs?: number
   readonly blacklistDirs?: ReadonlySet<string>
   readonly signal?: AbortSignal
+  /** Test-only hook invoked after directory enumeration finishes and before batch `lstat`. */
+  readonly onBeforeBatchStat?: () => void | Promise<void>
 }
 
 export interface WalkFilesResult {
@@ -745,12 +1030,16 @@ export interface WalkFilesResult {
 export interface SharedWalkedFile {
   readonly path: string
   readonly rootDir: string
+  readonly authorizedRoot: string
   readonly name: string
   readonly size: number
   readonly mtimeMs: number
   readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
   readonly dev: bigint
   readonly ino: bigint
+  readonly parentDev: bigint
+  readonly parentIno: bigint
 }
 
 export interface SharedWalkResult {
@@ -905,11 +1194,34 @@ export async function walkDirectoryTreeShared(
   const blacklist = options.blacklistDirs ?? DEFAULT_WALK_BLACKLIST_DIRS
   const deadline = Date.now() + deadlineMs
 
-  const candidates: Array<{ readonly path: string; readonly name: string }> = []
+  const candidates: Array<{
+    readonly path: string
+    readonly name: string
+    readonly parentDir: string
+    readonly parentDev: bigint
+    readonly parentIno: bigint
+  }> = []
   const verifiedRealDirs = new Set<string>()
+  const verifiedDirIdentity = new Map<string, { readonly dev: bigint; readonly ino: bigint }>()
   const visitedDirs = new Set<string>()
   let truncated = false
   let inspectedEntries = 0
+
+  async function verifyDirectoryBounded(dir: string): Promise<{ readonly dev: bigint; readonly ino: bigint } | undefined> {
+    try {
+      const lst = await lstat(dir, { bigint: true })
+      if (lst.isSymbolicLink() || !lst.isDirectory()) return undefined
+
+      const realDir = await realpath(dir)
+      const rel = relative(realRoot, realDir)
+      if (rel.startsWith('..') || isAbsolute(rel)) return undefined
+      if (realDir !== dir) return undefined
+
+      return { dev: lst.dev, ino: lst.ino }
+    } catch {
+      return undefined
+    }
+  }
 
   async function visit(dir: string, depth: number): Promise<void> {
     if (truncated || depth > maxDepth || options.signal?.aborted) return
@@ -919,65 +1231,93 @@ export async function walkDirectoryTreeShared(
     }
     if (visitedDirs.has(dir)) return
     visitedDirs.add(dir)
-    verifiedRealDirs.add(dir)
-
-    let entries
-    try {
-      entries = await readdir(dir, { withFileTypes: true })
-    } catch {
-      return
-    }
 
     const subdirs: string[] = []
-    for (const entry of entries) {
-      if (options.signal?.aborted) return
-      inspectedEntries += 1
-      if ((inspectedEntries & 31) === 0 && Date.now() >= deadline) {
-        truncated = true
+    let dirHandle: Awaited<ReturnType<typeof opendir>> | undefined
+    try {
+      // Pin a kernel directory stream (`DIR*`) for enumeration, then verify
+      // realpath containment and non-symlink identity BEFORE recording into
+      // `verifiedRealDirs` or trusting any enumerated entry.
+      dirHandle = await opendir(dir)
+      const dirId = await verifyDirectoryBounded(dir)
+      if (!dirId) {
         return
       }
-      if (candidates.length >= maxFiles) {
-        truncated = true
-        return
-      }
-      if (entry.name.includes('\0')) continue
-      if (entry.isSymbolicLink()) continue
+      verifiedRealDirs.add(dir)
+      verifiedDirIdentity.set(dir, dirId)
 
-      const fullPath = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        if (!isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
-          subdirs.push(fullPath)
+      for await (const entry of dirHandle) {
+        if (options.signal?.aborted) return
+        inspectedEntries += 1
+        if ((inspectedEntries & 31) === 0 && Date.now() >= deadline) {
+          truncated = true
+          return
         }
-        continue
-      }
-      if (entry.isFile()) {
-        if (predicate(fullPath, entry.name)) {
-          candidates.push({ path: fullPath, name: entry.name })
+        if (candidates.length >= maxFiles) {
+          truncated = true
+          return
+        }
+        if (entry.name.includes('\0')) continue
+        if (entry.isSymbolicLink()) continue
+
+        const fullPath = join(dir, entry.name)
+        if (entry.isDirectory()) {
+          if (!isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
+            subdirs.push(fullPath)
+          }
+          continue
+        }
+        if (entry.isFile()) {
+          if (predicate(fullPath, entry.name)) {
+            candidates.push({
+              path: fullPath,
+              name: entry.name,
+              parentDir: dir,
+              parentDev: dirId.dev,
+              parentIno: dirId.ino,
+            })
+            if (candidates.length >= maxFiles) {
+              truncated = true
+              return
+            }
+          }
+          continue
+        }
+
+        // DT_UNKNOWN fallback
+        let lst
+        try {
+          lst = await lstat(fullPath)
+        } catch {
+          continue
+        }
+        if (lst.isSymbolicLink()) continue
+        if (lst.isDirectory()) {
+          if (!isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
+            subdirs.push(fullPath)
+          }
+        } else if (lst.isFile() && predicate(fullPath, entry.name)) {
+          candidates.push({
+            path: fullPath,
+            name: entry.name,
+            parentDir: dir,
+            parentDev: dirId.dev,
+            parentIno: dirId.ino,
+          })
           if (candidates.length >= maxFiles) {
             truncated = true
             return
           }
         }
-        continue
       }
-
-      // DT_UNKNOWN fallback
-      let lst
-      try {
-        lst = await lstat(fullPath)
-      } catch {
-        continue
-      }
-      if (lst.isSymbolicLink()) continue
-      if (lst.isDirectory()) {
-        if (!isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
-          subdirs.push(fullPath)
-        }
-      } else if (lst.isFile() && predicate(fullPath, entry.name)) {
-        candidates.push({ path: fullPath, name: entry.name })
-        if (candidates.length >= maxFiles) {
-          truncated = true
-          return
+    } catch {
+      return
+    } finally {
+      if (dirHandle) {
+        try {
+          await dirHandle.close()
+        } catch {
+          // Already closed by async iterator termination
         }
       }
     }
@@ -994,27 +1334,58 @@ export async function walkDirectoryTreeShared(
     return { realRoot, files: [], verifiedRealDirs, truncated }
   }
 
-  // Batch `lstat({ bigint: true })` ONLY on matching candidates with bounded concurrency.
-  // Verifies non-symlink regular file and captures `(size, mtimeMs, mtimeNs, dev, ino)` in 1 syscall per file.
-  const files: SharedWalkedFile[] = []
+  if (options.onBeforeBatchStat) {
+    await options.onBeforeBatchStat()
+  }
+
+  // Re-verify every unique parent directory BEFORE batch `lstat` so a parent
+  // directory swapped to an external symlink between enumeration and `lstat`
+  // cannot leak files outside `realRoot`.
+  const uniqueParentDirs = [...new Set(candidates.map((c) => c.parentDir))]
+  const validParentsPre = new Set<string>()
+  const revalidateParentDirs = async (targetSet: Set<string>): Promise<void> => {
+    await Promise.all(
+      uniqueParentDirs.map(async (pDir) => {
+        const expected = verifiedDirIdentity.get(pDir)
+        if (!expected) return
+        const current = await verifyDirectoryBounded(pDir)
+        if (current && current.dev === expected.dev && current.ino === expected.ino) {
+          targetSet.add(pDir)
+        } else {
+          verifiedRealDirs.delete(pDir)
+        }
+      }),
+    )
+  }
+
+  await revalidateParentDirs(validParentsPre)
+
+  // Batch `lstat({ bigint: true })` ONLY on matching candidates whose parent
+  // directory passed pre-stat verification.
+  const stagedFiles: SharedWalkedFile[] = []
   const STAT_CONCURRENCY = 32
   for (let i = 0; i < candidates.length; i += STAT_CONCURRENCY) {
     if (options.signal?.aborted) break
     const batch = candidates.slice(i, i + STAT_CONCURRENCY)
     const settled = await Promise.all(
       batch.map(async (c): Promise<SharedWalkedFile | undefined> => {
+        if (!validParentsPre.has(c.parentDir)) return undefined
         try {
           const lst = await lstat(c.path, { bigint: true })
           if (lst.isSymbolicLink() || !lst.isFile()) return undefined
           return {
             path: c.path,
             rootDir: realRoot,
+            authorizedRoot: realRoot,
             name: c.name,
             size: Number(lst.size),
             mtimeMs: Number(lst.mtimeMs),
             mtimeNs: lst.mtimeNs,
+            ctimeNs: lst.ctimeNs,
             dev: lst.dev,
             ino: lst.ino,
+            parentDev: c.parentDev,
+            parentIno: c.parentIno,
           }
         } catch {
           return undefined
@@ -1022,9 +1393,14 @@ export async function walkDirectoryTreeShared(
       }),
     )
     for (const item of settled) {
-      if (item) files.push(item)
+      if (item) stagedFiles.push(item)
     }
   }
+
+  // Post-stat parent directory verification closes races during batch `lstat`.
+  const validParentsPost = new Set<string>()
+  await revalidateParentDirs(validParentsPost)
+  const files = stagedFiles.filter((f) => validParentsPost.has(dirname(f.path)))
 
   files.sort((a, b) => a.path.localeCompare(b.path))
   return { realRoot, files, verifiedRealDirs, truncated }

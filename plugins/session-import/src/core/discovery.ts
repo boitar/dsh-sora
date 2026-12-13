@@ -286,24 +286,34 @@ async function probeL4AnchorSafe(
   driveRootReal: string,
   segments: readonly string[],
   kind: 'dir' | 'file',
+  signal?: AbortSignal,
+  fsOps?: { readonly lstat?: typeof lstat; readonly realpath?: typeof realpath },
 ): Promise<string | undefined> {
+  if (signal?.aborted) return undefined
+  const lstatFn = fsOps?.lstat ?? lstat
+  const realpathFn = fsOps?.realpath ?? realpath
   // Check each intermediate segment for symlinks so no symlink escape can occur on any component.
   let cursor = driveRootReal
   for (const seg of segments) {
+    if (signal?.aborted) return undefined
     cursor = join(cursor, seg)
     try {
-      const lst = await lstat(cursor)
+      const lst = await lstatFn(cursor)
+      if (signal?.aborted) return undefined
       if (lst.isSymbolicLink()) return undefined
     } catch {
       return undefined
     }
   }
+  if (signal?.aborted) return undefined
   try {
-    const finalLst = await lstat(cursor)
+    const finalLst = await lstatFn(cursor)
+    if (signal?.aborted) return undefined
     if (finalLst.isSymbolicLink()) return undefined
     if (kind === 'dir' && !finalLst.isDirectory()) return undefined
     if (kind === 'file' && !finalLst.isFile()) return undefined
-    const realTarget = await realpath(cursor)
+    const realTarget = await realpathFn(cursor)
+    if (signal?.aborted) return undefined
     const rel = relative(driveRootReal, realTarget)
     if (rel.startsWith('..') || isAbsolute(rel)) return undefined
     return realTarget
@@ -333,7 +343,13 @@ export async function probeNonSystemFixedDrives(options: {
     drive: string,
     mappedRoot: string,
     anchors: readonly L4AnchorSpec[],
+    signal?: AbortSignal,
   ) => Promise<Array<{ readonly source: ImportSourceId; readonly path: string }>>
+  /** Test-only hook overriding `realpath` / `lstat` for deterministic timeout cancellation tests. */
+  readonly fsOps?: {
+    readonly realpath?: typeof realpath
+    readonly lstat?: typeof lstat
+  }
 }): Promise<DiscoveredRootInfo[]> {
   if (options.signal?.aborted) return []
   const drives = sanitizeNonSystemFixedDrives(options.fixedDrives, options.env)
@@ -353,22 +369,29 @@ export async function probeNonSystemFixedDrives(options: {
     const mappedRoot = options.driveRootMapper ? options.driveRootMapper(drive) : drive
     if (!mappedRoot) return []
 
+    const driveController = new AbortController()
+    const driveSignal = driveController.signal
+
     const work = async (): Promise<Array<{ readonly source: ImportSourceId; readonly path: string }>> => {
+      if (driveSignal.aborted) return []
       if (options.probeDriveImpl) {
-        return await options.probeDriveImpl(drive, mappedRoot, anchors)
+        return await options.probeDriveImpl(drive, mappedRoot, anchors, driveSignal)
       }
       let realDriveRoot: string
       try {
-        realDriveRoot = await realpath(mappedRoot)
+        realDriveRoot = await (options.fsOps?.realpath ?? realpath)(mappedRoot)
       } catch {
         return []
       }
+      if (driveSignal.aborted) return []
       const probed = await Promise.all(
         anchors.map(async (anchor) => {
-          const hitPath = await probeL4AnchorSafe(realDriveRoot, anchor.segments, anchor.kind)
+          if (driveSignal.aborted) return undefined
+          const hitPath = await probeL4AnchorSafe(realDriveRoot, anchor.segments, anchor.kind, driveSignal, options.fsOps)
           return hitPath ? { source: anchor.source, path: hitPath } : undefined
         }),
       )
+      if (driveSignal.aborted) return []
       return probed.filter((h): h is { readonly source: ImportSourceId; readonly path: string } => h !== undefined)
     }
 
@@ -382,27 +405,36 @@ export async function probeNonSystemFixedDrives(options: {
       >([
         work().then((hits) => ({ kind: 'ok' as const, hits })),
         new Promise<{ readonly kind: 'timeout' }>((res) => {
-          timer = setTimeout(() => res({ kind: 'timeout' }), driveTimeoutMs)
+          timer = setTimeout(() => {
+            driveController.abort()
+            res({ kind: 'timeout' })
+          }, driveTimeoutMs)
           if (typeof timer.unref === 'function') timer.unref()
         }),
         ...(options.signal
           ? [
               new Promise<{ readonly kind: 'aborted' }>((res) => {
                 if (options.signal!.aborted) {
+                  driveController.abort()
                   res({ kind: 'aborted' })
                   return
                 }
-                onAbort = () => res({ kind: 'aborted' })
+                onAbort = () => {
+                  driveController.abort()
+                  res({ kind: 'aborted' })
+                }
                 options.signal!.addEventListener('abort', onAbort, { once: true })
               }),
             ]
           : []),
       ])
       if (outcome.kind === 'timeout') {
+        driveController.abort()
         options.onDriveTimeout?.(drive, driveTimeoutMs)
         return []
       }
       if (outcome.kind === 'aborted') {
+        driveController.abort()
         return []
       }
       return outcome.hits

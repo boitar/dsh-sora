@@ -1124,6 +1124,7 @@ const CLIENT_SCAN_CACHE_LIMIT = 16
 
 interface CachedClientScanState {
   readonly cacheKey: string
+  readonly scanId?: string
   readonly customDir: string
   readonly scanResult: ScanResult
   readonly selectedKeys: readonly string[]
@@ -1405,6 +1406,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         setLimits({})
         setCachedClientScan({
           cacheKey: buildClientScanCacheKey(dirToUse, savedDirs, fixedDrives),
+          ...(data.scanId ? { scanId: data.scanId } : {}),
           customDir: dirToUse,
           scanResult: data,
           selectedKeys: actionable,
@@ -1620,6 +1622,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
+            ...(scanResult?.scanId ? { scanId: scanResult.scanId } : {}),
             keys: [...selectedKeys],
             settleTargets: (scanResult?.items ?? []).flatMap(item => {
               if (!selectedKeys.has(item.key)) return []
@@ -1653,6 +1656,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           const remaining = [...selectedKeys].filter((k) => !data.results.some((r) => r.key === k && r.action !== 'failed'))
           setCachedClientScan({
             cacheKey: buildClientScanCacheKey(customDir, savedDirs, fixedDrives),
+            ...(projected.scanId ? { scanId: projected.scanId } : {}),
             customDir,
             scanResult: projected,
             selectedKeys: remaining,

@@ -16,7 +16,7 @@ import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/pro
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { ScanAbortedError, SessionImportEngine } from './core/engine.ts'
+import { ScanAbortedError, ScanSnapshotError, SessionImportEngine } from './core/engine.ts'
 import { sanitizeNonSystemFixedDrives } from './core/discovery.ts'
 import {
   McpImportManager,
@@ -961,10 +961,14 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const keys = Array.isArray(body.keys)
       ? body.keys.filter((k): k is string => typeof k === 'string')
       : undefined
+    const scanId = typeof body.scanId === 'string' && body.scanId.trim().length > 0
+      ? body.scanId.trim()
+      : undefined
     const hostPersistence = buildHostPersistence(sourceCtx)
     const result = await engine.importSessions({
       dshHome,
       compression,
+      ...(scanId ? { scanId } : {}),
       ...(keys ? { keys } : {}),
       ...(hostPersistence ? { hostPersistence } : {}),
     })
@@ -1132,6 +1136,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 499, { ok: false, aborted: true, error: err.message })
             return
           }
+          if (err instanceof ScanSnapshotError) {
+            sendJson(res, err.status, { ok: false, code: err.code, error: err.message })
+            return
+          }
           const status = err instanceof HttpBodyError ? err.status : 400
           sendJson(res, status, {
             ok: false,
@@ -1231,6 +1239,16 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           const body = options.allowBody === false ? {} : parseBoundedLegacyBody(req?.body)
           return { status: 200, body: await handler(body) }
         } catch (err) {
+          if (err instanceof ScanSnapshotError) {
+            return {
+              status: err.status,
+              body: {
+                ok: false,
+                code: err.code,
+                error: err.message,
+              },
+            }
+          }
           const status = err instanceof HttpBodyError ? err.status : 400
           return {
             status,

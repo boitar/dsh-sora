@@ -122,6 +122,19 @@ export interface SourceFileMeta {
   readonly path: string
   readonly size: number
   readonly mtimeMs: number
+  readonly mtimeNs?: string
+  readonly ctimeNs?: string
+  readonly dev?: string
+  readonly ino?: string
+  readonly authorizedRoot?: string
+  readonly sidecarSignature?: string
+}
+
+export interface PrecomputedSessionClassification {
+  readonly status: ImportStatus
+  readonly existingCount: number
+  readonly targetSessionId?: string
+  readonly diverged: boolean
 }
 
 export interface ScannedSessionDescriptor {
@@ -142,6 +155,8 @@ export interface ScannedSessionDescriptor {
   readonly metadata?: Readonly<Record<string, unknown>>
   /** Pre-computed workspace assignment (filled inside worker when available). */
   readonly workspace?: ScannedWorkspaceAssignment
+  /** Pre-computed exact classification (filled inside worker when dedup index is provided). */
+  readonly precomputedClassification?: PrecomputedSessionClassification
   /** Present only for custom non-builtin mock providers or explicit sessions. */
   readonly fullSession?: DiscoveredSession
 }
@@ -211,6 +226,7 @@ export interface HostSessionPersistence {
 
 export interface ImportBatchOptions {
   readonly dshHome: string
+  readonly scanId?: string
   readonly keys?: readonly string[]
   readonly compression?: 'zstd' | 'none'
   readonly hostPersistence?: HostSessionPersistence
@@ -246,11 +262,13 @@ export interface DedupIndexEntry {
   readonly messageCount: number
   readonly prefixHash: string
   readonly pendingAttach?: boolean
+  readonly inProgress?: boolean
   readonly lastSeq: number
   readonly updatedAt: number
   readonly sourceSize?: number
   readonly sourceMtimeMs?: number
   readonly headSignature?: string
+  readonly sidecarSignature?: string
 }
 
 export interface DedupIndexFile {

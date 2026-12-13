@@ -3761,3 +3761,715 @@ it('v0.2.4 Wave 2: frontend module-level scan cache hydrates instantly across re
   clearClientScanCache()
   assert.equal(getCachedClientScan(), undefined)
 })
+
+it('B1 regression: oversized (>150 KiB) JSONL lines across all 5 boundary cases never silently drop sessions or messages', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { readV4SessionFile } = await import('../src/index.ts')
+  const engine = new SessionImportEngine()
+  try {
+    const hugeUtf8 = '你好世界🚀'.repeat(20_000) // >200 KiB multi-byte UTF-8
+
+    // Case 1: single oversized UTF-8 message (>150 KiB) -> must discover 1 session
+    const dir1 = join(root, 'b1-case1')
+    await mkdir(dir1, { recursive: true })
+    await writeFile(
+      join(dir1, 'rollout-001.jsonl'),
+      `${JSON.stringify({ type: 'event_msg', timestamp: 1735600001000, payload: { type: 'user_message', message: hugeUtf8 } })}\n`,
+      'utf8',
+    )
+    const r1 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir1, useWorker: false })
+    assert.equal(r1.items.length, 1, 'Case 1: single oversized UTF-8 message must discover 1 session')
+    assert.equal(r1.items[0].messageCount, 1)
+
+    // Case 2: oversized session_meta (>150 KiB) -> must discover 1 session with exact ID
+    const dir2 = join(root, 'b1-case2')
+    await mkdir(dir2, { recursive: true })
+    await writeFile(
+      join(dir2, 'rollout-002.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735600002000, payload: { id: 'meta-huge-id', cwd: homeDir, extraBlob: 'x'.repeat(180_000) } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600002100, payload: { type: 'user_message', message: 'Hello after giant meta' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const r2 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir2, useWorker: false })
+    assert.equal(r2.items.length, 1, 'Case 2: oversized session_meta must discover 1 session')
+    assert.equal(r2.items[0].sourceSessionId, 'meta-huge-id')
+    assert.equal(r2.items[0].messageCount, 1)
+
+    // Case 3: oversized first message + short tail message -> exact ID codex:A and 2 messages
+    const dir3 = join(root, 'b1-case3')
+    await mkdir(dir3, { recursive: true })
+    await writeFile(
+      join(dir3, 'rollout-003.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735600003000, payload: { id: 'A', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600003100, payload: { type: 'user_message', message: 'U'.repeat(180_000) } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600003200, payload: { type: 'agent_message', message: 'Short tail reply' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const r3 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir3, useWorker: false })
+    assert.equal(r3.items.length, 1)
+    assert.equal(r3.items[0].key, 'codex:A')
+    assert.equal(r3.items[0].messageCount, 2, 'Case 3: must report exact 2 messages')
+
+    // Case 4: normal + oversized + normal -> exact 3 messages
+    const dir4 = join(root, 'b1-case4')
+    await mkdir(dir4, { recursive: true })
+    await writeFile(
+      join(dir4, 'rollout-004.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735600004000, payload: { id: 'B', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600004100, payload: { type: 'user_message', message: 'Normal first' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600004200, payload: { type: 'agent_message', message: 'M'.repeat(180_000) } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600004300, payload: { type: 'user_message', message: 'Normal third' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const r4 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir4, useWorker: false })
+    assert.equal(r4.items.length, 1)
+    assert.equal(r4.items[0].messageCount, 3, 'Case 4: normal + oversized + normal must report exact 3 messages')
+
+    // Case 5: parent file + child file with oversized assistant message -> import & decode V4 log
+    const dir5 = join(root, 'b1-case5')
+    await mkdir(dir5, { recursive: true })
+    await writeFile(
+      join(dir5, 'rollout-parent.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735600005000, payload: { id: 'parent-5', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600005100, payload: { type: 'user_message', message: 'Parent prompt' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dir5, 'rollout-child.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735600005200, payload: { id: 'child-5', parent_id: 'parent-5', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735600005300, payload: { type: 'agent_message', message: `Giant child reply: ${'Z'.repeat(180_000)}` } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const r5 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir5, useWorker: false })
+    assert.equal(r5.items.length, 1)
+    assert.equal(r5.items[0].key, 'codex:parent-5')
+    assert.equal(r5.items[0].messageCount, 2)
+    const imp5 = await engine.importSessions({ dshHome, scanId: r5.scanId, keys: ['codex:parent-5'] })
+    assert.equal(imp5.summary.imported, 1)
+    assert.equal(imp5.summary.failed, 0)
+    const artifactPath = imp5.results[0].artifactPath
+    assert.ok(artifactPath)
+    const decoded = await readV4SessionFile(artifactPath)
+    const eventTypes = decoded.events.map((e) => e.type)
+    assert.ok(eventTypes.includes('user/message'), 'decoded V4 log must contain user/message')
+    assert.ok(eventTypes.includes('assistant/message'), 'decoded V4 log must contain assistant/message from oversized child')
+  } finally {
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('B2 regression: blocks parent-dir symlink swap before batch lstat and rejects SQLite symlink swap on phase-2 import', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { walkDirectoryTreeShared, loadFullSessionForDescriptor } = await import('../src/index.ts')
+  const { DatabaseSync } = await import('node:sqlite')
+  const engine = new SessionImportEngine()
+  try {
+    // 1. Parent directory replaced with external symlink AFTER enumeration and BEFORE batch lstat
+    const scanRoot = join(root, 'scan-root')
+    const subDir = join(scanRoot, 'sub')
+    const externalDir = join(root, 'external-dir')
+    await mkdir(subDir, { recursive: true })
+    await mkdir(externalDir, { recursive: true })
+    const rolloutName = 'rollout-target.jsonl'
+    await writeFile(
+      join(subDir, rolloutName),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735610000000, payload: { id: 'internal', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735610000100, payload: { type: 'user_message', message: 'Internal message' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(externalDir, rolloutName),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735610000000, payload: { id: 'external', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735610000100, payload: { type: 'user_message', message: 'External secret' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const walked = await walkDirectoryTreeShared(
+      scanRoot,
+      (_full, name) => name.startsWith('rollout-') && name.endsWith('.jsonl'),
+      {
+        onBeforeBatchStat: async () => {
+          await rm(subDir, { recursive: true, force: true })
+          await symlink(externalDir, subDir)
+        },
+      },
+    )
+    assert.equal(walked.files.length, 0, 'swapping parent dir to external symlink before batch lstat must yield 0 files')
+
+    // 2. OpenCode & Pi Desktop: scan then swap .db/.sqlite to external symlink -> phase-2 load & import hard-reject
+    const ocDir = join(root, 'oc-b2')
+    const ocOutside = join(root, 'oc-outside')
+    await mkdir(ocDir, { recursive: true })
+    await mkdir(ocOutside, { recursive: true })
+    const ocDbPath = join(ocDir, 'opencode.db')
+    const ocExtDbPath = join(ocOutside, 'opencode.db')
+    for (const [p, text] of [[ocDbPath, 'legit oc'], [ocExtDbPath, 'external oc']]) {
+      const db = new DatabaseSync(p)
+      db.exec(`
+        CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, type TEXT, data TEXT, time_created INTEGER);
+        CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, type TEXT, data TEXT, time_created INTEGER);
+      `)
+      db.prepare('INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)').run('oc-1', 'OC', homeDir, 1735610001000, 1735610002000)
+      db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run('m-1', 'oc-1', 'user', 'chat', '{"role":"user"}', 1735610001000)
+      db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('p-1', 'm-1', 'text', JSON.stringify({ type: 'text', text }), 1735610001000)
+      db.close()
+    }
+    const ocScan = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: false })
+    assert.equal(ocScan.items.length, 1)
+    await rm(ocDbPath)
+    await symlink(ocExtDbPath, ocDbPath)
+    const ocImp = await engine.importSessions({ dshHome, scanId: ocScan.scanId, keys: ['opencode:oc-1'] })
+    assert.equal(ocImp.summary.imported, 0, 'OpenCode symlink-swapped DB must be rejected on import')
+    assert.equal(ocImp.summary.failed, 1)
+
+    const pdDir = join(root, 'pd-b2')
+    const pdOutside = join(root, 'pd-outside')
+    await mkdir(pdDir, { recursive: true })
+    await mkdir(pdOutside, { recursive: true })
+    const pdDbPath = join(pdDir, 'desktop.sqlite')
+    const pdExtDbPath = join(pdOutside, 'desktop.sqlite')
+    for (const [p, text] of [[pdDbPath, 'legit pd'], [pdExtDbPath, 'external pd']]) {
+      const db = new DatabaseSync(p)
+      db.exec(`
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, task_type TEXT, created_at INTEGER, updated_at INTEGER);
+        CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at INTEGER);
+      `)
+      db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)').run('pd-1', 'PD', homeDir, 'main', 1735610001000, 1735610002000)
+      db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)').run('pm-1', 'pd-1', 1, 'user', text, 1735610001000)
+      db.close()
+    }
+    const pdScan = await engine.scan({ dshHome, homeDir, env: {}, sources: ['pi-desktop'], customDir: pdDir, useWorker: false })
+    assert.equal(pdScan.items.length, 1)
+    await rm(pdDbPath)
+    await symlink(pdExtDbPath, pdDbPath)
+    const pdImp = await engine.importSessions({ dshHome, scanId: pdScan.scanId, keys: ['pi-desktop:pd-1'] })
+    assert.equal(pdImp.summary.imported, 0, 'Pi Desktop symlink-swapped DB must be rejected on import')
+    assert.equal(pdImp.summary.failed, 1)
+    await assert.rejects(
+      () => loadFullSessionForDescriptor({
+        source: 'pi-desktop',
+        sourceSessionId: 'pd-1',
+        title: 'PD',
+        createdAt: 1,
+        updatedAt: 2,
+        messageCount: 1,
+        sourcePaths: [pdDbPath],
+        rootDir: pdDir,
+      }),
+      /symlink|outside|escape/i,
+    )
+  } finally {
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('B3 regression: rejects source session identity swap (before->after), isolates scan snapshots by scanId, and returns 409 on expired scanId', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { readV4SessionFile, ScanSnapshotError } = await import('../src/index.ts')
+  const engine = new SessionImportEngine()
+  try {
+    // 1. Scan codex:before, overwrite same file in place with codex:after -> must fail, never write after
+    const dirSwap = join(root, 'b3-swap')
+    await mkdir(dirSwap, { recursive: true })
+    const filePath = join(dirSwap, 'rollout-swap.jsonl')
+    await writeFile(
+      filePath,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735620000000, payload: { id: 'before', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735620000100, payload: { type: 'user_message', message: 'Before payload' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const scanBefore = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dirSwap, useWorker: false })
+    assert.equal(scanBefore.items[0].key, 'codex:before')
+
+    // Overwrite same inode/path with a different session ID `after`
+    await writeFile(
+      filePath,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735620001000, payload: { id: 'after', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735620001100, payload: { type: 'user_message', message: 'After payload' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const swapRes = await engine.importSessions({ dshHome, scanId: scanBefore.scanId, keys: ['codex:before'] })
+    assert.equal(swapRes.summary.imported, 0, 'identity mismatch must not import replaced session')
+    assert.equal(swapRes.summary.failed, 1)
+    assert.match(swapRes.results[0].error ?? '', /mismatch|identity/i)
+
+    // 2. Scan Dir A then scan Dir B (same session ID `same-id`, different content), import using Dir A's scanId
+    const dirA = join(root, 'b3-dir-a')
+    const dirB = join(root, 'b3-dir-b')
+    await mkdir(dirA, { recursive: true })
+    await mkdir(dirB, { recursive: true })
+    await writeFile(
+      join(dirA, 'rollout-a.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735620010000, payload: { id: 'same-id', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735620010100, payload: { type: 'user_message', message: 'PAYLOAD_FROM_DIR_A' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dirB, 'rollout-b.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735620020000, payload: { id: 'same-id', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735620020100, payload: { type: 'user_message', message: 'PAYLOAD_FROM_DIR_B' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const scanA = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dirA, useWorker: false })
+    const scanB = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dirB, useWorker: false })
+    assert.notEqual(scanA.scanId, scanB.scanId)
+
+    const impA = await engine.importSessions({ dshHome, scanId: scanA.scanId, keys: ['codex:same-id'] })
+    assert.equal(impA.summary.imported, 1)
+    const decodedA = await readV4SessionFile(impA.results[0].artifactPath)
+    const textA = JSON.stringify(decodedA.events)
+    assert.ok(textA.includes('PAYLOAD_FROM_DIR_A'), 'must import Dir A data when Dir A scanId is submitted')
+    assert.ok(!textA.includes('PAYLOAD_FROM_DIR_B'), 'must never import Dir B data when Dir A scanId is submitted')
+
+    // 3. Unknown/expired scanId rejects with ScanSnapshotError (409 SCAN_SNAPSHOT_EXPIRED)
+    await assert.rejects(
+      () => engine.importSessions({ dshHome, scanId: 'expired-scan-id-xyz', keys: ['codex:same-id'] }),
+      (err) => err instanceof ScanSnapshotError && err.code === 'SCAN_SNAPSHOT_EXPIRED' && err.status === 409,
+    )
+  } finally {
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('I1 regression: detects SQLite WAL appends without checkpoint (OpenCode & Pi Desktop) and mid-file equal-length JSONL mutation with restored mtime', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { DatabaseSync } = await import('node:sqlite')
+  const { utimes } = await import('node:fs/promises')
+  const engine = new SessionImportEngine()
+  let ocWriter
+  let pdWriter
+  try {
+    // 1. OpenCode in WAL mode (autocheckpoint disabled)
+    const ocDir = join(root, 'i1-oc')
+    await mkdir(ocDir, { recursive: true })
+    const ocPath = join(ocDir, 'opencode.db')
+    ocWriter = new DatabaseSync(ocPath)
+    ocWriter.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;')
+    ocWriter.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, type TEXT, data TEXT, time_created INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, type TEXT, data TEXT, time_created INTEGER);
+    `)
+    ocWriter.prepare('INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)').run('wal-oc', 'WAL OC', homeDir, 1735630000000, 1735630001000)
+    ocWriter.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run('m1', 'wal-oc', 'user', 'chat', '{"role":"user"}', 1735630001000)
+    ocWriter.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('p1', 'm1', 'text', '{"type":"text","text":"First WAL msg"}', 1735630001000)
+
+    const ocScan1 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: false })
+    assert.equal(ocScan1.items[0].messageCount, 1)
+    assert.equal((await engine.importSessions({ dshHome, scanId: ocScan1.scanId })).summary.imported, 1)
+
+    // Append 1 message via live WAL writer without checkpointing main .db
+    ocWriter.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run('m2', 'wal-oc', 'assistant', 'chat', '{"role":"assistant"}', 1735630002000)
+    ocWriter.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)').run('p2', 'm2', 'text', '{"type":"text","text":"Second WAL msg"}', 1735630002000)
+    ocWriter.prepare('UPDATE session SET time_updated = ? WHERE id = ?').run(1735630002000, 'wal-oc')
+
+    const ocScan2 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: false })
+    assert.equal(ocScan2.items[0].status, 'appendable', 'OpenCode WAL append must invalidate cache and report appendable')
+    assert.equal(ocScan2.items[0].messageCount, 2)
+
+    // 2. Pi Desktop in WAL mode (autocheckpoint disabled)
+    const pdDir = join(root, 'i1-pd')
+    await mkdir(pdDir, { recursive: true })
+    const pdPath = join(pdDir, 'desktop.sqlite')
+    pdWriter = new DatabaseSync(pdPath)
+    pdWriter.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;')
+    pdWriter.exec(`
+      CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, cwd TEXT, task_type TEXT, created_at INTEGER, updated_at INTEGER);
+      CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, role TEXT, content TEXT, created_at INTEGER);
+    `)
+    pdWriter.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?)').run('wal-pd', 'WAL PD', homeDir, 'main', 1735630000000, 1735630001000)
+    pdWriter.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)').run('pm1', 'wal-pd', 1, 'user', 'First PD WAL', 1735630001000)
+
+    const pdScan1 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['pi-desktop'], customDir: pdDir, useWorker: false })
+    assert.equal(pdScan1.items[0].messageCount, 1)
+    assert.equal((await engine.importSessions({ dshHome, scanId: pdScan1.scanId })).summary.imported, 1)
+
+    pdWriter.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?)').run('pm2', 'wal-pd', 2, 'assistant', 'Second PD WAL', 1735630002000)
+    pdWriter.prepare('UPDATE sessions SET updated_at = ? WHERE id = ?').run(1735630002000, 'wal-pd')
+
+    const pdScan2 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['pi-desktop'], customDir: pdDir, useWorker: false })
+    assert.equal(pdScan2.items[0].status, 'appendable', 'Pi Desktop WAL append must invalidate cache and report appendable')
+    assert.equal(pdScan2.items[0].messageCount, 2)
+
+    // 3. 400-message JSONL (>128 KiB): same-length middle edit + restored mtime must NOT report imported
+    const jsonlDir = join(root, 'i1-jsonl')
+    await mkdir(jsonlDir, { recursive: true })
+    const jsonlPath = join(jsonlDir, 'rollout-400.jsonl')
+    const lines = [JSON.stringify({ type: 'session_meta', timestamp: 1735631000000, payload: { id: 'mid-400', cwd: homeDir } })]
+    for (let i = 0; i < 400; i += 1) {
+      lines.push(JSON.stringify({
+        type: 'event_msg',
+        timestamp: 1735631000000 + (i + 1) * 1000,
+        payload: {
+          type: i % 2 === 0 ? 'user_message' : 'agent_message',
+          message: `Message ${String(i).padStart(3, '0')}: ${'A'.repeat(380)}`,
+        },
+      }))
+    }
+    const originalText = `${lines.join('\n')}\n`
+    assert.ok(Buffer.byteLength(originalText, 'utf8') > 128 * 1024)
+    await writeFile(jsonlPath, originalText, 'utf8')
+    const origStat = await stat(jsonlPath)
+
+    const jScan1 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: jsonlDir, useWorker: false })
+    assert.equal(jScan1.items[0].messageCount, 400)
+    assert.equal((await engine.importSessions({ dshHome, scanId: jScan1.scanId })).summary.imported, 1)
+
+    // Edit middle line 200 with exact same byte length and restore atime/mtime
+    const mutatedLines = [...lines]
+    mutatedLines[201] = mutatedLines[201].replace('AAAAAAAAAA', 'BBBBBBBBBB')
+    const mutatedText = `${mutatedLines.join('\n')}\n`
+    assert.equal(Buffer.byteLength(mutatedText, 'utf8'), Buffer.byteLength(originalText, 'utf8'))
+    await writeFile(jsonlPath, mutatedText, 'utf8')
+    await utimes(jsonlPath, origStat.atime, origStat.mtime)
+
+    const jScan2 = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: jsonlDir, useWorker: false })
+    assert.notEqual(jScan2.items[0].status, 'imported', 'mid-file equal-length mutation with restored mtime must not falsely report imported')
+    assert.equal(jScan2.items[0].status, 'new')
+  } finally {
+    try { ocWriter?.close() } catch {}
+    try { pdWriter?.close() } catch {}
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('I2 regression: 500 imported OpenCode sessions rescan after 1 row time_updated mutation runs off-main-thread (EL delay <= 25ms) with minimal SQL prepares', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { DatabaseSync } = await import('node:sqlite')
+  const { monitorEventLoopDelay } = await import('node:perf_hooks')
+  const engine = new SessionImportEngine()
+  try {
+    const ocDir = join(root, 'i2-oc-500')
+    await mkdir(ocDir, { recursive: true })
+    const dbPath = join(ocDir, 'opencode.db')
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, type TEXT, data TEXT, time_created INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, type TEXT, data TEXT, time_created INTEGER);
+    `)
+    const insS = db.prepare('INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)')
+    const insM = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+    const insP = db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)')
+    db.exec('BEGIN')
+    for (let s = 0; s < 500; s += 1) {
+      const sid = `i2-oc-${s}`
+      const t0 = 1735640000000 + s * 5000
+      insS.run(sid, `OC ${s}`, homeDir, t0, t0 + 1000)
+      for (let m = 0; m < 4; m += 1) {
+        const mid = `i2-m-${s}-${m}`
+        const role = m % 2 === 0 ? 'user' : 'assistant'
+        insM.run(mid, sid, role, 'chat', JSON.stringify({ role }), t0 + m * 100)
+        insP.run(`i2-p-${s}-${m}`, mid, 'text', JSON.stringify({ type: 'text', text: `${role} ${s}:${m}` }), t0 + m * 100)
+      }
+    }
+    db.exec('COMMIT')
+    db.close()
+
+    const first = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: true })
+    assert.equal(first.items.length, 500)
+    const imp = await engine.importSessions({ dshHome, scanId: first.scanId })
+    assert.equal(imp.summary.imported, 500)
+
+    // Mutate 1 row's time_updated
+    const mutDb = new DatabaseSync(dbPath)
+    mutDb.prepare('UPDATE session SET time_updated = time_updated + 5000 WHERE id = ?').run('i2-oc-0')
+    mutDb.close()
+
+    // Track main-thread SQLite prepare calls and event-loop delay during worker rescan
+    const origPrepare = DatabaseSync.prototype.prepare
+    let mainThreadPrepares = 0
+    DatabaseSync.prototype.prepare = function (...args) {
+      mainThreadPrepares += 1
+      return origPrepare.apply(this, args)
+    }
+    const h = monitorEventLoopDelay({ resolution: 1 })
+    h.enable()
+    let rescan
+    try {
+      rescan = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: true })
+    } finally {
+      h.disable()
+      DatabaseSync.prototype.prepare = origPrepare
+    }
+
+    const maxDelayMs = h.max / 1e6
+    assert.equal(rescan.items.length, 500)
+    assert.equal(rescan.countsByStatus.imported, 500)
+    assert.equal(mainThreadPrepares, 0, `Worker rescan must execute 0 main-thread SQL prepares, got ${mainThreadPrepares}`)
+    assert.ok(maxDelayMs <= 25, `Expected main-thread max EL delay <= 25ms, got ${maxDelayMs.toFixed(2)}ms`)
+  } finally {
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('I3 regression: binds independent authorizedRoot per constituent file across two roots and revalidates maxFileBytes before cache hit', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { upsertSavedDir, readV4SessionFile } = await import('../src/index.ts')
+  const engine = new SessionImportEngine()
+  try {
+    // 1. Parent rollout in rootA, child rollout in rootB (both registered via L3 saved dirs)
+    const rootA = join(root, 'i3-root-a')
+    const rootB = join(root, 'i3-root-b')
+    await mkdir(rootA, { recursive: true })
+    await mkdir(rootB, { recursive: true })
+    await writeFile(
+      join(rootA, 'rollout-parent.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735650000000, payload: { id: 'cross-root-parent', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735650000100, payload: { type: 'user_message', message: 'From Root A' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(rootB, 'rollout-child.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735650000200, payload: { id: 'cross-root-child', parent_id: 'cross-root-parent', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735650000300, payload: { type: 'agent_message', message: 'From Root B' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await upsertSavedDir(dshHome, { path: rootA, enabled: true })
+    await upsertSavedDir(dshHome, { path: rootB, enabled: true })
+
+    const scanCross = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], fixedDrives: [], useWorker: false })
+    assert.equal(scanCross.items.length, 1)
+    assert.equal(scanCross.items[0].messageCount, 2)
+    const impCross = await engine.importSessions({ dshHome, scanId: scanCross.scanId, keys: ['codex:cross-root-parent'] })
+    assert.equal(impCross.summary.imported, 1, 'cross-root parent+child session must import cleanly')
+    const decoded = await readV4SessionFile(impCross.results[0].artifactPath)
+    const serialized = JSON.stringify(decoded.events)
+    assert.ok(serialized.includes('From Root A') && serialized.includes('From Root B'))
+
+    // 2. Lowering maxFileBytes must NOT serve a stale cached summary
+    const dirPolicy = join(root, 'i3-policy')
+    await mkdir(dirPolicy, { recursive: true })
+    await writeFile(
+      join(dirPolicy, 'rollout-policy.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735651000000, payload: { id: 'policy-s', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735651000100, payload: { type: 'user_message', message: 'P'.repeat(4000) } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const bigLimit = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dirPolicy, maxFileBytes: 64 * 1024, useWorker: false })
+    assert.equal(bigLimit.items.length, 1)
+
+    const smallLimit = await engine.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dirPolicy, maxFileBytes: 512, useWorker: false })
+    assert.equal(smallLimit.items.length, 0, 'lowering maxFileBytes must reject oversized file instead of hitting cache')
+    assert.equal(smallLimit.cacheHits, 0)
+    assert.ok(smallLimit.warnings.some((w) => /exceeds safety size limit/i.test(w.message)))
+  } finally {
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('I4 regression: crash between target V4 file creation and final index rename adopts existing artifact on retry with strictly 1 target session', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { listExistingTargetSessionIds, persistNewV4Session, deriveTargetSessionId, saveDedupIndex, makeDedupKey } = await import('../src/index.ts')
+  const engine1 = new SessionImportEngine()
+  const engine2 = new SessionImportEngine()
+  try {
+    const dir = join(root, 'i4-crash')
+    await mkdir(dir, { recursive: true })
+    await writeFile(
+      join(dir, 'rollout-crash.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735660000000, payload: { id: 'crash-1', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735660000100, payload: { type: 'user_message', message: 'Survive crash cleanly' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    const scan1 = await engine1.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir, useWorker: false })
+    assert.equal(scan1.items.length, 1)
+
+    // Simulate crash snapshot: inProgress intent persisted + target V4 artifact written to disk,
+    // but process died BEFORE final dedup index rename committed completion.
+    const detId = deriveTargetSessionId('codex', 'crash-1')
+    await saveDedupIndex(dshHome, {
+      schemaVersion: 1,
+      entries: {
+        [makeDedupKey('codex', 'crash-1')]: {
+          source: 'codex',
+          sourceSessionId: 'crash-1',
+          targetSessionId: detId,
+          messageCount: 1,
+          prefixHash: '',
+          lastSeq: -1,
+          inProgress: true,
+          updatedAt: Date.now(),
+        },
+      },
+    })
+    await persistNewV4Session({
+      dshHome,
+      targetSessionId: detId,
+      session: {
+        source: 'codex',
+        sourceSessionId: 'crash-1',
+        title: 'Survive crash cleanly',
+        cwd: homeDir,
+        createdAt: 1735660000000,
+        updatedAt: 1735660000100,
+        sourcePaths: [join(dir, 'rollout-crash.jsonl')],
+        messages: [{ role: 'user', content: 'Survive crash cleanly', timestamp: 1735660000100 }],
+      },
+      compression: 'zstd',
+    })
+
+    // Fresh engine restarts, scans, and retries import -> must adopt detId and keep strictly 1 target session on disk
+    const scan2 = await engine2.scan({ dshHome, homeDir, env: {}, sources: ['codex'], customDir: dir, useWorker: false })
+    assert.equal(scan2.items[0].status, 'new')
+    const retry = await engine2.importSessions({ dshHome, scanId: scan2.scanId, keys: ['codex:crash-1'] })
+    assert.equal(retry.summary.imported, 1)
+    assert.equal(retry.results[0].targetSessionId, detId)
+
+    const targetIds = await listExistingTargetSessionIds(dshHome)
+    assert.equal(targetIds.size, 1, `Expected strictly 1 target session on disk, found ${[...targetIds].join(', ')}`)
+    assert.ok(targetIds.has(detId))
+  } finally {
+    await engine1.dispose()
+    await engine2.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('I5 regression: ScanWorkerHost isolates old worker exit from new tasks and immediately terminates worker on AbortSignal cancel', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { ScanWorkerHost } = await import('../src/index.ts')
+  const host = new ScanWorkerHost()
+  try {
+    const dir = join(root, 'i5-worker')
+    await mkdir(dir, { recursive: true })
+    for (let i = 0; i < 40; i += 1) {
+      await writeFile(
+        join(dir, `rollout-${String(i).padStart(3, '0')}.jsonl`),
+        [
+          JSON.stringify({ type: 'session_meta', timestamp: 1735670000000 + i * 1000, payload: { id: `w-${i}`, cwd: homeDir } }),
+          JSON.stringify({ type: 'event_msg', timestamp: 1735670000100 + i * 1000, payload: { type: 'user_message', message: `Task ${i}` } }),
+        ].join('\n') + '\n',
+        'utf8',
+      )
+    }
+
+    const req = (scanId) => ({
+      scanId,
+      homeDir,
+      dshHome,
+      env: {},
+      platform: process.platform,
+      sources: ['codex'],
+      customDir: dir,
+      extraRootsBySource: {},
+      sharedExtraRoots: [],
+      activeSessionIds: [],
+      maxFileBytes: 64 * 1024 * 1024,
+      existingWorkspaces: [],
+    })
+
+    // 1. Cancel via AbortSignal -> worker is terminated immediately (hasLiveWorker === false)
+    const ac = new AbortController()
+    const abortedPromise = host.runScan(req('cancel-1'), { signal: ac.signal, useWorker: true })
+    ac.abort()
+    await assert.rejects(() => abortedPromise, (err) => err?.code === 'SCAN_ABORTED')
+    assert.equal(host.hasLiveWorker, false, 'cancelled scan must terminate worker immediately without waiting for idle timeout')
+
+    // 2. Immediately launch a fresh scan while old worker exit event settles -> must succeed cleanly
+    const fresh = await host.runScan(req('fresh-2'), { useWorker: true })
+    assert.equal(fresh.descriptors.length, 40)
+  } finally {
+    await host.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('I7 regression: normalizeUserPath rejects mixed-separator Windows UNC and Win32 device paths', async () => {
+  const { normalizeUserPath } = await import('../src/index.ts')
+  for (const unsafe of [
+    '/\\server\\share',
+    '\\/?\\C:\\foo',
+    '//./pipe/test',
+    '\\\\?/C:/bar',
+    '/\\?\\C:/baz',
+    '\\/.\\PhysicalDrive0',
+  ]) {
+    assert.throws(
+      () => normalizeUserPath(unsafe),
+      (err) => err?.code === 'UNSAFE_PATH',
+      `Expected UNSAFE_PATH for ${unsafe}`,
+    )
+  }
+})
+
+it('I9 regression: L4 slow-drive timeout cancels underlying realpath->lstat chain with strictly 0 lstat calls after timeout', async () => {
+  const { root, homeDir } = await makeTempSandbox()
+  const { probeNonSystemFixedDrives } = await import('../src/index.ts')
+  try {
+    const slowDriveDir = join(root, 'slow-drive-d')
+    await mkdir(slowDriveDir, { recursive: true })
+    let lstatCalls = 0
+    const timedOut = []
+
+    const t0 = performance.now()
+    const hits = await probeNonSystemFixedDrives({
+      fixedDrives: ['D:\\'],
+      homeDir,
+      env: { SystemDrive: 'C:', USER: 'tester' },
+      driveTimeoutMs: 1_500,
+      driveRootMapper: () => slowDriveDir,
+      onDriveTimeout: (drive) => timedOut.push(drive),
+      fsOps: {
+        realpath: async (p) => {
+          await new Promise((res) => {
+            const tm = setTimeout(res, 1_600)
+            tm.unref()
+          })
+          return p
+        },
+        lstat: async () => {
+          lstatCalls += 1
+          throw new Error('must not be called after timeout')
+        },
+      },
+    })
+    const elapsedMs = performance.now() - t0
+    assert.deepEqual(hits, [])
+    assert.deepEqual(timedOut, ['D:\\'])
+    assert.ok(elapsedMs >= 1_400 && elapsedMs < 1_900, `Expected ~1500ms timeout return, got ${elapsedMs.toFixed(1)}ms`)
+
+    // Wait past the 1,600ms delayed realpath resolution and confirm strictly 0 lstat calls occurred
+    await new Promise((res) => setTimeout(res, 250))
+    assert.equal(lstatCalls, 0, `Expected strictly 0 lstat calls after L4 timeout, got ${lstatCalls}`)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
