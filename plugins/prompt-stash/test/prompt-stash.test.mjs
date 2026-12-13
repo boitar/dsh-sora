@@ -1399,7 +1399,128 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
         await rm(dir, { recursive: true, force: true })
       }
     })
+
+    it('I5 regression: immediate retry after FRAME_TOO_LARGE SIGKILL succeeds cleanly without stale child close rejecting new request', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'dsh-sora-rootfs-i5-'))
+      const markerPath = join(dir, 'spawn-count.txt')
+      const helperScript = await writeMockHelperScript(
+        dir,
+        `
+        import { existsSync, writeFileSync } from 'node:fs'
+        import { createInterface } from 'node:readline'
+        const marker = ${JSON.stringify(markerPath)}
+        const isFirstSpawn = !existsSync(marker)
+        if (isFirstSpawn) writeFileSync(marker, '1', 'utf8')
+        const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+        rl.on('line', (line) => {
+          const req = JSON.parse(line)
+          if (isFirstSpawn) {
+            // Exceed 64 KiB frame limit to trigger failFrameTooLarge + SIGKILL
+            process.stdout.write(Buffer.alloc(128 * 1024, 0x41))
+            return
+          }
+          // Second spawn: delay slightly so old child's async 'close' event races while this request is pending
+          setTimeout(() => {
+            process.stdout.write(JSON.stringify({ id: req.id, ok: true, pong: true }) + '\\n')
+          }, 40)
+        })
+        `,
+      )
+      const client = new RootFSHelperClient(helperScript, dir, 'prompt-stash', {
+        maxFrameBytes: 64 * 1024,
+      })
+      try {
+        await assert.rejects(
+          () => client.ping(),
+          (err) => err instanceof RootFSProtocolError && err.code === 'FRAME_TOO_LARGE',
+        )
+        // Immediately fire second request on fresh replacement helper while old child's close event settles
+        await client.ping()
+      } finally {
+        await client.close()
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
   })
+})
+
+it('M2 regression: observeRightbarHostLayout rebinds cleanly when parent layout container replaces the rightbar host node', async () => {
+  const { observeRightbarHostLayout } = await import('../src/client/index.ts')
+
+  const makeEl = (id, parent = null) => ({
+    nodeType: 1,
+    id,
+    isConnected: true,
+    parentElement: parent,
+    matches: () => id.startsWith('host'),
+    querySelector: () => null,
+  })
+
+  const parent = makeEl('layout-parent', null)
+  let currentHost = makeEl('host-1', parent)
+  let currentTarget = makeEl('target-1', currentHost)
+  let layoutChanges = 0
+
+  const observedNodes = []
+  let activeCallback = null
+  class FakeMutationObserver {
+    constructor(cb) {
+      this.cb = cb
+      activeCallback = cb
+      this.targets = new Set()
+    }
+    observe(node) {
+      this.targets.add(node)
+      observedNodes.push(node)
+    }
+    disconnect() {
+      this.targets.clear()
+    }
+  }
+
+  const roObserved = []
+  class FakeResizeObserver {
+    constructor(cb) { this.cb = cb }
+    observe(node) { roObserved.push(node) }
+    disconnect() {}
+  }
+
+  const dispose = observeRightbarHostLayout({
+    findElements: () => ({ host: currentHost, target: currentTarget }),
+    nodeTouchesRightbar: (n) => Boolean(n && typeof n.id === 'string' && n.id.startsWith('host')),
+    onLayoutChange: () => { layoutChanges += 1 },
+    MutationObserverCtor: FakeMutationObserver,
+    ResizeObserverCtor: FakeResizeObserver,
+  })
+
+  try {
+    assert.ok(observedNodes.includes(currentHost), 'must observe initial host')
+    assert.ok(observedNodes.includes(parent), 'must observe stable layout parent container')
+
+    // Parent replaces the entire rightbar host with a freshly constructed host-2 node
+    const oldHost = currentHost
+    oldHost.isConnected = false
+    const newHost = makeEl('host-2', parent)
+    const newTarget = makeEl('target-2', newHost)
+    currentHost = newHost
+    currentTarget = newTarget
+
+    // Deliver parent childList mutation (oldHost removed, newHost added)
+    activeCallback([
+      {
+        type: 'childList',
+        target: parent,
+        removedNodes: [oldHost],
+        addedNodes: [newHost],
+      },
+    ])
+
+    assert.equal(layoutChanges, 1, 'replacing rightbar host via parent must trigger layout re-measure')
+    assert.ok(observedNodes.includes(newHost), 'must rebind MutationObserver to new host-2')
+    assert.ok(roObserved.includes(newHost), 'must rebind ResizeObserver to new host-2')
+  } finally {
+    dispose()
+  }
 })
 
 it('commits the initial snapshot and clears only the unchanged composer after delayed POST', async () => {

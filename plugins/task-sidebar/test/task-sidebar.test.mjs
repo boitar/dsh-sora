@@ -1116,3 +1116,66 @@ test('bulk changes skip FLIP without remeasuring rows', async () => {
   const prev = new Map([['old', { top: 0, height: 10, section: 'a' }]])
   animateFlipRows({ querySelectorAll() { assert.fail('bulk animation') } }, prev, boxes)()
 })
+
+test('M1 regression: scheduleLongWakeTimer chains bounded chunks for >24.85d snooze and wakes accurately without dependency changes', async () => {
+  const { scheduleLongWakeTimer, MAX_WAKE_TIMEOUT_CHUNK_MS } = await import('../src/client/index.ts')
+
+  const DAY_MS = 24 * 60 * 60 * 1000
+  let fakeNow = 1_735_000_000_000
+  const targetMs = fakeNow + 30 * DAY_MS // 30 days > 24.85 days (2,147,483,647 ms)
+  const scheduledDelays = []
+  let pendingFn = null
+  let nextId = 1
+  let clearedCount = 0
+  const wokenAt = []
+
+  const cancel = scheduleLongWakeTimer(targetMs, (ts) => wokenAt.push(ts), {
+    now: () => fakeNow,
+    setTimeoutFn: (fn, ms) => {
+      scheduledDelays.push(ms)
+      pendingFn = fn
+      return nextId++
+    },
+    clearTimeoutFn: () => {
+      clearedCount += 1
+      pendingFn = null
+    },
+  })
+
+  // Advance simulated clock one chunk at a time until wake fires
+  let guard = 0
+  while (pendingFn && guard < 100) {
+    guard += 1
+    const delay = scheduledDelays[scheduledDelays.length - 1]
+    assert.ok(delay <= MAX_WAKE_TIMEOUT_CHUNK_MS, `delay ${delay} exceeded bounded chunk ${MAX_WAKE_TIMEOUT_CHUNK_MS}`)
+    assert.ok(delay <= 2_147_483_647, `delay ${delay} exceeded 32-bit timer cap`)
+    fakeNow += delay
+    const fn = pendingFn
+    pendingFn = null
+    fn()
+  }
+
+  assert.equal(wokenAt.length, 1, 'must fire onWake exactly once when 30-day target is reached')
+  assert.ok(wokenAt[0] >= targetMs, 'wake timestamp must be at or after targetMs')
+  assert.ok(scheduledDelays.length >= 30, `expected >= 30 chained 24h chunks, got ${scheduledDelays.length}`)
+  cancel()
+
+  // Also verify mid-chain cancellation prevents subsequent wake
+  let cancelledWake = 0
+  const cancelMid = scheduleLongWakeTimer(fakeNow + 40 * DAY_MS, () => { cancelledWake += 1 }, {
+    now: () => fakeNow,
+    setTimeoutFn: (fn, ms) => {
+      pendingFn = fn
+      return nextId++
+    },
+    clearTimeoutFn: () => {
+      clearedCount += 1
+      pendingFn = null
+    },
+  })
+  assert.ok(pendingFn !== null)
+  cancelMid()
+  assert.equal(pendingFn, null)
+  assert.equal(cancelledWake, 0)
+  assert.ok(clearedCount >= 1)
+})

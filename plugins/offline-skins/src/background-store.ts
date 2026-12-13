@@ -17,7 +17,7 @@
  * @module @dsh-sora/dsh-offline-skins/background-store
  */
 
-import { randomBytes, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, mkdir, open, readdir, realpath, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
@@ -57,10 +57,20 @@ export interface CustomBackgroundSettings {
   readonly surfaceOpacity: number
 }
 
+export interface BackgroundFileIdentity {
+  readonly dev: string
+  readonly ino: string
+  readonly size: number
+  readonly mtimeNs: string
+  readonly ctimeNs: string
+  readonly sha256: string
+}
+
 export interface CustomBackgroundState extends CustomBackgroundSettings {
   readonly fileName: string
   readonly mimeType: AllowedBackgroundMimeType
   readonly revision: string
+  readonly fileIdentity?: BackgroundFileIdentity
 }
 
 export interface DetectedImageType {
@@ -210,10 +220,33 @@ export function validatePersistedBackgroundState(raw: unknown): CustomBackground
   const checked = validateBackgroundSettingsUpdate(obj, DEFAULT_BACKGROUND_SETTINGS)
   if (!checked.ok) return null
 
+  let fileIdentity: BackgroundFileIdentity | undefined
+  if (obj.fileIdentity && typeof obj.fileIdentity === 'object' && !Array.isArray(obj.fileIdentity)) {
+    const id = obj.fileIdentity as Record<string, unknown>
+    if (
+      typeof id.dev === 'string' && /^\d+$/.test(id.dev)
+      && typeof id.ino === 'string' && /^\d+$/.test(id.ino)
+      && typeof id.size === 'number' && Number.isSafeInteger(id.size) && id.size >= 0
+      && typeof id.mtimeNs === 'string' && /^-?\d+$/.test(id.mtimeNs)
+      && typeof id.ctimeNs === 'string' && /^-?\d+$/.test(id.ctimeNs)
+      && typeof id.sha256 === 'string' && /^[a-f0-9]{64}$/.test(id.sha256)
+    ) {
+      fileIdentity = {
+        dev: id.dev,
+        ino: id.ino,
+        size: id.size,
+        mtimeNs: id.mtimeNs,
+        ctimeNs: id.ctimeNs,
+        sha256: id.sha256,
+      }
+    }
+  }
+
   return {
     fileName: obj.fileName as CustomBackgroundState['fileName'],
     mimeType: expectedMime,
     revision: obj.revision,
+    ...(fileIdentity ? { fileIdentity } : {}),
     ...checked.settings,
   }
 }
@@ -430,6 +463,8 @@ export interface VerifiedBackgroundFileMeta {
   readonly size: number
   readonly dev: bigint
   readonly ino: bigint
+  readonly mtimeNs: bigint
+  readonly ctimeNs: bigint
 }
 
 async function withVerifiedBinaryFile<T>(
@@ -533,7 +568,23 @@ export async function statBoundedBinaryFile(
     size: Number(fhStat.size),
     dev: fhStat.dev,
     ino: fhStat.ino,
+    mtimeNs: fhStat.mtimeNs ?? 0n,
+    ctimeNs: fhStat.ctimeNs ?? 0n,
   }))
+}
+
+export function backgroundFileIdentityMatches(
+  expected: BackgroundFileIdentity | undefined,
+  actual: VerifiedBackgroundFileMeta,
+): boolean {
+  if (!expected) return false
+  return (
+    expected.size === actual.size
+    && expected.dev === actual.dev.toString()
+    && expected.ino === actual.ino.toString()
+    && expected.mtimeNs === actual.mtimeNs.toString()
+    && expected.ctimeNs === actual.ctimeNs.toString()
+  )
 }
 
 /**
@@ -560,15 +611,21 @@ export async function writeBackgroundImageAtomic(
   dshHome: string,
   buffer: Buffer,
   detected: DetectedImageType,
-): Promise<{ readonly fileName: string; readonly mimeType: DetectedImageType['mimeType']; readonly revision: string }> {
+): Promise<{
+  readonly fileName: string
+  readonly mimeType: DetectedImageType['mimeType']
+  readonly revision: string
+  readonly fileIdentity: BackgroundFileIdentity
+}> {
   const verified = await verifyBackgroundDirChain(dshHome, true)
   if (!verified) {
     throw new Error('Unable to prepare backgrounds directory')
   }
-  const { bgDir } = verified
+  const { bgDir, realBgDir } = verified
   const revision = randomBytes(8).toString('hex')
   const fileName = 'custom-bg-' + revision + '.' + detected.ext
   const targetPath = join(bgDir, fileName)
+  const sha256 = createHash('sha256').update(buffer).digest('hex')
 
   // Refuse if an existing target leaf is a symlink
   try {
@@ -611,10 +668,24 @@ export async function writeBackgroundImageAtomic(
     throw err
   }
 
+  const finalMeta = await statBoundedBinaryFile(
+    join(realBgDir, fileName),
+    Math.max(MAX_BACKGROUND_IMAGE_BYTES, buffer.length),
+    realBgDir,
+  )
+
   return {
     fileName,
     mimeType: detected.mimeType,
     revision,
+    fileIdentity: {
+      dev: finalMeta.dev.toString(),
+      ino: finalMeta.ino.toString(),
+      size: finalMeta.size,
+      mtimeNs: finalMeta.mtimeNs.toString(),
+      ctimeNs: finalMeta.ctimeNs.toString(),
+      sha256,
+    },
   }
 }
 

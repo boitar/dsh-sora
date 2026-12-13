@@ -218,6 +218,65 @@ export {
 export { TaskSidebarRail } from './rail-view.ts'
 export * from '../core/rules.ts'
 
+export const MAX_WAKE_TIMEOUT_CHUNK_MS = 24 * 60 * 60 * 1000 // 24h (< 2^31-1 ms 32-bit timer cap)
+
+/**
+ * Schedule a one-shot wake callback for an arbitrarily distant timestamp
+ * (including snoozes > 24.85 days / 2,147,483,647 ms) by chaining bounded
+ * `setTimeout` chunks until `now() >= targetMs`, without depending on React
+ * dependency changes to re-arm (M1).
+ */
+export function scheduleLongWakeTimer(
+  targetMs: number,
+  onWake: (nowMs: number) => void,
+  options?: {
+    readonly now?: () => number
+    readonly setTimeoutFn?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+    readonly clearTimeoutFn?: (id: ReturnType<typeof setTimeout>) => void
+    readonly maxChunkMs?: number
+  },
+): () => void {
+  const nowFn = options?.now ?? (() => Date.now())
+  const setTimer = options?.setTimeoutFn ?? ((fn: () => void, ms: number) => setTimeout(fn, ms))
+  const clearTimer = options?.clearTimeoutFn ?? ((id: ReturnType<typeof setTimeout>) => clearTimeout(id))
+  const maxChunkMs = Math.max(1_000, Math.min(options?.maxChunkMs ?? MAX_WAKE_TIMEOUT_CHUNK_MS, 2_147_000_000))
+
+  let cancelled = false
+  let activeTimer: ReturnType<typeof setTimeout> | null = null
+
+  const arm = (): void => {
+    if (cancelled) return
+    const remaining = targetMs - nowFn() + 25
+    if (remaining <= maxChunkMs) {
+      activeTimer = setTimer(() => {
+        activeTimer = null
+        if (cancelled) return
+        const current = nowFn()
+        if (current < targetMs) {
+          arm()
+          return
+        }
+        onWake(current)
+      }, Math.max(20, remaining))
+    } else {
+      activeTimer = setTimer(() => {
+        activeTimer = null
+        if (cancelled) return
+        arm()
+      }, maxChunkMs)
+    }
+  }
+
+  arm()
+  return () => {
+    cancelled = true
+    if (activeTimer !== null) {
+      clearTimer(activeTimer)
+      activeTimer = null
+    }
+  }
+}
+
 export const inject = ['slots', 'locale']
 export const LOCALE_NAMESPACE = 'dshSoraTaskSidebar'
 export const API_STATE_URL = './api/dsh-sora/task-sidebar/state'
@@ -735,11 +794,9 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
     React.useEffect(() => {
       if (normalized.nextWakeAtMs === null) return
-      const delay = Math.max(20, Math.min(normalized.nextWakeAtMs - Date.now() + 25, 2_147_000_000))
-      const timer = setTimeout(() => {
-        setNowMs(Date.now())
-      }, delay)
-      return () => clearTimeout(timer)
+      return scheduleLongWakeTimer(normalized.nextWakeAtMs, (ts) => {
+        setNowMs(ts)
+      })
     }, [normalized.nextWakeAtMs])
 
     React.useEffect(() => {

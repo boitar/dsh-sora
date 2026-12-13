@@ -164,6 +164,140 @@ interface OverlaySlotProps {
   readonly addFiles?: (files: readonly File[]) => string | null
 }
 
+export interface RightbarHostElementsLike {
+  readonly host: HTMLElement | null
+  readonly target: HTMLElement | null
+}
+
+/**
+ * Observe the rightbar host/target AND the stable parent layout container via
+ * lightweight `childList` observation so when the host element itself is
+ * replaced or recreated by its parent container, stale observers detach and
+ * rebind cleanly to the newly mounted host (M2).
+ */
+export function observeRightbarHostLayout(options: {
+  readonly findElements: () => RightbarHostElementsLike
+  readonly nodeTouchesRightbar: (node: Node) => boolean
+  readonly onLayoutChange: () => void
+  readonly MutationObserverCtor?: typeof MutationObserver
+  readonly ResizeObserverCtor?: typeof ResizeObserver
+  readonly fallbackRoot?: Node | null
+}): () => void {
+  const MOCtor = options.MutationObserverCtor
+    ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : undefined)
+  const ROCtor = options.ResizeObserverCtor
+    ?? (typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined)
+
+  let observedHost: HTMLElement | null = null
+  let observedParent: HTMLElement | null = null
+  let observedTarget: HTMLElement | null = null
+  const ro = ROCtor ? new ROCtor(options.onLayoutChange) : null
+
+  const attrFilter = ['style', 'data-rightbar-collapsed', 'data-sidebar-right-open', 'class']
+
+  const bindObservers = () => {
+    const { host, target } = options.findElements()
+    const parent = host?.parentElement ?? null
+    if (
+      host === observedHost
+      && target === observedTarget
+      && parent === observedParent
+      && observedHost !== null
+    ) {
+      return
+    }
+    mo?.disconnect()
+    ro?.disconnect()
+    observedHost = host
+    observedParent = parent
+    observedTarget = target
+    if (host) {
+      mo?.observe(host, {
+        attributes: true,
+        childList: true,
+        subtree: false,
+        attributeFilter: attrFilter,
+      })
+      if (parent && parent !== host) {
+        // Lightweight shallow childList observer on the stable parent layout
+        // container catches whole-host replacement or unmount/remount.
+        mo?.observe(parent, {
+          childList: true,
+          subtree: false,
+        })
+      }
+      if (target && target !== host) {
+        mo?.observe(target, {
+          attributes: true,
+          subtree: false,
+          attributeFilter: attrFilter,
+        })
+      }
+      ro?.observe(host)
+      if (target && target !== host) {
+        ro?.observe(target)
+      }
+    } else {
+      const rootNode = options.fallbackRoot !== undefined
+        ? options.fallbackRoot
+        : (typeof document !== 'undefined' ? document.body : null)
+      if (rootNode) {
+        mo?.observe(rootNode, {
+          childList: true,
+          subtree: true,
+        })
+      }
+    }
+  }
+
+  const mo = MOCtor
+    ? new MOCtor((records) => {
+        if (!observedHost) {
+          const found = records.some((rec) =>
+            Array.from(rec.addedNodes).some(options.nodeTouchesRightbar),
+          )
+          if (!found) return
+          bindObservers()
+          options.onLayoutChange()
+          return
+        }
+        if (observedHost && !observedHost.isConnected) {
+          bindObservers()
+          options.onLayoutChange()
+          return
+        }
+        const relevant = records.some((rec) => {
+          if (rec.type === 'attributes') return true
+          if (observedParent && rec.target === observedParent) {
+            for (const n of rec.removedNodes) {
+              if (n === observedHost || options.nodeTouchesRightbar(n)) return true
+            }
+            for (const n of rec.addedNodes) {
+              if (options.nodeTouchesRightbar(n)) return true
+            }
+            return false
+          }
+          for (const n of rec.addedNodes) {
+            if (options.nodeTouchesRightbar(n)) return true
+          }
+          for (const n of rec.removedNodes) {
+            if (options.nodeTouchesRightbar(n)) return true
+          }
+          return false
+        })
+        if (!relevant) return
+        bindObservers()
+        options.onLayoutChange()
+      })
+    : null
+
+  bindObservers()
+  return () => {
+    mo?.disconnect()
+    ro?.disconnect()
+  }
+}
+
 export interface PromptStashClientContext {
   readonly locale?: LocaleServiceLike
   readonly slots?: SlotRegistryLike
@@ -1256,88 +1390,17 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
         return Boolean(el.matches?.(RIGHTBAR_SELECTOR) || el.querySelector?.(RIGHTBAR_SELECTOR))
       }
 
-      let observedHost: HTMLElement | null = null
-      let observedTarget: HTMLElement | null = null
-      let ro: ResizeObserver | null = null
-      if (typeof ResizeObserver !== 'undefined') {
-        ro = new ResizeObserver(scheduleMeasure)
-      }
-
-      const mo = new MutationObserver((records) => {
-        if (!observedHost) {
-          // Waiting for initial rightbar container mount: ignore unrelated DOM mutations.
-          const found = records.some((rec) =>
-            Array.from(rec.addedNodes).some(nodeTouchesRightbar),
-          )
-          if (!found) return
-          bindObservers()
-          scheduleMeasure()
-          return
-        }
-        if (observedHost && !observedHost.isConnected) {
-          bindObservers()
-          scheduleMeasure()
-          return
-        }
-        const relevant = records.some((rec) => {
-          if (rec.type === 'attributes') return true
-          for (const n of rec.addedNodes) {
-            if (nodeTouchesRightbar(n)) return true
-          }
-          for (const n of rec.removedNodes) {
-            if (nodeTouchesRightbar(n)) return true
-          }
-          return false
-        })
-        if (!relevant) return
-        bindObservers()
-        scheduleMeasure()
+      const cleanup = observeRightbarHostLayout({
+        findElements: findRightbarElements,
+        nodeTouchesRightbar,
+        onLayoutChange: scheduleMeasure,
       })
 
-      const bindObservers = () => {
-        const { host, target } = findRightbarElements()
-        if (host === observedHost && target === observedTarget && observedHost !== null) {
-          return
-        }
-        mo.disconnect()
-        ro?.disconnect()
-        observedHost = host
-        observedTarget = target
-        const attrFilter = ['style', 'data-rightbar-collapsed', 'data-sidebar-right-open', 'class']
-        if (host) {
-          mo.observe(host, {
-            attributes: true,
-            childList: true,
-            subtree: false,
-            attributeFilter: attrFilter,
-          })
-          if (target && target !== host) {
-            mo.observe(target, {
-              attributes: true,
-              subtree: false,
-              attributeFilter: attrFilter,
-            })
-          }
-          ro?.observe(host)
-          if (target && target !== host) {
-            ro?.observe(target)
-          }
-        } else if (document.body) {
-          // Narrow fallback until the rightbar shell mounts: only watch childList (no attribute churn).
-          mo.observe(document.body, {
-            childList: true,
-            subtree: true,
-          })
-        }
-      }
-
       measure()
-      bindObservers()
       window.addEventListener('resize', scheduleMeasure)
       return () => {
         window.removeEventListener('resize', scheduleMeasure)
-        mo.disconnect()
-        ro?.disconnect()
+        cleanup()
         if (rafId !== null) cancelAnimationFrame(rafId)
       }
     }, [])

@@ -18,7 +18,7 @@
  * @module @dsh-sora/dsh-offline-skins
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, open, readFile, realpath, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -28,6 +28,7 @@ import {
   CUSTOM_BG_FILENAME_RE,
   DEFAULT_BACKGROUND_SETTINGS,
   MAX_BACKGROUND_IMAGE_BYTES,
+  backgroundFileIdentityMatches,
   cleanupBackgroundFiles,
   detectImageMagic,
   etagMatches,
@@ -563,6 +564,7 @@ export function validateAppearanceStateUpdate(
         fileName: serverBackground.fileName,
         mimeType: serverBackground.mimeType,
         revision: serverBackground.revision,
+        ...(serverBackground.fileIdentity ? { fileIdentity: serverBackground.fileIdentity } : {}),
         ...checkedBg.settings,
       }
     } else {
@@ -801,6 +803,7 @@ export function apply(
                 fileName: written.fileName,
                 mimeType: written.mimeType,
                 revision: written.revision,
+                fileIdentity: written.fileIdentity,
                 ...prevSettings,
               },
               updatedAt: new Date().toISOString(),
@@ -868,24 +871,52 @@ export function apply(
         const fullPath = join(verifiedDir.realBgDir, bg.fileName)
         const parsedUrl = new URL(req.url ?? API_BACKGROUND_CURRENT_PATH, 'http://127.0.0.1')
         const versionQuery = parsedUrl.searchParams.get('v')
-        const cacheControl =
-          versionQuery === bg.revision
-            ? 'private, max-age=31536000, immutable'
-            : 'no-store'
 
-        const baseHeaders: Record<string, string> = {
-          'content-type': bg.mimeType,
-          'x-content-type-options': 'nosniff',
-          'content-security-policy': "default-src 'none'; sandbox",
-          etag: `"${bg.revision}"`,
-          'cache-control': cacheControl,
+        // Always verify `(dev, ino, size, mtimeNs, ctimeNs)` via zero-body stat first (I6).
+        let meta: VerifiedBackgroundFileMeta
+        try {
+          meta = await statBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code === 'ENOENT') {
+            sendJson(res, 404, { error: 'Custom background file missing' })
+            return
+          }
+          throw err
         }
 
-        const isNotModified = etagMatches(req.headers['if-none-match'], bg.revision)
-        if (isNotModified || method === 'HEAD') {
-          let meta: VerifiedBackgroundFileMeta
+        const identityIntact = backgroundFileIdentityMatches(bg.fileIdentity, meta)
+
+        if (identityIntact) {
+          const cacheControl =
+            versionQuery === bg.revision
+              ? 'private, max-age=31536000, immutable'
+              : 'no-store'
+          const headers: Record<string, string> = {
+            'content-type': bg.mimeType,
+            'x-content-type-options': 'nosniff',
+            'content-security-policy': "default-src 'none'; sandbox",
+            etag: `"${bg.revision}"`,
+            'cache-control': cacheControl,
+          }
+
+          if (etagMatches(req.headers['if-none-match'], bg.revision)) {
+            res.writeHead(304, headers)
+            res.end()
+            return
+          }
+          if (method === 'HEAD') {
+            res.writeHead(200, {
+              ...headers,
+              'content-length': String(meta.size),
+            })
+            res.end()
+            return
+          }
+
+          let buf: Buffer
           try {
-            meta = await statBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+            buf = await readBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
           } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code
             if (code === 'ENOENT') {
@@ -895,20 +926,17 @@ export function apply(
             throw err
           }
 
-          if (isNotModified) {
-            res.writeHead(304, baseHeaders)
-            res.end()
-            return
-          }
-
           res.writeHead(200, {
-            ...baseHeaders,
-            'content-length': String(meta.size),
+            ...headers,
+            'content-length': String(buf.length),
           })
-          res.end()
+          res.end(buf)
           return
         }
 
+        // File identity changed on disk (e.g. same-length in-place mutation modifying
+        // mtimeNs/ctimeNs) or legacy state lacks stored fileIdentity: safely read the
+        // live file and derive a fresh strong ETag from its actual SHA-256 content.
         let buf: Buffer
         try {
           buf = await readBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
@@ -921,8 +949,33 @@ export function apply(
           throw err
         }
 
+        const actualSha256 = createHash('sha256').update(buf).digest('hex')
+        const contentUnchanged = Boolean(bg.fileIdentity && actualSha256 === bg.fileIdentity.sha256)
+        const liveEtagToken = contentUnchanged ? bg.revision : `sha256-${actualSha256.slice(0, 32)}`
+        const headers: Record<string, string> = {
+          'content-type': bg.mimeType,
+          'x-content-type-options': 'nosniff',
+          'content-security-policy': "default-src 'none'; sandbox",
+          etag: `"${liveEtagToken}"`,
+          'cache-control': 'no-store',
+        }
+
+        if (etagMatches(req.headers['if-none-match'], liveEtagToken)) {
+          res.writeHead(304, headers)
+          res.end()
+          return
+        }
+        if (method === 'HEAD') {
+          res.writeHead(200, {
+            ...headers,
+            'content-length': String(buf.length),
+          })
+          res.end()
+          return
+        }
+
         res.writeHead(200, {
-          ...baseHeaders,
+          ...headers,
           'content-length': String(buf.length),
         })
         res.end(buf)

@@ -458,3 +458,63 @@ func TestMigrationBackupRotationKeepsLatestFiveAndProtectsUnrelatedFiles(t *test
 		}
 	}
 }
+
+func TestMigrationBackupRotationPreservesManualNamedBackups(t *testing.T) {
+	tmp := t.TempDir()
+	dshHome := filepath.Join(tmp, "dsh-home")
+	webDir := filepath.Join(dshHome, "profiles", "web")
+	if err := os.MkdirAll(webDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgPath := filepath.Join(webDir, "package.json")
+	manualHand := pkgPath + ".backup-hand"
+	manualNamed := pkgPath + ".backup-manual"
+	if err := os.WriteFile(manualHand, []byte("hand-crafted"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(manualNamed, []byte("manual-snapshot"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Make manual backups older than generated backups to prove rotation ignores them
+	// strictly by suffix format rather than timestamp recency.
+	ancient := time.Now().Add(-24 * time.Hour)
+	_ = os.Chtimes(manualHand, ancient, ancient)
+	_ = os.Chtimes(manualNamed, ancient, ancient)
+
+	// Pre-seed 8 machine-generated timestamp backups and trigger writeBackupAndRotate
+	for i := 1; i <= 8; i++ {
+		tsName := fmt.Sprintf("%s.backup-%d", pkgPath, int64(1735000000000000000+i))
+		if err := os.WriteFile(tsName, []byte(fmt.Sprintf("gen-%d", i)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := time.Now().Add(time.Duration(i-30) * time.Second)
+		_ = os.Chtimes(tsName, mt, mt)
+	}
+
+	if err := writeBackupAndRotate(dshHome, pkgPath, []byte("gen-9-latest")); err != nil {
+		t.Fatalf("writeBackupAndRotate failed: %v", err)
+	}
+
+	if got, err := os.ReadFile(manualHand); err != nil || string(got) != "hand-crafted" {
+		t.Fatalf("manual .backup-hand must be preserved intact: err=%v got=%q", err, got)
+	}
+	if got, err := os.ReadFile(manualNamed); err != nil || string(got) != "manual-snapshot" {
+		t.Fatalf("manual .backup-manual must be preserved intact: err=%v got=%q", err, got)
+	}
+
+	matches, err := filepath.Glob(pkgPath + ".backup-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	generatedCount := 0
+	for _, m := range matches {
+		suffix := strings.TrimPrefix(m, pkgPath+".backup-")
+		if isGeneratedMigrationBackupSuffix(suffix) {
+			generatedCount++
+		}
+	}
+	if generatedCount != maxMigrationBackups {
+		t.Fatalf("expected exactly %d generated timestamp backups retained, got %d (%v)", maxMigrationBackups, generatedCount, matches)
+	}
+}

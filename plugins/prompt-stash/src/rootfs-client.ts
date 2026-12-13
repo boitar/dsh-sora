@@ -75,6 +75,8 @@ export class RootFSProtocolError extends Error {
 
 interface PendingCall {
   readonly id: string
+  readonly proc: ChildProcess
+  readonly generation: number
   readonly resolve: (resp: HelperResponse) => void
   readonly reject: (err: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
@@ -97,6 +99,7 @@ export class RootFSHelperClient {
   readonly maxFrameBytes: number
 
   private child: ChildProcess | null = null
+  private generation = 0
   private frameChunks: Buffer[] = []
   private frameBytes = 0
   private stderrTail = ''
@@ -174,6 +177,7 @@ export class RootFSHelperClient {
     }
 
     this.child = proc
+    const gen = ++this.generation
     if (typeof proc.pid === 'number') {
       this.lastPid = proc.pid
     }
@@ -182,13 +186,13 @@ export class RootFSHelperClient {
     // via Buffer[] and scanned incrementally with chunk.indexOf(0x0a) instead of
     // O(N^2) string concatenation and full-buffer scanning.
     proc.stdout?.on('data', (chunk: Buffer | string) => {
-      if (this.child !== proc) return
-      this.onStdoutChunk(proc, chunk)
+      if (this.child !== proc || this.generation !== gen) return
+      this.onStdoutChunk(proc, gen, chunk)
     })
 
     proc.stderr?.setEncoding('utf8')
     proc.stderr?.on('data', (chunk: string) => {
-      if (this.child !== proc) return
+      if (this.child !== proc || this.generation !== gen) return
       this.stderrTail = (this.stderrTail + chunk).slice(-2048)
     })
 
@@ -197,68 +201,85 @@ export class RootFSHelperClient {
     })
 
     proc.on('error', (err) => {
-      if (this.child === proc) {
-        this.resetFrameBuffer()
-        this.child = null
+      const isCurrent = this.child === proc && this.generation === gen
+      if (!isCurrent) {
+        // Stale child process error must NEVER pollute or reject a newer replacement child.
+        return
       }
+      this.resetFrameBuffer()
+      this.child = null
       const protoErr = new RootFSProtocolError(
         'ROOTFS_HELPER_UNAVAILABLE',
         `RootFS helper spawn/process error (${this.helperBin}): ${err.message}`,
       )
       this.fatalError = protoErr
-      this.rejectPending(protoErr)
+      this.rejectPendingFor(proc, gen, protoErr)
     })
 
     proc.on('close', (code, signal) => {
-      if (this.child === proc) {
-        const trailingChunks = this.frameChunks
-        const trailingBytes = this.frameBytes
-        this.resetFrameBuffer()
-        this.child = null
+      const isCurrent = this.child === proc && this.generation === gen
+      if (!isCurrent) {
+        // Old child exited asynchronously after already being detached/replaced (e.g. SIGKILL
+        // after FRAME_TOO_LARGE): only reject if a pending call is still bound to THIS exact
+        // old instance, never touching the new child's state or pending request.
+        if (this.pending && this.pending.proc === proc && this.pending.generation === gen) {
+          const err = new RootFSProtocolError(
+            'ROOTFS_HELPER_UNAVAILABLE',
+            `RootFS helper exited unexpectedly (code=${String(code)}, signal=${String(signal)})`,
+          )
+          this.rejectPendingFor(proc, gen, err)
+        }
+        return
+      }
 
-        if (trailingBytes > 0) {
-          if (trailingBytes > this.maxFrameBytes) {
-            const err = new RootFSProtocolError(
-              'FRAME_TOO_LARGE',
-              `RootFS helper response frame exceeds ${this.maxFrameBytes} byte limit (observed ${trailingBytes} bytes)`,
-            )
-            this.fatalError = err
-            this.rejectPending(err)
-          } else {
-            const buf = trailingChunks.length === 1 ? trailingChunks[0]! : Buffer.concat(trailingChunks, trailingBytes)
-            const trimmed = buf.toString('utf8').trim()
-            if (trimmed.length > 0) {
-              this.handleResponseLine(trimmed)
-            }
+      const trailingChunks = this.frameChunks
+      const trailingBytes = this.frameBytes
+      this.resetFrameBuffer()
+      this.child = null
+
+      if (trailingBytes > 0) {
+        if (trailingBytes > this.maxFrameBytes) {
+          const err = new RootFSProtocolError(
+            'FRAME_TOO_LARGE',
+            `RootFS helper response frame exceeds ${this.maxFrameBytes} byte limit (observed ${trailingBytes} bytes)`,
+          )
+          this.fatalError = err
+          this.rejectPendingFor(proc, gen, err)
+        } else {
+          const buf = trailingChunks.length === 1 ? trailingChunks[0]! : Buffer.concat(trailingChunks, trailingBytes)
+          const trimmed = buf.toString('utf8').trim()
+          if (trimmed.length > 0) {
+            this.handleResponseLine(proc, gen, trimmed)
           }
         }
       }
-      if (this.pending) {
+
+      if (this.pending && this.pending.proc === proc && this.pending.generation === gen) {
         const err =
           this.fatalError
           ?? new RootFSProtocolError(
             'ROOTFS_HELPER_UNAVAILABLE',
             `RootFS helper exited unexpectedly (code=${String(code)}, signal=${String(signal)})${this.stderrTail.trim() ? `: ${this.stderrTail.trim()}` : ''}`,
           )
-        this.rejectPending(err)
+        this.rejectPendingFor(proc, gen, err)
       }
     })
 
     return proc
   }
 
-  private onStdoutChunk(proc: ChildProcess, raw: Buffer | string): void {
+  private onStdoutChunk(proc: ChildProcess, gen: number, raw: Buffer | string): void {
     const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8')
     let offset = 0
 
     while (offset < chunk.length) {
-      if (this.child !== proc) return
+      if (this.child !== proc || this.generation !== gen) return
       const nl = chunk.indexOf(0x0a, offset)
       if (nl === -1) {
         const tail = offset === 0 ? chunk : chunk.subarray(offset)
         const nextBytes = this.frameBytes + tail.length
         if (nextBytes > this.maxFrameBytes) {
-          this.failFrameTooLarge(proc, nextBytes)
+          this.failFrameTooLarge(proc, gen, nextBytes)
           return
         }
         this.frameChunks.push(tail)
@@ -269,7 +290,7 @@ export class RootFSHelperClient {
       const pieceLen = nl - offset
       const totalBytes = this.frameBytes + pieceLen
       if (totalBytes > this.maxFrameBytes) {
-        this.failFrameTooLarge(proc, totalBytes)
+        this.failFrameTooLarge(proc, gen, totalBytes)
         return
       }
 
@@ -291,13 +312,13 @@ export class RootFSHelperClient {
       }
       const line = frameBuf.toString('utf8')
       if (!line.trim()) continue
-      this.handleResponseLine(line)
+      this.handleResponseLine(proc, gen, line)
     }
   }
 
-  private failFrameTooLarge(proc: ChildProcess, observedBytes: number): void {
+  private failFrameTooLarge(proc: ChildProcess, gen: number, observedBytes: number): void {
     this.resetFrameBuffer()
-    if (this.child === proc) {
+    if (this.child === proc && this.generation === gen) {
       this.child = null
     }
     const err = new RootFSProtocolError(
@@ -311,10 +332,10 @@ export class RootFSHelperClient {
     try { proc.stderr?.destroy() } catch { /* ignore */ }
     try { proc.stdin?.destroy() } catch { /* ignore */ }
     try { proc.kill('SIGKILL') } catch { /* ignore */ }
-    this.rejectPending(err)
+    this.rejectPendingFor(proc, gen, err)
   }
 
-  private handleResponseLine(line: string): void {
+  private handleResponseLine(proc: ChildProcess, gen: number, line: string): void {
     let resp: HelperResponse
     try {
       resp = JSON.parse(line) as HelperResponse
@@ -324,7 +345,7 @@ export class RootFSHelperClient {
         `RootFS helper emitted malformed JSON: ${line.slice(0, 200)}`,
       )
       this.fatalError = err
-      this.rejectPending(err)
+      this.rejectPendingFor(proc, gen, err)
       return
     }
 
@@ -335,12 +356,12 @@ export class RootFSHelperClient {
         resp.error || 'RootFS helper rejected target root',
       )
       this.fatalError = err
-      this.rejectPending(err)
+      this.rejectPendingFor(proc, gen, err)
       return
     }
 
     const active = this.pending
-    if (!active) return
+    if (!active || active.proc !== proc || active.generation !== gen) return
     if (resp.id && resp.id !== active.id) return
 
     clearTimeout(active.timer)
@@ -355,6 +376,14 @@ export class RootFSHelperClient {
         ),
       )
     }
+  }
+
+  private rejectPendingFor(proc: ChildProcess, gen: number, err: Error): void {
+    const active = this.pending
+    if (!active || active.proc !== proc || active.generation !== gen) return
+    clearTimeout(active.timer)
+    this.pending = null
+    active.reject(err)
   }
 
   private rejectPending(err: Error): void {
@@ -391,6 +420,7 @@ export class RootFSHelperClient {
 
   private sendUnlocked(reqBody: Omit<HelperRequest, 'id'>): Promise<HelperResponse> {
     const proc = this.ensureChild()
+    const gen = this.generation
     if (this.fatalError) {
       return Promise.reject(this.fatalError)
     }
@@ -407,9 +437,9 @@ export class RootFSHelperClient {
 
     return new Promise<HelperResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending?.id === id) {
+        if (this.pending?.id === id && this.pending.proc === proc && this.pending.generation === gen) {
           this.pending = null
-          if (this.child === proc) {
+          if (this.child === proc && this.generation === gen) {
             this.resetFrameBuffer()
             this.child = null
           }
@@ -424,20 +454,20 @@ export class RootFSHelperClient {
       }, this.requestTimeoutMs)
       timer.unref?.()
 
-      this.pending = { id, resolve, reject, timer }
+      this.pending = { id, proc, generation: gen, resolve, reject, timer }
 
       stdin.write(payload, 'utf8', (writeErr) => {
-        if (writeErr && this.pending?.id === id) {
+        if (writeErr && this.pending?.id === id && this.pending.proc === proc && this.pending.generation === gen) {
           // Wait briefly for close/stdout fatal error if helper already wrote a structured error before exiting.
           setImmediate(() => {
-            if (this.pending?.id === id) {
+            if (this.pending?.id === id && this.pending.proc === proc && this.pending.generation === gen) {
               const err =
                 this.fatalError
                 ?? new RootFSProtocolError(
                   'ROOTFS_HELPER_UNAVAILABLE',
                   `Failed writing to RootFS helper stdin: ${writeErr.message}`,
                 )
-              this.rejectPending(err)
+              this.rejectPendingFor(proc, gen, err)
             }
           })
         }

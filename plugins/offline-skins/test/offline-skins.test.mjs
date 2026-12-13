@@ -1742,4 +1742,110 @@ describe('Offline custom background image routes & security gates', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('I6 regression: detects same-length in-place last-byte mutation, returns 200 with fresh strong ETag (never stale 304), while keeping 0 body reads when unmodified', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-skins-i6-etag-'))
+    const fsp = (await import('node:fs/promises')).default
+    const { syncBuiltinESMExports } = await import('node:module')
+    const origOpen = fsp.open
+    let bodyReadCalls = 0
+    let server = null
+
+    try {
+      const routes = new Map()
+      applyHost(
+        {
+          webServer: {
+            register(route) {
+              routes.set(route.path, route.handler)
+              return () => routes.delete(route.path)
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        { dshHome: dir },
+      )
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (!handler) {
+          res.writeHead(404)
+          res.end()
+          return
+        }
+        void handler(req, res)
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const { port } = server.address()
+      const base = `http://127.0.0.1:${port}`
+
+      const originalPng = Buffer.concat([PNG_BYTES, Buffer.from('0123456789ABCDEF')])
+      const putRes = await fetch(`${base}${API_BACKGROUND_PATH}`, {
+        method: 'PUT',
+        body: originalPng,
+      })
+      assert.equal(putRes.status, 200)
+      const { background } = await putRes.json()
+      const initialEtag = `"${background.revision}"`
+      assert.ok(background.fileIdentity?.sha256, 'persisted background state must record fileIdentity.sha256')
+
+      // Wrap fsp.open to count content reads while unmodified
+      fsp.open = async (...args) => {
+        const fh = await origOpen(...args)
+        const origRead = fh.read.bind(fh)
+        fh.read = async (...rArgs) => {
+          bodyReadCalls += 1
+          return origRead(...rArgs)
+        }
+        return fh
+      }
+      syncBuiltinESMExports()
+
+      // Unmodified: HEAD and If-None-Match 304 must perform 0 body reads
+      bodyReadCalls = 0
+      const headRes = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, { method: 'HEAD' })
+      assert.equal(headRes.status, 200)
+      assert.equal(headRes.headers.get('etag'), initialEtag)
+      const hit304 = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, {
+        headers: { 'if-none-match': initialEtag },
+      })
+      assert.equal(hit304.status, 304)
+      assert.equal(bodyReadCalls, 0, 'unmodified HEAD/304 must perform 0 body reads')
+
+      // Mutate the last byte IN PLACE with identical length
+      const bgPath = join(dir, 'skins', 'backgrounds', background.fileName)
+      const mutatedPng = Buffer.from(originalPng)
+      mutatedPng[mutatedPng.length - 1] ^= 0xff
+      const fhMut = await origOpen(bgPath, 'r+')
+      try {
+        await fhMut.write(mutatedPng, 0, mutatedPng.length, 0)
+        await fhMut.sync()
+      } finally {
+        await fhMut.close()
+      }
+
+      // Request with old ETag must NOT return stale 304; must return 200 + mutated bytes + fresh ETag
+      const mutatedRes = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, {
+        headers: { 'if-none-match': initialEtag },
+      })
+      assert.equal(mutatedRes.status, 200, 'in-place mutated background must not return stale 304')
+      const freshEtag = mutatedRes.headers.get('etag')
+      assert.ok(freshEtag && freshEtag !== initialEtag, `expected fresh ETag !== ${initialEtag}, got ${freshEtag}`)
+      assert.deepEqual(Buffer.from(await mutatedRes.arrayBuffer()), mutatedPng)
+
+      // Subsequent request with the NEW ETag returns 304
+      const freshHit304 = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, {
+        headers: { 'if-none-match': freshEtag },
+      })
+      assert.equal(freshHit304.status, 304)
+      assert.equal(freshHit304.headers.get('etag'), freshEtag)
+    } finally {
+      fsp.open = origOpen
+      syncBuiltinESMExports()
+      if (server) {
+        await new Promise((r) => server.close(r))
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

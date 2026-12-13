@@ -86,10 +86,12 @@ export interface SkinFileBigIntStat {
   readonly size: bigint
   readonly dev: bigint
   readonly ino: bigint
+  readonly mtimeNs?: bigint
+  readonly ctimeNs?: bigint
 }
 
 export interface SkinFileHandleLike extends BoundedReadableHandle {
-  stat(options: { bigint: true }): Promise<Pick<SkinFileBigIntStat, 'isFile' | 'size' | 'dev' | 'ino'>>
+  stat(options: { bigint: true }): Promise<Pick<SkinFileBigIntStat, 'isFile' | 'size' | 'dev' | 'ino' | 'mtimeNs' | 'ctimeNs'>>
   close(): Promise<void>
 }
 

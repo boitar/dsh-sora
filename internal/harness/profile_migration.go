@@ -769,32 +769,104 @@ func atomicWriteFileSecure(baseDir, targetPath string, data []byte, mode os.File
 	return nil
 }
 
+func isAllASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isGeneratedMigrationBackupSuffix matches ONLY machine-generated timestamp suffixes
+// emitted by writeBackupAndRotate (Unix timestamps of 10-20 ASCII digits or
+// YYYYMMDD-HHMMSS with optional fractional/counter digits). User-named manual
+// backups such as `.backup-hand` or `.backup-manual` never match and are preserved.
+func isGeneratedMigrationBackupSuffix(suffix string) bool {
+	if len(suffix) >= 10 && len(suffix) <= 20 && isAllASCIIDigits(suffix) {
+		return true
+	}
+	// Standard timestamp format: YYYYMMDD-HHMMSS (optionally followed by .digits or -digits)
+	if len(suffix) >= 15 && suffix[8] == '-' && isAllASCIIDigits(suffix[:8]) && isAllASCIIDigits(suffix[9:15]) {
+		if len(suffix) == 15 {
+			return true
+		}
+		sep := suffix[15]
+		rest := suffix[16:]
+		if (sep == '.' || sep == '-') && len(rest) >= 1 && len(rest) <= 12 && isAllASCIIDigits(rest) {
+			return true
+		}
+	}
+	return false
+}
+
 func writeBackupAndRotate(baseDir, targetPath string, raw []byte) error {
 	if err := verifyNoSymlinksFromBase(baseDir, targetPath); err != nil {
 		return err
 	}
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create backup dir %s: %w", dir, err)
+	}
+	if err := verifyNoSymlinksFromBase(baseDir, dir); err != nil {
+		return err
+	}
+	// Pin the target directory ONCE with os.OpenRoot and reuse this kernel-pinned
+	// handle for both writing the new backup and pruning older generated backups (I8).
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open backup dir %s: %w", dir, err)
+	}
+	defer root.Close()
+
+	targetBase := filepath.Base(targetPath)
 	ts := time.Now().UnixNano()
-	backupPath := targetPath + ".backup-" + strconv.FormatInt(ts, 10)
+	backupName := targetBase + ".backup-" + strconv.FormatInt(ts, 10)
 	for i := 0; i < 64; i++ {
-		if _, err := os.Lstat(backupPath); os.IsNotExist(err) {
+		if _, err := root.Lstat(backupName); os.IsNotExist(err) {
 			break
 		}
 		ts++
-		backupPath = targetPath + ".backup-" + strconv.FormatInt(ts, 10)
+		backupName = targetBase + ".backup-" + strconv.FormatInt(ts, 10)
 	}
-	if err := atomicWriteFileSecure(baseDir, backupPath, raw, 0o600); err != nil {
-		return err
+
+	tmpName := fmt.Sprintf(".%s.tmp-%d-%d", backupName, os.Getpid(), time.Now().UnixNano())
+	tmpFile, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("create backup temp file %s: %w", tmpName, err)
 	}
-	return pruneMigrationBackups(baseDir, targetPath, maxMigrationBackups)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpName)
+		}
+	}()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("write backup temp file %s: %w", tmpName, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync backup temp file %s: %w", tmpName, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return fmt.Errorf("close backup temp file %s: %w", tmpName, err)
+	}
+	if err := root.Rename(tmpName, backupName); err != nil {
+		return fmt.Errorf("rename backup temp file to %s: %w", backupName, err)
+	}
+	cleanup = false
+
+	return pruneMigrationBackupsInRoot(root, targetBase, maxMigrationBackups)
 }
 
-// pruneMigrationBackups retains at most `keep` newest regular `.backup-*`
-// snapshots for targetPath inside a symlink-verified os.Root directory handle,
-// never touching unrelated files, directories, or symlinks.
+// pruneMigrationBackups retains at most `keep` newest regular machine-generated
+// `.backup-<timestamp>` snapshots for targetPath inside a symlink-verified os.Root
+// directory handle, never touching manual backups, unrelated files, directories, or symlinks.
 func pruneMigrationBackups(baseDir, targetPath string, keep int) error {
-	if keep < 0 {
-		keep = 0
-	}
 	dir := filepath.Dir(targetPath)
 	if err := verifyNoSymlinksFromBase(baseDir, dir); err != nil {
 		return err
@@ -808,17 +880,24 @@ func pruneMigrationBackups(baseDir, targetPath string, keep int) error {
 	}
 	defer root.Close()
 
+	return pruneMigrationBackupsInRoot(root, filepath.Base(targetPath), keep)
+}
+
+func pruneMigrationBackupsInRoot(root *os.Root, targetBase string, keep int) error {
+	if keep < 0 {
+		keep = 0
+	}
 	dirFile, err := root.Open(".")
 	if err != nil {
-		return fmt.Errorf("open backup dir handle %s: %w", dir, err)
+		return fmt.Errorf("open backup dir handle: %w", err)
 	}
 	entries, readErr := dirFile.ReadDir(-1)
 	_ = dirFile.Close()
 	if readErr != nil {
-		return fmt.Errorf("list backup dir %s: %w", dir, readErr)
+		return fmt.Errorf("list backup dir: %w", readErr)
 	}
 
-	prefix := filepath.Base(targetPath) + ".backup-"
+	prefix := targetBase + ".backup-"
 	type backupCandidate struct {
 		name      string
 		modTime   time.Time
@@ -831,6 +910,10 @@ func pruneMigrationBackups(baseDir, targetPath string, keep int) error {
 		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
 			continue
 		}
+		suffix := name[len(prefix):]
+		if !isGeneratedMigrationBackupSuffix(suffix) {
+			continue
+		}
 		info, lerr := root.Lstat(name)
 		if lerr != nil {
 			if os.IsNotExist(lerr) {
@@ -841,7 +924,6 @@ func pruneMigrationBackups(baseDir, targetPath string, keep int) error {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			continue
 		}
-		suffix := name[len(prefix):]
 		parsed, perr := strconv.ParseInt(suffix, 10, 64)
 		backups = append(backups, backupCandidate{
 			name:      name,
