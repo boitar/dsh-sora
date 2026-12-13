@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-task-sidebar",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Minimalist task-status sidebar with workspace tree toggle, R1-R7 status normalization, snooze presets, undo toast, and fail-closed state persistence for DSH Sora.",
   "license": "MIT",
   "type": "module",

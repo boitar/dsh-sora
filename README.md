@@ -1,6 +1,11 @@
-# DSH Sora (`v0.2.3`)
+# DSH Sora (`v0.2.4`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
+
+## Changes in v0.2.4
+
+- **Session Import Architecture Overhaul**: Single-pass shared directory traversal, two-phase lazy JSONL summary scanning (`<= 128 KiB` single read / `> 128 KiB` bounded head-tail windows), `(path, mtimeNs, size, dev, ino)` LRU summary cache, O(S+M+P) batched SQLite scanning for OpenCode & Pi Desktop, reusable Node `worker_threads` background isolation, live scan progress & `AbortController` cancellation, frontend result caching, and independent 1.5s per-drive Windows L4 timeouts.
+- **Wave 1 Hot-Path & Reliability Hardening**: `Buffer[]` chunked rootfs framing and narrowed rightbar DOM observation in Prompt Stash; zero-body `HEAD` / `304 ETag` responses in Offline Skins; isolated running-row elapsed timer in Task Sidebar; immediate `pendingAttach` checkpointing inside `onPersisted`, Windows legacy mutex guards, and profile migration backup rotation.
 
 ## Changes in v0.2.3
 
