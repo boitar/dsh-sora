@@ -426,16 +426,22 @@ export async function verifyBackgroundDirChain(
   return { bgDir: verified.dir, realBgDir: verified.realDir }
 }
 
-/**
- * Safely open and read a binary file inside `realBgDir` using `O_RDONLY | O_NOFOLLOW`,
- * `realpath` containment, `bigint (dev, ino)` TOCTOU cross-check, and bounded chunked reading.
- */
-export async function readBoundedBinaryFile(
+export interface VerifiedBackgroundFileMeta {
+  readonly size: number
+  readonly dev: bigint
+  readonly ino: bigint
+}
+
+async function withVerifiedBinaryFile<T>(
   filePath: string,
   maxBytes: number,
   realBgDir: string,
-  deps?: ReadBoundedSkinFileDeps,
-): Promise<Buffer> {
+  deps: ReadBoundedSkinFileDeps | undefined,
+  fn: (
+    fh: SkinFileHandleLike,
+    fhStat: Awaited<ReturnType<SkinFileHandleLike['stat']>>,
+  ) => Promise<T>,
+): Promise<T> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new Error(`Invalid maxBytes limit: ${String(maxBytes)}`)
   }
@@ -506,10 +512,43 @@ export async function readBoundedBinaryFile(
       throw new Error(`File exceeds ${maxBytes} bytes limit`)
     }
 
-    return await readBoundedHandle(fh, maxBytes, fhStat)
+    return await fn(fh, fhStat)
   } finally {
     await fh.close()
   }
+}
+
+/**
+ * Safely verify and stat a binary file inside `realBgDir` using `O_RDONLY | O_NOFOLLOW`,
+ * `realpath` containment, and `bigint (dev, ino)` TOCTOU cross-check without reading any
+ * file content bytes (for `HEAD` and `If-None-Match` / `304` fast paths).
+ */
+export async function statBoundedBinaryFile(
+  filePath: string,
+  maxBytes: number,
+  realBgDir: string,
+  deps?: ReadBoundedSkinFileDeps,
+): Promise<VerifiedBackgroundFileMeta> {
+  return await withVerifiedBinaryFile(filePath, maxBytes, realBgDir, deps, async (_fh, fhStat) => ({
+    size: Number(fhStat.size),
+    dev: fhStat.dev,
+    ino: fhStat.ino,
+  }))
+}
+
+/**
+ * Safely open and read a binary file inside `realBgDir` using `O_RDONLY | O_NOFOLLOW`,
+ * `realpath` containment, `bigint (dev, ino)` TOCTOU cross-check, and bounded chunked reading.
+ */
+export async function readBoundedBinaryFile(
+  filePath: string,
+  maxBytes: number,
+  realBgDir: string,
+  deps?: ReadBoundedSkinFileDeps,
+): Promise<Buffer> {
+  return await withVerifiedBinaryFile(filePath, maxBytes, realBgDir, deps, async (fh, fhStat) =>
+    readBoundedHandle(fh, maxBytes, fhStat),
+  )
 }
 
 /**

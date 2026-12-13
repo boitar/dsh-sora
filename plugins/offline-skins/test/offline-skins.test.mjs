@@ -1617,4 +1617,129 @@ describe('Offline custom background image routes & security gates', () => {
       await rm(outsideDir, { recursive: true, force: true })
     }
   })
+
+  it('serves HEAD and matching If-None-Match (304) with zero file body reads while preserving security headers and symlink/ENOENT checks', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-bg-zeroread-'))
+    const fsp = (await import('node:fs/promises')).default
+    const { syncBuiltinESMExports } = await import('node:module')
+    const origOpen = fsp.open
+    let server = null
+    let bodyReadCalls = 0
+    try {
+      const routes = new Map()
+      const ownerConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+      const mockCtx = {
+        reflect: {
+          get(svc) {
+            if (svc === 'webServer') {
+              return {
+                register(route) {
+                  routes.set(route.path, route.handler)
+                  return () => {}
+                },
+              }
+            }
+            if (svc === 'connection') return ownerConn
+            return undefined
+          },
+        },
+        inject(_deps, cb) {
+          cb(mockCtx)
+        },
+      }
+      applyHost(mockCtx, { dshHome: dir, maxBackgroundBytes: 1024 * 1024 })
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end('not found')
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const { port } = server.address()
+      const base = `http://127.0.0.1:${port}`
+
+      const bigPng = Buffer.concat([PNG_BYTES, Buffer.alloc(64 * 1024, 0x5a)])
+      const up = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: bigPng })
+      assert.equal(up.status, 200)
+      const { background } = await up.json()
+      const rev = background.revision
+
+      // Instrument fsp.open to count FileHandle.read() calls on the custom background file
+      fsp.open = async (...args) => {
+        const fh = await origOpen(...args)
+        const target = String(args[0])
+        if (target.endsWith(background.fileName)) {
+          const origRead = fh.read.bind(fh)
+          fh.read = async (...readArgs) => {
+            bodyReadCalls += 1
+            return origRead(...readArgs)
+          }
+        }
+        return fh
+      }
+      syncBuiltinESMExports()
+
+      // 1. HEAD -> 200 with full security + Content-Length headers and ZERO file body reads
+      bodyReadCalls = 0
+      const headRes = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=${rev}`, { method: 'HEAD' })
+      assert.equal(headRes.status, 200)
+      assert.equal(headRes.headers.get('content-type'), 'image/png')
+      assert.equal(headRes.headers.get('content-length'), String(bigPng.length))
+      assert.equal(headRes.headers.get('etag'), `"${rev}"`)
+      assert.equal(headRes.headers.get('cache-control'), 'private, max-age=31536000, immutable')
+      assert.equal(headRes.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(headRes.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+      assert.equal((await headRes.arrayBuffer()).byteLength, 0)
+      assert.equal(bodyReadCalls, 0, 'HEAD must perform 0 file body reads')
+
+      // 2. GET with matching If-None-Match -> 304 with full security headers and ZERO file body reads
+      bodyReadCalls = 0
+      const notModRes = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=${rev}`, {
+        headers: { 'if-none-match': `"${rev}"` },
+      })
+      assert.equal(notModRes.status, 304)
+      assert.equal(notModRes.headers.get('content-type'), 'image/png')
+      assert.equal(notModRes.headers.get('etag'), `"${rev}"`)
+      assert.equal(notModRes.headers.get('cache-control'), 'private, max-age=31536000, immutable')
+      assert.equal(notModRes.headers.get('x-content-type-options'), 'nosniff')
+      assert.equal(notModRes.headers.get('content-security-policy'), "default-src 'none'; sandbox")
+      assert.equal((await notModRes.arrayBuffer()).byteLength, 0)
+      assert.equal(bodyReadCalls, 0, 'If-None-Match 304 must perform 0 file body reads')
+
+      // 3. GET with non-matching If-None-Match -> 200 and reads full body
+      bodyReadCalls = 0
+      const getRes = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}?v=${rev}`, {
+        headers: { 'if-none-match': '"stale-etag"' },
+      })
+      assert.equal(getRes.status, 200)
+      assert.deepEqual(Buffer.from(await getRes.arrayBuffer()), bigPng)
+      assert.ok(bodyReadCalls >= 1, 'GET on ETag miss must read file body')
+
+      // 4. Symlink replacement is STILL rejected with 403 on HEAD and If-None-Match
+      const bgPath = join(dir, 'skins', 'backgrounds', background.fileName)
+      const outside = join(dir, 'outside.png')
+      await writeFile(outside, PNG_BYTES)
+      await rm(bgPath)
+      await symlink(outside, bgPath)
+      bodyReadCalls = 0
+      assert.equal((await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, { method: 'HEAD' })).status, 403)
+      assert.equal(
+        (await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, { headers: { 'if-none-match': `"${rev}"` } })).status,
+        403,
+      )
+      assert.equal(bodyReadCalls, 0)
+    } finally {
+      fsp.open = origOpen
+      syncBuiltinESMExports()
+      if (server) {
+        await new Promise((r) => server.close(r))
+      }
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

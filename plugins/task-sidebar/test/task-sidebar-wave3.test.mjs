@@ -20,6 +20,7 @@ import {
   COLLAPSE_STORAGE_KEY,
   DEFAULT_COLLAPSE_STATE,
   RowShiftGuard,
+  RunningElapsedLabel,
   SessionHoverCard,
   WORKING_EXIT_GRACE_MS,
   WorkingExitGraceTracker,
@@ -28,6 +29,7 @@ import {
   cancelActionSweep,
   computeHoverCardPosition,
   computeReleasePadding,
+  createSharedSecondClock,
   createTaskSidebarComponent,
   deriveRowTrailingStatus,
   extendActionSweep,
@@ -38,6 +40,7 @@ import {
   markComposerTyped,
   pushUndoAction,
   saveCollapseState,
+  sharedSecondClock,
   shouldHijackUndoShortcut,
   shouldRecedeRow,
 } from '../src/client/index.ts'
@@ -941,5 +944,410 @@ test('Nit 12: animateFlipRows returns cleanup that cancels rAF/timeout and skips
     else globalThis.requestAnimationFrame = prevRaf
     if (prevCancelRaf === undefined) delete globalThis.cancelAnimationFrame
     else globalThis.cancelAnimationFrame = prevCancelRaf
+  }
+})
+
+// ============================================================================
+// Wave 1 Perf Regression: Isolated 1s RunningElapsedLabel + Targeted Snooze Wake
+// ============================================================================
+
+test('Wave 1 perf: running 1s timer updates only RunningElapsedLabel without re-rendering TaskSidebarBrowser, while snoozed wake-up fires accurately', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'], now: 1_700_000_000_000 })
+
+  // Fiber-scoped interactive React harness: state updates only re-render the owning fiber,
+  // matching real React reconciliation, and runs useEffect + cleanups faithfully.
+  function createInteractiveReactHarness() {
+    const fibers = new Map()
+    let activeFiber = null
+    let hookCursor = 0
+    const pendingEffects = []
+
+    function depsChanged(prev, next) {
+      if (!prev || !next) return true
+      if (prev.length !== next.length) return true
+      for (let i = 0; i < prev.length; i += 1) {
+        if (!Object.is(prev[i], next[i])) return true
+      }
+      return false
+    }
+
+    function assertHook(kind) {
+      const idx = hookCursor++
+      if (!activeFiber.mounted) {
+        const entry = { kind, value: undefined, deps: undefined, cleanup: undefined }
+        activeFiber.hooks.push(entry)
+        return { entry, isMount: true }
+      }
+      const existing = activeFiber.hooks[idx]
+      if (!existing || existing.kind !== kind) {
+        throw new Error(`Hook mismatch at ${activeFiber.path}[${idx}]: ${existing?.kind} vs ${kind}`)
+      }
+      return { entry: existing, isMount: false }
+    }
+
+    const Fragment = Symbol('Fragment')
+
+    const React = {
+      Fragment,
+      createElement(type, props, ...children) {
+        return { type, props: props ?? {}, children: children.flat(Infinity) }
+      },
+      useState(init) {
+        const fiber = activeFiber
+        const { entry, isMount } = assertHook('useState')
+        if (isMount) {
+          entry.value = typeof init === 'function' ? init() : init
+        }
+        const setState = (next) => {
+          const resolved = typeof next === 'function' ? next(entry.value) : next
+          if (Object.is(resolved, entry.value)) return
+          entry.value = resolved
+          if (fiber.alive) {
+            renderFiber(fiber, fiber.lastProps)
+            flushEffects()
+          }
+        }
+        return [entry.value, setState]
+      },
+      useRef(init) {
+        const { entry, isMount } = assertHook('useRef')
+        if (isMount) entry.value = { current: init }
+        return entry.value
+      },
+      useMemo(factory, deps) {
+        const { entry, isMount } = assertHook('useMemo')
+        if (isMount || depsChanged(entry.deps, deps)) {
+          entry.value = factory()
+          entry.deps = deps
+        }
+        return entry.value
+      },
+      useCallback(fn, deps) {
+        const { entry, isMount } = assertHook('useCallback')
+        if (isMount || depsChanged(entry.deps, deps)) {
+          entry.value = fn
+          entry.deps = deps
+        }
+        return entry.value
+      },
+      useEffect(effect, deps) {
+        const fiber = activeFiber
+        const { entry, isMount } = assertHook('useEffect')
+        if (isMount || depsChanged(entry.deps, deps)) {
+          entry.deps = deps
+          pendingEffects.push({ fiber, entry, effect })
+        }
+      },
+      useLayoutEffect(effect, deps) {
+        const fiber = activeFiber
+        const { entry, isMount } = assertHook('useLayoutEffect')
+        if (isMount || depsChanged(entry.deps, deps)) {
+          entry.deps = deps
+          pendingEffects.push({ fiber, entry, effect })
+        }
+      },
+    }
+
+    function unmountSubtree(prefix) {
+      for (const [path, f] of [...fibers.entries()]) {
+        if (path === prefix || path.startsWith(`${prefix}>`) || path.startsWith(`${prefix}.`)) {
+          f.alive = false
+          for (const h of f.hooks) {
+            if (typeof h.cleanup === 'function') {
+              h.cleanup()
+              h.cleanup = undefined
+            }
+          }
+          fibers.delete(path)
+        }
+      }
+    }
+
+    function renderFiber(fiber, props) {
+      fiber.lastProps = props
+      fiber.renderCount += 1
+      const prevFiber = activeFiber
+      const prevCursor = hookCursor
+      activeFiber = fiber
+      hookCursor = 0
+      const seenChildFibers = new Set()
+      let raw
+      try {
+        raw = fiber.comp(props)
+        fiber.mounted = true
+      } finally {
+        activeFiber = prevFiber
+        hookCursor = prevCursor
+      }
+      fiber.lastTree = expandNode(raw, fiber.path, seenChildFibers)
+      // Unmount any child fibers under this fiber that are no longer rendered
+      for (const existingPath of [...fibers.keys()]) {
+        if (
+          existingPath !== fiber.path &&
+          (existingPath.startsWith(`${fiber.path}>`) || existingPath.startsWith(`${fiber.path}.`)) &&
+          !seenChildFibers.has(existingPath)
+        ) {
+          unmountSubtree(existingPath)
+        }
+      }
+      return fiber.lastTree
+    }
+
+    function expandNode(node, path, seen) {
+      if (node === null || node === undefined || typeof node !== 'object') return node
+      if (Array.isArray(node)) {
+        return node.map((child, idx) => expandNode(child, `${path}[${idx}]`, seen))
+      }
+      if (typeof node.type === 'function') {
+        const key = node.props?.key ?? node.type.name ?? 'fn'
+        const childPath = `${path}>${String(key)}`
+        seen.add(childPath)
+        let childFiber = fibers.get(childPath)
+        if (!childFiber || childFiber.comp !== node.type) {
+          if (childFiber) unmountSubtree(childPath)
+          childFiber = {
+            path: childPath,
+            comp: node.type,
+            hooks: [],
+            mounted: false,
+            alive: true,
+            renderCount: 0,
+            lastProps: node.props,
+            lastTree: null,
+          }
+          fibers.set(childPath, childFiber)
+        }
+        const tree = renderFiber(childFiber, node.props)
+        // Also record descendants of childFiber so parent cleanup doesn't unmount them
+        for (const p of fibers.keys()) {
+          if (p.startsWith(`${childPath}>`) || p.startsWith(`${childPath}.`)) seen.add(p)
+        }
+        return tree
+      }
+      const children = (node.children ?? []).map((child, idx) => {
+        const childKey = child && typeof child === 'object' && child.props?.key ? child.props.key : idx
+        return expandNode(child, `${path}.${String(childKey)}`, seen)
+      })
+      return { ...node, children }
+    }
+
+    function flushEffects() {
+      while (pendingEffects.length > 0) {
+        const batch = pendingEffects.splice(0, pendingEffects.length)
+        for (const { fiber, entry, effect } of batch) {
+          if (!fiber.alive) continue
+          if (typeof entry.cleanup === 'function') {
+            entry.cleanup()
+            entry.cleanup = undefined
+          }
+          const cleanup = effect()
+          if (typeof cleanup === 'function') {
+            entry.cleanup = cleanup
+          }
+        }
+      }
+    }
+
+    function mount(Comp, props) {
+      const rootFiber = {
+        path: 'root',
+        comp: Comp,
+        hooks: [],
+        mounted: false,
+        alive: true,
+        renderCount: 0,
+        lastProps: props,
+        lastTree: null,
+      }
+      fibers.set('root', rootFiber)
+      renderFiber(rootFiber, props)
+      flushEffects()
+      return rootFiber
+    }
+
+    return {
+      React,
+      mount,
+      fibers,
+      unmountAll: () => unmountSubtree('root'),
+    }
+  }
+
+  // First check standalone createSharedSecondClock lifecycle
+  const localClock = createSharedSecondClock(1000)
+  assert.equal(localClock.isRunning(), false)
+  let localTicks = 0
+  const unsub1 = localClock.subscribe(() => { localTicks += 1 })
+  const unsub2 = localClock.subscribe(() => { localTicks += 1 })
+  assert.equal(localClock.isRunning(), true)
+  assert.equal(localClock.getSubscriberCount(), 2)
+  t.mock.timers.tick(3000)
+  assert.equal(localTicks, 6)
+  unsub1()
+  assert.equal(localClock.isRunning(), true)
+  unsub2()
+  assert.equal(localClock.isRunning(), false)
+  assert.equal(localClock.getSubscriberCount(), 0)
+
+  // Now mount full TaskSidebarBrowser with 1 running session + 1 idle session + 1 snoozed session
+  const prevReact = globalThis.__DSH_TEST_REACT__
+  const prevFetch = globalThis.fetch
+  const harness = createInteractiveReactHarness()
+  globalThis.__DSH_TEST_REACT__ = harness.React
+
+  const snoozeWakeAtMs = Date.now() + 500
+  const patchPayloads = []
+  let serverState = {
+    ...createDefaultState('status'),
+    revision: 1,
+    sessions: {
+      's-snooze': { snoozedUntil: new Date(snoozeWakeAtMs).toISOString(), settledAt: null },
+    },
+  }
+
+  globalThis.fetch = async (_url, init = {}) => {
+    const method = (init.method ?? 'GET').toUpperCase()
+    if (method === 'GET') {
+      return { ok: true, status: 200, json: async () => serverState }
+    }
+    const body = JSON.parse(init.body)
+    patchPayloads.push(body)
+    serverState = {
+      ...serverState,
+      revision: serverState.revision + 1,
+      sessions: {
+        ...serverState.sessions,
+        ...(body.sessions ?? {}),
+      },
+    }
+    return { ok: true, status: 200, json: async () => serverState }
+  }
+
+  const mockCtx = {
+    slots: {
+      inject: (_n, fn) => fn(),
+      register: () => () => {},
+      entriesOfSlot: () => [],
+      subscribe: () => () => {},
+    },
+    locale: { getSnapshot: () => ({ active: 'en' }) },
+  }
+
+  let useSessionsCalls = 0
+  const sessionsSnapshot = {
+    ids: ['s-run', 's-idle', 's-snooze'],
+    byId: {
+      's-run': { id: 's-run', title: 'Running Task', updatedAt: Date.now() - 10_000 },
+      's-idle': { id: 's-idle', title: 'Idle Task', updatedAt: Date.now() - 20_000 },
+      's-snooze': { id: 's-snooze', title: 'Snoozed Task', updatedAt: Date.now() - 30_000 },
+    },
+    projectionsBySession: {},
+  }
+  const statusSnapshot = new Map([
+    ['s-run', { running: true, pendingInteraction: null, completionUnread: false }],
+    ['s-idle', { running: false, pendingInteraction: null, completionUnread: false }],
+    ['s-snooze', { running: false, pendingInteraction: null, completionUnread: false }],
+  ])
+  const workspacesSnapshot = {
+    items: [{ workspaceId: 'ws-1', path: '/repo', title: 'Repo', sessionIds: ['s-run', 's-idle', 's-snooze'] }],
+    archivedSessionIds: [],
+    pinnedSessionIds: [],
+  }
+
+  const slotProps = {
+    wide: true,
+    expandSidebar: () => {},
+    useSessions: (sel) => {
+      useSessionsCalls += 1
+      return sel(sessionsSnapshot)
+    },
+    useSessionStatus: (sel) => sel(statusSnapshot),
+    useWorkspaces: (sel) => sel(workspacesSnapshot),
+    usePanelInfo: (sel) => sel({ activePanelId: null }),
+  }
+
+  try {
+    const TaskSidebarBrowser = createTaskSidebarComponent(mockCtx)
+    const rootFiber = harness.mount(TaskSidebarBrowser, slotProps)
+
+    // Allow initial GET hydration microtasks to settle
+    await Promise.resolve()
+    await Promise.resolve()
+    await Promise.resolve()
+
+    const findRunningLabelFiber = () =>
+      [...harness.fibers.values()].find((f) => f.comp === RunningElapsedLabel)
+
+    assert.equal(sharedSecondClock.isRunning(), true)
+    assert.equal(sharedSecondClock.getSubscriberCount(), 1)
+    assert.ok(findRunningLabelFiber(), 'RunningElapsedLabel child must be mounted for running row')
+
+    // Verify s-snooze starts in snoozed section
+    const snoozedRowBefore = walkNodes(rootFiber.lastTree).find(
+      (n) => n.props?.['data-row-session-id'] === 's-snooze',
+    )
+    assert.equal(snoozedRowBefore?.props?.['data-row-section'], 'snoozed')
+
+    // Advance 300ms (before snooze expiry at 500ms) -> zero top-level re-renders!
+    const topRendersBeforeWait = rootFiber.renderCount
+    t.mock.timers.tick(300)
+    assert.equal(rootFiber.renderCount, topRendersBeforeWait, 'must not re-render top-level before snooze wake')
+
+    // Advance 300ms more (past 500ms + 25ms snooze wake timer) -> s-snooze wakes cleanly!
+    t.mock.timers.tick(300)
+    await Promise.resolve()
+    await Promise.resolve()
+    const snoozedRowAfter = walkNodes(rootFiber.lastTree).find(
+      (n) => n.props?.['data-row-session-id'] === 's-snooze',
+    )
+    assert.equal(snoozedRowAfter?.props?.['data-row-section'], 'active', 'snoozed session must wake on schedule')
+    assert.ok(
+      patchPayloads.some((p) => p.sessions?.['s-snooze']?.snoozedUntil === null),
+      'wake must persist snoozedUntil: null patch',
+    )
+
+    // Now advance 5 full seconds while s-run is running:
+    // Top-level TaskSidebarBrowser & rule computation MUST perform ZERO extra renders!
+    // ONLY the isolated RunningElapsedLabel leaf component advances!
+    const topRendersSteady = rootFiber.renderCount
+    const useSessionsSteady = useSessionsCalls
+    const labelFiber = findRunningLabelFiber()
+    const labelRendersSteady = labelFiber.renderCount
+
+    for (let sec = 0; sec < 5; sec += 1) {
+      t.mock.timers.tick(1000)
+    }
+
+    assert.equal(
+      rootFiber.renderCount,
+      topRendersSteady,
+      'top-level TaskSidebarBrowser must NOT re-render on 1s running ticks',
+    )
+    assert.equal(
+      useSessionsCalls,
+      useSessionsSteady,
+      'top-level rule/bundle computation must NOT rerun on 1s running ticks',
+    )
+    assert.equal(
+      labelFiber.renderCount,
+      labelRendersSteady + 5,
+      `RunningElapsedLabel must advance independently on every 1s tick (renders ${labelRendersSteady} -> ${labelFiber.renderCount})`,
+    )
+    assert.match(
+      String(labelFiber.lastTree?.children?.[0] ?? ''),
+      /\b[56]s\b/,
+      `expected elapsed label around 5-6s, got ${String(labelFiber.lastTree?.children?.[0])}`,
+    )
+
+    // Unmount cleans up all subscribers & stops the shared 1s interval
+    harness.unmountAll()
+    assert.equal(sharedSecondClock.getSubscriberCount(), 0)
+    assert.equal(sharedSecondClock.isRunning(), false)
+  } finally {
+    harness.unmountAll()
+    if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+    else globalThis.__DSH_TEST_REACT__ = prevReact
+    if (prevFetch === undefined) delete globalThis.fetch
+    else globalThis.fetch = prevFetch
   }
 })

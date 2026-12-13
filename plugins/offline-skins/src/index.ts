@@ -34,12 +34,14 @@ import {
   isWithinRealRoot,
   readBoundedBinaryBody,
   readBoundedBinaryFile,
+  statBoundedBinaryFile,
   validateBackgroundSettingsUpdate,
   validatePersistedBackgroundState,
   verifyBackgroundDirChain,
   verifyDirectoryChainNoSymlinks,
   writeBackgroundImageAtomic,
   type CustomBackgroundState,
+  type VerifiedBackgroundFileMeta,
 } from './background-store.ts'
 import {
   validateCorePalette,
@@ -864,18 +866,6 @@ export function apply(
         }
 
         const fullPath = join(verifiedDir.realBgDir, bg.fileName)
-        let buf: Buffer
-        try {
-          buf = await readBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException)?.code
-          if (code === 'ENOENT') {
-            sendJson(res, 404, { error: 'Custom background file missing' })
-            return
-          }
-          throw err
-        }
-
         const parsedUrl = new URL(req.url ?? API_BACKGROUND_CURRENT_PATH, 'http://127.0.0.1')
         const versionQuery = parsedUrl.searchParams.get('v')
         const cacheControl =
@@ -891,17 +881,51 @@ export function apply(
           'cache-control': cacheControl,
         }
 
-        if (etagMatches(req.headers['if-none-match'], bg.revision)) {
-          res.writeHead(304, baseHeaders)
+        const isNotModified = etagMatches(req.headers['if-none-match'], bg.revision)
+        if (isNotModified || method === 'HEAD') {
+          let meta: VerifiedBackgroundFileMeta
+          try {
+            meta = await statBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException)?.code
+            if (code === 'ENOENT') {
+              sendJson(res, 404, { error: 'Custom background file missing' })
+              return
+            }
+            throw err
+          }
+
+          if (isNotModified) {
+            res.writeHead(304, baseHeaders)
+            res.end()
+            return
+          }
+
+          res.writeHead(200, {
+            ...baseHeaders,
+            'content-length': String(meta.size),
+          })
           res.end()
           return
+        }
+
+        let buf: Buffer
+        try {
+          buf = await readBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code
+          if (code === 'ENOENT') {
+            sendJson(res, 404, { error: 'Custom background file missing' })
+            return
+          }
+          throw err
         }
 
         res.writeHead(200, {
           ...baseHeaders,
           'content-length': String(buf.length),
         })
-        res.end(method === 'HEAD' ? undefined : buf)
+        res.end(buf)
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
         const status = /Symbolic links are not permitted|escapes/i.test(msg) ? 403 : 500

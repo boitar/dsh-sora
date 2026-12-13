@@ -226,6 +226,100 @@ export const UNDO_TOAST_MS = UNDO_WINDOW_MS
 export const SEARCH_DEBOUNCE_MS = 150
 export const ALT_KEYCAP_HOLD_MS = 200
 
+export interface SharedSecondClock {
+  subscribe(listener: () => void): () => void
+  getSnapshot(): number
+  getSubscriberCount(): number
+  isRunning(): boolean
+}
+
+/**
+ * Lightweight shared 1-second clock used exclusively by mounted running-row
+ * elapsed labels so a single interval drives all visible running rows without
+ * re-rendering the top-level TaskSidebarBrowser tree or non-running rows.
+ */
+export function createSharedSecondClock(intervalMs = 1000): SharedSecondClock {
+  const listeners = new Set<() => void>()
+  let timer: ReturnType<typeof setInterval> | null = null
+  let currentNowMs = Date.now()
+
+  const start = (): void => {
+    if (timer !== null) return
+    currentNowMs = Date.now()
+    timer = setInterval(() => {
+      currentNowMs = Date.now()
+      for (const listener of listeners) {
+        listener()
+      }
+    }, intervalMs)
+  }
+
+  const stop = (): void => {
+    if (timer === null) return
+    clearInterval(timer)
+    timer = null
+  }
+
+  return {
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener)
+      if (listeners.size === 1) start()
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) stop()
+      }
+    },
+    getSnapshot(): number {
+      return timer !== null ? currentNowMs : Date.now()
+    },
+    getSubscriberCount(): number {
+      return listeners.size
+    },
+    isRunning(): boolean {
+      return timer !== null
+    },
+  }
+}
+
+export const sharedSecondClock: SharedSecondClock = createSharedSecondClock(1000)
+
+export interface RunningElapsedLabelProps {
+  readonly label: string
+  readonly runningSinceMs: number
+  readonly initialNowMs?: number
+  readonly clock?: SharedSecondClock
+}
+
+/**
+ * Isolated leaf component for live running-session elapsed time (`Running 12s`).
+ * Subscribes only while mounted in a visible row so 1s ticks never trigger
+ * parent `enrichedBundle` / `normalizeTaskState` recomputations.
+ */
+export function RunningElapsedLabel(props: RunningElapsedLabelProps): unknown {
+  const React = getReact()
+  const clock = props.clock ?? sharedSecondClock
+  const [tickNowMs, setTickNowMs] = React.useState<number>(() =>
+    Math.max(props.initialNowMs ?? 0, clock.getSnapshot()),
+  )
+
+  React.useEffect(() => {
+    setTickNowMs((prev) => {
+      const next = Math.max(props.initialNowMs ?? 0, clock.getSnapshot())
+      return next === prev ? prev : next
+    })
+    return clock.subscribe(() => {
+      setTickNowMs(clock.getSnapshot())
+    })
+  }, [clock, props.runningSinceMs])
+
+  const elapsedMs = Math.max(0, tickNowMs - props.runningSinceMs)
+  return React.createElement(
+    'span',
+    { 'data-running-elapsed': 'true' },
+    `${props.label} ${formatRunningElapsed(elapsedMs)}`,
+  )
+}
+
 interface PopoverAnchor {
   readonly x: number
   readonly y: number
@@ -569,7 +663,8 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         })
       }
 
-      const graceSnap = workingGraceRef.current!.update(rawList, nowMs)
+      const evalNowMs = Math.max(nowMs, Date.now())
+      const graceSnap = workingGraceRef.current!.update(rawList, evalNowMs)
       const list = rawList.map((item) => {
         const effectiveRunning = graceSnap.effectiveRunningById.get(item.id) ?? item.running
         return effectiveRunning === item.running ? item : { ...item, running: effectiveRunning }
@@ -599,20 +694,13 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
     const enrichedSessions = enrichedBundle.sessions
 
-    // Schedule 2s Working exit grace expiry timer
+    // Schedule 2s Working exit grace expiry timer (one-shot, no 1s top-level polling)
     React.useEffect(() => {
       if (enrichedBundle.nextGraceExpiryAtMs === null) return
       const delay = Math.max(40, enrichedBundle.nextGraceExpiryAtMs - Date.now() + 25)
       const timer = setTimeout(() => setNowMs(Date.now()), delay)
       return () => clearTimeout(timer)
     }, [enrichedBundle.nextGraceExpiryAtMs])
-
-    // Live 1s elapsed timer tick while at least one session is running
-    React.useEffect(() => {
-      if (!enrichedBundle.hasAnyRunning) return
-      const interval = setInterval(() => setNowMs(Date.now()), 1000)
-      return () => clearInterval(interval)
-    }, [enrichedBundle.hasAnyRunning])
 
     // 10. R1–R4 normalization & single wake timer + visibilitychange/focus re-check
     const normalized = React.useMemo(
@@ -647,7 +735,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
     React.useEffect(() => {
       if (normalized.nextWakeAtMs === null) return
-      const delay = Math.max(250, Math.min(normalized.nextWakeAtMs - Date.now() + 50, 2_147_000_000))
+      const delay = Math.max(20, Math.min(normalized.nextWakeAtMs - Date.now() + 25, 2_147_000_000))
       const timer = setTimeout(() => {
         setNowMs(Date.now())
       }, delay)
@@ -1268,6 +1356,29 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     }, [Boolean(undoBatch)])
 
     // 18. Global shortcuts: ⌘K search, ⌘Z undo (with composer first-hit hijack), Alt 200ms keycaps & Alt+1..9, Esc
+    const shortcutCtxRef = React.useRef({
+      wide,
+      visibleOrderedEntries,
+      openSession,
+      triggerUndo,
+      renaming,
+      railSearchOpen,
+      searchOpen,
+      searchQuery,
+      clearHoverCard,
+    })
+    shortcutCtxRef.current = {
+      wide,
+      visibleOrderedEntries,
+      openSession,
+      triggerUndo,
+      renaming,
+      railSearchOpen,
+      searchOpen,
+      searchQuery,
+      clearHoverCard,
+    }
+
     React.useEffect(() => {
       if (typeof window === 'undefined') return
 
@@ -1279,10 +1390,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       }
 
       const onKeyDown = (e: KeyboardEvent) => {
+        const cur = shortcutCtxRef.current
         const mod = e.metaKey || e.ctrlKey
 
         // Long-press Alt (200ms) -> reveal 1-9 keycaps
-        if (e.key === 'Alt' && !e.repeat && !e.metaKey && !e.ctrlKey && !e.shiftKey && wide) {
+        if (e.key === 'Alt' && !e.repeat && !e.metaKey && !e.ctrlKey && !e.shiftKey && cur.wide) {
           clearAltTimer()
           altTimerRef.current = setTimeout(() => {
             altTimerRef.current = null
@@ -1292,15 +1404,15 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         }
 
         // Alt+1..9 direct jump (works on macOS via e.code Digit1..9 as well as Windows/Linux)
-        if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && wide) {
+        if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && cur.wide) {
           const digit = parseAltDigit(e)
           if (digit !== null) {
-            const target = visibleOrderedEntries[digit - 1]
+            const target = cur.visibleOrderedEntries[digit - 1]
             if (target) {
               e.preventDefault()
               clearAltTimer()
               setAltJumpVisible(false)
-              openSession(target.session.id)
+              cur.openSession(target.session.id)
               return
             }
           }
@@ -1309,8 +1421,8 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         // ⌘K / Ctrl+K -> Search
         if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
           e.preventDefault()
-          clearHoverCard()
-          if (wide) {
+          cur.clearHoverCard()
+          if (cur.wide) {
             setSearchOpen(true)
           } else {
             setRailSearchOpen(true)
@@ -1325,7 +1437,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           if (shouldHijackUndoShortcut(batch, Date.now(), isEditableElement(e.target))) {
             e.preventDefault()
             e.stopPropagation()
-            triggerUndo()
+            cur.triggerUndo()
             return
           }
         }
@@ -1341,18 +1453,18 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
             }, 40)
             return
           }
-          if (renaming) {
+          if (cur.renaming) {
             setRenaming(null)
             return
           }
-          clearHoverCard()
+          cur.clearHoverCard()
           setSnoozeMenu(null)
           setFilterMenuOpen(false)
           setOptionsMenuOpen(false)
-          if (railSearchOpen) {
+          if (cur.railSearchOpen) {
             setRailSearchOpen(false)
             setSearchQuery('')
-          } else if (searchOpen && !searchQuery.trim()) {
+          } else if (cur.searchOpen && !cur.searchQuery.trim()) {
             setSearchOpen(false)
           }
         }
@@ -1379,17 +1491,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         window.removeEventListener('keyup', onKeyUp, true)
         window.removeEventListener('blur', onBlur)
       }
-    }, [
-      wide,
-      visibleOrderedEntries,
-      openSession,
-      triggerUndo,
-      renaming,
-      railSearchOpen,
-      searchOpen,
-      searchQuery,
-      clearHoverCard,
-    ])
+    }, [])
 
     // 19. Dismiss popovers on outside click
     React.useEffect(() => {
@@ -1564,9 +1666,10 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       const isWoke = Boolean(wokeIds[s.id]) && opts.section !== 'snoozed' && opts.section !== 'settled'
       const recede = shouldRecedeRow(s, isWoke)
       const workingVisual = isWorkingRowVisual(s, opts.section)
+      const runningSinceMs = enrichedBundle.runningSinceById.get(s.id) ?? nowMs
       const trailingStatus = deriveRowTrailingStatus(s, {
         woke: isWoke,
-        runningSinceMs: enrichedBundle.runningSinceById.get(s.id),
+        runningSinceMs,
         nowMs,
       })
 
@@ -1626,10 +1729,6 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         : {}
 
       const trailingLabel = trailingStatus.labelKey ? t(locale, trailingStatus.labelKey) : ''
-      const trailingChipText =
-        trailingStatus.kind === 'running'
-          ? `${trailingLabel} ${formatRunningElapsed(trailingStatus.elapsedMs ?? 0)}`
-          : trailingLabel
 
       return React.createElement(
         'div',
@@ -1835,7 +1934,13 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                     'data-status-kind': trailingStatus.kind,
                   },
                   renderStatusChipIcon(React, trailingStatus),
-                  React.createElement('span', null, trailingChipText),
+                  trailingStatus.kind === 'running'
+                    ? React.createElement(RunningElapsedLabel, {
+                        label: trailingLabel,
+                        runningSinceMs,
+                        initialNowMs: nowMs,
+                      })
+                    : React.createElement('span', null, trailingLabel),
                 )
               : React.createElement('span', { className: 'dsh-ts-time' }, timeText),
           ),
