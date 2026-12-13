@@ -35,6 +35,7 @@ import {
   isWithinRealRoot,
   readBoundedBinaryBody,
   readBoundedBinaryFile,
+  readBoundedBinaryFileWithMeta,
   statBoundedBinaryFile,
   validateBackgroundSettingsUpdate,
   validatePersistedBackgroundState,
@@ -670,6 +671,21 @@ export function apply(
   const maxBackgroundBytes = config.maxBackgroundBytes ?? MAX_BACKGROUND_IMAGE_BYTES
   const store = new OfflineSkinsStateStore(dshHome, defaultTheme)
 
+  interface VerifiedBackgroundEtagCacheEntry {
+    readonly canonicalPath: string
+    readonly dev: bigint
+    readonly ino: bigint
+    readonly size: number
+    readonly mtimeNs: bigint
+    readonly ctimeNs: bigint
+    readonly etag: string
+    readonly contentType: string
+  }
+  let verifiedEtagCache: VerifiedBackgroundEtagCacheEntry | null = null
+  const clearVerifiedEtagCache = (): void => {
+    verifiedEtagCache = null
+  }
+
   const mountWebServer = (wsCtx: OfflineSkinsHostContext): void => {
     const webServer =
       (typeof wsCtx.reflect?.get === 'function'
@@ -747,6 +763,9 @@ export function apply(
               return { ok: false as const, error: validated.error }
             }
             const saved = await store.writeStateDirect(validated.state)
+            if (saved.background === null) {
+              clearVerifiedEtagCache()
+            }
             return { ok: true as const, state: saved }
           })
           if (!outcome.ok) {
@@ -786,6 +805,7 @@ export function apply(
             return
           }
           const saved = await store.enqueueWrite(async () => {
+            clearVerifiedEtagCache()
             const written = await writeBackgroundImageAtomic(dshHome, bodyRes.buffer, detected)
             const existing = await store.getState()
             const prevSettings = existing.background
@@ -809,6 +829,7 @@ export function apply(
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
+            clearVerifiedEtagCache()
             await cleanupBackgroundFiles(dshHome, committed.background?.fileName).catch(() => {})
             return committed
           })
@@ -818,6 +839,7 @@ export function apply(
 
         if (method === 'DELETE') {
           const saved = await store.enqueueWrite(async () => {
+            clearVerifiedEtagCache()
             const existing = await store.getState()
             const nextState: PersistedAppearanceState = {
               version: 2,
@@ -827,6 +849,7 @@ export function apply(
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
+            clearVerifiedEtagCache()
             await cleanupBackgroundFiles(dshHome, committed.background?.fileName).catch(() => {})
             return committed
           })
@@ -858,12 +881,14 @@ export function apply(
         const state = await store.getState()
         const bg = state.background
         if (!bg || !CUSTOM_BG_FILENAME_RE.test(bg.fileName)) {
+          clearVerifiedEtagCache()
           sendJson(res, 404, { error: 'No custom background configured' })
           return
         }
 
         const verifiedDir = await verifyBackgroundDirChain(dshHome, false)
         if (!verifiedDir) {
+          clearVerifiedEtagCache()
           sendJson(res, 404, { error: 'Custom background file missing' })
           return
         }
@@ -879,6 +904,7 @@ export function apply(
         } catch (err) {
           const code = (err as NodeJS.ErrnoException)?.code
           if (code === 'ENOENT') {
+            clearVerifiedEtagCache()
             sendJson(res, 404, { error: 'Custom background file missing' })
             return
           }
@@ -886,21 +912,35 @@ export function apply(
         }
 
         const identityIntact = backgroundFileIdentityMatches(bg.fileIdentity, meta)
+        const cachedEntry =
+          !identityIntact
+          && verifiedEtagCache !== null
+          && verifiedEtagCache.canonicalPath === fullPath
+          && verifiedEtagCache.dev === meta.dev
+          && verifiedEtagCache.ino === meta.ino
+          && verifiedEtagCache.size === meta.size
+          && verifiedEtagCache.mtimeNs === meta.mtimeNs
+          && verifiedEtagCache.ctimeNs === meta.ctimeNs
+          && verifiedEtagCache.contentType === bg.mimeType
+            ? verifiedEtagCache
+            : null
 
-        if (identityIntact) {
+        if (identityIntact || cachedEntry !== null) {
+          const etagToken = identityIntact ? bg.revision : cachedEntry!.etag
+          const contentType = identityIntact ? bg.mimeType : cachedEntry!.contentType
           const cacheControl =
-            versionQuery === bg.revision
+            identityIntact && versionQuery === bg.revision
               ? 'private, max-age=31536000, immutable'
               : 'no-store'
           const headers: Record<string, string> = {
-            'content-type': bg.mimeType,
+            'content-type': contentType,
             'x-content-type-options': 'nosniff',
             'content-security-policy': "default-src 'none'; sandbox",
-            etag: `"${bg.revision}"`,
+            etag: `"${etagToken}"`,
             'cache-control': cacheControl,
           }
 
-          if (etagMatches(req.headers['if-none-match'], bg.revision)) {
+          if (etagMatches(req.headers['if-none-match'], etagToken)) {
             res.writeHead(304, headers)
             res.end()
             return
@@ -920,6 +960,7 @@ export function apply(
           } catch (err) {
             const code = (err as NodeJS.ErrnoException)?.code
             if (code === 'ENOENT') {
+              clearVerifiedEtagCache()
               sendJson(res, 404, { error: 'Custom background file missing' })
               return
             }
@@ -936,13 +977,19 @@ export function apply(
 
         // File identity changed on disk (e.g. same-length in-place mutation modifying
         // mtimeNs/ctimeNs) or legacy state lacks stored fileIdentity: safely read the
-        // live file and derive a fresh strong ETag from its actual SHA-256 content.
+        // live file, derive a fresh strong ETag from its actual SHA-256 content, and
+        // cache the verified `(canonicalPath, dev, ino, size, mtimeNs, ctimeNs) -> etag`
+        // mapping so subsequent steady-state `304` and `HEAD` requests perform 0 body reads (R2-I3).
         let buf: Buffer
+        let readMeta: VerifiedBackgroundFileMeta
         try {
-          buf = await readBoundedBinaryFile(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+          const readRes = await readBoundedBinaryFileWithMeta(fullPath, maxBackgroundBytes, verifiedDir.realBgDir)
+          buf = readRes.buffer
+          readMeta = readRes.meta
         } catch (err) {
           const code = (err as NodeJS.ErrnoException)?.code
           if (code === 'ENOENT') {
+            clearVerifiedEtagCache()
             sendJson(res, 404, { error: 'Custom background file missing' })
             return
           }
@@ -952,6 +999,16 @@ export function apply(
         const actualSha256 = createHash('sha256').update(buf).digest('hex')
         const contentUnchanged = Boolean(bg.fileIdentity && actualSha256 === bg.fileIdentity.sha256)
         const liveEtagToken = contentUnchanged ? bg.revision : `sha256-${actualSha256.slice(0, 32)}`
+        verifiedEtagCache = {
+          canonicalPath: fullPath,
+          dev: readMeta.dev,
+          ino: readMeta.ino,
+          size: readMeta.size,
+          mtimeNs: readMeta.mtimeNs,
+          ctimeNs: readMeta.ctimeNs,
+          etag: liveEtagToken,
+          contentType: bg.mimeType,
+        }
         const headers: Record<string, string> = {
           'content-type': bg.mimeType,
           'x-content-type-options': 'nosniff',

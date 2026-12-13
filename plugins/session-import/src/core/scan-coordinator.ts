@@ -1239,17 +1239,86 @@ export async function runCoordinatedScan(
   const dshBySessionId = new Map<string, DshSummaryEntry>()
   const sqliteDescriptors: ScannedSessionDescriptor[] = []
 
-  const processOneFile = async (
-    entry: {
-      readonly file: SharedWalkedFile
-      readonly sources: Set<ImportSourceId>
-      readonly verifiedRealDirs: Set<string>
-    },
-  ): Promise<void> => {
-    if (checkAborted()) return
-    const { file, sources, verifiedRealDirs } = entry
+  const collectOutcome = (
+    outcome: CachedFileParseOutcome,
+    effectiveSources: ReadonlySet<ImportSourceId>,
+  ): void => {
+    if (outcome.codex && effectiveSources.has('codex')) {
+      codexRollouts.push(outcome.codex)
+    }
+    if (outcome.claude && effectiveSources.has('claude-code')) {
+      for (const b of outcome.claude) {
+        const existing = claudeBuckets.get(b.sessionId)
+        if (!existing) {
+          claudeBuckets.set(b.sessionId, {
+            cwd: b.cwd,
+            title: b.title,
+            createdAt: b.createdAt,
+            updatedAt: b.updatedAt,
+            messageCount: b.messageCount,
+            firstUserText: b.firstUserText,
+            firstUserTimestamp: b.firstUserTimestamp,
+            sourcePaths: new Set([b.filePath]),
+            sourceFiles: [b.sourceFileMeta],
+            headSignatures: [b.headSignature],
+            rootDir: b.rootDir,
+          })
+        } else {
+          existing.sourcePaths.add(b.filePath)
+          existing.sourceFiles.push(b.sourceFileMeta)
+          existing.headSignatures.push(b.headSignature)
+          if (!existing.cwd && b.cwd) existing.cwd = b.cwd
+          if (!existing.title && b.title) existing.title = b.title
+          existing.createdAt = Math.min(existing.createdAt, b.createdAt)
+          existing.updatedAt = Math.max(existing.updatedAt, b.updatedAt)
+          existing.messageCount += b.messageCount
+          if (
+            b.firstUserText
+            && (existing.firstUserTimestamp === undefined
+              || (b.firstUserTimestamp !== undefined && b.firstUserTimestamp < existing.firstUserTimestamp))
+          ) {
+            existing.firstUserText = b.firstUserText
+            existing.firstUserTimestamp = b.firstUserTimestamp
+          }
+        }
+      }
+    }
+    if (outcome.piTree && (effectiveSources.has('pi') || effectiveSources.has('omp'))) {
+      piFiles.push({ summary: outcome.piTree, sources: effectiveSources })
+    }
+    if (outcome.dsh && effectiveSources.has('dsh')) {
+      const sid = outcome.dsh.descriptor.sourceSessionId
+      const prev = dshBySessionId.get(sid)
+      if (!prev || outcome.dsh.version >= prev.version) {
+        dshBySessionId.set(sid, outcome.dsh)
+      }
+    }
+    if (outcome.opencode && effectiveSources.has('opencode')) {
+      sqliteDescriptors.push(...outcome.opencode)
+    }
+    if (outcome.piDesktop && effectiveSources.has('pi-desktop')) {
+      sqliteDescriptors.push(...outcome.piDesktop)
+    }
+  }
 
-    // Skip canonical live DSH session logs before opening or decompressing.
+  // Synchronous fast-path for non-SQLite cache hits and policy rejections: avoids
+  // allocating 2,000 async Promises / Promise.all rounds on warm scans while keeping
+  // identical maxFileBytes + (size, mtimeNs, ctimeNs, dev, ino) verification.
+  const asyncPending: Array<{
+    readonly file: SharedWalkedFile
+    readonly effectiveSources: Set<ImportSourceId>
+    readonly verifiedRealDirs: Set<string>
+    readonly isDb: boolean
+    readonly effectiveMaxBytes: number
+    readonly neededMask: number
+  }> = []
+
+  for (let i = 0; i < allFiles.length; i += 1) {
+    if (checkAborted()) {
+      emitProgress('cancelled', scannedFiles, 0, cacheHits, totalFiles, true)
+      return { descriptors: [], warnings, discoveredRoots, truncated, cacheHits, scannedFiles }
+    }
+    const { file, sources, verifiedRealDirs } = allFiles[i]!
     const isLiveDshCanonical =
       Boolean(activeDshRoot)
       && normalizePathForCompare(file.path).startsWith(`${activeDshRoot!}/`)
@@ -1261,7 +1330,7 @@ export async function runCoordinatedScan(
       : sources
     if (effectiveSources.size === 0) {
       scannedFiles += 1
-      return
+      continue
     }
 
     const isDb = isSqliteName(file.name)
@@ -1283,8 +1352,47 @@ export async function runCoordinatedScan(
         message: `File exceeds safety size limit (${file.size} > ${effectiveMaxBytes} bytes): ${file.path}`,
       })
       scannedFiles += 1
-      return
+      continue
     }
+
+    const neededMask = computeSourceMask(effectiveSources)
+    if (!isDb) {
+      const identity: FileIdentityKey = {
+        size: file.size,
+        mtimeNs: file.mtimeNs,
+        ctimeNs: file.ctimeNs,
+        dev: file.dev,
+        ino: file.ino,
+      }
+      const cached = runtime.cache.get(file.path, identity, SUMMARY_CACHE_PARSER_VERSION)
+      if (cached && (cached.payload.coveredMask & neededMask) === neededMask) {
+        cacheHits += 1
+        if (cached.warnings.length > 0) {
+          for (const w of cached.warnings) {
+            if (effectiveSources.has(w.source)) warnings.push(w)
+          }
+        }
+        scannedFiles += 1
+        collectOutcome(cached.payload, effectiveSources)
+        continue
+      }
+    }
+
+    asyncPending.push({ file, effectiveSources, verifiedRealDirs, isDb, effectiveMaxBytes, neededMask })
+  }
+
+  const processOneFile = async (
+    entry: {
+      readonly file: SharedWalkedFile
+      readonly effectiveSources: Set<ImportSourceId>
+      readonly verifiedRealDirs: Set<string>
+      readonly isDb: boolean
+      readonly effectiveMaxBytes: number
+      readonly neededMask: number
+    },
+  ): Promise<void> => {
+    if (checkAborted()) return
+    const { file, effectiveSources, verifiedRealDirs, isDb, effectiveMaxBytes, neededMask } = entry
 
     let sidecarSignature: string | undefined
     if (isDb) {
@@ -1311,19 +1419,21 @@ export async function runCoordinatedScan(
       ...(sidecarSignature !== undefined ? { sidecarSignature } : {}),
     }
 
-    const neededMask = computeSourceMask(effectiveSources)
-    const cached = runtime.cache.get(file.path, identity, SUMMARY_CACHE_PARSER_VERSION)
     let outcome: CachedFileParseOutcome | undefined
-
-    if (cached && (cached.payload.coveredMask & neededMask) === neededMask) {
-      cacheHits += 1
-      outcome = cached.payload
-      if (cached.warnings.length > 0) {
-        for (const w of cached.warnings) {
-          if (effectiveSources.has(w.source)) warnings.push(w)
+    if (isDb) {
+      const cached = runtime.cache.get(file.path, identity, SUMMARY_CACHE_PARSER_VERSION)
+      if (cached && (cached.payload.coveredMask & neededMask) === neededMask) {
+        cacheHits += 1
+        outcome = cached.payload
+        if (cached.warnings.length > 0) {
+          for (const w of cached.warnings) {
+            if (effectiveSources.has(w.source)) warnings.push(w)
+          }
         }
       }
-    } else {
+    }
+
+    if (outcome === undefined) {
       const fileWarnings: ScanWarning[] = []
       try {
         if (isDb) {
@@ -1333,6 +1443,7 @@ export async function runCoordinatedScan(
               maxBytes: effectiveMaxBytes,
               allowedRoot: file.authorizedRoot,
               expectedIdentity: { dev: file.dev, ino: file.ino },
+              ...(sidecarSignature !== undefined ? { precomputedSidecarSignature: sidecarSignature } : {}),
             })
           } catch (err) {
             if (err instanceof SecurityError && err.code === 'INVALID_SQLITE') {
@@ -1352,6 +1463,7 @@ export async function runCoordinatedScan(
                   allowedRoot: file.authorizedRoot,
                   expectedIdentity,
                   maxBytes: effectiveMaxBytes,
+                  verifiedSqlite: verifiedDb,
                 })
               : []
             const piDesktopList = effectiveSources.has('pi-desktop')
@@ -1362,6 +1474,7 @@ export async function runCoordinatedScan(
                   allowedRoot: file.authorizedRoot,
                   expectedIdentity,
                   maxBytes: effectiveMaxBytes,
+                  verifiedSqlite: verifiedDb,
                 })
               : []
             outcome = {
@@ -1468,73 +1581,17 @@ export async function runCoordinatedScan(
 
     scannedFiles += 1
     if (!outcome) return
-
-    if (outcome.codex && effectiveSources.has('codex')) {
-      codexRollouts.push(outcome.codex)
-    }
-    if (outcome.claude && effectiveSources.has('claude-code')) {
-      for (const b of outcome.claude) {
-        const existing = claudeBuckets.get(b.sessionId)
-        if (!existing) {
-          claudeBuckets.set(b.sessionId, {
-            cwd: b.cwd,
-            title: b.title,
-            createdAt: b.createdAt,
-            updatedAt: b.updatedAt,
-            messageCount: b.messageCount,
-            firstUserText: b.firstUserText,
-            firstUserTimestamp: b.firstUserTimestamp,
-            sourcePaths: new Set([b.filePath]),
-            sourceFiles: [b.sourceFileMeta],
-            headSignatures: [b.headSignature],
-            rootDir: b.rootDir,
-          })
-        } else {
-          existing.sourcePaths.add(b.filePath)
-          existing.sourceFiles.push(b.sourceFileMeta)
-          existing.headSignatures.push(b.headSignature)
-          if (!existing.cwd && b.cwd) existing.cwd = b.cwd
-          if (!existing.title && b.title) existing.title = b.title
-          existing.createdAt = Math.min(existing.createdAt, b.createdAt)
-          existing.updatedAt = Math.max(existing.updatedAt, b.updatedAt)
-          existing.messageCount += b.messageCount
-          if (
-            b.firstUserText
-            && (existing.firstUserTimestamp === undefined
-              || (b.firstUserTimestamp !== undefined && b.firstUserTimestamp < existing.firstUserTimestamp))
-          ) {
-            existing.firstUserText = b.firstUserText
-            existing.firstUserTimestamp = b.firstUserTimestamp
-          }
-        }
-      }
-    }
-    if (outcome.piTree && (effectiveSources.has('pi') || effectiveSources.has('omp'))) {
-      piFiles.push({ summary: outcome.piTree, sources: effectiveSources })
-    }
-    if (outcome.dsh && effectiveSources.has('dsh')) {
-      const sid = outcome.dsh.descriptor.sourceSessionId
-      const prev = dshBySessionId.get(sid)
-      if (!prev || outcome.dsh.version >= prev.version) {
-        dshBySessionId.set(sid, outcome.dsh)
-      }
-    }
-    if (outcome.opencode && effectiveSources.has('opencode')) {
-      sqliteDescriptors.push(...outcome.opencode)
-    }
-    if (outcome.piDesktop && effectiveSources.has('pi-desktop')) {
-      sqliteDescriptors.push(...outcome.piDesktop)
-    }
+    collectOutcome(outcome, effectiveSources)
   }
 
-  // Process JSONL and SQLite files in bounded concurrent batches (keeps I/O pipelined and peak RSS flat).
+  // Process remaining JSONL cache misses and SQLite files in bounded concurrent batches.
   const PROCESS_CONCURRENCY = 16
-  for (let i = 0; i < allFiles.length; i += PROCESS_CONCURRENCY) {
+  for (let i = 0; i < asyncPending.length; i += PROCESS_CONCURRENCY) {
     if (checkAborted()) {
       emitProgress('cancelled', scannedFiles, 0, cacheHits, totalFiles, true)
       return { descriptors: [], warnings, discoveredRoots, truncated, cacheHits, scannedFiles }
     }
-    const batch = allFiles.slice(i, i + PROCESS_CONCURRENCY)
+    const batch = asyncPending.slice(i, i + PROCESS_CONCURRENCY)
     await Promise.all(batch.map((entry) => processOneFile(entry)))
     if (runtime.yieldToEventLoop && (i & 31) === 0) {
       await new Promise<void>((res) => setImmediate(res))
@@ -1685,70 +1742,72 @@ export async function runCoordinatedScan(
   }
   rawDescriptors.push(...sqliteDescriptors)
 
-  // Phase 4: Workspace matching & off-main-thread dedup verification (inside Worker!).
+  // Phase 4 & 5: Single-pass workspace matching + off-main-thread dedup verification (inside Worker!).
   emitProgress('matching', scannedFiles, rawDescriptors.length, cacheHits, totalFiles, true)
   const match = createWorkspaceMatcher(request.existingWorkspaces)
   const descriptors: ScannedSessionDescriptor[] = new Array(rawDescriptors.length)
+  const dedupIndex = request.dedupIndex
+  const existingTargetSet = activeSessionIdSet
+  const unresolvedSqliteByDb = new Map<
+    string,
+    {
+      readonly source: 'opencode' | 'pi-desktop'
+      readonly dbPath: string
+      readonly allowedRoot?: string
+      readonly expectedIdentity?: ExpectedFileIdentity
+      readonly indicesBySessionId: Map<string, number>
+    }
+  >()
+  const unresolvedFileIndices: number[] = []
+
   for (let i = 0; i < rawDescriptors.length; i += 1) {
     const d = rawDescriptors[i]!
     const workspace = match(d.cwd)
-    descriptors[i] = { ...d, workspace }
-    if (runtime.yieldToEventLoop && (i & 63) === 63) {
-      await new Promise<void>((res) => setImmediate(res))
-    }
-  }
-
-  // Phase 5: Exact classification of already-imported modified/legacy sessions inside
-  // the Worker thread using batched bounded-memory SQLite queries (chunkSize=50) so
-  // the host main event loop never runs synchronous SQL prepares (I2).
-  if (request.dedupIndex && descriptors.length > 0 && !checkAborted()) {
-    const dedupIndex = request.dedupIndex
-    const existingTargetSet = activeSessionIdSet
-    const unresolvedSqliteByDb = new Map<
-      string,
-      {
-        readonly source: 'opencode' | 'pi-desktop'
-        readonly dbPath: string
-        readonly allowedRoot?: string
-        readonly expectedIdentity?: ExpectedFileIdentity
-        readonly indicesBySessionId: Map<string, number>
-      }
-    >()
-    const unresolvedFileIndices: number[] = []
-
-    for (let i = 0; i < descriptors.length; i += 1) {
-      const d = descriptors[i]!
+    if (dedupIndex) {
       const fast = classifySessionSummary(d, dedupIndex, existingTargetSet)
       if (fast.resolved) {
-        descriptors[i] = { ...d, precomputedClassification: fast.result }
+        descriptors[i] = { ...d, workspace, precomputedClassification: fast.result }
       } else if (d.source === 'opencode' || d.source === 'pi-desktop') {
         const dbPath = d.sourcePaths[0]
         if (!dbPath) {
           descriptors[i] = {
             ...d,
+            workspace,
             precomputedClassification: { status: 'new', existingCount: 0, diverged: false },
           }
-          continue
-        }
-        const meta = resolveFileMetaForPath(d, dbPath)
-        const groupKey = `${d.source}:${dbPath}:${meta.allowedRoot ?? ''}:${meta.expectedIdentity?.dev.toString() ?? ''}:${meta.expectedIdentity?.ino.toString() ?? ''}`
-        let group = unresolvedSqliteByDb.get(groupKey)
-        if (!group) {
-          group = {
-            source: d.source,
-            dbPath,
-            ...(meta.allowedRoot ? { allowedRoot: meta.allowedRoot } : {}),
-            ...(meta.expectedIdentity ? { expectedIdentity: meta.expectedIdentity } : {}),
-            indicesBySessionId: new Map(),
+        } else {
+          descriptors[i] = { ...d, workspace }
+          const meta = resolveFileMetaForPath(d, dbPath)
+          const groupKey = `${d.source}:${dbPath}:${meta.allowedRoot ?? ''}:${meta.expectedIdentity?.dev.toString() ?? ''}:${meta.expectedIdentity?.ino.toString() ?? ''}`
+          let group = unresolvedSqliteByDb.get(groupKey)
+          if (!group) {
+            group = {
+              source: d.source,
+              dbPath,
+              ...(meta.allowedRoot ? { allowedRoot: meta.allowedRoot } : {}),
+              ...(meta.expectedIdentity ? { expectedIdentity: meta.expectedIdentity } : {}),
+              indicesBySessionId: new Map(),
+            }
+            unresolvedSqliteByDb.set(groupKey, group)
           }
-          unresolvedSqliteByDb.set(groupKey, group)
+          group.indicesBySessionId.set(d.sourceSessionId, i)
         }
-        group.indicesBySessionId.set(d.sourceSessionId, i)
       } else {
+        descriptors[i] = { ...d, workspace }
         unresolvedFileIndices.push(i)
       }
+    } else {
+      descriptors[i] = { ...d, workspace }
     }
+    if (runtime.yieldToEventLoop && (i & 63) === 63) {
+      await new Promise<void>((res) => setImmediate(res))
+    }
+  }
 
+  // Resolve any modified/legacy already-imported sessions inside the Worker thread using
+  // batched bounded-memory SQLite queries (chunkSize=50) so the host main event loop never
+  // runs synchronous SQL prepares (I2).
+  if (dedupIndex && !checkAborted()) {
     for (const group of unresolvedSqliteByDb.values()) {
       if (checkAborted()) break
       const idsToCheck = [...group.indicesBySessionId.keys()]
@@ -2033,20 +2092,23 @@ export async function loadFullSessionForDescriptor(
 }
 
 /**
- * Batch-load SQLite sessions grouped by `(source, dbPath, authorizedRoot, dev, ino)`
- * in chunks, enforcing full symlink + `(dev, ino)` identity verification per DB.
- * Security errors are captured per-key so callers fail closed on compromised DBs.
+ * Stream-consume selected SQLite sessions grouped by `(source, dbPath, authorizedRoot, dev, ino)`
+ * in bounded chunks of at most `chunkSize` (default 50). Each chunk is placed into a
+ * fresh `Map<dedupKey, DiscoveredSession>` and immediately passed to `onBatch` so
+ * callers can persist/attach each session, delete it from the map right away, and
+ * release the entire batch map before the next SQLite chunk is loaded.
  */
-export async function loadSqliteBatchMap(
+export async function forEachSqliteImportBatch(
   descriptors: readonly ScannedSessionDescriptor[],
-  chunkSize: number = 50,
-  maxFileBytes: number = DEFAULT_MAX_FILE_BYTES,
-): Promise<{
-  readonly sessions: Map<string, DiscoveredSession>
-  readonly errors: Map<string, Error>
-}> {
-  const sessions = new Map<string, DiscoveredSession>()
-  const errors = new Map<string, Error>()
+  onBatch: (batchMap: Map<string, DiscoveredSession>) => Promise<void> | void,
+  options: {
+    readonly chunkSize?: number
+    readonly maxFileBytes?: number
+    readonly onGroupError?: (keys: readonly string[], error: Error) => Promise<void> | void
+  } = {},
+): Promise<void> {
+  const chunkSize = Math.max(1, options.chunkSize ?? 50)
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
   const byDb = new Map<
     string,
     {
@@ -2055,8 +2117,10 @@ export async function loadSqliteBatchMap(
       readonly allowedRoot?: string
       readonly expectedIdentity?: ExpectedFileIdentity
       readonly ids: string[]
+      readonly keys: string[]
     }
   >()
+
   for (const d of descriptors) {
     if (d.fullSession) continue
     if (d.source !== 'opencode' && d.source !== 'pi-desktop') continue
@@ -2070,38 +2134,62 @@ export async function loadSqliteBatchMap(
       ...(meta.allowedRoot ? { allowedRoot: meta.allowedRoot } : {}),
       ...(meta.expectedIdentity ? { expectedIdentity: meta.expectedIdentity } : {}),
       ids: [],
+      keys: [],
     }
     group.ids.push(d.sourceSessionId)
+    group.keys.push(makeDedupKey(d.source, d.sourceSessionId))
     byDb.set(k, group)
   }
+
   for (const group of byDb.values()) {
+    const handledKeys = new Set<string>()
+    const groupWarnings: ScanWarning[] = []
     try {
-      const onBatch = (batch: readonly DiscoveredSession[]): void => {
+      const handleSlice = async (batch: readonly DiscoveredSession[]): Promise<void> => {
+        let batchMap: Map<string, DiscoveredSession> | null = new Map()
         for (const s of batch) {
-          sessions.set(makeDedupKey(s.source, s.sourceSessionId), s)
+          const dedupKey = makeDedupKey(s.source, s.sourceSessionId)
+          batchMap.set(dedupKey, s)
+          handledKeys.add(dedupKey)
+        }
+        try {
+          await onBatch(batchMap)
+        } finally {
+          batchMap.clear()
+          batchMap = null
         }
       }
       if (group.source === 'opencode') {
-        await forEachOpenCodeSessionBatch(group.dbPath, group.ids, onBatch, {
+        await forEachOpenCodeSessionBatch(group.dbPath, group.ids, handleSlice, {
           batchSize: chunkSize,
           ...(group.allowedRoot ? { allowedRoot: group.allowedRoot } : {}),
           ...(group.expectedIdentity ? { expectedIdentity: group.expectedIdentity } : {}),
           maxBytes: maxFileBytes * 8,
+          warnings: groupWarnings,
         })
       } else {
-        await forEachPiDesktopSessionBatch(group.dbPath, group.ids, onBatch, {
+        await forEachPiDesktopSessionBatch(group.dbPath, group.ids, handleSlice, {
           batchSize: chunkSize,
           ...(group.allowedRoot ? { allowedRoot: group.allowedRoot } : {}),
           ...(group.expectedIdentity ? { expectedIdentity: group.expectedIdentity } : {}),
           maxBytes: maxFileBytes * 8,
+          warnings: groupWarnings,
         })
+      }
+      if (groupWarnings.length > 0 && options.onGroupError) {
+        const remaining = group.keys.filter((k) => !handledKeys.has(k))
+        if (remaining.length > 0) {
+          await options.onGroupError(remaining, new Error(groupWarnings[0]!.message))
+        }
       }
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err))
-      for (const sid of group.ids) {
-        errors.set(makeDedupKey(group.source, sid), error)
+      if (options.onGroupError) {
+        const remaining = group.keys.filter((k) => !handledKeys.has(k))
+        if (remaining.length > 0) {
+          await options.onGroupError(remaining, error)
+        }
       }
     }
   }
-  return { sessions, errors }
 }

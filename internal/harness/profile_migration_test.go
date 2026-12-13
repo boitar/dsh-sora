@@ -518,3 +518,92 @@ func TestMigrationBackupRotationPreservesManualNamedBackups(t *testing.T) {
 		t.Fatalf("expected exactly %d generated timestamp backups retained, got %d (%v)", maxMigrationBackups, generatedCount, matches)
 	}
 }
+
+func TestMigrationBackupRotationStrictTimestampValidationR2I1(t *testing.T) {
+	// Direct unit coverage for isGeneratedMigrationBackupSuffix
+	validSuffixes := []string{
+		"1577836800000000000", // 2020-01-01T00:00:00Z
+		"1735000000000000000", // 2024
+		"4102444800000000000", // 2100-01-01T00:00:00Z
+		"20260415-083045",
+		"20260415-083045.123456",
+		"20260415-083045-1",
+	}
+	for _, s := range validSuffixes {
+		if !isGeneratedMigrationBackupSuffix(s) {
+			t.Fatalf("expected %q to match generated backup suffix", s)
+		}
+	}
+
+	invalidSuffixes := []string{
+		"hand",
+		"manual",
+		"0000000000",
+		"20269999-999999",
+		"99999999999999999999",
+		"0000000000000000000",  // 19 digits, below 2020
+		"1577836799999999999",  // 1 ns before 2020-01-01
+		"4102444800000000001",  // 1 ns after 2100-01-01
+		"9000000000000000000",  // 19 digits, way past 2100
+		"20260229-120000",      // invalid non-leap calendar date
+		"19991231-235959",      // year < 2020
+		"21010101-000000",      // year > 2100
+		"20260415-250000",      // invalid hour 25
+	}
+	for _, s := range invalidSuffixes {
+		if isGeneratedMigrationBackupSuffix(s) {
+			t.Fatalf("expected invalid/manual suffix %q NOT to match generated backup suffix", s)
+		}
+	}
+
+	// End-to-end 7-round rotation preserving all 4 manual backup files
+	tmp := t.TempDir()
+	dshHome := filepath.Join(tmp, "dsh-home")
+	webDir := filepath.Join(dshHome, "profiles", "web")
+	if err := os.MkdirAll(webDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgPath := filepath.Join(webDir, "package.json")
+	manualFiles := map[string]string{
+		pkgPath + ".backup-hand":                 "keep-hand",
+		pkgPath + ".backup-0000000000":           "keep-zeros",
+		pkgPath + ".backup-20269999-999999":      "keep-invalid-date",
+		pkgPath + ".backup-99999999999999999999": "keep-20-nines",
+	}
+	ancient := time.Now().Add(-48 * time.Hour)
+	for p, body := range manualFiles {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, ancient, ancient)
+	}
+
+	for round := 1; round <= 7; round++ {
+		if err := writeBackupAndRotate(dshHome, pkgPath, []byte(fmt.Sprintf("rot-%d", round))); err != nil {
+			t.Fatalf("writeBackupAndRotate round %d failed: %v", round, err)
+		}
+	}
+
+	for p, want := range manualFiles {
+		got, err := os.ReadFile(p)
+		if err != nil || string(got) != want {
+			t.Fatalf("manual backup %s must be preserved intact: err=%v got=%q want=%q", filepath.Base(p), err, got, want)
+		}
+	}
+
+	matches, err := filepath.Glob(pkgPath + ".backup-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	generatedCount := 0
+	for _, m := range matches {
+		suffix := strings.TrimPrefix(m, pkgPath+".backup-")
+		if isGeneratedMigrationBackupSuffix(suffix) {
+			generatedCount++
+		}
+	}
+	if generatedCount != maxMigrationBackups {
+		t.Fatalf("expected exactly %d generated backups after 7 rotations, got %d (%v)", maxMigrationBackups, generatedCount, matches)
+	}
+}

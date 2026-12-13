@@ -30,8 +30,8 @@ import {
 } from './discovery.ts'
 import { loadSavedDirs } from './saved-dirs.ts'
 import {
+  forEachSqliteImportBatch,
   loadFullSessionForDescriptor,
-  loadSqliteBatchMap,
   type CoordinatedScanRequest,
 } from './scan-coordinator.ts'
 import { ScanAbortedError, ScanWorkerHost } from './scan-worker-host.ts'
@@ -39,6 +39,7 @@ import {
   assertSafeScanRoot,
   DEFAULT_MAX_FILE_BYTES,
   getEnvCaseInsensitive,
+  SecurityError,
   withPathLock,
 } from './security.ts'
 import { resolveActivityMs, resolveSettledAtIso } from './settle-policy.ts'
@@ -81,6 +82,16 @@ export class ScanSnapshotError extends Error {
   constructor(scanId: string) {
     super(`Scan snapshot "${scanId}" is expired or unknown; please rescan before importing`)
     this.name = 'ScanSnapshotError'
+  }
+}
+
+export class DuplicateScanIdError extends Error {
+  readonly code = 'DUPLICATE_SCAN_ID'
+  readonly status = 409
+
+  constructor(scanId: string) {
+    super(`Scan ID "${scanId}" already exists; supply a unique scanId or omit it to generate one`)
+    this.name = 'DuplicateScanIdError'
   }
 }
 
@@ -161,12 +172,18 @@ export class SessionImportEngine {
   private readonly usesBuiltInProviders: boolean
   private readonly workerHost = new ScanWorkerHost()
   private readonly scanSnapshots = new Map<string, ScanSnapshot>()
+  private readonly activeScanIds = new Set<string>()
   private latestScanId: string | undefined
   private lastMaxFileBytes: number = DEFAULT_MAX_FILE_BYTES
 
   constructor(providers: readonly SessionProvider[] = ALL_PROVIDERS) {
     this.providers = providers
     this.usesBuiltInProviders = providers.length > 0 && providers.every((p) => BUILTIN_PROVIDER_SET.has(p))
+  }
+
+  /** Return true if `scanId` is currently in flight or still retained in the snapshot table. */
+  hasScanId(scanId: string): boolean {
+    return this.scanSnapshots.has(scanId) || this.activeScanIds.has(scanId)
   }
 
   /** Clear cached scan summaries (both in worker and fallback cache). */
@@ -177,14 +194,16 @@ export class SessionImportEngine {
   /** Cleanly terminate the reusable background scan Worker and release cached state. */
   async dispose(): Promise<void> {
     this.scanSnapshots.clear()
+    this.activeScanIds.clear()
     this.latestScanId = undefined
     await this.workerHost.dispose()
   }
 
   private recordScanSnapshot(snapshot: ScanSnapshot): void {
     if (this.scanSnapshots.has(snapshot.scanId)) {
-      this.scanSnapshots.delete(snapshot.scanId)
-    } else if (this.scanSnapshots.size >= MAX_SCAN_SNAPSHOTS) {
+      throw new DuplicateScanIdError(snapshot.scanId)
+    }
+    if (this.scanSnapshots.size >= MAX_SCAN_SNAPSHOTS) {
       const oldest = this.scanSnapshots.keys().next().value
       if (oldest !== undefined) this.scanSnapshots.delete(oldest)
     }
@@ -198,7 +217,25 @@ export class SessionImportEngine {
       throw new ScanAbortedError()
     }
 
-    const scanId = options.scanId ?? randomUUID()
+    const explicitScanId = typeof options.scanId === 'string' && options.scanId.trim().length > 0
+      ? options.scanId.trim().slice(0, 128)
+      : undefined
+    if (explicitScanId !== undefined && this.hasScanId(explicitScanId)) {
+      throw new DuplicateScanIdError(explicitScanId)
+    }
+    let scanId = explicitScanId ?? randomUUID()
+    while (explicitScanId === undefined && this.hasScanId(scanId)) {
+      scanId = randomUUID()
+    }
+    this.activeScanIds.add(scanId)
+    try {
+      return await this.scanWithId(scanId, options)
+    } finally {
+      this.activeScanIds.delete(scanId)
+    }
+  }
+
+  private async scanWithId(scanId: string, options: EngineScanOptions): Promise<ScanResult> {
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
     const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
@@ -592,13 +629,6 @@ export class SessionImportEngine {
       dirty = false
     }
 
-    // Batch-load selected SQLite sessions up front in chunks with strict path/identity checks.
-    const { sessions: preloadedSqlite, errors: preloadedSqliteErrors } = await loadSqliteBatchMap(
-      targets,
-      50,
-      maxFileBytes,
-    )
-
     // Pre-persist deterministic `inProgress` import intents once per batch BEFORE writing
     // any new target session artifact so a crash between target file creation and final
     // index rename recovers cleanly on retry without duplicating sessions (I4), while
@@ -629,10 +659,16 @@ export class SessionImportEngine {
       await checkpoint()
     }
 
-    const results: ImportItemResult[] = []
+    const resultsByIndex = new Array<ImportItemResult>(targets.length)
     const summary = { imported: 0, appended: 0, skipped: 0, failed: 0 }
+    let completedCount = 0
 
-    for (const descriptor of targets) {
+    const processDescriptor = async (
+      descriptor: ScannedSessionDescriptor,
+      origIdx: number,
+      preloadedSession?: DiscoveredSession,
+      preloadedError?: Error,
+    ): Promise<void> => {
       const key = makeDedupKey(descriptor.source, descriptor.sourceSessionId)
       const prior = index.entries[key]
       let targetSessionId = prior?.targetSessionId ?? deriveTargetSessionId(descriptor.source, descriptor.sourceSessionId)
@@ -640,15 +676,12 @@ export class SessionImportEngine {
       // Phase-2 lazy full load: only holds this single session's messages in RAM while importing it.
       let loadedSession: DiscoveredSession | undefined
       try {
-        const sqliteErr = preloadedSqliteErrors.get(key)
-        if (sqliteErr) {
-          preloadedSqliteErrors.delete(key)
-          throw sqliteErr
+        if (preloadedError) {
+          throw preloadedError
         }
         loadedSession = descriptor.fullSession
-          ?? preloadedSqlite.get(key)
+          ?? preloadedSession
           ?? await loadFullSessionForDescriptor(descriptor, maxFileBytes)
-        preloadedSqlite.delete(key)
         if (loadedSession && (loadedSession.source !== descriptor.source || loadedSession.sourceSessionId !== descriptor.sourceSessionId)) {
           throw new Error(
             `Source session identity mismatch: expected ${descriptor.source}:${descriptor.sourceSessionId}, got ${loadedSession.source}:${loadedSession.sourceSessionId}`,
@@ -659,7 +692,7 @@ export class SessionImportEngine {
           delete index.entries[key]
           dirty = true
         }
-        results.push({
+        resultsByIndex[origIdx] = {
           key,
           source: descriptor.source,
           sourceSessionId: descriptor.sourceSessionId,
@@ -668,9 +701,14 @@ export class SessionImportEngine {
           addedMessages: 0,
           totalMessages: descriptor.messageCount,
           error: err instanceof Error ? err.message : String(err),
-        })
+        }
         summary.failed++
-        continue
+        completedCount++
+        if (completedCount % 25 === 0) {
+          await checkpoint()
+          await new Promise<void>((res) => setImmediate(res))
+        }
+        return
       }
 
       if (!loadedSession) {
@@ -678,7 +716,7 @@ export class SessionImportEngine {
           delete index.entries[key]
           dirty = true
         }
-        results.push({
+        resultsByIndex[origIdx] = {
           key,
           source: descriptor.source,
           sourceSessionId: descriptor.sourceSessionId,
@@ -687,9 +725,14 @@ export class SessionImportEngine {
           addedMessages: 0,
           totalMessages: descriptor.messageCount,
           error: 'Source session could not be loaded for import',
-        })
+        }
         summary.failed++
-        continue
+        completedCount++
+        if (completedCount % 25 === 0) {
+          await checkpoint()
+          await new Promise<void>((res) => setImmediate(res))
+        }
+        return
       }
 
       const session = loadedSession
@@ -783,40 +826,47 @@ export class SessionImportEngine {
           }
         }
 
-        // Crash recovery (I4): if the deterministic target artifact already exists on disk
+        // Crash recovery (I4 / R2-B2): if the deterministic target artifact already exists on disk
         // (either recorded via persisted `inProgress` intent or left by a crash right before
         // index rename) and its decoded V4 content matches this exact session, adopt it in
-        // place instead of creating a duplicate target session.
+        // place instead of creating a duplicate target session. Narrow `try/catch` strictly to
+        // inspecting/decoding the pre-existing file so any `attachSession` error fails this item
+        // with `pendingAttach: true` preserved instead of falling through to create a duplicate.
         if (!cls.diverged && ids.has(targetSessionId) && path && (!prior || prior.inProgress)) {
+          let recoveredLastSeq: number | undefined
           try {
             const existingArtifact = await readV4SessionFile(path)
             if (v4ArtifactMatchesSession(existingArtifact as unknown as Parameters<typeof v4ArtifactMatchesSession>[0], targetSessionId, session, path)) {
-              const recoveredLastSeq = existingArtifact.events.at(-1)?.seq ?? -1
-              const pendingAttach = Boolean(host?.attachSession && !mounted)
-              record(recoveredLastSeq, pendingAttach, path, false)
-              await checkpoint()
-              if (pendingAttach && host?.attachSession) {
-                const cwd = await host.resolveWorkspaceCwd?.(session.cwd) ?? session.cwd
-                await host.attachSession(targetSessionId, {
-                  source: session.source,
-                  sourceSessionId: session.sourceSessionId,
-                  title: session.title,
-                  cwd,
-                  artifactPath: path,
-                })
-                index.entries[key] = { ...index.entries[key]!, pendingAttach: false }
-                dirty = true
-              }
-              return {
-                ...base,
-                targetSessionId,
-                action: 'imported',
-                addedMessages: session.messages.length,
-                artifactPath: path,
-              }
+              recoveredLastSeq = existingArtifact.events.at(-1)?.seq ?? -1
             }
           } catch {
             // Corrupt/unreadable pre-existing file falls through to fresh target ID allocation
+            recoveredLastSeq = undefined
+          }
+
+          if (recoveredLastSeq !== undefined) {
+            const pendingAttach = Boolean(host?.attachSession && !mounted)
+            record(recoveredLastSeq, pendingAttach, path, false)
+            await checkpoint()
+            if (pendingAttach && host?.attachSession) {
+              const cwd = await host.resolveWorkspaceCwd?.(session.cwd) ?? session.cwd
+              await host.attachSession(targetSessionId, {
+                source: session.source,
+                sourceSessionId: session.sourceSessionId,
+                title: session.title,
+                cwd,
+                artifactPath: path,
+              })
+              index.entries[key] = { ...index.entries[key]!, pendingAttach: false }
+              dirty = true
+            }
+            return {
+              ...base,
+              targetSessionId,
+              action: 'imported',
+              addedMessages: session.messages.length,
+              artifactPath: path,
+            }
           }
         }
 
@@ -869,14 +919,99 @@ export class SessionImportEngine {
           error: err instanceof Error ? err.message : String(err),
         }
       }
-      results.push(result)
+      resultsByIndex[origIdx] = result
       summary[result.action]++
-      if (results.length % 25 === 0) {
+      completedCount++
+      if (completedCount % 25 === 0) {
         await checkpoint()
         await new Promise<void>((res) => setImmediate(res))
       }
     }
+
+    // Partition non-SQLite descriptors from SQLite descriptors so SQLite sessions are
+    // stream-consumed in bounded chunks of at most 50 per DB and immediately released
+    // from RAM after each session is written (R2-I2).
+    const nonSqliteItems: Array<{ readonly descriptor: ScannedSessionDescriptor; readonly origIdx: number }> = []
+    const sqliteDescriptors: ScannedSessionDescriptor[] = []
+    const sqliteItemsByKey = new Map<string, Array<{ readonly descriptor: ScannedSessionDescriptor; readonly origIdx: number }>>()
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const descriptor = targets[i]!
+      if (
+        !descriptor.fullSession
+        && (descriptor.source === 'opencode' || descriptor.source === 'pi-desktop')
+        && Boolean(descriptor.sourcePaths[0])
+      ) {
+        sqliteDescriptors.push(descriptor)
+        const key = makeDedupKey(descriptor.source, descriptor.sourceSessionId)
+        const list = sqliteItemsByKey.get(key) ?? []
+        list.push({ descriptor, origIdx: i })
+        sqliteItemsByKey.set(key, list)
+      } else {
+        nonSqliteItems.push({ descriptor, origIdx: i })
+      }
+    }
+
+    for (const item of nonSqliteItems) {
+      await processDescriptor(item.descriptor, item.origIdx)
+    }
+
+    if (sqliteDescriptors.length > 0) {
+      const handledIndices = new Set<number>()
+      await forEachSqliteImportBatch(
+        sqliteDescriptors,
+        async (batchMap) => {
+          options.onSqliteBatchMapSize?.(batchMap.size)
+          for (const key of [...batchMap.keys()]) {
+            const loaded = batchMap.get(key)
+            batchMap.delete(key)
+            options.onSqliteBatchMapSize?.(batchMap.size)
+            const matchedItems = sqliteItemsByKey.get(key)
+            if (!matchedItems) continue
+            for (const item of matchedItems) {
+              if (handledIndices.has(item.origIdx)) continue
+              handledIndices.add(item.origIdx)
+              await processDescriptor(item.descriptor, item.origIdx, loaded)
+            }
+          }
+        },
+        {
+          chunkSize: 50,
+          maxFileBytes,
+          onGroupError: async (keys, err) => {
+            for (const key of keys) {
+              const matchedItems = sqliteItemsByKey.get(key)
+              if (!matchedItems) continue
+              for (const item of matchedItems) {
+                if (handledIndices.has(item.origIdx)) continue
+                handledIndices.add(item.origIdx)
+                await processDescriptor(item.descriptor, item.origIdx, undefined, err)
+              }
+            }
+          },
+        },
+      )
+
+      // Any requested SQLite session absent from its DB fails explicitly without re-opening the DB.
+      for (const matchedItems of sqliteItemsByKey.values()) {
+        for (const item of matchedItems) {
+          if (handledIndices.has(item.origIdx)) continue
+          handledIndices.add(item.origIdx)
+          const dbPath = item.descriptor.sourcePaths[0] ?? ''
+          await processDescriptor(
+            item.descriptor,
+            item.origIdx,
+            undefined,
+            new SecurityError(
+              'SESSION_IDENTITY_MISMATCH',
+              `Expected ${item.descriptor.source} session "${item.descriptor.sourceSessionId}" not found in ${dbPath}`,
+            ),
+          )
+        }
+      }
+    }
+
     await checkpoint()
-    return { results, summary }
+    return { results: resultsByIndex, summary }
   }
 }

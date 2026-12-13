@@ -24,6 +24,7 @@ import {
   verifySqliteFileForRead,
   walkFilesSafelyWithMeta,
   type ExpectedFileIdentity,
+  type VerifiedSqliteFile,
 } from '../core/security.ts'
 import type {
   DiscoveredSession,
@@ -53,10 +54,8 @@ function getColumns(db: DatabaseSync, table: string): Set<string> {
 }
 
 function safeJsonParse(raw: unknown): Record<string, unknown> {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    return raw as Record<string, unknown>
-  }
-  if (typeof raw === 'string' && raw.trim().length > 0) {
+  if (typeof raw === 'string') {
+    if (raw.length === 0) return {}
     try {
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -65,6 +64,10 @@ function safeJsonParse(raw: unknown): Record<string, unknown> {
     } catch {
       return {}
     }
+    return {}
+  }
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>
   }
   return {}
 }
@@ -354,9 +357,10 @@ async function openVerifiedSqliteReadOnly(
     readonly allowedRoot?: string
     readonly expectedIdentity?: ExpectedFileIdentity
     readonly maxBytes?: number
+    readonly verifiedSqlite?: VerifiedSqliteFile
   },
 ): Promise<{ readonly db: DatabaseSync; readonly safePath: string }> {
-  const verified = await verifySqliteFileForRead(dbPath, options)
+  const verified = options.verifiedSqlite ?? await verifySqliteFileForRead(dbPath, options)
   const db = new DatabaseSync(verified.safePath, { readOnly: true })
   try {
     const postLst = await lstat(verified.safePath, { bigint: true })
@@ -384,6 +388,7 @@ export async function scanOpenCodeDbSummaries(
     readonly allowedRoot?: string
     readonly expectedIdentity?: ExpectedFileIdentity
     readonly maxBytes?: number
+    readonly verifiedSqlite?: VerifiedSqliteFile
   },
 ): Promise<ScannedSessionDescriptor[]> {
   let db: DatabaseSync | undefined
@@ -392,6 +397,7 @@ export async function scanOpenCodeDbSummaries(
       ...(options.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
       ...(options.expectedIdentity ? { expectedIdentity: options.expectedIdentity } : {}),
       ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      ...(options.verifiedSqlite ? { verifiedSqlite: options.verifiedSqlite } : {}),
     })
     db = opened.db
     const schema = inspectOpenCodeSchema(db)
@@ -399,12 +405,25 @@ export async function scanOpenCodeDbSummaries(
 
     interface SessionAccum {
       readonly row: Record<string, unknown>
-      readonly contentHash: ReturnType<typeof createHash>
+      contentHash?: ReturnType<typeof createHash>
+      readonly hashParts: string[]
+      hashBufLen: number
       messageCount: number
       firstMsgTs?: number
       lastMsgTs?: number
       firstUserText?: string
       firstUserTimestamp?: number
+    }
+
+    const appendSessionHash = (acc: SessionAccum, chunk: string): void => {
+      acc.hashParts.push(chunk)
+      acc.hashBufLen += chunk.length
+      if (acc.hashBufLen >= 8192) {
+        acc.contentHash ??= createHash('sha256')
+        acc.contentHash.update(acc.hashParts.join(''))
+        acc.hashParts.length = 0
+        acc.hashBufLen = 0
+      }
     }
 
     const sessionMap = new Map<string, SessionAccum>()
@@ -417,9 +436,13 @@ export async function scanOpenCodeDbSummaries(
       if (options.signal?.aborted) return []
       const id = String(sRow.id ?? '')
       if (!id) continue
-      const contentHash = createHash('sha256')
-      contentHash.update(`opencode:${id}\n`)
-      sessionMap.set(id, { row: sRow, contentHash, messageCount: 0 })
+      const headerChunk = `opencode:${id}\n`
+      sessionMap.set(id, {
+        row: sRow,
+        hashParts: [headerChunk],
+        hashBufLen: headerChunk.length,
+        messageCount: 0,
+      })
       sessionOrder.push(id)
     }
     if (sessionMap.size === 0) return []
@@ -430,7 +453,7 @@ export async function scanOpenCodeDbSummaries(
 
     interface MsgSummaryState {
       readonly id: string
-      readonly sessionId: string
+      readonly sessionAcc: SessionAccum
       readonly role: string
       readonly ts: number
       readonly directText: string
@@ -465,7 +488,8 @@ export async function scanOpenCodeDbSummaries(
         || Boolean(msgData.compaction)
       if (isCompactionMsg) continue
 
-      sessionAcc.contentHash.update(
+      appendSessionHash(
+        sessionAcc,
         `m:${String(mRow.id ?? '')}:${role}:${msgType}:${String(mRow.data ?? '')}:${String(mRow.content ?? '')}\n`,
       )
 
@@ -479,7 +503,7 @@ export async function scanOpenCodeDbSummaries(
 
       const state: MsgSummaryState = {
         id: String(mRow.id),
-        sessionId: sid,
+        sessionAcc,
         role,
         ts,
         directText,
@@ -518,8 +542,8 @@ export async function scanOpenCodeDbSummaries(
           continue
         }
 
-        const sessionAcc = sessionMap.get(mState.sessionId)
-        sessionAcc?.contentHash.update(
+        appendSessionHash(
+          mState.sessionAcc,
           `p:${mState.id}:${String(pRow.id ?? '')}:${pType}:${String(pRow.text ?? '')}:${String(pRow.data ?? '')}\n`,
         )
 
@@ -569,7 +593,7 @@ export async function scanOpenCodeDbSummaries(
       }
       if (added === 0) continue
 
-      const acc = sessionMap.get(mState.sessionId)!
+      const acc = mState.sessionAcc
       acc.messageCount += added
       if (acc.firstMsgTs === undefined) acc.firstMsgTs = mState.ts
       acc.lastMsgTs = mState.ts
@@ -592,8 +616,12 @@ export async function scanOpenCodeDbSummaries(
         ? [{ role: 'user', content: acc.firstUserText, timestamp: acc.firstUserTimestamp ?? createdAt }]
         : []
       const title = deriveTitle(sRow.title, firstUserMessages, sid)
-      acc.contentHash.update(`meta:${acc.messageCount}:${updatedAt}`)
-      const headSignature = `full:${acc.contentHash.digest('hex')}`
+      acc.hashParts.push(`meta:${acc.messageCount}:${updatedAt}`)
+      const finalHash = acc.contentHash ?? createHash('sha256')
+      finalHash.update(acc.hashParts.join(''))
+      acc.hashParts.length = 0
+      acc.hashBufLen = 0
+      const headSignature = `full:${finalHash.digest('hex')}`
 
       descriptors.push({
         source: 'opencode',

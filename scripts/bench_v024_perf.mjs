@@ -130,6 +130,7 @@ async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
   const warmTimes = []
   let maxElDelayMs = 0
   let peakRssBytes = process.memoryUsage().rss
+  let items = 0
 
   try {
     // Prime worker startup once outside timed cold scans? No — measure realistic cold scans with cache cleared between runs
@@ -147,6 +148,7 @@ async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
       const rssNow = process.memoryUsage().rss
       if (rssNow > peakRssBytes) peakRssBytes = rssNow
       coldTimes.push(elapsed)
+      items = res.items.length
 
       // Immediate warm cache hit
       const t1 = performance.now()
@@ -158,6 +160,7 @@ async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
       }
     }
     return {
+      items,
       coldP50Ms: Number(median(coldTimes).toFixed(2)),
       coldAllMs: coldTimes.map((v) => Number(v.toFixed(1))),
       warmP50Ms: Number(median(warmTimes).toFixed(2)),
@@ -450,6 +453,9 @@ async function main() {
     await createCodexDataset(dir2000, 2000, 10)
     const cold2000 = measureIsolatedColdScan(dir2000, dshHome, homeDir, 3)
     const worker2000 = await benchWorkerScan(dir2000, dshHome, homeDir, 5)
+    if (cold2000.items !== 2000 || worker2000.items !== 2000) {
+      throw new Error(`Expected 2000 scanned sessions, got isolatedCold=${cold2000.items} worker=${worker2000.items}`)
+    }
 
     // 3. OpenCode SQLite 500 sessions / 5,000 messages / 5,000 parts (unindexed)
     const ocDir = join(root, 'opencode-500')
@@ -501,16 +507,16 @@ async function main() {
         peakRssMiB: cold500.peakRssMiB,
       },
       scan2000: {
-        sessions: 2000,
+        sessions: cold2000.items,
         isolatedColdP50Ms: cold2000.p50Ms,
         isolatedColdAllMs: cold2000.allMs,
         warmWorkerColdP50Ms: worker2000.coldP50Ms,
         coldP50Ms: cold2000.p50Ms,
         coldTargetMs: 900,
-        coldPass: cold2000.p50Ms <= 900,
+        coldPass: cold2000.items === 2000 && cold2000.p50Ms <= 900,
         warmP50Ms: worker2000.warmP50Ms,
         warmTargetMs: 300,
-        warmPass: worker2000.warmP50Ms <= 300,
+        warmPass: worker2000.items === 2000 && worker2000.warmP50Ms <= 300,
         maxEventLoopDelayMs: maxElDelay2000,
         elDelayTargetMs: 25,
         elDelayPass: maxElDelay2000 <= 25,

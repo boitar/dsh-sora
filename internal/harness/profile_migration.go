@@ -781,16 +781,33 @@ func isAllASCIIDigits(s string) bool {
 	return true
 }
 
+const (
+	// Valid UTC nanosecond range [2020-01-01T00:00:00Z, 2100-01-01T00:00:00Z] for
+	// machine-generated UnixNano migration backup suffixes.
+	minMigrationBackupUnixNano int64 = 1577836800000000000
+	maxMigrationBackupUnixNano int64 = 4102444800000000000
+	minMigrationBackupYear     int   = 2020
+	maxMigrationBackupYear     int   = 2100
+)
+
 // isGeneratedMigrationBackupSuffix matches ONLY machine-generated timestamp suffixes
-// emitted by writeBackupAndRotate (Unix timestamps of 10-20 ASCII digits or
-// YYYYMMDD-HHMMSS with optional fractional/counter digits). User-named manual
-// backups such as `.backup-hand` or `.backup-manual` never match and are preserved.
+// emitted by writeBackupAndRotate:
+//   - Strict 19-digit UnixNano integer within [2020-01-01T00:00:00Z, 2100-01-01T00:00:00Z]
+//   - Valid calendar YYYYMMDD-HHMMSS (optionally followed by .digits or -digits) in years [2020, 2100]
+//
+// User-named manual backups such as `.backup-hand`, `.backup-0000000000`,
+// `.backup-20269999-999999`, or `.backup-99999999999999999999` never match and are preserved.
 func isGeneratedMigrationBackupSuffix(suffix string) bool {
-	if len(suffix) >= 10 && len(suffix) <= 20 && isAllASCIIDigits(suffix) {
-		return true
+	if len(suffix) == 19 && isAllASCIIDigits(suffix) {
+		ns, err := strconv.ParseInt(suffix, 10, 64)
+		return err == nil && ns >= minMigrationBackupUnixNano && ns <= maxMigrationBackupUnixNano
 	}
-	// Standard timestamp format: YYYYMMDD-HHMMSS (optionally followed by .digits or -digits)
+	// Legacy timestamp format: YYYYMMDD-HHMMSS (optionally followed by .digits or -digits)
 	if len(suffix) >= 15 && suffix[8] == '-' && isAllASCIIDigits(suffix[:8]) && isAllASCIIDigits(suffix[9:15]) {
+		t, err := time.Parse("20060102-150405", suffix[:15])
+		if err != nil || t.Year() < minMigrationBackupYear || t.Year() > maxMigrationBackupYear {
+			return false
+		}
 		if len(suffix) == 15 {
 			return true
 		}

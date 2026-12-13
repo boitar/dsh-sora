@@ -22,6 +22,7 @@ import {
   verifySqliteFileForRead,
   walkFilesSafelyWithMeta,
   type ExpectedFileIdentity,
+  type VerifiedSqliteFile,
 } from '../core/security.ts'
 import type {
   DiscoveredSession,
@@ -267,9 +268,10 @@ async function openVerifiedPiDesktopSqliteReadOnly(
     readonly allowedRoot?: string
     readonly expectedIdentity?: ExpectedFileIdentity
     readonly maxBytes?: number
+    readonly verifiedSqlite?: VerifiedSqliteFile
   },
 ): Promise<{ readonly db: DatabaseSync; readonly safePath: string }> {
-  const verified = await verifySqliteFileForRead(dbPath, options)
+  const verified = options.verifiedSqlite ?? await verifySqliteFileForRead(dbPath, options)
   const db = new DatabaseSync(verified.safePath, { readOnly: true })
   try {
     const postLst = await lstat(verified.safePath, { bigint: true })
@@ -296,6 +298,7 @@ export async function scanPiDesktopDbSummaries(
     readonly allowedRoot?: string
     readonly expectedIdentity?: ExpectedFileIdentity
     readonly maxBytes?: number
+    readonly verifiedSqlite?: VerifiedSqliteFile
   },
 ): Promise<ScannedSessionDescriptor[]> {
   let db: DatabaseSync | undefined
@@ -304,6 +307,7 @@ export async function scanPiDesktopDbSummaries(
       ...(options.allowedRoot ? { allowedRoot: options.allowedRoot } : {}),
       ...(options.expectedIdentity ? { expectedIdentity: options.expectedIdentity } : {}),
       ...(options.maxBytes !== undefined ? { maxBytes: options.maxBytes } : {}),
+      ...(options.verifiedSqlite ? { verifiedSqlite: options.verifiedSqlite } : {}),
     })
     db = opened.db
     const schema = inspectPiDesktopSchema(db)

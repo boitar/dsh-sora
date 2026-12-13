@@ -230,6 +230,8 @@ export interface ImportBatchOptions {
   readonly keys?: readonly string[]
   readonly compression?: 'zstd' | 'none'
   readonly hostPersistence?: HostSessionPersistence
+  /** Optional instrumentation hook reporting live SQLite batch Map size during chunked import. */
+  readonly onSqliteBatchMapSize?: (size: number) => void
 }
 
 export interface ImportItemResult {

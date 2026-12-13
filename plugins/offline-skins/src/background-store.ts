@@ -589,6 +589,29 @@ export function backgroundFileIdentityMatches(
 
 /**
  * Safely open and read a binary file inside `realBgDir` using `O_RDONLY | O_NOFOLLOW`,
+ * `realpath` containment, `bigint (dev, ino)` TOCTOU cross-check, and bounded chunked reading,
+ * returning both the buffer and the verified file handle metadata from the same open.
+ */
+export async function readBoundedBinaryFileWithMeta(
+  filePath: string,
+  maxBytes: number,
+  realBgDir: string,
+  deps?: ReadBoundedSkinFileDeps,
+): Promise<{ readonly buffer: Buffer; readonly meta: VerifiedBackgroundFileMeta }> {
+  return await withVerifiedBinaryFile(filePath, maxBytes, realBgDir, deps, async (fh, fhStat) => ({
+    buffer: await readBoundedHandle(fh, maxBytes, fhStat),
+    meta: {
+      size: Number(fhStat.size),
+      dev: fhStat.dev,
+      ino: fhStat.ino,
+      mtimeNs: fhStat.mtimeNs ?? 0n,
+      ctimeNs: fhStat.ctimeNs ?? 0n,
+    },
+  }))
+}
+
+/**
+ * Safely open and read a binary file inside `realBgDir` using `O_RDONLY | O_NOFOLLOW`,
  * `realpath` containment, `bigint (dev, ino)` TOCTOU cross-check, and bounded chunked reading.
  */
 export async function readBoundedBinaryFile(

@@ -895,6 +895,7 @@ export async function verifySqliteFileForRead(
     readonly allowedRoot?: string
     readonly expectedIdentity?: ExpectedFileIdentity
     readonly maxBytes?: number
+    readonly precomputedSidecarSignature?: string
   } = {},
 ): Promise<VerifiedSqliteFile> {
   const maxBytes = options.maxBytes ?? DEFAULT_MAX_FILE_BYTES * 8
@@ -980,7 +981,8 @@ export async function verifySqliteFileForRead(
       throw new SecurityError('INVALID_SQLITE', `File does not have a valid SQLite 3 header: ${safePath}`)
     }
 
-    const sidecarSignature = await statSqliteSidecarSignature(safePath, realRoot ?? undefined)
+    const sidecarSignature = options.precomputedSidecarSignature
+      ?? await statSqliteSidecarSignature(safePath, realRoot ?? undefined)
 
     return {
       safePath,
@@ -1238,7 +1240,7 @@ export async function walkDirectoryTreeShared(
       // Pin a kernel directory stream (`DIR*`) for enumeration, then verify
       // realpath containment and non-symlink identity BEFORE recording into
       // `verifiedRealDirs` or trusting any enumerated entry.
-      dirHandle = await opendir(dir)
+      dirHandle = await opendir(dir, { bufferSize: 512 })
       const dirId = await verifyDirectoryBounded(dir)
       if (!dirId) {
         return
@@ -1246,7 +1248,9 @@ export async function walkDirectoryTreeShared(
       verifiedRealDirs.add(dir)
       verifiedDirIdentity.set(dir, dirId)
 
-      for await (const entry of dirHandle) {
+      while (true) {
+        const entry = dirHandle.readSync()
+        if (!entry) break
         if (options.signal?.aborted) return
         inspectedEntries += 1
         if ((inspectedEntries & 31) === 0 && Date.now() >= deadline) {
@@ -1341,7 +1345,11 @@ export async function walkDirectoryTreeShared(
   // Re-verify every unique parent directory BEFORE batch `lstat` so a parent
   // directory swapped to an external symlink between enumeration and `lstat`
   // cannot leak files outside `realRoot`.
-  const uniqueParentDirs = [...new Set(candidates.map((c) => c.parentDir))]
+  const uniqueParentSet = new Set<string>()
+  for (let i = 0; i < candidates.length; i += 1) {
+    uniqueParentSet.add(candidates[i]!.parentDir)
+  }
+  const uniqueParentDirs = [...uniqueParentSet]
   const validParentsPre = new Set<string>()
   const revalidateParentDirs = async (targetSet: Set<string>): Promise<void> => {
     await Promise.all(
@@ -1363,7 +1371,7 @@ export async function walkDirectoryTreeShared(
   // Batch `lstat({ bigint: true })` ONLY on matching candidates whose parent
   // directory passed pre-stat verification.
   const stagedFiles: SharedWalkedFile[] = []
-  const STAT_CONCURRENCY = 32
+  const STAT_CONCURRENCY = 64
   for (let i = 0; i < candidates.length; i += STAT_CONCURRENCY) {
     if (options.signal?.aborted) break
     const batch = candidates.slice(i, i + STAT_CONCURRENCY)
@@ -1402,7 +1410,7 @@ export async function walkDirectoryTreeShared(
   await revalidateParentDirs(validParentsPost)
   const files = stagedFiles.filter((f) => validParentsPost.has(dirname(f.path)))
 
-  files.sort((a, b) => a.path.localeCompare(b.path))
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   return { realRoot, files, verifiedRealDirs, truncated }
 }
 

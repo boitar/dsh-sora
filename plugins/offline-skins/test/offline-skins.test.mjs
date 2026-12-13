@@ -1833,12 +1833,49 @@ describe('Offline custom background image routes & security gates', () => {
       assert.ok(freshEtag && freshEtag !== initialEtag, `expected fresh ETag !== ${initialEtag}, got ${freshEtag}`)
       assert.deepEqual(Buffer.from(await mutatedRes.arrayBuffer()), mutatedPng)
 
-      // Subsequent request with the NEW ETag returns 304
+      // Subsequent request with the NEW ETag returns 304 with 0 body reads (R2-I3)
+      bodyReadCalls = 0
       const freshHit304 = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, {
         headers: { 'if-none-match': freshEtag },
       })
       assert.equal(freshHit304.status, 304)
       assert.equal(freshHit304.headers.get('etag'), freshEtag)
+      assert.equal(bodyReadCalls, 0, 'steady-state 304 after in-place mutation must perform 0 body reads')
+
+      // Subsequent HEAD after in-place mutation also performs 0 body reads (R2-I3)
+      const freshHead = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, { method: 'HEAD' })
+      assert.equal(freshHead.status, 200)
+      assert.equal(freshHead.headers.get('etag'), freshEtag)
+      assert.equal(Number(freshHead.headers.get('content-length')), mutatedPng.length)
+      assert.equal(bodyReadCalls, 0, 'steady-state HEAD after in-place mutation must perform 0 body reads')
+
+      // Repeated steady-state 304 + HEAD burst must remain strictly 0 body reads
+      for (let i = 0; i < 10; i += 1) {
+        const r304 = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, {
+          headers: { 'if-none-match': freshEtag },
+        })
+        assert.equal(r304.status, 304)
+        const rHead = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, { method: 'HEAD' })
+        assert.equal(rHead.status, 200)
+      }
+      assert.equal(bodyReadCalls, 0, 'repeated steady-state 304/HEAD after in-place mutation must remain 0 body reads')
+
+      // Replacing image via PUT invalidates the verified identity cache cleanly
+      const replacementPng = Buffer.concat([PNG_BYTES, Buffer.from('REPLACEMENT_BODY_999')])
+      const putRes2 = await fetch(`${base}${API_BACKGROUND_PATH}`, {
+        method: 'PUT',
+        body: replacementPng,
+      })
+      assert.equal(putRes2.status, 200)
+      const { background: bg2 } = await putRes2.json()
+      const replacedEtag = `"${bg2.revision}"`
+      assert.notEqual(replacedEtag, freshEtag)
+
+      bodyReadCalls = 0
+      const replacedHead = await fetch(`${base}${API_BACKGROUND_CURRENT_PATH}`, { method: 'HEAD' })
+      assert.equal(replacedHead.status, 200)
+      assert.equal(replacedHead.headers.get('etag'), replacedEtag)
+      assert.equal(bodyReadCalls, 0, 'HEAD after PUT replacement must perform 0 body reads')
     } finally {
       fsp.open = origOpen
       syncBuiltinESMExports()

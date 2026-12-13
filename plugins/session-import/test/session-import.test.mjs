@@ -4473,3 +4473,334 @@ it('I9 regression: L4 slow-drive timeout cancels underlying realpath->lstat chai
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('R2-B1 regression: HTTP POST /scan rejects duplicate scanId with 409 DUPLICATE_SCAN_ID without overwriting prior snapshot', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const http = await import('node:http')
+  const { apply, API_SCAN_PATH, API_IMPORT_PATH, readV4SessionFile } = await import('../src/index.ts')
+  let server = null
+  let disposePlugin = null
+  try {
+    const dirA = join(root, 'r2b1-dir-a')
+    const dirB = join(root, 'r2b1-dir-b')
+    await mkdir(dirA, { recursive: true })
+    await mkdir(dirB, { recursive: true })
+
+    await writeFile(
+      join(dirA, 'rollout-a.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735700000000, payload: { id: 'http-src-1', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735700000100, payload: { type: 'user_message', message: 'HTTP_SOURCE_one' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+    await writeFile(
+      join(dirB, 'rollout-b.jsonl'),
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735700001000, payload: { id: 'http-src-2', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735700001100, payload: { type: 'user_message', message: 'HTTP_SOURCE_two' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    let prefixHandler = null
+    disposePlugin = apply(
+      {
+        webServer: {
+          register(route) {
+            prefixHandler = route.handler
+            return () => { prefixHandler = null }
+          },
+        },
+        connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+      },
+      { dshHome },
+    )
+
+    server = http.createServer((req, res) => {
+      if (!prefixHandler) {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      void prefixHandler(req, res)
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address()
+    const base = `http://127.0.0.1:${port}`
+
+    // 1. Scan directory A with scanId='repeat' -> 200
+    const scanARes = await fetch(`${base}${API_SCAN_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scanId: 'repeat', customDir: dirA, sources: ['codex'] }),
+    })
+    assert.equal(scanARes.status, 200)
+    const scanA = await scanARes.json()
+    assert.equal(scanA.ok, true)
+    assert.equal(scanA.scanId, 'repeat')
+    assert.equal(scanA.items.length, 1)
+    assert.equal(scanA.items[0].sourceSessionId, 'http-src-1')
+
+    // 2. Scan directory B reusing scanId='repeat' -> MUST reject with 409 DUPLICATE_SCAN_ID
+    const scanBRes = await fetch(`${base}${API_SCAN_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scanId: 'repeat', customDir: dirB, sources: ['codex'] }),
+    })
+    assert.equal(scanBRes.status, 409, 'reusing an existing scanId must return HTTP 409')
+    const scanB = await scanBRes.json()
+    assert.equal(scanB.ok, false)
+    assert.equal(scanB.code, 'DUPLICATE_SCAN_ID')
+
+    // 3. Import using scanId='repeat' -> MUST still import directory A's HTTP_SOURCE_one
+    const impRes = await fetch(`${base}${API_IMPORT_PATH}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scanId: 'repeat' }),
+    })
+    assert.equal(impRes.status, 200)
+    const imp = await impRes.json()
+    assert.equal(imp.summary.imported, 1)
+    assert.equal(imp.results[0].sourceSessionId, 'http-src-1')
+    const decoded = await readV4SessionFile(imp.results[0].artifactPath)
+    const serialized = JSON.stringify(decoded.events)
+    assert.ok(serialized.includes('HTTP_SOURCE_one'), 'must import directory A payload HTTP_SOURCE_one')
+    assert.ok(!serialized.includes('HTTP_SOURCE_two'), 'must never leak directory B payload HTTP_SOURCE_two')
+  } finally {
+    if (server) await new Promise((r) => server.close(r))
+    if (disposePlugin) disposePlugin()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('R2-B2 regression: crash recovery attachSession failure never swallows error or creates a second duplicate session', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const {
+    listExistingTargetSessionIds,
+    persistNewV4Session,
+    deriveTargetSessionId,
+    saveDedupIndex,
+    loadDedupIndex,
+    makeDedupKey,
+  } = await import('../src/index.ts')
+
+  // Case 1: Missing index crash snapshot + attachSession throws on first recovery -> strictly 1 session on disk
+  {
+    const dshHome1 = join(root, 'r2b2-case1-dsh')
+    const dir1 = join(root, 'r2b2-case1-src')
+    await mkdir(dshHome1, { recursive: true })
+    await mkdir(dir1, { recursive: true })
+    const file1 = join(dir1, 'rollout-c1.jsonl')
+    await writeFile(
+      file1,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735710000000, payload: { id: 'r2b2-missing-idx', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735710000100, payload: { type: 'user_message', message: 'Case 1 crash payload' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const detId = deriveTargetSessionId('codex', 'r2b2-missing-idx')
+    await persistNewV4Session({
+      dshHome: dshHome1,
+      targetSessionId: detId,
+      session: {
+        source: 'codex',
+        sourceSessionId: 'r2b2-missing-idx',
+        title: 'Case 1 crash payload',
+        cwd: homeDir,
+        createdAt: 1735710000000,
+        updatedAt: 1735710000100,
+        sourcePaths: [file1],
+        messages: [{ role: 'user', content: 'Case 1 crash payload', timestamp: 1735710000100 }],
+      },
+      compression: 'zstd',
+    })
+
+    const engine = new SessionImportEngine()
+    try {
+      const scan = await engine.scan({ dshHome: dshHome1, homeDir, env: {}, sources: ['codex'], customDir: dir1, useWorker: false })
+      let failAttach = true
+      const attached = []
+      const hostPersistence = {
+        hasSession: async (id) => attached.includes(id),
+        attachSession: async (id) => {
+          if (failAttach) throw new Error('Simulated host attach failure (case 1)')
+          attached.push(id)
+        },
+      }
+
+      const first = await engine.importSessions({ dshHome: dshHome1, scanId: scan.scanId, hostPersistence })
+      assert.equal(first.summary.failed, 1)
+      assert.equal(first.summary.imported, 0)
+      assert.equal(first.results[0].action, 'failed')
+      assert.equal(first.results[0].targetSessionId, detId)
+      assert.match(first.results[0].error, /Simulated host attach failure/)
+
+      const idsAfterFail = await listExistingTargetSessionIds(dshHome1)
+      assert.equal(idsAfterFail.size, 1, `Expected strictly 1 session on disk after attach error, got ${[...idsAfterFail].join(', ')}`)
+      assert.ok(idsAfterFail.has(detId))
+
+      const idxAfterFail = await loadDedupIndex(dshHome1)
+      const entryAfterFail = idxAfterFail.entries[makeDedupKey('codex', 'r2b2-missing-idx')]
+      assert.equal(entryAfterFail?.targetSessionId, detId)
+      assert.equal(entryAfterFail?.pendingAttach, true)
+
+      // Retry with healthy attachSession -> mounts original session cleanly, still strictly 1 on disk
+      failAttach = false
+      const second = await engine.importSessions({ dshHome: dshHome1, scanId: scan.scanId, hostPersistence })
+      assert.equal(second.summary.imported, 1)
+      assert.equal(second.summary.failed, 0)
+      assert.equal(second.results[0].targetSessionId, detId)
+      assert.deepEqual(attached, [detId])
+      const idsAfterRetry = await listExistingTargetSessionIds(dshHome1)
+      assert.equal(idsAfterRetry.size, 1)
+      assert.ok(idsAfterRetry.has(detId))
+    } finally {
+      await engine.dispose()
+    }
+  }
+
+  // Case 2: Persisted `inProgress: true` crash snapshot + attachSession throws on first recovery -> strictly 1 session on disk
+  {
+    const dshHome2 = join(root, 'r2b2-case2-dsh')
+    const dir2 = join(root, 'r2b2-case2-src')
+    await mkdir(dshHome2, { recursive: true })
+    await mkdir(dir2, { recursive: true })
+    const file2 = join(dir2, 'rollout-c2.jsonl')
+    await writeFile(
+      file2,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: 1735710002000, payload: { id: 'r2b2-inprogress', cwd: homeDir } }),
+        JSON.stringify({ type: 'event_msg', timestamp: 1735710002100, payload: { type: 'user_message', message: 'Case 2 crash payload' } }),
+      ].join('\n') + '\n',
+      'utf8',
+    )
+
+    const detId = deriveTargetSessionId('codex', 'r2b2-inprogress')
+    await saveDedupIndex(dshHome2, {
+      schemaVersion: 1,
+      entries: {
+        [makeDedupKey('codex', 'r2b2-inprogress')]: {
+          source: 'codex',
+          sourceSessionId: 'r2b2-inprogress',
+          targetSessionId: detId,
+          messageCount: 1,
+          prefixHash: '',
+          lastSeq: -1,
+          inProgress: true,
+          updatedAt: Date.now(),
+        },
+      },
+    })
+    await persistNewV4Session({
+      dshHome: dshHome2,
+      targetSessionId: detId,
+      session: {
+        source: 'codex',
+        sourceSessionId: 'r2b2-inprogress',
+        title: 'Case 2 crash payload',
+        cwd: homeDir,
+        createdAt: 1735710002000,
+        updatedAt: 1735710002100,
+        sourcePaths: [file2],
+        messages: [{ role: 'user', content: 'Case 2 crash payload', timestamp: 1735710002100 }],
+      },
+      compression: 'zstd',
+    })
+
+    const engine = new SessionImportEngine()
+    try {
+      const scan = await engine.scan({ dshHome: dshHome2, homeDir, env: {}, sources: ['codex'], customDir: dir2, useWorker: false })
+      let failAttach = true
+      const attached = []
+      const hostPersistence = {
+        hasSession: async (id) => attached.includes(id),
+        attachSession: async (id) => {
+          if (failAttach) throw new Error('Simulated host attach failure (case 2)')
+          attached.push(id)
+        },
+      }
+
+      const first = await engine.importSessions({ dshHome: dshHome2, scanId: scan.scanId, hostPersistence })
+      assert.equal(first.summary.failed, 1)
+      assert.equal(first.results[0].action, 'failed')
+      assert.equal(first.results[0].targetSessionId, detId)
+
+      const idsAfterFail = await listExistingTargetSessionIds(dshHome2)
+      assert.equal(idsAfterFail.size, 1, `Expected strictly 1 session on disk after inProgress attach error, got ${[...idsAfterFail].join(', ')}`)
+      assert.ok(idsAfterFail.has(detId))
+
+      failAttach = false
+      const second = await engine.importSessions({ dshHome: dshHome2, scanId: scan.scanId, hostPersistence })
+      assert.equal(second.summary.imported, 1)
+      assert.equal(second.results[0].targetSessionId, detId)
+      assert.deepEqual(attached, [detId])
+      const idsAfterRetry = await listExistingTargetSessionIds(dshHome2)
+      assert.equal(idsAfterRetry.size, 1)
+    } finally {
+      await engine.dispose()
+    }
+  }
+
+  await rm(root, { recursive: true, force: true })
+})
+
+it('R2-I2 regression: SQLite import stream-consumes in chunks of <= 50 and releases message payloads per batch', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { DatabaseSync } = await import('node:sqlite')
+  const { listExistingTargetSessionIds } = await import('../src/index.ts')
+  const engine = new SessionImportEngine()
+  try {
+    const ocDir = join(root, 'r2i2-opencode')
+    await mkdir(ocDir, { recursive: true })
+    const dbPath = join(ocDir, 'opencode.db')
+    const totalSessions = 160
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, type TEXT, data TEXT, time_created INTEGER);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, type TEXT, data TEXT, time_created INTEGER);
+    `)
+    const insS = db.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?)')
+    const insM = db.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+    const insP = db.prepare('INSERT INTO part VALUES (?, ?, ?, ?, ?)')
+    db.exec('BEGIN')
+    for (let s = 0; s < totalSessions; s += 1) {
+      const sid = `r2i2-oc-${s}`
+      const t0 = 1735720000000 + s * 1000
+      insS.run(sid, null, `R2I2 Session ${s}`, homeDir, t0, t0 + 200)
+      insM.run(`m-${s}-0`, sid, 'user', 'chat', JSON.stringify({ role: 'user' }), t0)
+      insP.run(`p-${s}-0`, `m-${s}-0`, 'text', JSON.stringify({ type: 'text', text: `User prompt ${s}` }), t0)
+      insM.run(`m-${s}-1`, sid, 'assistant', 'chat', JSON.stringify({ role: 'assistant' }), t0 + 100)
+      insP.run(`p-${s}-1`, `m-${s}-1`, 'text', JSON.stringify({ type: 'text', text: `Assistant reply ${s}` }), t0 + 100)
+    }
+    db.exec('COMMIT')
+    db.close()
+
+    const scan = await engine.scan({ dshHome, homeDir, env: {}, sources: ['opencode'], customDir: ocDir, useWorker: false })
+    assert.equal(scan.items.length, totalSessions)
+
+    let peakBatchMapSize = 0
+    let zeroTransitions = 0
+    const imp = await engine.importSessions({
+      dshHome,
+      scanId: scan.scanId,
+      onSqliteBatchMapSize: (size) => {
+        if (size > peakBatchMapSize) peakBatchMapSize = size
+        if (size === 0) zeroTransitions += 1
+      },
+    })
+
+    assert.equal(imp.summary.imported, totalSessions)
+    assert.equal(imp.summary.failed, 0)
+    assert.ok(peakBatchMapSize > 0 && peakBatchMapSize <= 50, `Expected SQLite batch Map peak <= 50, got ${peakBatchMapSize}`)
+    assert.ok(zeroTransitions >= Math.ceil(totalSessions / 50), `Expected batch Map to drain to 0 after each chunk, got ${zeroTransitions} zero transitions`)
+    const targetIds = await listExistingTargetSessionIds(dshHome)
+    assert.equal(targetIds.size, totalSessions)
+  } finally {
+    await engine.dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})

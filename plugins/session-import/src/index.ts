@@ -16,7 +16,7 @@ import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/pro
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
-import { ScanAbortedError, ScanSnapshotError, SessionImportEngine } from './core/engine.ts'
+import { DuplicateScanIdError, ScanAbortedError, ScanSnapshotError, SessionImportEngine } from './core/engine.ts'
 import { sanitizeNonSystemFixedDrives } from './core/discovery.ts'
 import {
   McpImportManager,
@@ -721,9 +721,16 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
       : undefined
-    const scanId = typeof body.scanId === 'string' && body.scanId.trim().length > 0
+    const explicitScanId = typeof body.scanId === 'string' && body.scanId.trim().length > 0
       ? body.scanId.trim().slice(0, 128)
-      : randomUUID()
+      : undefined
+    if (explicitScanId !== undefined && (activeScan?.scanId === explicitScanId || engine.hasScanId(explicitScanId))) {
+      throw new DuplicateScanIdError(explicitScanId)
+    }
+    let scanId = explicitScanId ?? randomUUID()
+    while (explicitScanId === undefined && (activeScan?.scanId === scanId || engine.hasScanId(scanId))) {
+      scanId = randomUUID()
+    }
     const fixedDrives = sanitizeNonSystemFixedDrives(body.fixedDrives, process.env)
     const wsReg = sourceCtx ? safeGetService<DshWorkspaceRegistryLike>(sourceCtx, 'workspaceRegistry') : undefined
     const existingWorkspaces: ExistingWorkspaceInfo[] =
@@ -1136,7 +1143,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 499, { ok: false, aborted: true, error: err.message })
             return
           }
-          if (err instanceof ScanSnapshotError) {
+          if (err instanceof ScanSnapshotError || err instanceof DuplicateScanIdError) {
             sendJson(res, err.status, { ok: false, code: err.code, error: err.message })
             return
           }
@@ -1239,7 +1246,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           const body = options.allowBody === false ? {} : parseBoundedLegacyBody(req?.body)
           return { status: 200, body: await handler(body) }
         } catch (err) {
-          if (err instanceof ScanSnapshotError) {
+          if (err instanceof ScanSnapshotError || err instanceof DuplicateScanIdError) {
             return {
               status: err.status,
               body: {
