@@ -1012,6 +1012,106 @@ def generate_size_report(runtime_dir: Path, platform: str, preset: str) -> dict[
     return report
 
 
+def _resolve_community_plugin_spec(repo_dir: Path, plug: dict[str, Any]) -> str:
+    """
+    Resolve a community plugin dependency spec for `dsh/package.json`.
+
+    Explicit `file:` overrides (e.g. from an external overlay's `plugins.extra`) always win.
+    Otherwise, when `vendorPath` is declared in `upstream.lock.json`, resolve it strictly
+    inside `repo_dir`, verify its optional `sha256`, and return a `file:` spec.
+    """
+    name = str(plug.get("name", "")).strip()
+    version = str(plug.get("version", "")).strip()
+    if version.startswith("file:"):
+        return version
+
+    vendor_rel = plug.get("vendorPath")
+    if isinstance(vendor_rel, str) and vendor_rel.strip():
+        repo_resolved = repo_dir.resolve()
+        vendor_path = (repo_resolved / vendor_rel.strip()).resolve()
+        try:
+            vendor_path.relative_to(repo_resolved)
+        except ValueError as exc:
+            raise ValueError(
+                f"Community plugin {name!r} vendorPath escapes repository root: {vendor_rel!r}"
+            ) from exc
+        if not vendor_path.is_file():
+            raise FileNotFoundError(
+                f"Community plugin {name!r} vendored tarball not found: {vendor_path}"
+            )
+        expected_sha = plug.get("sha256")
+        if isinstance(expected_sha, str) and expected_sha.strip():
+            actual_sha = sha256_file(vendor_path)
+            if actual_sha.lower() != expected_sha.strip().lower():
+                raise ValueError(
+                    f"SHA-256 mismatch for vendored plugin {name!r} ({vendor_rel}): "
+                    f"expected {expected_sha.strip().lower()}, got {actual_sha.lower()}"
+                )
+        return f"file:{vendor_path.as_posix()}"
+
+    return version
+
+
+def build_runtime_package_json(
+    dsh_version: str,
+    community_plugins: list[dict[str, Any]],
+    repo_dir: Path,
+) -> dict[str, Any]:
+    """Build the pinned `dsh/package.json` manifest with deterministic peer overrides."""
+    deps: dict[str, str] = {
+        "@deepseek-ai/dsh": dsh_version,
+        "@deepseek-ai/dsh-web-app": dsh_version,
+        "@deepseek-ai/dsh-llm-pi-ai": dsh_version,
+    }
+    for plug in community_plugins:
+        deps[plug["name"]] = _resolve_community_plugin_spec(repo_dir, plug)
+
+    return {
+        "name": "dsh-sora-runtime",
+        "private": True,
+        "version": dsh_version,
+        "type": "module",
+        "dependencies": deps,
+        # Deduplicate pinned zod across all @deepseek-ai/dsh-* packages (~270 MB saved)
+        # and align community plugin SemVer prerelease peer ranges onto the pinned DSH rc
+        # & Cordis ~4.1.0 closure so newer upstream alpha/4.2.0 releases never trigger ERESOLVE.
+        "overrides": {
+            "zod": "4.6.6",
+            "@changfenhuang/dsh-genui": {
+                "@deepseek-ai/cordis": "~4.1.0",
+                "@deepseek-ai/dsh-agent": dsh_version,
+                "@deepseek-ai/dsh-agent-loop": dsh_version,
+                "@deepseek-ai/dsh-tools": dsh_version,
+                "@deepseek-ai/dsh-llm": dsh_version,
+                "@deepseek-ai/dsh-session": dsh_version,
+                "@deepseek-ai/dsh-client-ui-primitives": dsh_version,
+            },
+            "dsh-basics-panel": {
+                "@deepseek-ai/cordis": "~4.1.0",
+                "@deepseek-ai/dsh-client-connection": dsh_version,
+                "@deepseek-ai/dsh-home-paths": dsh_version,
+            },
+            "@modusensus/dsh-mneme": {
+                "@deepseek-ai/dsh-host-webserver": dsh_version,
+                "@deepseek-ai/dsh-llm": dsh_version,
+                "@deepseek-ai/dsh-tools": dsh_version,
+                "@deepseek-ai/dsh-system-prompt": dsh_version,
+            },
+            "dsh-artifact": {
+                "@deepseek-ai/dsh-api-remotes": dsh_version,
+                "@deepseek-ai/dsh-tools": dsh_version,
+                "@deepseek-ai/dsh-home-paths": dsh_version,
+                "@deepseek-ai/dsh-typert-protocol": dsh_version,
+                "@deepseek-ai/dsh-client-ui-primitives": dsh_version,
+            },
+            "dsh-annotation": {
+                "@deepseek-ai/dsh-session": dsh_version,
+                "@deepseek-ai/dsh-system-prompt": dsh_version,
+            },
+        },
+    }
+
+
 def build_runtime(
     *,
     repo_dir: Path,
@@ -1107,43 +1207,7 @@ def build_runtime(
     dsh_dir = out_dir / "dsh"
     dsh_dir.mkdir(parents=True, exist_ok=True)
 
-    deps: dict[str, str] = {
-        "@deepseek-ai/dsh": dsh_version,
-        "@deepseek-ai/dsh-web-app": dsh_version,
-        "@deepseek-ai/dsh-llm-pi-ai": dsh_version,
-    }
-    for plug in community_plugins:
-        deps[plug["name"]] = plug["version"]
-
-    runtime_pkg = {
-        "name": "dsh-sora-runtime",
-        "private": True,
-        "version": dsh_version,
-        "type": "module",
-        "dependencies": deps,
-        # Deduplicate pinned zod across all @deepseek-ai/dsh-* packages (~270 MB saved)
-        # and align @modusensus/dsh-mneme's SemVer prerelease peer ranges onto the pinned DSH rc version.
-        "overrides": {
-            "zod": "4.6.6",
-            "@modusensus/dsh-mneme": {
-                "@deepseek-ai/dsh-host-webserver": dsh_version,
-                "@deepseek-ai/dsh-llm": dsh_version,
-                "@deepseek-ai/dsh-tools": dsh_version,
-                "@deepseek-ai/dsh-system-prompt": dsh_version,
-            },
-            "dsh-artifact": {
-                "@deepseek-ai/dsh-api-remotes": dsh_version,
-                "@deepseek-ai/dsh-tools": dsh_version,
-                "@deepseek-ai/dsh-home-paths": dsh_version,
-                "@deepseek-ai/dsh-typert-protocol": dsh_version,
-                "@deepseek-ai/dsh-client-ui-primitives": dsh_version,
-            },
-            "dsh-annotation": {
-                "@deepseek-ai/dsh-session": dsh_version,
-                "@deepseek-ai/dsh-system-prompt": dsh_version,
-            },
-        },
-    }
+    runtime_pkg = build_runtime_package_json(dsh_version, community_plugins, repo_dir)
     (dsh_dir / "package.json").write_text(
         json.dumps(runtime_pkg, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -1158,6 +1222,7 @@ def build_runtime(
         "install",
         f"--registry={NPM_REGISTRY}",
         f"--cache={npm_cache_dir}",
+        "--prefer-offline",
         "--omit=dev",
         "--no-audit",
         "--no-fund",

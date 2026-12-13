@@ -49,7 +49,7 @@ SKIP_DIRS = {
 }
 BINARY_EXTS = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".icns", ".webp",
-    ".zip", ".tar", ".gz", ".exe", ".dll", ".dylib", ".so", ".node",
+    ".zip", ".tar", ".gz", ".tgz", ".exe", ".dll", ".dylib", ".so", ".node",
     ".woff", ".woff2", ".ttf", ".pdf",
 }
 

@@ -1665,6 +1665,100 @@ async function run() {
             with self.assertRaises(FileNotFoundError):
                 patch_dsh_mneme_memory_dir(pkg)
 
+    def test_resolve_community_plugin_spec_vendored_sha256_and_containment(self) -> None:
+        from build_runtime import _resolve_community_plugin_spec
+
+        repo_root = Path(__file__).resolve().parent.parent
+        lock = json.loads((repo_root / "runtime" / "upstream.lock.json").read_text(encoding="utf-8"))
+        basics_entry = next(
+            p for p in lock["profiles"]["standard"]["communityPlugins"] if p["name"] == "dsh-basics-panel"
+        )
+        resolved = _resolve_community_plugin_spec(repo_root, basics_entry)
+        self.assertTrue(resolved.startswith("file:"))
+        self.assertTrue(resolved.endswith("/runtime/vendor/dsh-basics-panel-0.4.3.tgz"))
+
+        # Explicit file: override always wins (overlay compatibility)
+        self.assertEqual(
+            _resolve_community_plugin_spec(
+                repo_root,
+                {
+                    "name": "dsh-basics-panel",
+                    "version": "file:/custom/overlay/vendor/dsh-basics-panel-0.4.3.tgz",
+                    "vendorPath": "runtime/vendor/does-not-matter.tgz",
+                },
+            ),
+            "file:/custom/overlay/vendor/dsh-basics-panel-0.4.3.tgz",
+        )
+
+        # Bad SHA-256 must fail closed
+        bad_sha = dict(basics_entry, sha256="0" * 64)
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            _resolve_community_plugin_spec(repo_root, bad_sha)
+
+        # Path traversal escaping repo root must fail closed
+        with self.assertRaisesRegex(ValueError, "escapes repository root"):
+            _resolve_community_plugin_spec(
+                repo_root,
+                {"name": "dsh-basics-panel", "version": "0.4.3", "vendorPath": "../outside.tgz"},
+            )
+
+        # Missing vendored file must raise FileNotFoundError
+        with self.assertRaises(FileNotFoundError):
+            _resolve_community_plugin_spec(
+                repo_root,
+                {"name": "dsh-basics-panel", "version": "0.4.3", "vendorPath": "runtime/vendor/missing.tgz"},
+            )
+
+    def test_build_runtime_package_json_pins_genui_and_basics_panel_peers(self) -> None:
+        from build_runtime import build_runtime_package_json
+
+        repo_root = Path(__file__).resolve().parent.parent
+        lock = json.loads((repo_root / "runtime" / "upstream.lock.json").read_text(encoding="utf-8"))
+        dsh_ver = lock["upstream"]["deepseekHarness"]["tag"].removeprefix("dsh-v")
+        pkg = build_runtime_package_json(dsh_ver, lock["profiles"]["standard"]["communityPlugins"], repo_root)
+
+        self.assertTrue(pkg["dependencies"]["dsh-basics-panel"].startswith("file:"))
+        self.assertTrue(pkg["dependencies"]["dsh-basics-panel"].endswith("/runtime/vendor/dsh-basics-panel-0.4.3.tgz"))
+
+        genui_ov = pkg["overrides"]["@changfenhuang/dsh-genui"]
+        self.assertEqual(genui_ov["@deepseek-ai/cordis"], "~4.1.0")
+        for peer in (
+            "@deepseek-ai/dsh-agent",
+            "@deepseek-ai/dsh-agent-loop",
+            "@deepseek-ai/dsh-tools",
+            "@deepseek-ai/dsh-llm",
+            "@deepseek-ai/dsh-session",
+            "@deepseek-ai/dsh-client-ui-primitives",
+        ):
+            self.assertEqual(genui_ov[peer], dsh_ver)
+
+        basics_ov = pkg["overrides"]["dsh-basics-panel"]
+        self.assertEqual(basics_ov["@deepseek-ai/cordis"], "~4.1.0")
+        self.assertEqual(basics_ov["@deepseek-ai/dsh-client-connection"], dsh_ver)
+        self.assertEqual(basics_ov["@deepseek-ai/dsh-home-paths"], dsh_ver)
+
+    def test_overlay_plugin_merge_preserves_and_overrides_vendored_basics_panel(self) -> None:
+        from apply_overlay import _merge_plugins
+        from build_runtime import build_runtime_package_json
+
+        repo_root = Path(__file__).resolve().parent.parent
+        lock = json.loads((repo_root / "runtime" / "upstream.lock.json").read_text(encoding="utf-8"))
+        dsh_ver = lock["upstream"]["deepseekHarness"]["tag"].removeprefix("dsh-v")
+
+        # 1. Overlay without basics-panel override preserves repo vendored tarball + sha256
+        merged_default = _merge_plugins(lock, {"profile": "standard", "extra": []})
+        pkg_default = build_runtime_package_json(dsh_ver, merged_default["communityPlugins"], repo_root)
+        self.assertTrue(pkg_default["dependencies"]["dsh-basics-panel"].endswith("/runtime/vendor/dsh-basics-panel-0.4.3.tgz"))
+
+        # 2. Overlay explicitly overriding basics-panel with external file: tarball wins cleanly
+        custom_spec = "file:/opt/private-overlay/vendor/dsh-basics-panel-0.4.3.tgz"
+        merged_override = _merge_plugins(
+            lock,
+            {"profile": "standard", "extra": [{"name": "dsh-basics-panel", "version": custom_spec}]},
+        )
+        pkg_override = build_runtime_package_json(dsh_ver, merged_override["communityPlugins"], repo_root)
+        self.assertEqual(pkg_override["dependencies"]["dsh-basics-panel"], custom_spec)
+
 
 if __name__ == "__main__":
     unittest.main()

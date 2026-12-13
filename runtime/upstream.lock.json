@@ -111,7 +111,11 @@
       "communityPlugins": [
         {
           "name": "dsh-basics-panel",
-          "version": "0.4.3"
+          "version": "0.4.3",
+          "license": "MIT",
+          "vendorPath": "runtime/vendor/dsh-basics-panel-0.4.3.tgz",
+          "sha256": "0b8525c77aa1d028f6db76d14234e948b7b397f023e6c5ec0b97b5b97286ce41",
+          "notes": "Vendored MIT open-source tarball because dsh-basics-panel@0.4.3 is not published on registry.npmjs.org."
         },
         {
           "name": "dsh-context",
