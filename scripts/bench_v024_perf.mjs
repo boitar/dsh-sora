@@ -170,8 +170,9 @@ async function benchWorkerScan(dir, dshHome, homeDir, runs = 5) {
   }
 }
 
-function measureIsolatedFirstScanRss(dir, dshHome, homeDir) {
+function measureIsolatedColdScan(dir, dshHome, homeDir, runs = 3) {
   const snippet = `
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { SessionImportEngine } from './plugins/session-import/src/index.ts'
 let peak = process.memoryUsage().rss
 const timer = setInterval(() => {
@@ -180,68 +181,86 @@ const timer = setInterval(() => {
 }, 10)
 timer.unref()
 const eng = new SessionImportEngine()
+const h = monitorEventLoopDelay({ resolution: 1 })
+h.enable()
+const t0 = performance.now()
 const res = await eng.scan({ dshHome: ${JSON.stringify(dshHome)}, homeDir: ${JSON.stringify(homeDir)}, env: {}, customDir: ${JSON.stringify(dir)}, useWorker: true })
+const elapsedMs = performance.now() - t0
+h.disable()
 const after = process.memoryUsage().rss
 if (after > peak) peak = after
 clearInterval(timer)
 await eng.dispose()
-console.log(JSON.stringify({ items: res.items.length, peakRssMiB: Number((peak / 1048576).toFixed(2)) }))
+console.log(JSON.stringify({
+  items: res.items.length,
+  elapsedMs: Number(elapsedMs.toFixed(2)),
+  maxEventLoopDelayMs: Number((h.max / 1e6).toFixed(2)),
+  peakRssMiB: Number((peak / 1048576).toFixed(2)),
+}))
 `
-  const out = execFileSync(process.execPath, ['--input-type=module', '-e', snippet], {
-    cwd: process.cwd(),
-    encoding: 'utf8',
-  })
-  return JSON.parse(out.trim())
+  const times = []
+  let maxEl = 0
+  let maxRss = 0
+  let items = 0
+  for (let i = 0; i < runs; i += 1) {
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', snippet], {
+      cwd: process.cwd(),
+      encoding: 'utf8',
+    })
+    const parsed = JSON.parse(out.trim())
+    items = parsed.items
+    times.push(parsed.elapsedMs)
+    if (parsed.maxEventLoopDelayMs > maxEl) maxEl = parsed.maxEventLoopDelayMs
+    if (parsed.peakRssMiB > maxRss) maxRss = parsed.peakRssMiB
+  }
+  return {
+    items,
+    p50Ms: Number(median(times).toFixed(2)),
+    allMs: times,
+    maxEventLoopDelayMs: Number(maxEl.toFixed(2)),
+    peakRssMiB: Number(maxRss.toFixed(2)),
+  }
 }
 
-async function benchPromptStash16MiB(root) {
-  const stashDir = join(root, 'stash-bench')
-  await mkdir(stashDir, { recursive: true })
+async function benchPromptStash16MiBRealGoHelper(root, runs = 5) {
+  const stashRoot = join(root, 'stash-bench-root')
+  const stashSubdir = join(stashRoot, 'prompt-stash')
+  await mkdir(stashSubdir, { recursive: true })
   const payload = randomBytes(16 * 1024 * 1024)
-  await writeFile(join(stashDir, 'blob16m.bin'), payload)
+  await writeFile(join(stashSubdir, 'blob16m.bin'), payload)
 
-  // Spawn lightweight Node echo helper implementing the exact rootfs NDJSON framing protocol
-  const helperScript = join(root, 'rootfs-bench-helper.mjs')
-  await writeFile(
-    helperScript,
-    `#!/usr/bin/env node
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import readline from 'node:readline'
-const root = process.argv[process.argv.indexOf('--root') + 1]
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
-rl.on('line', (line) => {
-  const req = JSON.parse(line)
-  if (req.op === 'ping') {
-    process.stdout.write(JSON.stringify({ id: req.id, ok: true, pong: true }) + '\\n')
-  } else if (req.op === 'read') {
-    const buf = readFileSync(join(root, req.relPath))
-    process.stdout.write(JSON.stringify({ id: req.id, ok: true, exists: true, dataBase64: buf.toString('base64') }) + '\\n')
-  }
-})
-`,
-    { mode: 0o755 },
-  )
+  // Compile the real Go `dsh-sora` binary with `os.OpenRoot` `--internal-rootfs-helper`
+  const helperBin = join(root, process.platform === 'win32' ? 'dsh-sora-bench.exe' : 'dsh-sora-bench')
+  execFileSync('go', ['build', '-o', helperBin, './cmd/dsh-sora'], {
+    cwd: process.cwd(),
+    stdio: 'pipe',
+    env: { ...process.env, CGO_ENABLED: '0' },
+  })
 
   const snippet = `
 import { performance } from 'node:perf_hooks'
 import { RootFSHelperClient } from './plugins/prompt-stash/src/rootfs-client.ts'
-const client = new RootFSHelperClient(${JSON.stringify(helperScript)}, ${JSON.stringify(stashDir)}, 'prompt-stash')
+const client = new RootFSHelperClient(${JSON.stringify(helperBin)}, ${JSON.stringify(stashRoot)}, 'prompt-stash')
 try {
   await client.ping()
   const rssBefore = process.memoryUsage().rss
   let peak = rssBefore
   const timer = setInterval(() => { const r = process.memoryUsage().rss; if (r > peak) peak = r }, 5)
   timer.unref()
-  const t0 = performance.now()
-  const buf = await client.read('blob16m.bin', 16 * 1024 * 1024)
-  const elapsedMs = performance.now() - t0
+  const allMs = []
+  for (let i = 0; i < ${runs}; i += 1) {
+    const t0 = performance.now()
+    const buf = await client.read('blob16m.bin', 16 * 1024 * 1024)
+    const elapsedMs = performance.now() - t0
+    if (!buf || buf.length !== 16 * 1024 * 1024) throw new Error('Unexpected size')
+    allMs.push(Number(elapsedMs.toFixed(2)))
+  }
   clearInterval(timer)
   const rssAfter = process.memoryUsage().rss
   if (rssAfter > peak) peak = rssAfter
-  if (!buf || buf.length !== 16 * 1024 * 1024) throw new Error('Unexpected size')
   console.log(JSON.stringify({
-    elapsedMs: Number(elapsedMs.toFixed(2)),
+    runs: ${runs},
+    allMs,
     rssBeforeMiB: Number((rssBefore / 1048576).toFixed(2)),
     rssPeakMiB: Number((peak / 1048576).toFixed(2)),
   }))
@@ -253,7 +272,71 @@ try {
     cwd: process.cwd(),
     encoding: 'utf8',
   })
-  return JSON.parse(out.trim())
+  const parsed = JSON.parse(out.trim())
+  const p50Ms = Number(median(parsed.allMs).toFixed(2))
+  return {
+    helper: 'go-os-openroot',
+    runs: parsed.runs,
+    p50Ms,
+    allMs: parsed.allMs,
+    targetMs: 120,
+    pass: p50Ms <= 120,
+    rssBeforeMiB: parsed.rssBeforeMiB,
+    rssPeakMiB: parsed.rssPeakMiB,
+  }
+}
+
+async function benchImportedOpenCodeRescan(ocDir, dbPath, homeDir, root) {
+  const ocDshHome = join(root, 'opencode-imported-dsh-home')
+  await mkdir(ocDshHome, { recursive: true })
+  const engine = new SessionImportEngine()
+  try {
+    const first = await engine.scan({
+      dshHome: ocDshHome,
+      homeDir,
+      env: {},
+      sources: ['opencode'],
+      customDir: ocDir,
+      useWorker: true,
+    })
+    const imp = await engine.importSessions({ dshHome: ocDshHome, scanId: first.scanId })
+    if (imp.summary.imported !== 500) {
+      throw new Error(`Expected 500 imported OpenCode sessions, got ${imp.summary.imported}`)
+    }
+
+    // Mutate 1 row's time_updated in the 500-session OpenCode DB and rescan with event-loop monitoring
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.prepare('UPDATE session SET time_updated = time_updated + 5000 WHERE id = ?').run('oc-bench-0')
+    } finally {
+      db.close()
+    }
+
+    const h = monitorEventLoopDelay({ resolution: 1 })
+    h.enable()
+    const t0 = performance.now()
+    const rescan = await engine.scan({
+      dshHome: ocDshHome,
+      homeDir,
+      env: {},
+      sources: ['opencode'],
+      customDir: ocDir,
+      useWorker: true,
+    })
+    const elapsedMs = performance.now() - t0
+    h.disable()
+    const maxElDelayMs = Number((h.max / 1e6).toFixed(2))
+    return {
+      sessions: rescan.items.length,
+      importedStatusCount: rescan.countsByStatus.imported,
+      rescanMs: Number(elapsedMs.toFixed(2)),
+      maxEventLoopDelayMs: maxElDelayMs,
+      elDelayTargetMs: 25,
+      pass: maxElDelayMs <= 25 && rescan.countsByStatus.imported === 500,
+    }
+  } finally {
+    await engine.dispose()
+  }
 }
 
 async function benchAppColdStart(appPath, scratchRoot) {
@@ -355,22 +438,24 @@ async function main() {
     await mkdir(homeDir, { recursive: true })
     await mkdir(dshHome, { recursive: true })
 
-    // 1. 500 sessions dataset
+    // 1. 500 sessions dataset (true fresh-process cold scan + syscalls + warm cache)
     const dir500 = join(root, 'codex-500')
     await createCodexDataset(dir500, 500, 10)
     const syscalls500 = await benchSyscalls500(dir500, dshHome, homeDir)
+    const cold500 = measureIsolatedColdScan(dir500, dshHome, homeDir, 3)
     const worker500 = await benchWorkerScan(dir500, dshHome, homeDir, 5)
 
-    // 2. 2,000 sessions dataset (isolated fresh-process RSS + 5-run cold/warm p50 & event loop delay)
+    // 2. 2,000 sessions dataset (true fresh-process cold scan + RSS + 5-run warm cache & event loop delay)
     const dir2000 = join(root, 'codex-2000')
     await createCodexDataset(dir2000, 2000, 10)
-    const isolated2000 = measureIsolatedFirstScanRss(dir2000, dshHome, homeDir)
+    const cold2000 = measureIsolatedColdScan(dir2000, dshHome, homeDir, 3)
     const worker2000 = await benchWorkerScan(dir2000, dshHome, homeDir, 5)
 
     // 3. OpenCode SQLite 500 sessions / 5,000 messages / 5,000 parts (unindexed)
     const ocDir = join(root, 'opencode-500')
     await mkdir(ocDir, { recursive: true })
-    await createOpenCodeDb(join(ocDir, 'opencode.db'), 500, 10)
+    const ocDbPath = join(ocDir, 'opencode.db')
+    await createOpenCodeDb(ocDbPath, 500, 10)
     const ocEngine = new SessionImportEngine()
     const ocTimes = []
     let ocCount = 0
@@ -386,41 +471,52 @@ async function main() {
       await ocEngine.dispose()
     }
 
-    // 4. Prompt Stash 16 MiB attachment read
-    const stash16m = await benchPromptStash16MiB(root)
+    // 3b. Already-imported 500-session OpenCode DB rescan after mutating 1 row (I2/M3 gate <= 25ms EL delay)
+    const ocImportedRescan = await benchImportedOpenCodeRescan(ocDir, ocDbPath, homeDir, root)
+
+    // 4. Prompt Stash 16 MiB attachment read via REAL Go os.OpenRoot helper (5 rounds, gate <= 120ms)
+    const stash16m = await benchPromptStash16MiBRealGoHelper(root, 5)
 
     // 5. Optional packaged app cold-start baseline
     const coldStart = appPath ? await benchAppColdStart(appPath, root) : undefined
+
+    const maxElDelay2000 = Math.max(cold2000.maxEventLoopDelayMs, worker2000.maxEventLoopDelayMs)
 
     const report = {
       nodeVersion: process.version,
       platform: `${process.platform}-${process.arch}`,
       scan500: {
         sessions: syscalls500.items,
-        p50Ms: worker500.coldP50Ms,
+        isolatedColdP50Ms: cold500.p50Ms,
+        isolatedColdAllMs: cold500.allMs,
+        warmWorkerColdP50Ms: worker500.coldP50Ms,
+        p50Ms: cold500.p50Ms,
         targetMs: 250,
-        pass: worker500.coldP50Ms <= 250,
+        pass: cold500.p50Ms <= 250,
         openCalls: syscalls500.openCalls,
         realpathCalls: syscalls500.realpathCalls,
         lstatCalls: syscalls500.lstatCalls,
         warmP50Ms: worker500.warmP50Ms,
-        maxEventLoopDelayMs: worker500.maxEventLoopDelayMs,
-        peakRssMiB: worker500.peakRssMiB,
+        maxEventLoopDelayMs: Math.max(cold500.maxEventLoopDelayMs, worker500.maxEventLoopDelayMs),
+        peakRssMiB: cold500.peakRssMiB,
       },
       scan2000: {
         sessions: 2000,
-        coldP50Ms: worker2000.coldP50Ms,
+        isolatedColdP50Ms: cold2000.p50Ms,
+        isolatedColdAllMs: cold2000.allMs,
+        warmWorkerColdP50Ms: worker2000.coldP50Ms,
+        coldP50Ms: cold2000.p50Ms,
         coldTargetMs: 900,
-        coldPass: worker2000.coldP50Ms <= 900,
+        coldPass: cold2000.p50Ms <= 900,
         warmP50Ms: worker2000.warmP50Ms,
         warmTargetMs: 300,
         warmPass: worker2000.warmP50Ms <= 300,
-        maxEventLoopDelayMs: worker2000.maxEventLoopDelayMs,
+        maxEventLoopDelayMs: maxElDelay2000,
         elDelayTargetMs: 25,
-        elDelayPass: worker2000.maxEventLoopDelayMs <= 25,
-        peakRssMiB: isolated2000.peakRssMiB,
+        elDelayPass: maxElDelay2000 <= 25,
+        peakRssMiB: cold2000.peakRssMiB,
         rssTargetMiB: 220,
-        rssPass: isolated2000.peakRssMiB <= 220,
+        rssPass: cold2000.peakRssMiB <= 220,
       },
       sqliteOpenCode500: {
         sessions: ocCount,
@@ -429,6 +525,7 @@ async function main() {
         p50Ms: Number(median(ocTimes).toFixed(2)),
         allMs: ocTimes.map((v) => Number(v.toFixed(1))),
       },
+      sqliteOpenCode500ImportedRescan: ocImportedRescan,
       promptStash16MiB: stash16m,
       ...(coldStart ? { coldStart } : {}),
     }
@@ -441,6 +538,8 @@ async function main() {
       || !report.scan2000.warmPass
       || !report.scan2000.elDelayPass
       || !report.scan2000.rssPass
+      || !report.sqliteOpenCode500ImportedRescan.pass
+      || !report.promptStash16MiB.pass
     ) {
       process.exitCode = 1
     }
