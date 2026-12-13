@@ -25,7 +25,7 @@ import type {
 } from '../core/types.ts'
 import { deriveTitle, extractTextAndReasoning, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
 
-interface CodexRollout {
+export interface CodexRollout {
   readonly id: string
   readonly parentId?: string
   readonly rootHint?: string
@@ -36,7 +36,7 @@ interface CodexRollout {
   readonly messages: NormalizedMessage[]
 }
 
-function parseCodexRollout(
+export function parseCodexRollout(
   records: readonly Record<string, unknown>[],
   filePath: string,
 ): CodexRollout | undefined {
@@ -186,7 +186,71 @@ export function resolveGenealogyRoot(
   return currentId
 }
 
-async function resolveCodexRoots(ctx: ProviderScanContext): Promise<string[]> {
+export function mergeCodexRollouts(rollouts: readonly CodexRollout[]): DiscoveredSession[] {
+  const byId = new Map<string, CodexRollout>()
+  for (const r of rollouts) {
+    byId.set(r.id, r)
+  }
+
+  // Group rollouts under their genealogy root.
+  const grouped = new Map<string, CodexRollout[]>()
+  for (const r of rollouts) {
+    const rootId = resolveGenealogyRoot(r, byId)
+    const list = grouped.get(rootId) ?? []
+    list.push(r)
+    grouped.set(rootId, list)
+  }
+
+  const sessions: DiscoveredSession[] = []
+  for (const [rootId, group] of grouped.entries()) {
+    // Order root first, then child/continuation rollouts chronologically.
+    group.sort((a, b) => {
+      if (a.id === rootId && b.id !== rootId) return -1
+      if (b.id === rootId && a.id !== rootId) return 1
+      return a.createdAt - b.createdAt || a.filePath.localeCompare(b.filePath)
+    })
+
+    const mergedMessages: NormalizedMessage[] = []
+    const seenExact = new Set<string>()
+    let cwd: string | undefined
+    let title: string | undefined
+
+    for (const r of group) {
+      if (!cwd && r.cwd) cwd = r.cwd
+      if (!title && r.title) title = r.title
+      for (const msg of r.messages) {
+        const dedupSig = `${msg.role}|${msg.timestamp}|${msg.content}|${JSON.stringify(msg.toolCalls ?? [])}|${JSON.stringify(msg.toolResult ?? null)}`
+        if (seenExact.has(dedupSig)) continue
+        seenExact.add(dedupSig)
+        mergedMessages.push(msg)
+      }
+    }
+
+    if (mergedMessages.length === 0) continue
+    mergedMessages.sort((a, b) => a.timestamp - b.timestamp)
+
+    const createdAt = Math.min(...group.map((g) => g.createdAt), mergedMessages[0]!.timestamp)
+    const updatedAt = mergedMessages[mergedMessages.length - 1]!.timestamp
+    sessions.push({
+      source: 'codex',
+      sourceSessionId: rootId,
+      title: deriveTitle(title, mergedMessages, rootId),
+      ...(cwd ? { cwd } : {}),
+      createdAt,
+      updatedAt,
+      sourcePaths: group.map((g) => g.filePath),
+      messages: mergedMessages,
+      metadata: { mergedRolloutCount: group.length },
+    })
+  }
+
+  return sessions.sort((a, b) => b.updatedAt - a.updatedAt)
+}
+
+export async function resolveCodexRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.resolvedRoots) {
+    return [...ctx.resolvedRoots]
+  }
   if (ctx.customDir) {
     return await dedupExistingRealDirs([ctx.customDir])
   }
@@ -257,63 +321,6 @@ export const codexProvider: SessionProvider = {
       }
     }
 
-    const byId = new Map<string, CodexRollout>()
-    for (const r of rollouts) {
-      byId.set(r.id, r)
-    }
-
-    // Group rollouts under their genealogy root.
-    const grouped = new Map<string, CodexRollout[]>()
-    for (const r of rollouts) {
-      const rootId = resolveGenealogyRoot(r, byId)
-      const list = grouped.get(rootId) ?? []
-      list.push(r)
-      grouped.set(rootId, list)
-    }
-
-    const sessions: DiscoveredSession[] = []
-    for (const [rootId, group] of grouped.entries()) {
-      // Order root first, then child/continuation rollouts chronologically.
-      group.sort((a, b) => {
-        if (a.id === rootId && b.id !== rootId) return -1
-        if (b.id === rootId && a.id !== rootId) return 1
-        return a.createdAt - b.createdAt || a.filePath.localeCompare(b.filePath)
-      })
-
-      const mergedMessages: NormalizedMessage[] = []
-      const seenExact = new Set<string>()
-      let cwd: string | undefined
-      let title: string | undefined
-
-      for (const r of group) {
-        if (!cwd && r.cwd) cwd = r.cwd
-        if (!title && r.title) title = r.title
-        for (const msg of r.messages) {
-          const dedupSig = `${msg.role}|${msg.timestamp}|${msg.content}|${JSON.stringify(msg.toolCalls ?? [])}|${JSON.stringify(msg.toolResult ?? null)}`
-          if (seenExact.has(dedupSig)) continue
-          seenExact.add(dedupSig)
-          mergedMessages.push(msg)
-        }
-      }
-
-      if (mergedMessages.length === 0) continue
-      mergedMessages.sort((a, b) => a.timestamp - b.timestamp)
-
-      const createdAt = Math.min(...group.map((g) => g.createdAt), mergedMessages[0]!.timestamp)
-      const updatedAt = mergedMessages[mergedMessages.length - 1]!.timestamp
-      sessions.push({
-        source: 'codex',
-        sourceSessionId: rootId,
-        title: deriveTitle(title, mergedMessages, rootId),
-        ...(cwd ? { cwd } : {}),
-        createdAt,
-        updatedAt,
-        sourcePaths: group.map((g) => g.filePath),
-        messages: mergedMessages,
-        metadata: { mergedRolloutCount: group.length },
-      })
-    }
-
-    return sessions.sort((a, b) => b.updatedAt - a.updatedAt)
+    return mergeCodexRollouts(rollouts)
   },
 }

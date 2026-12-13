@@ -44,7 +44,7 @@ export function decodeClaudeProjectDir(encoded: string): string | undefined {
   return undefined
 }
 
-interface ParsedClaudeFile {
+export interface ParsedClaudeFile {
   readonly sessionId: string
   readonly cwd?: string
   readonly title?: string
@@ -52,7 +52,7 @@ interface ParsedClaudeFile {
   readonly messages: NormalizedMessage[]
 }
 
-function parseClaudeRecords(
+export function parseClaudeRecords(
   records: readonly Record<string, unknown>[],
   filePath: string,
 ): ParsedClaudeFile[] {
@@ -248,7 +248,10 @@ export function deduplicateByFirstMessageWindow(
   return kept.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<string[]> {
+export async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.resolvedRoots) {
+    return [...ctx.resolvedRoots]
+  }
   if (ctx.customDir) {
     return await dedupExistingRealDirs([ctx.customDir])
   }

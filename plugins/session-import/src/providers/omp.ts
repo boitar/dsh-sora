@@ -28,7 +28,10 @@ import type {
 import { deriveTitle, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
 import { decodePiDirName, extractCwdFromPiRecords, parsePiMessages, tracePiMainChain } from './pi.ts'
 
-async function resolveOmpRoots(ctx: ProviderScanContext): Promise<string[]> {
+export async function resolveOmpRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.resolvedRoots) {
+    return [...ctx.resolvedRoots]
+  }
   if (ctx.customDir) {
     return await dedupExistingRealDirs([ctx.customDir])
   }

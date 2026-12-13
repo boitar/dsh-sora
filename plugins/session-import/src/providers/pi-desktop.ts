@@ -2,11 +2,12 @@
  * Pi Desktop provider backed by Node 24 native `node:sqlite` (`DatabaseSync` read-only).
  *
  * Zero external native dependencies. Filters `task_type != 'subagent_child'` to import
- * only top-level main sessions and degrades gracefully on missing tables, empty DBs,
- * or read-only lock errors.
+ * only top-level main sessions, degrades gracefully on missing tables, empty DBs, or
+ * read-only lock errors, and uses O(S + M) single-pass / batched SQL queries to avoid N+1 scans.
  * @module @dsh-sora/dsh-session-import/providers/pi-desktop
  */
 
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
@@ -23,9 +24,14 @@ import type {
   NormalizedMessage,
   NormalizedToolCall,
   ProviderScanContext,
+  ScannedSessionDescriptor,
+  ScanWarning,
   SessionProvider,
+  SourceFileMeta,
 } from '../core/types.ts'
 import { deriveTitle, extractTextAndReasoning, normalizeTimestamp } from './helpers.ts'
+
+const SQLITE_IN_CHUNK_SIZE = 200
 
 function getTableNames(db: DatabaseSync): Set<string> {
   const rows = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all() as Array<{ name?: string }>
@@ -38,10 +44,17 @@ function getColumnNames(db: DatabaseSync, table: string): Set<string> {
   return new Set(rows.map((r) => String(r.name ?? '')))
 }
 
-async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<string[]> {
+export async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.resolvedRoots) {
+    return [...ctx.resolvedRoots]
+  }
   if (ctx.customDir) {
     return await dedupExistingRealDirs([ctx.customDir])
   }
+  const directFiles: string[] = []
+  const explicit = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DB')
+  if (explicit) directFiles.push(explicit)
+
   const dirCandidates: string[] = [
     join(ctx.homeDir, '.pi', 'desktop'),
     join(ctx.homeDir, 'Library', 'Application Support', 'pi-desktop'),
@@ -62,25 +75,29 @@ async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<string[]
   if (ctx.extraRootsBySource?.['pi-desktop']) dirCandidates.push(...ctx.extraRootsBySource['pi-desktop'])
   if (ctx.sharedExtraRoots) dirCandidates.push(...ctx.sharedExtraRoots)
 
-  return await dedupExistingRealDirs(dirCandidates)
+  const existingFiles = await dedupExistingRealFiles(directFiles)
+  const existingDirs = await dedupExistingRealDirs(dirCandidates)
+  return [...existingFiles, ...existingDirs]
 }
 
 async function resolveCandidateDbPaths(ctx: ProviderScanContext): Promise<string[]> {
+  const roots = await resolvePiDesktopRoots(ctx)
   const directFiles: string[] = []
-  if (!ctx.customDir) {
-    const explicit = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DB')
-    if (explicit) directFiles.push(explicit)
-  }
-
-  const dirs = await resolvePiDesktopRoots(ctx)
   const walkedFiles: string[] = []
-  for (const d of dirs) {
+  for (const r of roots) {
+    if (ctx.signal?.aborted) break
+    const lower = r.toLowerCase()
+    if (lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.endsWith('.sqlite3')) {
+      directFiles.push(r)
+      continue
+    }
     const walked = await walkFilesSafelyWithMeta(
-      d,
+      r,
       (_full, name) => name.endsWith('.db') || name.endsWith('.sqlite') || name.endsWith('.sqlite3'),
       {
         ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
         ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
       },
     )
     if (walked.truncated) ctx.onTruncated?.()
@@ -156,100 +173,292 @@ function parseDesktopMessageRow(row: Record<string, unknown>): NormalizedMessage
   return undefined
 }
 
-async function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
+interface PiDesktopSchema {
+  readonly tables: Set<string>
+  readonly sessionTable: string
+  readonly whereClause: string
+  readonly orderSession: string
+  readonly messageTable: string
+  readonly fkCol: string
+  readonly msgOrder: string
+}
+
+function inspectPiDesktopSchema(db: DatabaseSync): PiDesktopSchema | undefined {
+  const tables = getTableNames(db)
+  const sessionTable = tables.has('sessions') ? 'sessions' : (tables.has('tasks') ? 'tasks' : undefined)
+  if (!sessionTable) return undefined
+
+  const sessionCols = getColumnNames(db, sessionTable)
+  if (!sessionCols.has('id')) return undefined
+
+  const hasTaskType = sessionCols.has('task_type')
+  const messageTable = tables.has('messages')
+    ? 'messages'
+    : (tables.has('session_messages') ? 'session_messages' : undefined)
+  if (!messageTable) return undefined
+
+  const msgCols = getColumnNames(db, messageTable)
+  const fkCol = msgCols.has('session_id') ? 'session_id' : (msgCols.has('task_id') ? 'task_id' : undefined)
+  if (!fkCol) return undefined
+
+  const whereClause = hasTaskType
+    ? `WHERE COALESCE(task_type, '') != 'subagent_child'`
+    : ''
+  const orderSession = sessionCols.has('updated_at')
+    ? 'ORDER BY updated_at DESC'
+    : (sessionCols.has('created_at') ? 'ORDER BY created_at DESC' : '')
+  const msgOrder = msgCols.has('seq')
+    ? 'ORDER BY seq ASC, rowid ASC'
+    : (msgCols.has('created_at') ? 'ORDER BY created_at ASC, rowid ASC' : 'ORDER BY rowid ASC')
+
+  return { tables, sessionTable, whereClause, orderSession, messageTable, fkCol, msgOrder }
+}
+
+function loadRelatedPaths(db: DatabaseSync, tables: ReadonlySet<string>): Map<string, string> {
+  const relatedPathById = new Map<string, string>()
+  for (const relTable of ['workspaces', 'workspace', 'projects', 'project']) {
+    if (!tables.has(relTable)) continue
+    const cols = getColumnNames(db, relTable)
+    if (!cols.has('id')) continue
+    const pathCol = ['path', 'cwd', 'directory', 'worktree', 'root_path'].find((c) => cols.has(c))
+    if (!pathCol) continue
+    try {
+      const rows = db.prepare(`SELECT id, ${pathCol} AS rel_path FROM ${relTable}`).iterate() as Iterable<{
+        id?: unknown
+        rel_path?: unknown
+      }>
+      for (const r of rows) {
+        if (r.id != null && typeof r.rel_path === 'string' && r.rel_path.trim().length > 0) {
+          relatedPathById.set(`${relTable}:${String(r.id)}`, r.rel_path.trim())
+          relatedPathById.set(String(r.id), r.rel_path.trim())
+        }
+      }
+    } catch {
+      // Non-fatal fallback lookup
+    }
+  }
+  return relatedPathById
+}
+
+function resolveSessionCwd(sRow: Record<string, unknown>, relatedPathById: ReadonlyMap<string, string>): string | undefined {
+  const directCwd = [sRow.cwd, sRow.workspace_path, sRow.directory, sRow.project_path].find(
+    (v): v is string => typeof v === 'string' && v.trim().length > 0,
+  )
+  const fkWorkspace = sRow.workspace_id != null
+    ? (relatedPathById.get(`workspaces:${String(sRow.workspace_id)}`)
+      ?? relatedPathById.get(`workspace:${String(sRow.workspace_id)}`)
+      ?? relatedPathById.get(String(sRow.workspace_id)))
+    : undefined
+  const fkProject = sRow.project_id != null
+    ? (relatedPathById.get(`projects:${String(sRow.project_id)}`)
+      ?? relatedPathById.get(`project:${String(sRow.project_id)}`)
+      ?? relatedPathById.get(String(sRow.project_id)))
+    : undefined
+  return (directCwd ?? fkWorkspace ?? fkProject)?.trim() || undefined
+}
+
+/**
+ * Scan-phase O(S + M) single-pass summary reader for Pi Desktop SQLite DBs.
+ * Executes a single sequential scan over the message table instead of N per-session queries.
+ */
+export async function scanPiDesktopDbSummaries(
+  dbPath: string,
+  options: {
+    readonly warnings: ScanWarning[]
+    readonly signal?: AbortSignal
+    readonly sourceFileMeta?: SourceFileMeta
+  },
+): Promise<ScannedSessionDescriptor[]> {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(dbPath, { readOnly: true })
-    const tables = getTableNames(db)
-    const sessionTable = tables.has('sessions') ? 'sessions' : (tables.has('tasks') ? 'tasks' : undefined)
-    if (!sessionTable) return []
+    const schema = inspectPiDesktopSchema(db)
+    if (!schema) return []
 
-    const sessionCols = getColumnNames(db, sessionTable)
-    if (!sessionCols.has('id')) return []
+    interface SessionAccum {
+      readonly row: Record<string, unknown>
+      messageCount: number
+      firstMsgTs?: number
+      lastMsgTs?: number
+      firstUserText?: string
+      firstUserTimestamp?: number
+      sigSamples: string[]
+    }
 
-    // Distinguish Pi Desktop schema from OpenCode (`session` singular table without `task_type`).
-    const hasTaskType = sessionCols.has('task_type')
-    const messageTable = tables.has('messages')
-      ? 'messages'
-      : (tables.has('session_messages') ? 'session_messages' : undefined)
-    if (!messageTable) return []
-
-    const msgCols = getColumnNames(db, messageTable)
-    const fkCol = msgCols.has('session_id') ? 'session_id' : (msgCols.has('task_id') ? 'task_id' : undefined)
-    if (!fkCol) return []
-
-    const whereClause = hasTaskType
-      ? `WHERE COALESCE(task_type, '') != 'subagent_child'`
-      : ''
-    const orderSession = sessionCols.has('updated_at')
-      ? 'ORDER BY updated_at DESC'
-      : (sessionCols.has('created_at') ? 'ORDER BY created_at DESC' : '')
-
-    const sessionRows = db
-      .prepare(`SELECT * FROM ${sessionTable} ${whereClause} ${orderSession}`)
+    const sessionMap = new Map<string, SessionAccum>()
+    const sessionOrder: string[] = []
+    const sessionIter = db
+      .prepare(`SELECT * FROM ${schema.sessionTable} ${schema.whereClause} ${schema.orderSession}`)
       .iterate() as Iterable<Record<string, unknown>>
 
+    for (const sRow of sessionIter) {
+      if (options.signal?.aborted) return []
+      const id = String(sRow.id ?? '')
+      if (!id) continue
+      sessionMap.set(id, { row: sRow, messageCount: 0, sigSamples: [] })
+      sessionOrder.push(id)
+    }
+    if (sessionMap.size === 0) return []
 
-    const msgOrder = msgCols.has('seq')
-      ? 'ORDER BY seq ASC, rowid ASC'
-      : (msgCols.has('created_at') ? 'ORDER BY created_at ASC, rowid ASC' : 'ORDER BY rowid ASC')
-    const msgStmt = db.prepare(`SELECT * FROM ${messageTable} WHERE ${fkCol} = ? ${msgOrder}`)
+    const relatedPathById = loadRelatedPaths(db, schema.tables)
 
-    // Build optional lookup maps from related `workspaces` / `projects` tables for cwd fallback.
-    const relatedPathById = new Map<string, string>()
-    for (const relTable of ['workspaces', 'workspace', 'projects', 'project']) {
-      if (!tables.has(relTable)) continue
-      const cols = getColumnNames(db, relTable)
-      if (!cols.has('id')) continue
-      const pathCol = ['path', 'cwd', 'directory', 'worktree', 'root_path'].find((c) => cols.has(c))
-      if (!pathCol) continue
-      try {
-        const rows = db.prepare(`SELECT id, ${pathCol} AS rel_path FROM ${relTable}`).iterate() as Iterable<{
-          id?: unknown
-          rel_path?: unknown
-        }>
-        let related = 0
-        for (const r of rows) {
-          if (++related % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
-          if (r.id != null && typeof r.rel_path === 'string' && r.rel_path.trim().length > 0) {
-            relatedPathById.set(`${relTable}:${String(r.id)}`, r.rel_path.trim())
-            relatedPathById.set(String(r.id), r.rel_path.trim())
-          }
+    const msgIter = db
+      .prepare(`SELECT * FROM ${schema.messageTable} ${schema.msgOrder}`)
+      .iterate() as Iterable<Record<string, unknown>>
+
+    for (const mRow of msgIter) {
+      if (options.signal?.aborted) return []
+      const sid = String(mRow[schema.fkCol] ?? '')
+      const acc = sessionMap.get(sid)
+      if (!acc) continue
+      const parsed = parseDesktopMessageRow(mRow)
+      if (!parsed) continue
+
+      acc.messageCount += 1
+      if (acc.firstMsgTs === undefined) acc.firstMsgTs = parsed.timestamp
+      acc.lastMsgTs = parsed.timestamp
+      if (parsed.role === 'user' && acc.firstUserText === undefined && parsed.content.trim().length > 0) {
+        acc.firstUserText = parsed.content.trim().slice(0, 256)
+        acc.firstUserTimestamp = parsed.timestamp
+      }
+      if (acc.sigSamples.length < 4) {
+        acc.sigSamples.push(`${parsed.role}:${parsed.timestamp}:${parsed.content.length}`)
+      }
+    }
+
+    const descriptors: ScannedSessionDescriptor[] = []
+    for (const id of sessionOrder) {
+      const acc = sessionMap.get(id)!
+      if (acc.messageCount === 0) continue
+      const sRow = acc.row
+      const cwd = resolveSessionCwd(sRow, relatedPathById)
+      const createdAt = normalizeTimestamp(sRow.created_at, acc.firstMsgTs ?? Date.now())
+      const updatedAt = normalizeTimestamp(sRow.updated_at, acc.lastMsgTs ?? createdAt)
+      const firstUserMessages: NormalizedMessage[] = acc.firstUserText
+        ? [{ role: 'user', content: acc.firstUserText, timestamp: acc.firstUserTimestamp ?? createdAt }]
+        : []
+      const title = deriveTitle(sRow.title ?? sRow.name, firstUserMessages, id)
+      const headSignature = createHash('sha256')
+        .update(`pi-desktop:${id}:${acc.messageCount}:${updatedAt}:${acc.sigSamples.join(',')}`)
+        .digest('hex')
+
+      descriptors.push({
+        source: 'pi-desktop',
+        sourceSessionId: id,
+        title,
+        ...(cwd ? { cwd } : {}),
+        createdAt,
+        updatedAt,
+        messageCount: acc.messageCount,
+        ...(acc.firstUserText ? { firstUserText: acc.firstUserText, firstUserTimestamp: acc.firstUserTimestamp } : {}),
+        sourcePaths: [dbPath],
+        headSignature,
+        ...(options.sourceFileMeta ? { sourceFiles: [options.sourceFileMeta] } : {}),
+        metadata: { taskType: sRow.task_type ?? 'main' },
+      })
+    }
+
+    return descriptors
+  } catch (err) {
+    options.warnings.push({
+      source: 'pi-desktop',
+      path: dbPath,
+      message: err instanceof Error ? err.message : String(err),
+    })
+    return []
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close errors.
+    }
+  }
+}
+
+/**
+ * Import-phase batched loader for Pi Desktop SQLite DBs: loads full normalized messages
+ * ONLY for the requested `sessionIds` (or all top-level sessions when omitted) via O(S + M) queries.
+ */
+export async function loadPiDesktopSessions(
+  dbPath: string,
+  options: {
+    readonly sessionIds?: readonly string[]
+    readonly warnings?: ScanWarning[]
+  } = {},
+): Promise<DiscoveredSession[]> {
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true })
+    const schema = inspectPiDesktopSchema(db)
+    if (!schema) return []
+
+    const sessionRows: Record<string, unknown>[] = []
+    if (options.sessionIds && options.sessionIds.length > 0) {
+      const uniqueIds = [...new Set(options.sessionIds)]
+      for (let i = 0; i < uniqueIds.length; i += SQLITE_IN_CHUNK_SIZE) {
+        const chunk = uniqueIds.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const extraWhere = schema.whereClause
+          ? `${schema.whereClause} AND id IN (${placeholders})`
+          : `WHERE id IN (${placeholders})`
+        const rows = db
+          .prepare(`SELECT * FROM ${schema.sessionTable} ${extraWhere} ${schema.orderSession}`)
+          .all(...chunk) as Record<string, unknown>[]
+        sessionRows.push(...rows)
+      }
+    } else {
+      const rows = db
+        .prepare(`SELECT * FROM ${schema.sessionTable} ${schema.whereClause} ${schema.orderSession}`)
+        .all() as Record<string, unknown>[]
+      sessionRows.push(...rows)
+    }
+
+    if (sessionRows.length === 0) return []
+
+    const relatedPathById = loadRelatedPaths(db, schema.tables)
+    const validIds = new Set(sessionRows.map((r) => String(r.id ?? '')).filter(Boolean))
+    const messagesBySession = new Map<string, NormalizedMessage[]>()
+
+    if (options.sessionIds && options.sessionIds.length > 0) {
+      const idList = [...validIds]
+      for (let i = 0; i < idList.length; i += SQLITE_IN_CHUNK_SIZE) {
+        const chunk = idList.slice(i, i + SQLITE_IN_CHUNK_SIZE)
+        const placeholders = chunk.map(() => '?').join(', ')
+        const rows = db
+          .prepare(`SELECT * FROM ${schema.messageTable} WHERE ${schema.fkCol} IN (${placeholders}) ${schema.msgOrder}`)
+          .all(...chunk) as Record<string, unknown>[]
+        for (const mRow of rows) {
+          const sid = String(mRow[schema.fkCol] ?? '')
+          const parsed = parseDesktopMessageRow(mRow)
+          if (!parsed) continue
+          const list = messagesBySession.get(sid) ?? []
+          list.push(parsed)
+          messagesBySession.set(sid, list)
         }
-      } catch {
-        // Non-fatal fallback lookup
+      }
+    } else {
+      const msgIter = db
+        .prepare(`SELECT * FROM ${schema.messageTable} ${schema.msgOrder}`)
+        .iterate() as Iterable<Record<string, unknown>>
+      for (const mRow of msgIter) {
+        const sid = String(mRow[schema.fkCol] ?? '')
+        if (!validIds.has(sid)) continue
+        const parsed = parseDesktopMessageRow(mRow)
+        if (!parsed) continue
+        const list = messagesBySession.get(sid) ?? []
+        list.push(parsed)
+        messagesBySession.set(sid, list)
       }
     }
 
     const sessions: DiscoveredSession[] = []
-    let rowsRead = 0
     for (const sRow of sessionRows) {
-      if (++rowsRead % 64 === 0) await new Promise<void>(resolve => setImmediate(resolve))
       const id = String(sRow.id ?? '')
       if (!id) continue
-      const msgRows = msgStmt.iterate(id) as Iterable<Record<string, unknown>>
-      const messages: NormalizedMessage[] = []
-      for (const mRow of msgRows) {
-        if (++rowsRead % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve))
-        const parsed = parseDesktopMessageRow(mRow)
-        if (parsed) messages.push(parsed)
-      }
+      const messages = messagesBySession.get(id) ?? []
       if (messages.length === 0) continue
 
-      const directCwd = [sRow.cwd, sRow.workspace_path, sRow.directory, sRow.project_path].find(
-        (v): v is string => typeof v === 'string' && v.trim().length > 0,
-      )
-      const fkWorkspace = sRow.workspace_id != null
-        ? (relatedPathById.get(`workspaces:${String(sRow.workspace_id)}`)
-          ?? relatedPathById.get(`workspace:${String(sRow.workspace_id)}`)
-          ?? relatedPathById.get(String(sRow.workspace_id)))
-        : undefined
-      const fkProject = sRow.project_id != null
-        ? (relatedPathById.get(`projects:${String(sRow.project_id)}`)
-          ?? relatedPathById.get(`project:${String(sRow.project_id)}`)
-          ?? relatedPathById.get(String(sRow.project_id)))
-        : undefined
-      const cwd = (directCwd ?? fkWorkspace ?? fkProject)?.trim() || undefined
+      const cwd = resolveSessionCwd(sRow, relatedPathById)
       const createdAt = normalizeTimestamp(sRow.created_at, messages[0]!.timestamp)
       const updatedAt = normalizeTimestamp(sRow.updated_at, messages[messages.length - 1]!.timestamp)
       const title = deriveTitle(sRow.title ?? sRow.name, messages, id)
@@ -268,7 +477,7 @@ async function readPiDesktopDb(dbPath: string, ctx: ProviderScanContext): Promis
     }
     return sessions
   } catch (err) {
-    ctx.warnings.push({
+    options.warnings?.push({
       source: 'pi-desktop',
       path: dbPath,
       message: err instanceof Error ? err.message : String(err),
@@ -293,9 +502,10 @@ export const piDesktopProvider: SessionProvider = {
     const sessions: DiscoveredSession[] = []
 
     for (const dbPath of candidates) {
+      if (ctx.signal?.aborted) break
       const valid = await isValidSqliteFile(dbPath, ctx.maxFileBytes * 8, ctx.customDir)
       if (!valid) continue
-      sessions.push(...await readPiDesktopDb(dbPath, ctx))
+      sessions.push(...await loadPiDesktopSessions(dbPath, { warnings: ctx.warnings }))
     }
 
     return sessions

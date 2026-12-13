@@ -15,6 +15,7 @@ import type {
   ImportSourceId,
   ImportStatus,
   NormalizedMessage,
+  ScannedSessionDescriptor,
 } from './types.ts'
 
 export const DEDUP_INDEX_FILENAME = 'session-import-index.json'
@@ -161,6 +162,119 @@ export function classifySession(
     status: 'new',
     existingCount: 0,
     diverged: false,
+  }
+}
+
+export type SummaryClassificationOutcome =
+  | { readonly resolved: true; readonly result: ClassificationResult }
+  | { readonly resolved: false }
+
+/**
+ * Fast-path classification on a lightweight `ScannedSessionDescriptor` (without
+ * holding full `messages[]` in memory).
+ *
+ * Guarantees zero false positives/negatives:
+ * - Unimported sessions immediately resolve to `new` (or `imported` for live DSH IDs).
+ * - Unchanged single-file imported sessions whose `(size, mtimeMs, headSignature)`
+ *   match the dedup index immediately resolve to `imported`.
+ * - Modified or legacy already-imported sessions return `{ resolved: false }` so the
+ *   caller loads ONLY that session's full messages and runs exact `classifySession`.
+ */
+export function classifySessionSummary(
+  descriptor: ScannedSessionDescriptor,
+  index: DedupIndexFile,
+  existingTargetIds: ReadonlySet<string>,
+): SummaryClassificationOutcome {
+  const key = makeDedupKey(descriptor.source, descriptor.sourceSessionId)
+  const entry = index.entries[key]
+
+  if (entry && existingTargetIds.has(entry.targetSessionId)) {
+    if (entry.pendingAttach) {
+      return {
+        resolved: true,
+        result: {
+          status: 'new',
+          existingCount: entry.messageCount,
+          targetSessionId: entry.targetSessionId,
+          diverged: false,
+        },
+      }
+    }
+
+    // Fast path 1: exact prefixHash already computed during lightweight parse (e.g. small file)
+    if (descriptor.prefixHash !== undefined && descriptor.messageCount === entry.messageCount) {
+      if (descriptor.prefixHash === entry.prefixHash) {
+        return {
+          resolved: true,
+          result: {
+            status: 'imported',
+            existingCount: entry.messageCount,
+            targetSessionId: entry.targetSessionId,
+            diverged: false,
+          },
+        }
+      }
+      return {
+        resolved: true,
+        result: {
+          status: 'new',
+          existingCount: 0,
+          diverged: true,
+        },
+      }
+    }
+
+    // Fast path 2: unchanged source file metadata + head signature
+    if (
+      entry.sourceSize !== undefined
+      && entry.sourceMtimeMs !== undefined
+      && entry.headSignature !== undefined
+      && descriptor.headSignature !== undefined
+      && descriptor.sourceFiles
+      && descriptor.sourceFiles.length === 1
+    ) {
+      const meta = descriptor.sourceFiles[0]!
+      if (
+        meta.size === entry.sourceSize
+        && meta.mtimeMs === entry.sourceMtimeMs
+        && descriptor.headSignature === entry.headSignature
+        && descriptor.messageCount === entry.messageCount
+      ) {
+        return {
+          resolved: true,
+          result: {
+            status: 'imported',
+            existingCount: entry.messageCount,
+            targetSessionId: entry.targetSessionId,
+            diverged: false,
+          },
+        }
+      }
+    }
+
+    // Modified or legacy index entry: require exact full-message SHA-256 verification.
+    return { resolved: false }
+  }
+
+  if (descriptor.source === 'dsh' && existingTargetIds.has(descriptor.sourceSessionId)) {
+    return {
+      resolved: true,
+      result: {
+        status: 'imported',
+        existingCount: descriptor.messageCount,
+        targetSessionId: descriptor.sourceSessionId,
+        diverged: false,
+      },
+    }
+  }
+
+  return {
+    resolved: true,
+    result: {
+      status: 'new',
+      existingCount: 0,
+      diverged: false,
+    },
   }
 }
 

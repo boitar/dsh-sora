@@ -146,36 +146,11 @@ export async function listExistingTargetSessionIds(dshHome: string, paths = new 
   } catch {
     return ids
   }
+
+  const projectDirs: Array<{ readonly name: string; readonly subPath: string }> = []
   for (const entry of topEntries) {
     if (entry.isDirectory()) {
-      const subPath = join(root, entry.name)
-      let children
-      try {
-        children = await readdir(subPath, { withFileTypes: true })
-      } catch {
-        continue
-      }
-      // Check if this directory is a 3-tier project dir (`--...--` or `_no-cwd`) containing session subdirs
-      let hasDirectArtifact = false
-      for (const child of children) {
-        if (child.isFile() && isSessionArtifactFile(child.name)) {
-          hasDirectArtifact = true
-          paths.set(entry.name, join(subPath, child.name))
-        } else if (child.isDirectory()) {
-          for (const filename of [V4_ZSTD_FILENAME, V4_PLAIN_FILENAME]) {
-            const path = join(subPath, child.name, filename)
-            if (await artifactExists(path)) {
-              ids.add(child.name)
-              paths.set(child.name, path)
-              break
-            }
-          }
-        }
-      }
-      // Also recognize legacy 2-tier dirs during dedup scans without ever writing 2-tier.
-      if (hasDirectArtifact) {
-        ids.add(entry.name)
-      }
+      projectDirs.push({ name: entry.name, subPath: join(root, entry.name) })
     } else if (entry.isFile() && isSessionArtifactFile(entry.name)) {
       const stripped = entry.name
         .replace(/\.v\d+\.jsonl\.zstd$/, '')
@@ -188,6 +163,55 @@ export async function listExistingTargetSessionIds(dshHome: string, paths = new 
       }
     }
   }
+
+  // Enumerate project subdirectories in bounded parallel batches to minimize round-trip latency.
+  const CONCURRENCY = 16
+  for (let i = 0; i < projectDirs.length; i += CONCURRENCY) {
+    const batch = projectDirs.slice(i, i + CONCURRENCY)
+    await Promise.all(
+      batch.map(async ({ name, subPath }) => {
+        let children
+        try {
+          children = await readdir(subPath, { withFileTypes: true })
+        } catch {
+          return
+        }
+        let hasDirectArtifact = false
+        const sessionSubdirs: string[] = []
+        for (const child of children) {
+          if (child.isFile() && isSessionArtifactFile(child.name)) {
+            hasDirectArtifact = true
+            paths.set(name, join(subPath, child.name))
+          } else if (child.isDirectory()) {
+            sessionSubdirs.push(child.name)
+          }
+        }
+        if (hasDirectArtifact) {
+          ids.add(name)
+        }
+        for (let j = 0; j < sessionSubdirs.length; j += 32) {
+          const sBatch = sessionSubdirs.slice(j, j + 32)
+          await Promise.all(
+            sBatch.map(async (childName) => {
+              for (const filename of [V4_ZSTD_FILENAME, V4_PLAIN_FILENAME]) {
+                const path = join(subPath, childName, filename)
+                try {
+                  if (await artifactExists(path)) {
+                    ids.add(childName)
+                    paths.set(childName, path)
+                    break
+                  }
+                } catch {
+                  // Ignore permission/stat errors on individual subdirectories
+                }
+              }
+            }),
+          )
+        }
+      }),
+    )
+  }
+
   return ids
 }
 

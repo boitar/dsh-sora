@@ -96,6 +96,56 @@ export interface ScanDiscoveredRoot {
   readonly layer: ScanDiscoveryLayer
 }
 
+export type ScanProgressPhase =
+  | 'preparing'
+  | 'walking'
+  | 'parsing'
+  | 'sqlite'
+  | 'matching'
+  | 'done'
+  | 'cancelled'
+  | 'error'
+
+export interface ScanProgress {
+  readonly scanId: string
+  readonly phase: ScanProgressPhase
+  readonly scannedFiles: number
+  readonly totalFiles?: number
+  readonly discoveredSessions: number
+  readonly cachedHits?: number
+  readonly startedAt: number
+  readonly updatedAt: number
+  readonly error?: string
+}
+
+export interface SourceFileMeta {
+  readonly path: string
+  readonly size: number
+  readonly mtimeMs: number
+}
+
+export interface ScannedSessionDescriptor {
+  readonly source: ImportSourceId
+  readonly sourceSessionId: string
+  readonly title: string
+  readonly cwd?: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly messageCount: number
+  readonly firstUserText?: string
+  readonly firstUserTimestamp?: number
+  readonly sourcePaths: readonly string[]
+  readonly headSignature?: string
+  readonly prefixHash?: string
+  readonly sourceFiles?: readonly SourceFileMeta[]
+  readonly rootDir?: string
+  readonly metadata?: Readonly<Record<string, unknown>>
+  /** Pre-computed workspace assignment (filled inside worker when available). */
+  readonly workspace?: ScannedWorkspaceAssignment
+  /** Present only for custom non-builtin mock providers or explicit sessions. */
+  readonly fullSession?: DiscoveredSession
+}
+
 export interface ScanResult {
   readonly items: readonly ScannedSessionItem[]
   readonly warnings: readonly ScanWarning[]
@@ -103,6 +153,8 @@ export interface ScanResult {
   readonly countsByStatus: Readonly<Record<ImportStatus, number>>
   readonly discoveredRoots?: readonly ScanDiscoveredRoot[]
   readonly truncated?: boolean
+  readonly scanId?: string
+  readonly cacheHits?: number
 }
 
 export interface ProviderScanContext {
@@ -116,10 +168,12 @@ export interface ProviderScanContext {
   readonly warnings: ScanWarning[]
   readonly extraRootsBySource?: Readonly<Partial<Record<ImportSourceId, readonly string[]>>>
   readonly sharedExtraRoots?: readonly string[]
+  readonly resolvedRoots?: readonly string[]
   readonly onDiscoveredRoot?: (info: ScanDiscoveredRoot) => void
   readonly onTruncated?: () => void
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
+  readonly signal?: AbortSignal
 }
 
 export interface SessionProvider {
@@ -194,6 +248,9 @@ export interface DedupIndexEntry {
   readonly pendingAttach?: boolean
   readonly lastSeq: number
   readonly updatedAt: number
+  readonly sourceSize?: number
+  readonly sourceMtimeMs?: number
+  readonly headSignature?: string
 }
 
 export interface DedupIndexFile {

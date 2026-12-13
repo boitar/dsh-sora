@@ -25,11 +25,11 @@ import type {
 } from '../core/types.ts'
 import { deriveTitle, extractTextAndReasoning, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
 
-function isZstdBuffer(buf: Buffer): boolean {
+export function isZstdBuffer(buf: Buffer): boolean {
   return buf.length >= 4 && buf[0] === 0x28 && buf[1] === 0xb5 && buf[2] === 0x2f && buf[3] === 0xfd
 }
 
-function parseDshLogRecords(
+export function parseDshLogRecords(
   records: readonly Record<string, unknown>[],
   filePath: string,
 ): DiscoveredSession | undefined {
@@ -153,7 +153,10 @@ async function canonicalComparePath(p: string): Promise<string> {
   }
 }
 
-async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[]> {
+export async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.resolvedRoots) {
+    return [...ctx.resolvedRoots]
+  }
   if (ctx.customDir) {
     return await dedupExistingRealDirs([ctx.customDir])
   }

@@ -241,7 +241,10 @@ export function parsePiMessages(chain: readonly Record<string, unknown>[]): Norm
   return messages
 }
 
-async function resolvePiRoots(ctx: ProviderScanContext): Promise<string[]> {
+export async function resolvePiRoots(ctx: ProviderScanContext): Promise<string[]> {
+  if (ctx.resolvedRoots) {
+    return [...ctx.resolvedRoots]
+  }
   if (ctx.customDir) {
     return await dedupExistingRealDirs([ctx.customDir])
   }
