@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
@@ -13,10 +13,14 @@ import {
   API_BLOBS_PATH,
   API_ITEMS_PATH,
   API_PREFIX_PATH,
+  MAX_BLOB_BYTES,
   MAX_INDEX_FILE_BYTES,
+  MAX_ROOTFS_FRAME_BYTES,
   MAX_STASH_TEXT_BYTES,
   PromptStashError,
   PromptStashStore,
+  RootFSHelperClient,
+  RootFSProtocolError,
   apply,
   atomicWriteFileNoFollow,
   createPromptStashHandler,
@@ -1195,6 +1199,204 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
       } finally {
         await store.close()
         await rm(dshHome, { recursive: true, force: true })
+      }
+    })
+
+    it('reads and writes a real 16 MiB attachment via Go os.OpenRoot in O(N) time (< 120ms) with exact SHA-256', async (t) => {
+      const dshHome = await makeTempHome()
+      const store = new PromptStashStore(dshHome, {
+        rootfsHelperBin: helperBin,
+        requireRootfsHelper: true,
+      })
+      try {
+        // Warm up helper spawn before measuring steady-state 16 MiB read latency
+        await store.listItems()
+
+        const payload = Buffer.allocUnsafe(MAX_BLOB_BYTES)
+        for (let i = 0; i < payload.length; i += 4096) {
+          payload.writeUInt32BE(i, i)
+        }
+        const expectedSha = createHash('sha256').update(payload).digest('hex')
+
+        const written = await store.putBlob(payload)
+        assert.equal(written.sha256, expectedSha)
+        assert.equal(written.size, MAX_BLOB_BYTES)
+
+        const t0 = performance.now()
+        const loaded = await store.getBlob(expectedSha)
+        const readMs = performance.now() - t0
+        const rssMiB = process.memoryUsage().rss / (1024 * 1024)
+
+        assert.ok(loaded)
+        assert.equal(loaded.data.byteLength, MAX_BLOB_BYTES)
+        assert.equal(createHash('sha256').update(loaded.data).digest('hex'), expectedSha)
+        t.diagnostic(`16 MiB rootfs read: ${readMs.toFixed(1)} ms, RSS: ${rssMiB.toFixed(1)} MiB`)
+        assert.ok(readMs < 120, `16 MiB rootfs read took ${readMs.toFixed(1)} ms, expected < 120 ms`)
+      } finally {
+        await store.close()
+        await rm(dshHome, { recursive: true, force: true })
+      }
+    })
+  })
+
+  describe('RootFSHelperClient Buffer[] framing protocol boundaries', () => {
+    async function writeMockHelperScript(dir, bodyJs) {
+      const scriptPath = join(dir, 'mock-rootfs-helper.mjs')
+      const content = `#!${process.execPath}\n${bodyJs}\n`
+      await writeFile(scriptPath, content, { encoding: 'utf8', mode: 0o755 })
+      await chmod(scriptPath, 0o755)
+      return scriptPath
+    }
+
+    it('handles multi-byte UTF-8 split across 200+ chunks and sticky multi-frame packets with trailing half-frames', async () => {
+      const dir = await makeTempHome()
+      const utf8Payload = '你好世界🎉🚀日本語テスト—café-'.repeat(40)
+      const helperScript = await writeMockHelperScript(
+        dir,
+        `
+        import { createInterface } from 'node:readline'
+        const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+        let stickyTail = null
+        rl.on('line', (line) => {
+          const req = JSON.parse(line)
+          if (req.op === 'read' && req.relPath === 'split-utf8') {
+            const resp = JSON.stringify({
+              id: req.id,
+              ok: true,
+              exists: true,
+              dataBase64: Buffer.from(${JSON.stringify(utf8Payload)}, 'utf8').toString('base64'),
+              error: ${JSON.stringify('边界中文🎉测试')},
+            }) + '\\n'
+            const raw = Buffer.from(resp, 'utf8')
+            // Emit in 7-byte slices (>200 chunks) so multi-byte UTF-8 chars are split across chunk boundaries
+            let i = 0
+            const step = () => {
+              if (i >= raw.length) return
+              process.stdout.write(raw.subarray(i, Math.min(i + 7, raw.length)))
+              i += 7
+              setImmediate(step)
+            }
+            step()
+            return
+          }
+          if (req.op === 'stat' && req.relPath === 'sticky-1') {
+            const fNoise = JSON.stringify({ id: '9999', ok: true, exists: false }) + '\\r\\n'
+            const f1 = JSON.stringify({ id: req.id, ok: true, exists: true, isRegular: true, size: 111 }) + '\\n'
+            const f2Full = JSON.stringify({ id: String(Number(req.id) + 1), ok: true, exists: true, isRegular: true, size: 222 }) + '\\n'
+            const cut = Math.floor(f2Full.length / 2)
+            stickyTail = f2Full.slice(cut)
+            // Single write containing empty lines + ignored frame + frame 1 + half of frame 2
+            process.stdout.write(Buffer.from('\\n' + fNoise + f1 + f2Full.slice(0, cut), 'utf8'))
+            return
+          }
+          if (req.op === 'stat' && req.relPath === 'sticky-2') {
+            process.stdout.write(Buffer.from(stickyTail, 'utf8'))
+            return
+          }
+          process.stdout.write(JSON.stringify({ id: req.id, ok: true, pong: true }) + '\\n')
+        })
+        `,
+      )
+      const client = new RootFSHelperClient(helperScript, dir, 'prompt-stash')
+      try {
+        // 1. Split across >200 chunks with multi-byte UTF-8 boundary cuts
+        const readBuf = await client.read('split-utf8', 1024 * 1024)
+        assert.ok(readBuf)
+        assert.equal(readBuf.toString('utf8'), utf8Payload)
+        assert.equal(client.bufferedFrameBytes, 0)
+        assert.equal(client.bufferedChunkCount, 0)
+
+        // 2. Sticky packet: multiple complete lines (CRLF + LF) + trailing half-frame completed on next call
+        const st1 = await client.stat('sticky-1')
+        assert.equal(st1.exists, true)
+        assert.equal(st1.size, 111)
+        assert.ok(client.bufferedFrameBytes > 0, 'trailing half-frame should stay buffered until completed')
+
+        const st2 = await client.stat('sticky-2')
+        assert.equal(st2.exists, true)
+        assert.equal(st2.size, 222)
+        assert.equal(client.bufferedFrameBytes, 0)
+        assert.equal(client.bufferedChunkCount, 0)
+      } finally {
+        await client.close()
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('hard-rejects frames exceeding 48 MiB, rejects queued callers, kills child, and frees buffers immediately', async () => {
+      const dir = await makeTempHome()
+      const helperScript = await writeMockHelperScript(
+        dir,
+        `
+        import { createInterface } from 'node:readline'
+        const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+        rl.on('line', () => {
+          // Stream > 48 MiB without a newline in 1 MiB chunks
+          const oneMiB = Buffer.alloc(1024 * 1024, 0x41)
+          let sent = 0
+          const pump = () => {
+            while (sent < ${MAX_ROOTFS_FRAME_BYTES + 1024 * 1024}) {
+              const ok = process.stdout.write(oneMiB)
+              sent += oneMiB.length
+              if (!ok) {
+                process.stdout.once('drain', pump)
+                return
+              }
+            }
+          }
+          pump()
+        })
+        `,
+      )
+      const client = new RootFSHelperClient(helperScript, dir, 'prompt-stash')
+      try {
+        const p1 = client.ping()
+        const p2 = client.ping()
+
+        await assert.rejects(
+          () => p1,
+          (err) => err instanceof RootFSProtocolError && err.code === 'FRAME_TOO_LARGE',
+        )
+        await assert.rejects(
+          () => p2,
+          (err) => err instanceof RootFSProtocolError && err.code === 'FRAME_TOO_LARGE',
+        )
+        assert.equal(client.pid, null, 'child must be detached and killed on frame overflow')
+        assert.equal(client.bufferedFrameBytes, 0, 'buffered bytes must be released immediately')
+        assert.equal(client.bufferedChunkCount, 0, 'buffered chunks must be released immediately')
+      } finally {
+        await client.close()
+        await rm(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('releases accumulated Buffer[] immediately when helper exits abnormally mid-frame', async () => {
+      const dir = await makeTempHome()
+      const helperScript = await writeMockHelperScript(
+        dir,
+        `
+        import { createInterface } from 'node:readline'
+        const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+        rl.on('line', () => {
+          // Write 2 MiB partial frame without newline, then crash
+          process.stdout.write(Buffer.alloc(2 * 1024 * 1024, 0x78), () => {
+            process.exit(17)
+          })
+        })
+        `,
+      )
+      const client = new RootFSHelperClient(helperScript, dir, 'prompt-stash')
+      try {
+        await assert.rejects(
+          () => client.ping(),
+          (err) => err instanceof RootFSProtocolError && err.code === 'ROOTFS_HELPER_UNAVAILABLE',
+        )
+        assert.equal(client.pid, null)
+        assert.equal(client.bufferedFrameBytes, 0)
+        assert.equal(client.bufferedChunkCount, 0)
+      } finally {
+        await client.close()
+        await rm(dir, { recursive: true, force: true })
       }
     })
   })

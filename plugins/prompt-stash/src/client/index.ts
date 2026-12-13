@@ -1202,6 +1202,20 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
     // flush against the right-sidebar divider when right sidebar is open (D4).
     React.useEffect(() => {
       if (typeof window === 'undefined' || typeof document === 'undefined') return
+      const RIGHTBAR_SELECTOR =
+        '[data-side="rightbar"], [data-rightbar-collapsed], [data-sidebar-right-open], [data-sidebar-right-panel]'
+
+      const findRightbarElements = (): { host: HTMLElement | null; target: HTMLElement | null } => {
+        const divider = document.querySelector<HTMLElement>('[data-side="rightbar"]')
+        const collapsed = document.querySelector<HTMLElement>('[data-rightbar-collapsed]')
+        const panel =
+          document.querySelector<HTMLElement>('[data-sidebar-right-open]')
+          ?? document.querySelector<HTMLElement>('[data-sidebar-right-panel]')
+        const target = divider ?? panel ?? collapsed
+        const host = collapsed ?? target?.parentElement ?? target ?? null
+        return { host, target }
+      }
+
       const measure = () => {
         const collapsed = document.querySelector('[data-rightbar-collapsed]') !== null
         if (collapsed) {
@@ -1226,7 +1240,7 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
         const nextOffset = computeEarRightOffsetPx(rect, window.innerWidth, false)
         setEarRightPx((prev) => (prev === nextOffset ? prev : nextOffset))
       }
-      measure()
+
       let rafId: number | null = null
       const scheduleMeasure = () => {
         if (rafId !== null) return
@@ -1235,19 +1249,91 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
           measure()
         })
       }
-      window.addEventListener('resize', scheduleMeasure)
-      const mo = new MutationObserver(scheduleMeasure)
-      mo.observe(document.body, {
-        attributes: true,
-        subtree: true,
-        childList: true,
-        attributeFilter: ['style', 'data-rightbar-collapsed', 'data-sidebar-right-open', 'class'],
-      })
+
+      const nodeTouchesRightbar = (node: Node): boolean => {
+        if (node.nodeType !== 1) return false
+        const el = node as Element
+        return Boolean(el.matches?.(RIGHTBAR_SELECTOR) || el.querySelector?.(RIGHTBAR_SELECTOR))
+      }
+
+      let observedHost: HTMLElement | null = null
+      let observedTarget: HTMLElement | null = null
       let ro: ResizeObserver | null = null
       if (typeof ResizeObserver !== 'undefined') {
         ro = new ResizeObserver(scheduleMeasure)
-        ro.observe(document.body)
       }
+
+      const mo = new MutationObserver((records) => {
+        if (!observedHost) {
+          // Waiting for initial rightbar container mount: ignore unrelated DOM mutations.
+          const found = records.some((rec) =>
+            Array.from(rec.addedNodes).some(nodeTouchesRightbar),
+          )
+          if (!found) return
+          bindObservers()
+          scheduleMeasure()
+          return
+        }
+        if (observedHost && !observedHost.isConnected) {
+          bindObservers()
+          scheduleMeasure()
+          return
+        }
+        const relevant = records.some((rec) => {
+          if (rec.type === 'attributes') return true
+          for (const n of rec.addedNodes) {
+            if (nodeTouchesRightbar(n)) return true
+          }
+          for (const n of rec.removedNodes) {
+            if (nodeTouchesRightbar(n)) return true
+          }
+          return false
+        })
+        if (!relevant) return
+        bindObservers()
+        scheduleMeasure()
+      })
+
+      const bindObservers = () => {
+        const { host, target } = findRightbarElements()
+        if (host === observedHost && target === observedTarget && observedHost !== null) {
+          return
+        }
+        mo.disconnect()
+        ro?.disconnect()
+        observedHost = host
+        observedTarget = target
+        const attrFilter = ['style', 'data-rightbar-collapsed', 'data-sidebar-right-open', 'class']
+        if (host) {
+          mo.observe(host, {
+            attributes: true,
+            childList: true,
+            subtree: false,
+            attributeFilter: attrFilter,
+          })
+          if (target && target !== host) {
+            mo.observe(target, {
+              attributes: true,
+              subtree: false,
+              attributeFilter: attrFilter,
+            })
+          }
+          ro?.observe(host)
+          if (target && target !== host) {
+            ro?.observe(target)
+          }
+        } else if (document.body) {
+          // Narrow fallback until the rightbar shell mounts: only watch childList (no attribute churn).
+          mo.observe(document.body, {
+            childList: true,
+            subtree: true,
+          })
+        }
+      }
+
+      measure()
+      bindObservers()
+      window.addEventListener('resize', scheduleMeasure)
       return () => {
         window.removeEventListener('resize', scheduleMeasure)
         mo.disconnect()

@@ -12,6 +12,8 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 
 export const DEFAULT_ROOTFS_REQUEST_TIMEOUT_MS = 30_000
+/** Maximum single JSON-lines response frame size (48 MiB, matching Go helper). */
+export const MAX_ROOTFS_FRAME_BYTES = 48 * 1024 * 1024
 
 export interface RootFSStatResult {
   readonly exists: boolean
@@ -80,6 +82,11 @@ interface PendingCall {
 
 export interface RootFSHelperClientOptions {
   readonly requestTimeoutMs?: number
+  readonly maxFrameBytes?: number
+}
+
+interface QueueBatchState {
+  fatalError: RootFSProtocolError | null
 }
 
 export class RootFSHelperClient {
@@ -87,15 +94,18 @@ export class RootFSHelperClient {
   readonly rootDir: string
   readonly subdir: string
   readonly requestTimeoutMs: number
+  readonly maxFrameBytes: number
 
   private child: ChildProcess | null = null
-  private stdoutBuf = ''
+  private frameChunks: Buffer[] = []
+  private frameBytes = 0
   private stderrTail = ''
   private pending: PendingCall | null = null
   private fatalError: RootFSProtocolError | null = null
   private seq = 0
   private lifecycle: 'open' | 'closing' | 'closed' = 'open'
   private queue: Promise<void> = Promise.resolve()
+  private activeBatch: QueueBatchState = { fatalError: null }
   private closePromise: Promise<void> | null = null
   private lastPid: number | null = null
 
@@ -109,6 +119,7 @@ export class RootFSHelperClient {
     this.rootDir = rootDir
     this.subdir = subdir
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_ROOTFS_REQUEST_TIMEOUT_MS
+    this.maxFrameBytes = options.maxFrameBytes ?? MAX_ROOTFS_FRAME_BYTES
   }
 
   /** Current running helper PID, or null if not running. */
@@ -121,12 +132,27 @@ export class RootFSHelperClient {
     return this.lastPid
   }
 
+  /** Current number of buffered bytes awaiting a newline delimiter (for diagnostics/tests). */
+  get bufferedFrameBytes(): number {
+    return this.frameBytes
+  }
+
+  /** Current number of buffered Buffer chunks awaiting a newline delimiter (for diagnostics/tests). */
+  get bufferedChunkCount(): number {
+    return this.frameChunks.length
+  }
+
+  private resetFrameBuffer(): void {
+    this.frameChunks = []
+    this.frameBytes = 0
+  }
+
   private ensureChild(): ChildProcess {
     if (this.lifecycle !== 'open') throw new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper closed')
     if (this.child && this.child.exitCode === null && !this.child.killed) {
       return this.child
     }
-    this.stdoutBuf = ''
+    this.resetFrameBuffer()
     this.stderrTail = ''
     this.fatalError = null
 
@@ -152,11 +178,12 @@ export class RootFSHelperClient {
       this.lastPid = proc.pid
     }
 
-    proc.stdout?.setEncoding('utf8')
-    proc.stdout?.on('data', (chunk: string) => {
+    // Keep stdout in raw Buffer mode so large base64 frames are collected in O(N)
+    // via Buffer[] and scanned incrementally with chunk.indexOf(0x0a) instead of
+    // O(N^2) string concatenation and full-buffer scanning.
+    proc.stdout?.on('data', (chunk: Buffer | string) => {
       if (this.child !== proc) return
-      this.stdoutBuf += chunk
-      this.drainStdoutLines()
+      this.onStdoutChunk(proc, chunk)
     })
 
     proc.stderr?.setEncoding('utf8')
@@ -171,6 +198,7 @@ export class RootFSHelperClient {
 
     proc.on('error', (err) => {
       if (this.child === proc) {
+        this.resetFrameBuffer()
         this.child = null
       }
       const protoErr = new RootFSProtocolError(
@@ -183,11 +211,27 @@ export class RootFSHelperClient {
 
     proc.on('close', (code, signal) => {
       if (this.child === proc) {
-        if (this.stdoutBuf.trim().length > 0) {
-          this.handleResponseLine(this.stdoutBuf.trim())
-        }
-        this.stdoutBuf = ''
+        const trailingChunks = this.frameChunks
+        const trailingBytes = this.frameBytes
+        this.resetFrameBuffer()
         this.child = null
+
+        if (trailingBytes > 0) {
+          if (trailingBytes > this.maxFrameBytes) {
+            const err = new RootFSProtocolError(
+              'FRAME_TOO_LARGE',
+              `RootFS helper response frame exceeds ${this.maxFrameBytes} byte limit (observed ${trailingBytes} bytes)`,
+            )
+            this.fatalError = err
+            this.rejectPending(err)
+          } else {
+            const buf = trailingChunks.length === 1 ? trailingChunks[0]! : Buffer.concat(trailingChunks, trailingBytes)
+            const trimmed = buf.toString('utf8').trim()
+            if (trimmed.length > 0) {
+              this.handleResponseLine(trimmed)
+            }
+          }
+        }
       }
       if (this.pending) {
         const err =
@@ -203,15 +247,71 @@ export class RootFSHelperClient {
     return proc
   }
 
-  private drainStdoutLines(): void {
-    while (true) {
-      const nl = this.stdoutBuf.indexOf('\n')
-      if (nl === -1) break
-      const line = this.stdoutBuf.slice(0, nl).replace(/\r$/, '')
-      this.stdoutBuf = this.stdoutBuf.slice(nl + 1)
+  private onStdoutChunk(proc: ChildProcess, raw: Buffer | string): void {
+    const chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw, 'utf8')
+    let offset = 0
+
+    while (offset < chunk.length) {
+      if (this.child !== proc) return
+      const nl = chunk.indexOf(0x0a, offset)
+      if (nl === -1) {
+        const tail = offset === 0 ? chunk : chunk.subarray(offset)
+        const nextBytes = this.frameBytes + tail.length
+        if (nextBytes > this.maxFrameBytes) {
+          this.failFrameTooLarge(proc, nextBytes)
+          return
+        }
+        this.frameChunks.push(tail)
+        this.frameBytes = nextBytes
+        return
+      }
+
+      const pieceLen = nl - offset
+      const totalBytes = this.frameBytes + pieceLen
+      if (totalBytes > this.maxFrameBytes) {
+        this.failFrameTooLarge(proc, totalBytes)
+        return
+      }
+
+      if (pieceLen > 0) {
+        this.frameChunks.push(
+          offset === 0 && nl === chunk.length ? chunk : chunk.subarray(offset, nl),
+        )
+      }
+
+      const chunks = this.frameChunks
+      this.resetFrameBuffer()
+      offset = nl + 1
+
+      if (totalBytes === 0) continue
+
+      let frameBuf = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes)
+      if (frameBuf.length > 0 && frameBuf[frameBuf.length - 1] === 0x0d) {
+        frameBuf = frameBuf.subarray(0, frameBuf.length - 1)
+      }
+      const line = frameBuf.toString('utf8')
       if (!line.trim()) continue
       this.handleResponseLine(line)
     }
+  }
+
+  private failFrameTooLarge(proc: ChildProcess, observedBytes: number): void {
+    this.resetFrameBuffer()
+    if (this.child === proc) {
+      this.child = null
+    }
+    const err = new RootFSProtocolError(
+      'FRAME_TOO_LARGE',
+      `RootFS helper response frame exceeds ${this.maxFrameBytes} byte limit (observed ${observedBytes} bytes)`,
+    )
+    this.fatalError = err
+    this.activeBatch.fatalError = err
+    this.activeBatch = { fatalError: null }
+    try { proc.stdout?.destroy() } catch { /* ignore */ }
+    try { proc.stderr?.destroy() } catch { /* ignore */ }
+    try { proc.stdin?.destroy() } catch { /* ignore */ }
+    try { proc.kill('SIGKILL') } catch { /* ignore */ }
+    this.rejectPending(err)
   }
 
   private handleResponseLine(line: string): void {
@@ -267,6 +367,7 @@ export class RootFSHelperClient {
 
   private async send(reqBody: Omit<HelperRequest, 'id'>): Promise<HelperResponse> {
     if (this.lifecycle !== 'open') throw new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper closed')
+    const batch = this.activeBatch
     const prev = this.queue
     let release!: () => void
     const next = new Promise<void>((res) => {
@@ -276,6 +377,12 @@ export class RootFSHelperClient {
     await prev
 
     try {
+      if (this.lifecycle !== 'open') {
+        throw new RootFSProtocolError('ROOTFS_HELPER_UNAVAILABLE', 'RootFS helper closed')
+      }
+      if (batch.fatalError) {
+        throw batch.fatalError
+      }
       return await this.sendUnlocked(reqBody)
     } finally {
       release()
@@ -302,6 +409,10 @@ export class RootFSHelperClient {
       const timer = setTimeout(() => {
         if (this.pending?.id === id) {
           this.pending = null
+          if (this.child === proc) {
+            this.resetFrameBuffer()
+            this.child = null
+          }
           try { proc.kill('SIGKILL') } catch { /* ignore */ }
           reject(
             new RootFSProtocolError(
@@ -411,6 +522,7 @@ export class RootFSHelperClient {
         settled = true
         clearTimeout(killTimer)
         if (this.child === proc) {
+          this.resetFrameBuffer()
           this.child = null
         }
         resolve()
