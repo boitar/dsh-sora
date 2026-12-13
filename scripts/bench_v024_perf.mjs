@@ -258,22 +258,23 @@ try {
 
 async function benchAppColdStart(appPath, scratchRoot) {
   const resourcesDir = join(appPath, 'Contents', 'Resources', 'runtime')
-  const nodeBin = join(resourcesDir, 'node', 'bin', 'node')
-  const dshEntry = join(resourcesDir, 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'cli.js')
+  const nodeBin = join(resourcesDir, 'node', 'node')
+  const dshEntry = join(resourcesDir, 'dsh', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js')
   const cordisBase = join(resourcesDir, 'cordis.base-clean.yml')
-  const cordisStd = join(resourcesDir, 'cordis.standard.yml')
   const dshHome = join(scratchRoot, 'cold-start-dsh-home')
   await mkdir(dshHome, { recursive: true })
 
   if (!existsSync(nodeBin)) {
     throw new Error(`Bundled node not found at ${nodeBin}`)
   }
+  if (!existsSync(dshEntry)) {
+    throw new Error(`Bundled DSH entrypoint not found at ${dshEntry}`)
+  }
 
   const port = 39000 + Math.floor(Math.random() * 1000)
-  const token = randomBytes(16).toString('hex')
-  const args = [dshEntry, 'serve', '--host', '127.0.0.1', '--port', String(port), '--token', token]
-  if (existsSync(cordisStd)) args.push('--patch', cordisStd)
+  const args = [dshEntry, '--profile', 'web']
   if (existsSync(cordisBase)) args.push('--patch', cordisBase)
+  args.push('--no-open', '--host', '127.0.0.1', '--port', String(port))
 
   const tLaunch = performance.now()
   const child = spawn(nodeBin, args, {
@@ -286,20 +287,37 @@ async function benchAppColdStart(appPath, scratchRoot) {
     stdio: ['ignore', 'pipe', 'pipe'],
   })
 
+  let token = ''
+  let listeningStdoutMs = -1
   let httpReadyMs = -1
   let firstScreenMs = -1
+
+  const onChunk = (buf) => {
+    const text = buf.toString('utf8')
+    const m = /token=([A-Za-z0-9._~-]+)/.exec(text)
+    if (m && !token) {
+      token = m[1]
+      listeningStdoutMs = performance.now() - tLaunch
+    }
+  }
+  child.stdout?.on('data', onChunk)
+  child.stderr?.on('data', onChunk)
+
   try {
-    const deadline = Date.now() + 25_000
+    const deadline = Date.now() + 30_000
     while (Date.now() < deadline) {
       try {
-        const resp = await fetch(`http://127.0.0.1:${port}/`, {
-          headers: { cookie: `dsh_token=${token}` },
-        })
+        const url = token
+          ? `http://127.0.0.1:${port}/?token=${encodeURIComponent(token)}`
+          : `http://127.0.0.1:${port}/`
+        const resp = await fetch(url)
         if (resp.status >= 200 && resp.status < 500) {
-          httpReadyMs = performance.now() - tLaunch
-          await resp.text()
-          firstScreenMs = performance.now() - tLaunch
-          break
+          if (httpReadyMs < 0) httpReadyMs = performance.now() - tLaunch
+          const html = await resp.text()
+          if (html.length > 0 && token) {
+            firstScreenMs = performance.now() - tLaunch
+            break
+          }
         }
       } catch {
         // Not listening yet
@@ -319,6 +337,7 @@ async function benchAppColdStart(appPath, scratchRoot) {
 
   return {
     appPath,
+    nodeBootToListeningMs: Number(listeningStdoutMs.toFixed(1)),
     httpReadyMs: Number(httpReadyMs.toFixed(1)),
     firstScreenHtmlMs: Number(firstScreenMs.toFixed(1)),
   }
