@@ -291,20 +291,36 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             motion: 'standard',
           }
           const putHistory = []
+          let stateJsonDone = 0
+          let catalogJsonDone = 0
           window.fetch = async (url, init) => {
             const u = String(url)
             const method = (init?.method ?? 'GET').toUpperCase()
             if (u.endsWith('/catalog')) {
-              return new Response(
+              const resp = new Response(
                 JSON.stringify({ localThemes: [], skippedFiles: [], truncated: false }),
                 { status: 200, headers: { 'content-type': 'application/json' } },
               )
+              const orig = resp.json.bind(resp)
+              resp.json = async () => {
+                const v = await orig()
+                queueMicrotask(() => { catalogJsonDone += 1 })
+                return v
+              }
+              return resp
             }
             if (u.endsWith('/state') && method === 'GET') {
-              return new Response(JSON.stringify(hostState), {
+              const resp = new Response(JSON.stringify(hostState), {
                 status: 200,
                 headers: { 'content-type': 'application/json' },
               })
+              const orig = resp.json.bind(resp)
+              resp.json = async () => {
+                const v = await orig()
+                queueMicrotask(() => { stateJsonDone += 1 })
+                return v
+              }
+              return resp
             }
             if (u.endsWith('/state') && method === 'PUT') {
               const body = JSON.parse(String(init.body))
@@ -344,9 +360,28 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           ).comp
 
           const root = window.ReactDOM.createRoot(document.getElementById('app'))
-          const flush = async (ms = 30) => new Promise((r) => setTimeout(r, ms))
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
           root.render(window.React.createElement(AppearanceSection))
-          await flush(60)
+          await waitFor(
+            () => Boolean(document.querySelector('[data-save-palette="true"]')) && stateJsonDone >= 2 && catalogJsonDone >= 1,
+            'Part A mount & initial hydrate',
+          )
+          await nextFrame()
 
           const setNativeValue = (el, val) => {
             const proto = Object.getPrototypeOf(el)
@@ -365,7 +400,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           picker.focus()
           const focusedBefore = document.activeElement === picker
           setNativeValue(picker, '#88a8ff') // triggers first dirty flip
-          await flush(20)
+          await waitFor(() => saveBtn().disabled === false, 'Part A first dirty flip')
           const baselineSiblingRenders = {
             FlagshipCards: memoRenderCounts.FlagshipCards,
             ClassicPresetsCollapsible: memoRenderCounts.ClassicPresetsCollapsible,
@@ -376,7 +411,8 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             const hex = `#${(0x70 + i).toString(16).padStart(2, '0')}a8ff`
             setNativeValue(picker, hex)
           }
-          await flush(30)
+          await waitFor(() => document.querySelector('[data-hex-input="accent"]')?.value === '#83a8ff', 'Part A 20 drags')
+          await nextFrame()
           const pickerNodePreserved = document.querySelector('[data-color-picker="accent"]') === picker
           const focusPreserved = document.activeElement === picker
           const siblingDelta = {
@@ -390,53 +426,79 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           // B1: Set unreadable white-on-dark fg === bg -> Save button MUST disable
           const fgHex = document.querySelector('[data-hex-input="fg"]')
           setNativeValue(fgHex, '#161618')
-          await flush(20)
+          await waitFor(() => saveBtn().disabled === true, 'Part A unreadable fg disables save')
           const unreadableSaveDisabled = saveBtn().disabled
 
           // Restore valid fg, then test I4 invalid hex -> red border & Save disabled
           setNativeValue(fgHex, '#ececee')
-          await flush(15)
+          await waitFor(() => saveBtn().disabled === false, 'Part A restore valid fg')
           const bgHex = document.querySelector('[data-hex-input="bg"]')
           setNativeValue(bgHex, '#zzzzzz')
-          await flush(20)
+          await waitFor(() => bgHex.getAttribute('data-invalid') === 'true', 'Part A invalid hex marked')
           const invalidHexMarked = bgHex.getAttribute('data-invalid') === 'true'
           const invalidHexSaveDisabled = saveBtn().disabled
 
           // Restore valid bg, test I4 HTTP 403 & 500 & offline never say "saved", keep draft retryable
           setNativeValue(bgHex, '#141820')
-          await flush(20)
+          await waitFor(() => saveBtn().disabled === false, 'Part A valid custom save enabled')
           const validCustomSaveEnabled = saveBtn().disabled === false
 
           hostMode = '403'
+          const putsBefore403 = putHistory.length
           saveBtn().click()
-          await flush(30)
+          await waitFor(
+            () =>
+              putHistory.length > putsBefore403 &&
+              document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'error' &&
+              saveBtn().disabled === false,
+            'Part A 403 error status',
+          )
           const statusAfter403 = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
+          const msgAfter403 = document.querySelector('[data-save-status]')?.textContent ?? ''
           const retryableAfter403 = saveBtn().disabled === false
 
           hostMode = '500'
+          const putsBefore500 = putHistory.length
           saveBtn().click()
-          await flush(30)
+          await waitFor(
+            () =>
+              putHistory.length > putsBefore500 &&
+              document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'error' &&
+              (document.querySelector('[data-save-status]')?.textContent ?? '') !== msgAfter403 &&
+              saveBtn().disabled === false,
+            'Part A 500 error status',
+          )
           const statusAfter500 = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
           const retryableAfter500 = saveBtn().disabled === false
 
           hostMode = 'offline'
+          const putsBeforeOffline = putHistory.length
           saveBtn().click()
-          await flush(30)
+          await waitFor(
+            () =>
+              putHistory.length > putsBeforeOffline &&
+              document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'local-only' &&
+              saveBtn().disabled === false,
+            'Part A offline local-only status',
+          )
           const statusAfterOffline = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
           const retryableAfterOffline = saveBtn().disabled === false
 
           hostMode = 'ok'
           saveBtn().click()
-          await flush(30)
+          await waitFor(
+            () => hostState.activeThemeId === 'custom' && document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'saved',
+            'Part A ok saved status',
+          )
           const statusAfterOk = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
           const savedCustomHostId = hostState.activeThemeId
 
           // I1: Import flagship light-default into draft and Save -> preserves activeThemeId='light-default' & hand-tuned tokens
           const importSelect = document.querySelector('.dsh-os-select')
           setNativeValue(importSelect, 'light-default')
-          await flush(20)
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#fbfbf9', 'Part A import light-default')
           saveBtn().click()
-          await flush(30)
+          await waitFor(() => hostState.activeThemeId === 'light-default' && document.documentElement.getAttribute('data-dsh-theme') === 'light-default', 'Part A save flagship')
           const savedFlagshipHostId = hostState.activeThemeId
           const flagshipCssText = document.getElementById('dsh-sora-offline-theme-css')?.textContent ?? ''
 
@@ -455,10 +517,10 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             if (item) item.cancelled = true
           }
           setNativeValue(document.querySelector('[data-color-picker="accent"]'), '#c0392f')
-          await flush(15)
+          await waitFor(() => queuedRafs.length >= 1, 'Part A queued preview rAF')
           const queuedBeforeSwitch = queuedRafs.length
           document.querySelector('[data-flagship-card="dark-default"]').click()
-          await flush(30)
+          await waitFor(() => hostState.activeThemeId === 'dark-default' && document.documentElement.getAttribute('data-dsh-theme') === 'dark-default', 'Part A switch dark-default')
           // Force-invoke any queued rAF callback (even ignoring cancelled flag) to verify sequence guard too
           for (const item of queuedRafs) item.cb(performance.now())
           const themeAfterStaleRaf = document.documentElement.getAttribute('data-dsh-theme')
@@ -495,7 +557,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           peekResults.afterLostCapture = [document.documentElement.getAttribute('data-dsh-peek-shell'), activeListeners.win, activeListeners.doc]
 
           // Keep root mounted so Playwright can run a real page.mouse Pointer Capture drag test next
-          window.__PART_A_STATE__ = { root, activeListeners, setNativeValue, flush, triggerDown }
+          window.__PART_A_STATE__ = { root, activeListeners, setNativeValue, waitFor, nextFrame, triggerDown }
 
           return {
             initialSaveDisabled,
@@ -550,12 +612,12 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
 
         // Hold peek + make dirty draft + unmount -> clears peek, 0 listeners, reverts DOM + shows toast
         const afterUnmount = await page.evaluate(async () => {
-          const { root, activeListeners, setNativeValue, flush, triggerDown } = window.__PART_A_STATE__
+          const { root, activeListeners, setNativeValue, waitFor, nextFrame, triggerDown } = window.__PART_A_STATE__
           setNativeValue(document.querySelector('[data-color-picker="accent"]'), '#30a46c')
-          await flush(20)
+          await waitFor(() => document.querySelector('[data-save-palette="true"]')?.disabled === false, 'Part A dirty before unmount')
           triggerDown()
           root.unmount()
-          await flush(20)
+          await nextFrame()
           return [
             document.documentElement.getAttribute('data-dsh-peek-shell'),
             activeListeners.win,
@@ -715,40 +777,57 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             (r) => r.spec.name === 'settings.section' && r.spec.id === 'dsh-sora-offline-skins',
           ).comp
 
-          const flush = async (ms = 30) => new Promise((r) => setTimeout(r, ms))
-          const root = window.ReactDOM.createRoot(document.getElementById('app'))
-          root.render(
-            window.React.createElement(
-              'div',
-              null,
-              window.React.createElement(MotionRow),
-              window.React.createElement(AppearanceSection),
-            ),
-          )
-          await flush(40)
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
 
-          // While startup GET is still parked, toggle motion rapidly: off -> standard -> off
+          // Follow upstream SettingsRoot.tsx:109 single-section switching:
+          // mount General (MotionRow) first, toggle motion rapidly while startup GET is parked,
+          // then switch to AppearanceSection (unmounting MotionRow cleanly).
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(MotionRow))
+          await waitFor(() => firstGetHeld && Boolean(document.querySelector('[data-motion-option="off"]')), 'Part B MotionRow mount')
+
           const stdBtn = document.querySelector('[data-motion-option="standard"]')
           const offBtn = document.querySelector('[data-motion-option="off"]')
           offBtn.click()
           stdBtn.click()
           offBtn.click()
-          await flush(50)
+          await waitFor(() => statePuts.length === 3 && hostState.motion === 'off', 'Part B 3 rapid motion PUTs')
+          await nextFrame()
 
           const hostAfterMotion = structuredClone(hostState)
 
-          // Release delayed stale GET (carried motion: 'standard')
+          // Switch to AppearanceSection (real single-section switch) and release delayed stale startup GET
+          root.render(window.React.createElement(AppearanceSection))
           releaseFirstGet()
-          await flush(60)
+          await waitFor(
+            () => document.querySelector('[data-hex-input="bg"]')?.value === '#102028',
+            'Part B Appearance reconcile local-my',
+          )
+          await nextFrame()
 
           const motionAfterDelayedGet = document.documentElement.dataset.motion
           const storedMotionAfterDelayedGet = localStorage.getItem('dsh-sora:motion-pref:v1')
-          // I2: Editor hex input must now reflect local-my's #102028 after catalog+state reconcile
           const editorBgAfterReconcile = document.querySelector('[data-hex-input="bg"]').value
 
           // Click quick accent on local-my -> preserves local-my bg/bgElevated/fg, only changes accent, NEVER reverts motion!
           document.querySelector('[data-quick-accent="amber"]').click()
-          await flush(50)
+          await waitFor(() => statePuts.length === 4 && hostState.activeThemeId === 'custom', 'Part B quick accent PUT')
+          await nextFrame()
 
           const hostAfterQuickAccent = structuredClone(hostState)
           const quickAccentPut = statePuts.at(-1)
@@ -842,7 +921,22 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           mount.style.height = '200px'
           document.body.appendChild(mount)
           const root = ReactDOMClient.createRoot(mount)
-          const flush = (ms = 40) => new Promise((r) => setTimeout(r, ms))
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
 
           const renderList = (keys) => {
             root.render(
@@ -861,23 +955,30 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           }
 
           renderList(['a', 'b', 'c'])
-          await flush(40)
+          await waitFor(() => Boolean(mount.querySelector('[aria-label="rows"]')), 'Part C AnimatedRows mount')
           // Arm AnimatedRows with a real pointerdown inside the list
           const listDiv = mount.querySelector('[aria-label="rows"]')
           listDiv.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
-          await flush(20)
+          await nextFrame()
 
           // Reorder & remove a row while data-motion="off" -> WAAPI animate() MUST be called 0 times!
           animateCalls = 0
           renderList(['c', 'a', 'd'])
-          await flush(50)
+          await waitFor(
+            () => Array.from(mount.querySelectorAll('[data-row-key]')).map((n) => n.dataset.rowKey).join(',') === 'c,a,d',
+            'Part C reorder while motion=off',
+          )
+          await nextFrame()
           const animateCallsWhenOff = animateCalls
 
           // Switch to standard motion -> reordering & removing a row MUST start live WAAPI animations (> 0)
           document.documentElement.removeAttribute('data-motion')
           animateCalls = 0
           renderList(['d', 'a', 'e'])
-          await flush(15)
+          await waitFor(
+            () => mount.getAnimations({ subtree: true }).some((a) => a.playState === 'running'),
+            'Part C live WAAPI animations start',
+          )
           const animateCallsWhenStandard = animateCalls
           const runningBeforeMotionOff = mount
             .getAnimations({ subtree: true })
@@ -886,21 +987,24 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           // B3 (Round 2): Flipping data-motion="off" while WAAPI animations are ALREADY RUNNING
           // must immediately cancel every running animation & clear the exit overlay (0 running after 2 frames)!
           document.documentElement.dataset.motion = 'off'
-          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          await nextFrame()
           const runningAfterMotionOffViaAttr = mount
             .getAnimations({ subtree: true })
             .filter((a) => a.playState === 'running').length
           const overlayChildrenAfterAttrOff = mount.querySelector('[aria-hidden="true"]')?.children.length ?? -1
 
-          // Also verify stopping in-flight WAAPI animations via dsh-sora:motion-pref event
+          // B3 (Round 3): Real string detail 'off' event (matching motion-pref.ts writeMotionPreference)
+          // WITHOUT mutating dataset.motion first must synchronously cancel in-flight WAAPI animations & overlay!
           document.documentElement.removeAttribute('data-motion')
           renderList(['e', 'd', 'f'])
-          await flush(15)
+          await waitFor(
+            () => mount.getAnimations({ subtree: true }).some((a) => a.playState === 'running'),
+            'Part C second live WAAPI batch start',
+          )
           const runningBeforeEventOff = mount
             .getAnimations({ subtree: true })
             .filter((a) => a.playState === 'running').length
-          document.documentElement.dataset.motion = 'off'
-          window.dispatchEvent(new CustomEvent('dsh-sora:motion-pref', { detail: { mode: 'off' } }))
+          window.dispatchEvent(new CustomEvent('dsh-sora:motion-pref', { detail: 'off' }))
           const runningImmediatelyAfterEventOff = mount
             .getAnimations({ subtree: true })
             .filter((a) => a.playState === 'running').length
@@ -934,7 +1038,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
               }),
             ),
           )
-          await flush(50)
+          await waitFor(() => codeMount.querySelectorAll('.md-code-block').length === 2, 'Part C FenceCodeBlock render')
           const blocks = codeMount.querySelectorAll('.md-code-block')
           const tsBlock = blocks[0]
           const diffBlock = blocks[1]
@@ -1256,7 +1360,22 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           })
           const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
           const root = window.ReactDOM.createRoot(document.getElementById('app'))
-          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
           const setNativeValue = (el, val) => {
             const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
             desc.set.call(el, val)
@@ -1265,20 +1384,26 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           }
 
           root.render(window.React.createElement(AppearanceSection))
-          await flush(50)
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#ffffff', 'D1 mount legacy')
 
           // B1 repro 2: Switch to dark-default flagship -> MUST omit customPalette & preserve legacy disk customPalette
           document.querySelector('[data-flagship-card="dark-default"]').click()
-          await flush(45)
+          await waitFor(
+            () => hostState.activeThemeId === 'dark-default' && document.querySelector('[data-hex-input="bg"]')?.value === '#161618',
+            'D1 switch dark-default',
+          )
           const switchPutBody = putBodies.at(-1)
           const legacyAfterFlagshipSwitch = structuredClone(hostState.customPalette)
 
           // B1 repro 1: Set fg=#161618 (same as dark-default bg) -> quick accent cyan MUST be blocked!
           const putCountBeforeBadQuick = putBodies.length
           setNativeValue(document.querySelector('[data-hex-input="fg"]'), '#161618')
-          await flush(25)
+          await waitFor(() => document.querySelector('[data-save-palette="true"]')?.disabled === true, 'D1 unreadable fg')
           document.querySelector('[data-quick-accent="cyan"]').click()
-          await flush(35)
+          await waitFor(
+            () => document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'error',
+            'D1 blocked quick accent error',
+          )
           const putCountAfterBadQuick = putBodies.length
           const statusAfterBadQuick = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
           const storedAfterBadQuick = JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')
@@ -1286,12 +1411,17 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           // R2-I4: On dark appearance with bg=#999999 & fg=#111111, amber pill title & background must match submitted #704000
           setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#999999')
           setNativeValue(document.querySelector('[data-hex-input="fg"]'), '#111111')
-          await flush(25)
+          await waitFor(
+            () => (document.querySelector('[data-quick-accent="amber"]')?.getAttribute('title') ?? '').includes('#704000'),
+            'D1 R2-I4 amber title #704000',
+          )
           const amberBtn = document.querySelector('[data-quick-accent="amber"]')
           const amberTitle = amberBtn.getAttribute('title') ?? ''
           const amberBgColor = getComputedStyle(amberBtn).backgroundColor
+          const putsBeforeAmber = putBodies.length
           amberBtn.click()
-          await flush(45)
+          await waitFor(() => putBodies.length > putsBeforeAmber, 'D1 amber PUT')
+          await nextFrame()
           const amberSubmittedAccent = putBodies.at(-1)?.customPalette?.accent ?? null
 
           root.unmount()
@@ -1417,29 +1547,37 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           })
           const MotionRow = registered.find((r) => r.spec.id === 'dsh-sora-interface-motion').comp
           const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
-          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
-          const waitFor = async (pred, timeoutMs = 2000) => {
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
             const start = performance.now()
             while (performance.now() - start < timeoutMs) {
-              if (pred()) return true
-              await new Promise((r) => setTimeout(r, 15))
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
             }
-            return pred()
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
           }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
 
-          // Step 1: Mount General Settings (MotionRow) and wait for startup GET to finish
+          // Step 1: Mount General Settings (MotionRow)
           const root = window.ReactDOM.createRoot(document.getElementById('app'))
           root.render(window.React.createElement(MotionRow))
-          await waitFor(() => Boolean(document.querySelector('[data-motion-option="off"]')))
+          await waitFor(() => Boolean(document.querySelector('[data-motion-option="off"]')), 'D2 MotionRow mount')
 
           // Step 2: Click "off" -> motion PUT is parked in flight while Host still has motion: 'standard'
           document.querySelector('[data-motion-option="off"]').click()
-          await waitFor(() => motionPutParked)
+          await waitFor(() => motionPutParked, 'D2 motion PUT parked')
 
-          // Step 3: Navigate to AppearanceSection while motion PUT is STILL IN FLIGHT!
+          // Step 3: Real single-section switch (SettingsRoot.tsx:109) -> unmounts MotionRow, mounts AppearanceSection
           // AppearanceSection mounts and issues GET /state returning stale motion: 'standard'
           root.render(window.React.createElement(AppearanceSection))
-          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#102028')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#102028', 'D2 Appearance local-my')
+          await nextFrame()
 
           const domMotionAfterStaleAppearanceGet = document.documentElement.dataset.motion
           const prefMotionAfterStaleAppearanceGet = localStorage.getItem('dsh-sora:motion-pref:v1')
@@ -1449,13 +1587,16 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
 
           // Step 4: Release parked motion PUT -> Host updates to motion: 'off'
           releaseMotionPut()
-          await flush(45)
+          await waitFor(() => hostState.motion === 'off', 'D2 Host motion=off')
+          await nextFrame()
           const domMotionAfterPutDone = document.documentElement.dataset.motion
           const hostMotionAfterPutDone = hostState.motion
 
           // Step 5: Click quick amber accent -> PUT must omit motion & Host + DOM must remain 'off'!
+          const putsBeforeQuick = putHistory.length
           document.querySelector('[data-quick-accent="amber"]').click()
-          await flush(45)
+          await waitFor(() => putHistory.length > putsBeforeQuick && hostState.activeThemeId === 'custom', 'D2 quick accent PUT')
+          await nextFrame()
 
           root.unmount()
           return {
@@ -1556,15 +1697,22 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           })
           const MotionRow = registered.find((r) => r.spec.id === 'dsh-sora-interface-motion').comp
           const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
-          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
-          const waitFor = async (pred, timeoutMs = 2000) => {
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
             const start = performance.now()
             while (performance.now() - start < timeoutMs) {
-              if (pred()) return true
-              await new Promise((r) => setTimeout(r, 15))
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
             }
-            return pred()
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
           }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
           const setNativeValue = (el, val) => {
             const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
             desc.set.call(el, val)
@@ -1573,26 +1721,25 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           }
 
           const root = window.ReactDOM.createRoot(document.getElementById('app'))
-          root.render(
-            window.React.createElement(
-              'div',
-              null,
-              window.React.createElement(MotionRow),
-              window.React.createElement(AppearanceSection),
-            ),
-          )
-          await waitFor(() => Boolean(document.querySelector('[data-flagship-card="light-default"]')))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => Boolean(document.querySelector('[data-flagship-card="light-default"]')), 'D3 Appearance mount')
 
           // Repro B: Click light-default (hold response #1), then click dark-default (resolves immediately), then release #1
           holdNextThemePut = true
           document.querySelector('[data-flagship-card="light-default"]').click()
-          await waitFor(() => pendingPuts.length === 1)
+          await waitFor(() => pendingPuts.length === 1, 'D3 Repro B PUT #1 parked')
           document.querySelector('[data-flagship-card="dark-default"]').click()
-          await waitFor(() => hostState.activeThemeId === 'dark-default')
-          await flush(25)
+          await waitFor(
+            () =>
+              hostState.activeThemeId === 'dark-default' &&
+              document.documentElement.getAttribute('data-dsh-theme') === 'dark-default' &&
+              JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}').activeThemeId === 'dark-default',
+            'D3 Repro B PUT #2 committed',
+          )
           const releaseReproB = pendingPuts.shift()
           releaseReproB()
-          await flush(45)
+          await nextFrame()
+          await nextFrame()
           const reproB = {
             hostTheme: hostState.activeThemeId,
             domTheme: document.documentElement.getAttribute('data-dsh-theme'),
@@ -1600,15 +1747,19 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             storedTheme: JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}').activeThemeId,
           }
 
-          // Repro C: Click light-default (hold response carrying motion:'standard'), then turn motion 'off', then release delayed theme response
+          // Repro C (real single-section switch): Click light-default (hold response carrying motion:'standard'),
+          // switch to MotionRow and turn motion 'off', then release delayed theme response!
           holdNextThemePut = true
           document.querySelector('[data-flagship-card="light-default"]').click()
-          await waitFor(() => pendingPuts.length === 1)
+          await waitFor(() => pendingPuts.length === 1, 'D3 Repro C theme PUT parked')
+          root.render(window.React.createElement(MotionRow))
+          await waitFor(() => Boolean(document.querySelector('[data-motion-option="off"]')), 'D3 Repro C switch to MotionRow')
           document.querySelector('[data-motion-option="off"]').click()
-          await waitFor(() => hostState.motion === 'off')
+          await waitFor(() => hostState.motion === 'off', 'D3 Repro C Host motion=off')
           const releaseReproC = pendingPuts.shift()
           releaseReproC()
-          await flush(45)
+          await nextFrame()
+          await nextFrame()
           const reproC = {
             domMotion: document.documentElement.dataset.motion,
             prefMotion: localStorage.getItem('dsh-sora:motion-pref:v1'),
@@ -1616,21 +1767,25 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             hostMotion: hostState.motion,
           }
 
-          // Repro D: Switch to dark-default, edit bg to #131314, click Save (hold response), edit bg to #121315, release #131314 response
+          // Repro D: Switch back to AppearanceSection, click dark-default, edit bg to #131314, click Save (hold response),
+          // edit bg to #121315, release #131314 response -> editor stays #121315 & Save stays enabled!
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => Boolean(document.querySelector('[data-flagship-card="dark-default"]')), 'D3 Repro D Appearance mount')
           document.querySelector('[data-flagship-card="dark-default"]').click()
-          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#161618')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#161618', 'D3 Repro D dark-default settled')
           const bgInput = document.querySelector('[data-hex-input="bg"]')
           const saveBtn = document.querySelector('[data-save-palette="true"]')
           setNativeValue(bgInput, '#131314')
-          await waitFor(() => saveBtn.disabled === false)
+          await waitFor(() => saveBtn.disabled === false, 'D3 Repro D save enabled')
           holdNextThemePut = true
           saveBtn.click()
-          await waitFor(() => pendingPuts.length === 1)
+          await waitFor(() => pendingPuts.length === 1, 'D3 Repro D save PUT parked')
           setNativeValue(bgInput, '#121315')
-          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#121315')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#121315', 'D3 Repro D bg edited to #121315')
           const releaseReproD = pendingPuts.shift()
           releaseReproD()
-          await flush(45)
+          await waitFor(() => document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'saved', 'D3 Repro D old save resolved')
+          await nextFrame()
           const reproD = {
             editorBgAfterOldResolve: document.querySelector('[data-hex-input="bg"]').value,
             saveDisabledAfterOldResolve: document.querySelector('[data-save-palette="true"]').disabled,
@@ -1763,7 +1918,15 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
           })
           const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
-          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
+          const waitForCondition = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            throw new Error(`Timed out waiting for: ${label}`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
           const setNativeValue = (el, val) => {
             const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
             desc.set.call(el, val)
@@ -1773,35 +1936,30 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
 
           let root = window.ReactDOM.createRoot(document.getElementById('app'))
           root.render(window.React.createElement(AppearanceSection))
-          // Deterministically wait for AppearanceSection's /state fetch & React commit (while /catalog stays parked!)
-          const waitForCondition = async (pred, timeoutMs = 2000) => {
-            const start = performance.now()
-            while (performance.now() - start < timeoutMs) {
-              if (pred()) return true
-              await new Promise((r) => setTimeout(r, 15))
-            }
-            return pred()
-          }
           await waitForCondition(
             () => Boolean(document.querySelector('[data-bg-opacity-slider="true"]')) && catalogRequests >= 1,
+            'D4 initial /state hydrate while /catalog parked',
           )
 
           // R2-I1: /catalog is still held -> quick accent MUST be disabled & clicking must NOT write #161618
           const amberBeforeCatalog = document.querySelector('[data-quick-accent="amber"]')
           const quickDisabledBeforeCatalog = amberBeforeCatalog.disabled
           amberBeforeCatalog.click()
-          await flush(25)
+          await nextFrame()
           const putsBeforeCatalog = putBodies.length
 
           // Release /catalog -> quick accent becomes enabled, snapshot cached in localStorage, click keeps #102028
           releaseCatalog()
-          await waitForCondition(() => document.querySelector('[data-quick-accent="amber"]')?.disabled === false)
+          await waitForCondition(
+            () => document.querySelector('[data-quick-accent="amber"]')?.disabled === false,
+            'D4 quick accent enabled after /catalog',
+          )
           const quickDisabledAfterCatalog = document.querySelector('[data-quick-accent="amber"]').disabled
           const cachedSnapshotAfterCatalog = JSON.parse(
             localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}',
           ).localPaletteSnapshot
           document.querySelector('[data-quick-accent="amber"]').click()
-          await waitForCondition(() => hostState.activeThemeId === 'custom')
+          await waitForCondition(() => hostState.activeThemeId === 'custom', 'D4 quick accent on local-my')
           const bgAfterCatalogQuickAccent = hostState.customPalette?.bg ?? null
 
           // R2-I2: Hold rAF, change bg opacity slider (queues bg preview rAF), click Clear Background, flush stale rAFs -> data-dsh-bg MUST remain null!
@@ -1820,10 +1978,10 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           }
           const opacitySlider = document.querySelector('[data-bg-opacity-slider="true"]')
           setNativeValue(opacitySlider, '30')
-          await flush(15)
+          await waitForCondition(() => queuedBgRafs.length >= 1, 'D4 queued bg preview rAF')
           const queuedBgRafCount = queuedBgRafs.length
           document.querySelector('[data-bg-clear="true"]').click()
-          await flush(40)
+          await waitForCondition(() => hostState.background === null && !document.querySelector('[data-bg-clear="true"]'), 'D4 bg cleared')
           // Force-invoke every queued rAF callback even ignoring cancelled flag to verify bgPreviewSeqRef guard too
           for (const item of queuedBgRafs) item.cb(performance.now())
           const bgAttrAfterStaleBgRaf = document.documentElement.getAttribute('data-dsh-bg')
@@ -1833,27 +1991,30 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           // R2-I3(a): Invalid hex (#zzzzzz) disables quick accent & preserves invalid input
           const bgHexInput = document.querySelector('[data-hex-input="bg"]')
           setNativeValue(bgHexInput, '#zzzzzz')
-          await flush(20)
+          await waitForCondition(() => document.querySelector('[data-quick-accent="cyan"]')?.disabled === true, 'D4 invalid hex disables quick accent')
           const quickDisabledOnInvalidHex = document.querySelector('[data-quick-accent="cyan"]').disabled
           const putsBeforeInvalidQuick = putBodies.length
           document.querySelector('[data-quick-accent="cyan"]').click()
-          await flush(20)
+          await nextFrame()
           const putsAfterInvalidQuick = putBodies.length
           const hexInputStillInvalid = document.querySelector('[data-hex-input="bg"]').value
 
           // R2-I3(b) & (c): Restore valid #141923, remove window.fetch -> Save shows 'local-only' (never 'saved'),
           // and unmount + remount keeps DOM & localStorage 100% consistent (#141923) with Save still retryable!
           setNativeValue(bgHexInput, '#141923')
-          await flush(20)
+          await waitForCondition(() => document.querySelector('[data-save-palette="true"]')?.disabled === false, 'D4 restore valid #141923')
           window.fetch = undefined
           document.querySelector('[data-save-palette="true"]').click()
-          await flush(35)
+          await waitForCondition(
+            () => document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'local-only',
+            'D4 fetch=undefined local-only',
+          )
           const statusWithoutFetch = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
           const retryableWithoutFetch = document.querySelector('[data-save-palette="true"]').disabled === false
 
           // Unmount (close panel) & check DOM vs localStorage consistency
           root.unmount()
-          await flush(25)
+          await nextFrame()
           const cssAfterOfflineClose = document.getElementById('dsh-sora-offline-theme-css')?.textContent ?? ''
           const storedAfterOfflineClose = JSON.parse(
             localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}',
@@ -1862,7 +2023,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           // Remount (reopen panel while still offline)
           root = window.ReactDOM.createRoot(document.getElementById('app'))
           root.render(window.React.createElement(AppearanceSection))
-          await flush(35)
+          await waitForCondition(() => document.querySelector('[data-hex-input="bg"]')?.value === '#141923', 'D4 offline reopen #141923')
           const editorBgAfterOfflineReopen = document.querySelector('[data-hex-input="bg"]').value
           const saveRetryableAfterOfflineReopen = document.querySelector('[data-save-palette="true"]').disabled === false
           const cssAfterOfflineReopen = document.getElementById('dsh-sora-offline-theme-css')?.textContent ?? ''
@@ -1916,6 +2077,854 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.equal(resD4.saveRetryableAfterOfflineReopen, true, 'R2-I3: reopening panel offline must keep Save retryable')
         assert.equal(resD4.domHasStagedAfterReopen, true, 'R2-I3: reopening panel offline must keep DOM on #141923')
         await ctxD4.close()
+      }
+
+      // ────────────────────────────────────────────────────────────────────────
+      // Part E: Round-3 Codex Final-Audit Regressions (Real React 18.3.1 + Chromium)
+      //   - E1: B2-01 (delayed GET spanning motion PUT lifecycle under single-section switching)
+      //   - E2: B2-02 (edits during in-flight quick accent & flagship preset PUTs) + B2-03 (cross-remount saving never stuck)
+      //   - E3: R2-I1a (editing fg before /catalog keeps quick accent disabled & blocked) + R2-I1b (stale startup /catalog never overwrites snapshot or resurrects cleared bg)
+      //   - E4: R2-I2 (HEAD 404 + upload-during-slider stale rAF) + B2 (bg slider sync fetch throw + DELETE 403 recovery) + R2-I3 (offline local-my retry preserves local-my ID)
+      // ────────────────────────────────────────────────────────────────────────
+      {
+        // E1: B2-01
+        const ctxE1 = await browser.newContext()
+        const pageE1 = await ctxE1.newPage()
+        await pageE1.goto(`${baseUrl}/harness.html`)
+        await pageE1.addScriptTag({ content: reactCode })
+        await pageE1.addScriptTag({ content: reactDomCode })
+
+        const resE1 = await pageE1.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'local-my',
+            customPalette: null,
+            background: null,
+            motion: 'standard',
+          }
+          const localMy = {
+            id: 'local-my',
+            name: 'Local Ocean',
+            fileName: 'ocean.json',
+            appearance: 'dark',
+            bg: '#102028',
+            bgElevated: '#0a161c',
+            fg: '#e6f3f8',
+            accent: '#4ecdc4',
+          }
+          let holdMotionPut = true
+          let releaseMotionPut = null
+          let motionPutSettled = false
+          let holdAppearanceGet = false
+          let releaseAppearanceGet = null
+          let appearanceGetConsumed = false
+
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [localMy], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              const snapshot = JSON.stringify(hostState)
+              if (holdAppearanceGet) {
+                holdAppearanceGet = false
+                await new Promise((resolve) => { releaseAppearanceGet = resolve })
+                const resp = new Response(snapshot, {
+                  status: 200,
+                  headers: { 'content-type': 'application/json' },
+                })
+                const origJson = resp.json.bind(resp)
+                resp.json = async () => {
+                  const v = await origJson()
+                  queueMicrotask(() => { appearanceGetConsumed = true })
+                  return v
+                }
+                return resp
+              }
+              return new Response(snapshot, {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              if (body.motion === 'off' && holdMotionPut) {
+                holdMotionPut = false
+                await new Promise((resolve) => { releaseMotionPut = resolve })
+              }
+              if (body.motion !== undefined) hostState.motion = body.motion
+              const resp = new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+              const origJson = resp.json.bind(resp)
+              resp.json = async () => {
+                const v = await origJson()
+                queueMicrotask(() => { motionPutSettled = true })
+                return v
+              }
+              return resp
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const MotionRow = registered.find((r) => r.spec.id === 'dsh-sora-interface-motion').comp
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+          // 1. Mount General (MotionRow) & click off -> PUT parked in flight
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(MotionRow))
+          await waitFor(() => Boolean(document.querySelector('[data-motion-option="off"]')), 'E1 MotionRow mount')
+          document.querySelector('[data-motion-option="off"]').click()
+          await waitFor(() => typeof releaseMotionPut === 'function', 'E1 motion PUT parked')
+
+          // 2. Real single-section switch to Appearance -> GET captures stale motion:'standard' and parks
+          holdAppearanceGet = true
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => typeof releaseAppearanceGet === 'function', 'E1 stale Appearance GET parked')
+
+          // 3. Release motion PUT -> Host becomes 'off' and sharedMotionInFlight drops to 0!
+          releaseMotionPut()
+          await waitFor(() => motionPutSettled && hostState.motion === 'off', 'E1 motion PUT settled')
+          await nextFrame()
+
+          // 4. Now release stale Appearance GET (captured motion:'standard' while PUT was in flight!)
+          releaseAppearanceGet()
+          await waitFor(() => appearanceGetConsumed, 'E1 stale GET json consumed')
+          await nextFrame()
+
+          root.unmount()
+          return {
+            domMotion: document.documentElement.dataset.motion,
+            prefMotion: localStorage.getItem('dsh-sora:motion-pref:v1'),
+            v2Motion: JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}').motion,
+            hostMotion: hostState.motion,
+          }
+        }, clientBundleCode)
+
+        assert.equal(resE1.domMotion, 'off', 'B2-01: delayed GET spanning motion PUT lifecycle must NOT revert DOM data-motion')
+        assert.equal(resE1.prefMotion, 'off', 'B2-01: delayed GET spanning motion PUT lifecycle must NOT revert motion-pref key')
+        assert.equal(resE1.v2Motion, 'off', 'B2-01: delayed GET spanning motion PUT lifecycle must NOT revert v2 cache motion')
+        assert.equal(resE1.hostMotion, 'off')
+        await ctxE1.close()
+      }
+
+      {
+        // E2: B2-02 (edits during in-flight quick accent & flagship preset PUTs) + B2-03 (cross-remount saving)
+        const ctxE2 = await browser.newContext()
+        const pageE2 = await ctxE2.newPage()
+        await pageE2.goto(`${baseUrl}/harness.html`)
+        await pageE2.addScriptTag({ content: reactCode })
+        await pageE2.addScriptTag({ content: reactDomCode })
+
+        const resE2 = await pageE2.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'dark-default',
+            customPalette: null,
+            background: null,
+            motion: 'standard',
+          }
+          let holdNextPut = false
+          const heldPuts = []
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              if (body.activeThemeId !== undefined) hostState.activeThemeId = body.activeThemeId
+              if (body.customPalette !== undefined) hostState.customPalette = body.customPalette
+              const snap = JSON.stringify(hostState)
+              if (holdNextPut) {
+                holdNextPut = false
+                await new Promise((resolve) => { heldPuts.push(resolve) })
+              }
+              return new Response(snap, {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          const setNativeValue = (el, val) => {
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+            desc.set.call(el, val)
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          }
+
+          let root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => Boolean(document.querySelector('[data-hex-input="bg"]')), 'E2 mount')
+
+          // B2-02 (a): Edit #131314 -> click quick amber accent (hold PUT) -> edit #121315 -> release PUT
+          setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#131314')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#131314', 'E2 edit #131314')
+          holdNextPut = true
+          document.querySelector('[data-quick-accent="amber"]').click()
+          await waitFor(() => heldPuts.length === 1, 'E2 quick accent PUT parked')
+          setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#121315')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#121315', 'E2 edit #121315 during quick PUT')
+          heldPuts.shift()()
+          await waitFor(() => document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'saved', 'E2 quick PUT resolved')
+          await nextFrame()
+          const quickDuringEditBg = document.querySelector('[data-hex-input="bg"]').value
+          const quickDuringEditSaveDisabled = document.querySelector('[data-save-palette="true"]').disabled
+
+          // B2-02 (b): Edit #131314 -> click light-default flagship card (hold PUT) -> edit #121315 -> release PUT
+          setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#131314')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#131314', 'E2 edit #131314 before preset')
+          holdNextPut = true
+          document.querySelector('[data-flagship-card="light-default"]').click()
+          await waitFor(() => heldPuts.length === 1, 'E2 preset PUT parked')
+          setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#121315')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#121315', 'E2 edit #121315 during preset PUT')
+          heldPuts.shift()()
+          await waitFor(() => document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'saved', 'E2 preset PUT resolved')
+          await nextFrame()
+          const presetDuringEditBg = document.querySelector('[data-hex-input="bg"]').value
+          const presetDuringEditSaveDisabled = document.querySelector('[data-save-palette="true"]').disabled
+
+          // B2-03: Click light-default (hold PUT #1) -> unmount & remount Appearance -> click dark-default (PUT #2 resolves)
+          // -> release PUT #1 -> edit #121315 -> Save button on new instance MUST be enabled (not stuck in saving=true)!
+          holdNextPut = true
+          document.querySelector('[data-flagship-card="light-default"]').click()
+          await waitFor(() => heldPuts.length === 1, 'E2 B2-03 PUT #1 parked')
+          root.unmount()
+          await nextFrame()
+
+          root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => Boolean(document.querySelector('[data-flagship-card="dark-default"]')), 'E2 B2-03 remount')
+          document.querySelector('[data-flagship-card="dark-default"]').click()
+          await waitFor(() => hostState.activeThemeId === 'dark-default' && document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'saved', 'E2 B2-03 PUT #2 resolved')
+          // Release old PUT #1 from unmounted instance -> sharedThemeInFlight drops from 1 to 0 & notifies new instance!
+          heldPuts.shift()()
+          await nextFrame()
+          setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#121315')
+          await waitFor(() => document.querySelector('[data-save-palette="true"]')?.disabled === false, 'E2 B2-03 save enabled after cross-remount settle')
+          const saveDisabledAfterRemountSettle = document.querySelector('[data-save-palette="true"]').disabled
+
+          root.unmount()
+          return {
+            quickDuringEditBg,
+            quickDuringEditSaveDisabled,
+            presetDuringEditBg,
+            presetDuringEditSaveDisabled,
+            saveDisabledAfterRemountSettle,
+          }
+        }, clientBundleCode)
+
+        assert.equal(resE2.quickDuringEditBg, '#121315', 'B2-02: quick accent PUT must NOT clobber newer #121315 edit')
+        assert.equal(resE2.quickDuringEditSaveDisabled, false, 'B2-02: Save must remain enabled after quick accent PUT resolves')
+        assert.equal(resE2.presetDuringEditBg, '#121315', 'B2-02: flagship preset PUT must NOT clobber newer #121315 edit')
+        assert.equal(resE2.presetDuringEditSaveDisabled, false, 'B2-02: Save must remain enabled after flagship preset PUT resolves')
+        assert.equal(resE2.saveDisabledAfterRemountSettle, false, 'B2-03: cross-remount PUT settlement must NOT leave saving stuck true')
+        await ctxE2.close()
+      }
+
+      {
+        // E3: R2-I1a (edit fg before /catalog keeps quick accent disabled & blocked) + R2-I1b (stale startup /catalog)
+        const ctxE3 = await browser.newContext()
+        const pageE3 = await ctxE3.newPage()
+        await pageE3.goto(`${baseUrl}/harness.html`)
+        await pageE3.addScriptTag({ content: reactCode })
+        await pageE3.addScriptTag({ content: reactDomCode })
+
+        const resE3 = await pageE3.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'local-my',
+            customPalette: null,
+            background: {
+              fileName: 'custom-bg-1111222233334444.png',
+              mimeType: 'image/png',
+              revision: '1111222233334444',
+              opacity: 0.2,
+              blurPx: 0,
+              surfaceOpacity: 0.88,
+            },
+            motion: 'standard',
+          }
+          const oldLocalMy = {
+            id: 'local-my',
+            name: 'Local Ocean',
+            fileName: 'ocean.json',
+            appearance: 'dark',
+            bg: '#102028',
+            bgElevated: '#0a161c',
+            fg: '#e6f3f8',
+            accent: '#4ecdc4',
+          }
+          const freshLocalMy = {
+            ...oldLocalMy,
+            bg: '#142630',
+          }
+
+          let catalogCallIndex = 0
+          let releaseStartupCatalog = null
+          let startupCatalogConsumed = false
+          let releaseAppearanceCatalog = null
+          const putBodies = []
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              catalogCallIndex += 1
+              if (catalogCallIndex === 1) {
+                // Startup apply() /catalog -> held returning OLD #102028
+                await new Promise((resolve) => { releaseStartupCatalog = resolve })
+                const resp = new Response(
+                  JSON.stringify({ localThemes: [oldLocalMy], skippedFiles: [], truncated: false }),
+                  { status: 200, headers: { 'content-type': 'application/json' } },
+                )
+                const origJson = resp.json.bind(resp)
+                resp.json = async () => {
+                  const v = await origJson()
+                  queueMicrotask(() => { startupCatalogConsumed = true })
+                  return v
+                }
+                return resp
+              }
+              // AppearanceSection /catalog -> held initially for R2-I1a, then resolves with FRESH #142630
+              await new Promise((resolve) => { releaseAppearanceCatalog = resolve })
+              return new Response(
+                JSON.stringify({ localThemes: [freshLocalMy], skippedFiles: [], truncated: false }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              )
+            }
+            if (u.includes('/background/current')) {
+              return new Response(null, { status: 200 })
+            }
+            if (u.endsWith('/background') && method === 'DELETE') {
+              hostState.background = null
+              return new Response(JSON.stringify({ ok: true }), { status: 200 })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              putBodies.push(JSON.parse(String(init.body)))
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          const setNativeValue = (el, val) => {
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+            desc.set.call(el, val)
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          }
+
+          // Wait for startup apply() /catalog to park first
+          await waitFor(() => typeof releaseStartupCatalog === 'function', 'E3 startup /catalog parked')
+
+          // Mount AppearanceSection (its /catalog #2 also parks initially)
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(
+            () => typeof releaseAppearanceCatalog === 'function' && document.querySelector('[data-quick-accent="amber"]')?.disabled === true,
+            'E3 Appearance hydrated unresolved local-my',
+          )
+
+          // R2-I1a: Edit fg to #ffffff while local-my is STILL UNRESOLVED -> quick accent MUST STAY disabled & blocked!
+          setNativeValue(document.querySelector('[data-hex-input="fg"]'), '#ffffff')
+          await waitFor(() => document.querySelector('[data-hex-input="fg"]')?.value === '#ffffff', 'E3 R2-I1a fg edited')
+          const quickDisabledAfterFgEdit = document.querySelector('[data-quick-accent="amber"]').disabled
+          document.querySelector('[data-quick-accent="amber"]').click()
+          await nextFrame()
+          const putsAfterBlockedDirtyQuick = putBodies.length
+
+          // Restore fg so draft is clean, then release AppearanceSection's FRESH /catalog (#142630) & clear background!
+          setNativeValue(document.querySelector('[data-hex-input="fg"]'), '#ececee')
+          await waitFor(() => document.querySelector('[data-hex-input="fg"]')?.value === '#ececee', 'E3 restore fg')
+          releaseAppearanceCatalog()
+          await waitFor(
+            () => JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')?.localPaletteSnapshot?.palette?.bg === '#142630',
+            'E3 fresh #142630 snapshot cached',
+          )
+          document.querySelector('[data-bg-clear="true"]').click()
+          await waitFor(() => hostState.background === null && document.documentElement.getAttribute('data-dsh-bg') === null, 'E3 bg cleared')
+
+          // R2-I1b: Now release the delayed STALE startup /catalog (old #102028 + pre-clear bg)!
+          releaseStartupCatalog()
+          await waitFor(() => startupCatalogConsumed, 'E3 stale startup /catalog consumed')
+          await nextFrame()
+
+          const finalSnapshotBg = JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')?.localPaletteSnapshot?.palette?.bg ?? null
+          const finalStoredBg = JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')?.background ?? null
+          const finalDomBgAttr = document.documentElement.getAttribute('data-dsh-bg')
+          const finalCss = document.getElementById('dsh-sora-offline-theme-css')?.textContent ?? ''
+
+          root.unmount()
+          return {
+            quickDisabledAfterFgEdit,
+            putsAfterBlockedDirtyQuick,
+            finalSnapshotBg,
+            finalStoredBg,
+            finalDomBgAttr,
+            finalCssHasFresh: finalCss.includes('--bg: #142630;'),
+          }
+        }, clientBundleCode)
+
+        assert.equal(resE3.quickDisabledAfterFgEdit, true, 'R2-I1a: editing fg on unresolved local-* must keep quick accents disabled')
+        assert.equal(resE3.putsAfterBlockedDirtyQuick, 0, 'R2-I1a: quick accent click on dirty unresolved local-* must send 0 PUTs')
+        assert.equal(resE3.finalSnapshotBg, '#142630', 'R2-I1b: stale startup /catalog must NOT overwrite newer #142630 snapshot')
+        assert.equal(resE3.finalStoredBg, null, 'R2-I1b: stale startup /catalog must NOT resurrect cleared background in localStorage')
+        assert.equal(resE3.finalDomBgAttr, null, 'R2-I1b: stale startup /catalog must NOT resurrect cleared background in DOM')
+        assert.equal(resE3.finalCssHasFresh, true, 'R2-I1b: DOM theme CSS must stay on fresh #142630')
+        await ctxE3.close()
+      }
+
+      {
+        // E4: R2-I2 (HEAD 404 + upload-during-slider stale rAF) + B2 (bg slider sync throw + DELETE 403 recovery) + R2-I3 (offline local-my retry preserves local-my ID)
+        const ctxE4 = await browser.newContext()
+        const pageE4 = await ctxE4.newPage()
+        await pageE4.goto(`${baseUrl}/harness.html`)
+        await pageE4.addScriptTag({ content: reactCode })
+        await pageE4.addScriptTag({ content: reactDomCode })
+
+        const resE4 = await pageE4.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          const bgRev1 = {
+            fileName: 'custom-bg-1111111111111111.png',
+            mimeType: 'image/png',
+            revision: '1111111111111111',
+            opacity: 0.2,
+            blurPx: 0,
+            surfaceOpacity: 0.88,
+          }
+          const bgRev2 = {
+            fileName: 'custom-bg-2222222222222222.png',
+            mimeType: 'image/png',
+            revision: '2222222222222222',
+            opacity: 0.2,
+            blurPx: 0,
+            surfaceOpacity: 0.88,
+          }
+          const localMy = {
+            id: 'local-my',
+            name: 'Local Ocean',
+            fileName: 'ocean.json',
+            appearance: 'dark',
+            bg: '#102028',
+            bgElevated: '#0a161c',
+            fg: '#e6f3f8',
+            accent: '#4ecdc4',
+          }
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'dark-default',
+            customPalette: null,
+            background: structuredClone(bgRev1),
+            motion: 'standard',
+          }
+          let headStatus = 200
+          let holdHead404 = false
+          let releaseHead404 = null
+          let holdUpload = false
+          let releaseUpload = null
+          let deleteStatus = 200
+          let offlineMode = false
+          const statePuts = []
+
+          // Seed localStorage with bgRev1 BEFORE mount so slider exists while HEAD 404 is parked!
+          localStorage.setItem(
+            'dsh-sora:offline-skins:state:v2',
+            JSON.stringify({
+              version: 2,
+              activeThemeId: 'dark-default',
+              customPalette: null,
+              background: bgRev1,
+              motion: 'standard',
+            }),
+          )
+
+          const normalFetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (offlineMode) throw new TypeError('Offline')
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [localMy], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.includes('/background/current')) {
+              if (holdHead404) {
+                holdHead404 = false
+                await new Promise((resolve) => { releaseHead404 = resolve })
+              }
+              return new Response(null, { status: headStatus })
+            }
+            if (u.endsWith('/background') && method === 'PUT') {
+              if (holdUpload) {
+                holdUpload = false
+                await new Promise((resolve) => { releaseUpload = resolve })
+              }
+              hostState.background = structuredClone(bgRev2)
+              return new Response(JSON.stringify({ background: hostState.background }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/background') && method === 'DELETE') {
+              if (deleteStatus !== 200) {
+                return new Response(JSON.stringify({ error: 'Forbidden' }), { status: deleteStatus })
+              }
+              hostState.background = null
+              return new Response(JSON.stringify({ ok: true }), { status: 200 })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && (method === 'PUT' || method === 'PATCH')) {
+              const body = JSON.parse(String(init.body))
+              statePuts.push(body)
+              if (body.activeThemeId !== undefined) hostState.activeThemeId = body.activeThemeId
+              if (body.customPalette !== undefined) hostState.customPalette = body.customPalette
+              if (body.background !== undefined && hostState.background) {
+                hostState.background = { ...hostState.background, ...body.background }
+              }
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+          window.fetch = normalFetch
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 10))
+            }
+            const dbg = {
+              bg: document.querySelector('[data-hex-input="bg"]')?.value,
+              fg: document.querySelector('[data-hex-input="fg"]')?.value,
+              accent: document.querySelector('[data-hex-input="accent"]')?.value,
+              saveDis: document.querySelector('[data-save-palette="true"]')?.disabled,
+              status: document.querySelector('[data-save-status]')?.getAttribute('data-save-status'),
+            }
+            throw new Error(`Timed out waiting for: ${label} (${JSON.stringify(dbg)})`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          const setNativeValue = (el, val) => {
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+            desc.set.call(el, val)
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          }
+
+          // Wait for startup apply() GET to settle before starting R2-I2(a)
+          await nextFrame()
+
+          // R2-I2(a): Mount Appearance with HEAD 404 held -> queue rev1 bg preview rAF -> release HEAD 404 -> flush stale rAF -> data-dsh-bg MUST remain null!
+          headStatus = 404
+          holdHead404 = true
+          let root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(
+            () => typeof releaseHead404 === 'function' && Boolean(document.querySelector('[data-bg-opacity-slider="true"]')),
+            'E4 R2-I2(a) HEAD 404 parked',
+          )
+
+          const origRaf = window.requestAnimationFrame
+          const origCancelRaf = window.cancelAnimationFrame
+          let queued404Rafs = []
+          let seq404 = 0
+          window.requestAnimationFrame = (cb) => {
+            const id = ++seq404
+            queued404Rafs.push({ id, cb })
+            return id
+          }
+          window.cancelAnimationFrame = () => {}
+          setNativeValue(document.querySelector('[data-bg-opacity-slider="true"]'), '28')
+          await waitFor(() => queued404Rafs.length >= 1, 'E4 R2-I2(a) queued rev1 rAF')
+          releaseHead404()
+          await waitFor(() => !document.querySelector('[data-bg-clear="true"]'), 'E4 R2-I2(a) HEAD 404 cleared bg')
+          for (const item of queued404Rafs) item.cb(performance.now())
+          const bgAfterHead404StaleRaf = document.documentElement.getAttribute('data-dsh-bg')
+          window.requestAnimationFrame = origRaf
+          window.cancelAnimationFrame = origCancelRaf
+          root.unmount()
+          await nextFrame()
+
+          // R2-I2(b): Upload new image (bgRev2) while dragging slider on bgRev1 -> flush stale rev1 rAF -> DOM MUST keep bgRev2 URL!
+          headStatus = 200
+          hostState.background = structuredClone(bgRev1)
+          localStorage.setItem(
+            'dsh-sora:offline-skins:state:v2',
+            JSON.stringify({ version: 2, activeThemeId: 'dark-default', customPalette: null, background: bgRev1, motion: 'standard' }),
+          )
+          root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => Boolean(document.querySelector('[data-bg-opacity-slider="true"]')), 'E4 R2-I2(b) mount with rev1')
+
+          holdUpload = true
+          const fileInput = document.querySelector('[data-offline-bg-card] input[type="file"]')
+          const dt = new DataTransfer()
+          dt.items.add(new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'new.png', { type: 'image/png' }))
+          Object.defineProperty(fileInput, 'files', { value: dt.files, configurable: true })
+          fileInput.dispatchEvent(new Event('change', { bubbles: true }))
+          await waitFor(() => typeof releaseUpload === 'function', 'E4 R2-I2(b) upload parked')
+
+          let queuedUploadRafs = []
+          let seqUp = 0
+          window.requestAnimationFrame = (cb) => {
+            const id = ++seqUp
+            queuedUploadRafs.push({ id, cb })
+            return id
+          }
+          window.cancelAnimationFrame = () => {}
+          setNativeValue(document.querySelector('[data-bg-opacity-slider="true"]'), '32')
+          await waitFor(() => queuedUploadRafs.length >= 1, 'E4 R2-I2(b) slider rAF queued during upload')
+
+          releaseUpload()
+          await waitFor(
+            () => document.documentElement.style.getPropertyValue('--dsh-custom-bg-image').includes('2222222222222222'),
+            'E4 R2-I2(b) rev2 applied',
+          )
+          for (const item of queuedUploadRafs) item.cb(performance.now())
+          const bgImgAfterUploadStaleRaf = document.documentElement.style.getPropertyValue('--dsh-custom-bg-image')
+          window.requestAnimationFrame = origRaf
+          window.cancelAnimationFrame = origCancelRaf
+
+          // B2 Exception Recovery (a): Synchronous fetch throw during background slider save MUST NOT leak sharedBgInFlight!
+          window.fetch = () => {
+            throw new TypeError('sync fetch boom')
+          }
+          const slider = document.querySelector('[data-bg-opacity-slider="true"]')
+          setNativeValue(slider, '26')
+          slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+          await nextFrame()
+          // Restore normal fetch, commit a normal online slider save to clear offlinePending, then remount with server opacity 0.22 -> GET 200 MUST reconcile!
+          window.fetch = normalFetch
+          setNativeValue(slider, '34')
+          slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+          await waitFor(() => hostState.background?.opacity === 0.34, 'E4 bg slider save succeeded after sync throw')
+          hostState.background = { ...bgRev2, opacity: 0.22 }
+          root.unmount()
+          await nextFrame()
+          root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => document.querySelector('[data-bg-opacity-slider="true"]')?.value === '22', 'E4 GET 200 reconciled after sync throw')
+          const opacityAfterSyncThrowRecovery = document.querySelector('[data-bg-opacity-slider="true"]').value
+
+          // B2 Exception Recovery (b): DELETE /background HTTP 403 MUST NOT stick sharedBgOfflinePending!
+          deleteStatus = 403
+          document.querySelector('[data-bg-clear="true"]').click()
+          await waitFor(
+            () => Boolean(document.querySelector('.dsh-os-bg-error')) && Boolean(document.querySelector('[data-bg-opacity-slider="true"]')),
+            'E4 DELETE 403 shows error & restores bg',
+          )
+          // Server updates opacity to 0.16; remount Appearance -> GET 200 MUST reconcile to 0.16!
+          deleteStatus = 200
+          hostState.background = { ...bgRev2, opacity: 0.16 }
+          root.unmount()
+          await nextFrame()
+          root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => document.querySelector('[data-bg-opacity-slider="true"]')?.value === '16', 'E4 GET 200 reconciled after DELETE 403')
+          const opacityAfterDelete403Recovery = document.querySelector('[data-bg-opacity-slider="true"]').value
+
+          // R2-I3: Offline click local-my card -> restore online -> click Save/Retry -> PUT body MUST preserve activeThemeId='local-my' (NOT 'custom')!
+          await waitFor(() => Boolean(document.querySelector('[data-local-theme="local-my"]')), 'E4 local-my card rendered')
+          offlineMode = true
+          document.querySelector('[data-local-theme="local-my"]').click()
+          await waitFor(
+            () =>
+              document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'local-only' &&
+              document.querySelector('[data-save-palette="true"]')?.disabled === false,
+            'E4 offline local-my staged',
+          )
+          offlineMode = false
+          const putsBeforeRetry = statePuts.length
+          document.querySelector('[data-save-palette="true"]').click()
+          await waitFor(
+            () => statePuts.length > putsBeforeRetry && document.querySelector('[data-save-status]')?.getAttribute('data-save-status') === 'saved',
+            'E4 online retry local-my saved',
+          )
+          const retryLocalMyPut = statePuts.at(-1)
+
+          root.unmount()
+          return {
+            bgAfterHead404StaleRaf,
+            bgImgAfterUploadStaleRaf,
+            opacityAfterSyncThrowRecovery,
+            opacityAfterDelete403Recovery,
+            retryLocalMyPut,
+            finalHostThemeId: hostState.activeThemeId,
+          }
+        }, clientBundleCode)
+
+        assert.equal(resE4.bgAfterHead404StaleRaf, null, 'R2-I2(a): HEAD 404 clear must reject stale queued bg rAF')
+        assert.ok(
+          resE4.bgImgAfterUploadStaleRaf.includes('2222222222222222'),
+          `R2-I2(b): upload-during-slider stale old-revision rAF must NOT overwrite rev2 URL (got ${resE4.bgImgAfterUploadStaleRaf})`,
+        )
+        assert.equal(resE4.opacityAfterSyncThrowRecovery, '22', 'B2 recovery: sync fetch throw must not leak sharedBgInFlight')
+        assert.equal(resE4.opacityAfterDelete403Recovery, '16', 'B2 recovery: DELETE 403 must not permanently block GET 200 reconciliation')
+        assert.equal(
+          resE4.retryLocalMyPut.activeThemeId,
+          'local-my',
+          'R2-I3: retrying offline-staged local-my must send activeThemeId="local-my" (not "custom")',
+        )
+        assert.equal(
+          resE4.retryLocalMyPut.customPalette,
+          undefined,
+          'R2-I3: retrying offline-staged local-my must omit customPalette',
+        )
+        assert.equal(resE4.finalHostThemeId, 'local-my')
+        await ctxE4.close()
       }
     } finally {
       if (browser) await browser.close()

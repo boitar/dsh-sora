@@ -2194,10 +2194,26 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
         return true
       },
     }
+    let resolveNextPut = null
+    const nextPutSettled = () =>
+      new Promise((resolve) => {
+        resolveNextPut = resolve
+      })
     globalThis.fetch = async (url, init) => {
       if (init?.method === 'PUT') {
         putCalls.push({ url, body: JSON.parse(String(init.body)) })
-        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        const resp = new Response(JSON.stringify({ ok: true }), { status: 200 })
+        const origJson = resp.json.bind(resp)
+        resp.json = async () => {
+          const parsed = await origJson()
+          setImmediate(() => {
+            const done = resolveNextPut
+            resolveNextPut = null
+            done?.()
+          })
+          return parsed
+        }
+        return resp
       }
       return new Response('{}', { status: 404 })
     }
@@ -2263,15 +2279,17 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
       assert.equal(offBtn.props['aria-checked'], 'true')
 
       // Switch to standard (queued incrementally to Host)
+      const firstPutDone = nextPutSettled()
       stdBtn.props.onClick()
-      await new Promise((r) => setTimeout(r, 10))
+      await firstPutDone
       assert.equal(liveStorageMap.get(MOTION_STORAGE_KEY), 'standard')
       assert.equal(liveDoc.documentElement.getAttribute('data-motion'), null)
       assert.deepEqual(putCalls.at(-1)?.body, { motion: 'standard' })
 
       // Switch back to off
+      const secondPutDone = nextPutSettled()
       offBtn.props.onClick()
-      await new Promise((r) => setTimeout(r, 10))
+      await secondPutDone
       assert.equal(liveStorageMap.get(MOTION_STORAGE_KEY), 'off')
       assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')
       assert.deepEqual(putCalls.at(-1)?.body, { motion: 'off' })
@@ -2721,6 +2739,10 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
       const startupGetDone = new Promise((r) => {
         resolveStartupGetDone = r
       })
+      let resolveStartupHeadDone = null
+      const startupHeadDone = new Promise((r) => {
+        resolveStartupHeadDone = r
+      })
       let completedPutCount = 0
       let resolveThreePutsDone = null
       const threePutsDone = new Promise((r) => {
@@ -2763,11 +2785,17 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
             releaseDelayedStartupGet = resolve
             resolveStartupGetCaptured?.()
           })
-          queueMicrotask(() => resolveStartupGetDone?.())
-          return new Response(staleText, {
+          const resp = new Response(staleText, {
             status: 200,
             headers: { 'content-type': 'application/json' },
           })
+          const origJson = resp.json.bind(resp)
+          resp.json = async () => {
+            const parsed = await origJson()
+            setImmediate(() => resolveStartupGetDone?.())
+            return parsed
+          }
+          return resp
         }
         if (u.endsWith('/state') && (method === 'PUT' || method === 'PATCH')) {
           putPayloads.push(JSON.parse(String(init.body)))
@@ -2778,11 +2806,17 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
           })
           completedPutCount += 1
           if (completedPutCount === 3) {
-            queueMicrotask(() => resolveThreePutsDone?.())
+            const origJson = resp.json.bind(resp)
+            resp.json = async () => {
+              const parsed = await origJson()
+              setImmediate(() => resolveThreePutsDone?.())
+              return parsed
+            }
           }
           return resp
         }
         if (u.includes('/background/current')) {
+          setImmediate(() => resolveStartupHeadDone?.())
           return new Response(null, { status: 200 })
         }
         if (u.endsWith('/catalog')) {
@@ -2848,9 +2882,6 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
       stdBtn.props.onClick()
       offBtn.props.onClick()
       await threePutsDone
-      // Flush the final `.finally()` microtask turn after the 3rd PUT resolves
-      await Promise.resolve()
-      await Promise.resolve()
 
       // Every motion PUT must be incremental `{ motion }` only — never sending `activeThemeId: 'dark-default'`
       assert.deepEqual(putPayloads, [{ motion: 'off' }, { motion: 'standard' }, { motion: 'off' }])
@@ -2866,8 +2897,7 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
       // Now release the stale delayed startup GET (which carried motion='standard')
       releaseDelayedStartupGet()
       await startupGetDone
-      // Flush startup `.then(res => res.json())` reconciliation microtasks
-      for (let i = 0; i < 6; i += 1) await Promise.resolve()
+      await startupHeadDone
 
       // Stale GET MUST NOT revert data-motion or localStorage back to 'standard'
       assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')

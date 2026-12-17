@@ -2140,7 +2140,17 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
                 "/* dsh-sora-sidebar-panel-prefs-v3 */."
             )
 
-    if _check_idempotent_marker(raw, "/* dsh-sora-sidebar-panel-prefs-v3 */", str(client_js)):
+    if _check_idempotent_marker(
+        raw,
+        "/* dsh-sora-sidebar-panel-prefs-v3 */",
+        str(client_js),
+        required_snippets=(
+            "WhisperChevronDivider",
+            "dsh-sora:motion-pref",
+            "__DSH_SORA_SIDEBAR_PREFS__",
+            "dsh-sora.sidebar-panels.v1",
+        ),
+    ):
         return {"clientJsPatched": False}
 
     replacements: tuple[tuple[str, str, str], ...] = (
@@ -2889,14 +2899,15 @@ def _check_idempotent_marker(
     marker: str,
     target_desc: str,
     *,
-    required_tokens: tuple[str, ...] = (),
+    required_snippets: tuple[str, ...] = (),
 ) -> bool:
     """
-    Validate patch marker uniqueness before returning an idempotent no-op.
+    Validate patch marker uniqueness and core replacement integrity before
+    returning an idempotent no-op.
 
     Returns False when the marker is absent (unpatched), True when it appears
-    exactly once and all required_tokens are present, and raises RuntimeError
-    when the marker is duplicated or partially corrupted.
+    exactly once and all required_snippets are present, and raises RuntimeError
+    when the marker is duplicated or the patch body is partially corrupted.
     """
     occurrences = raw.count(marker)
     if occurrences == 0:
@@ -2906,11 +2917,11 @@ def _check_idempotent_marker(
             f"Corrupted or duplicate patch marker {marker!r} in {target_desc}: "
             f"expected 1 occurrence, found {occurrences}"
         )
-    for token in required_tokens:
-        if token not in raw:
+    for snippet in required_snippets:
+        if snippet not in raw:
             raise RuntimeError(
                 f"Corrupted partial patch for {marker!r} in {target_desc}: "
-                f"missing required token {token!r}"
+                f"missing required snippet {snippet!r}"
             )
     return True
 
@@ -2930,7 +2941,15 @@ def patch_primitives_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-client-ui-primitives entry missing: {index_js}")
 
     raw = index_js.read_text(encoding="utf-8")
-    if _check_idempotent_marker(raw, _FENCE_LINE_NUMBERS_MARKER, str(index_js)):
+    if _check_idempotent_marker(
+        raw,
+        _FENCE_LINE_NUMBERS_MARKER,
+        str(index_js),
+        required_snippets=(
+            "lineNumbers: !(diff ?? isDiffFenceLanguage(lang))",
+            '"--dsl-code-block-line-number-width": `max(40px,',
+        ),
+    ):
         return {"indexJsPatched": False}
 
     fence_count = raw.count(_PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR)
@@ -2988,7 +3007,15 @@ def patch_web_frontend_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
     target_js = _find_unique_web_frontend_bundle(assets_dir, "FenceCodeBlock:", _FENCE_LINE_NUMBERS_MARKER)
 
     raw = target_js.read_text(encoding="utf-8")
-    if _check_idempotent_marker(raw, _FENCE_LINE_NUMBERS_MARKER, str(target_js)):
+    if _check_idempotent_marker(
+        raw,
+        _FENCE_LINE_NUMBERS_MARKER,
+        str(target_js),
+        required_snippets=(
+            "lineNumbers:!(",
+            '"--dsl-code-block-line-number-width":`max(40px,',
+        ),
+    ):
         return {"webFrontendPatched": False}
 
     fence_matches = list(_WEB_FRONTEND_FENCE_RE.finditer(raw))
@@ -3074,7 +3101,16 @@ def patch_web_frontend_boot_motion(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-web-frontend index.html missing: {index_html}")
 
     raw = index_html.read_text(encoding="utf-8")
-    if _check_idempotent_marker(raw, _BOOT_MOTION_MARKER, str(index_html)):
+    if _check_idempotent_marker(
+        raw,
+        _BOOT_MOTION_MARKER,
+        str(index_html),
+        required_snippets=(
+            "dsh-sora:motion-pref:v1",
+            "document.documentElement.dataset.motion='off'",
+            'html[data-motion="off"] *',
+        ),
+    ):
         return {"indexHtmlPatched": False}
 
     head_close_count = raw.count("</head>")
@@ -3117,7 +3153,7 @@ _PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_REPLACEMENT = (
     '\t\t\tif (typeof document !== "undefined" && document.documentElement?.dataset?.motion === "off") this._dshStopMotion();\n'
     "\t\t};\n"
     "\t\tconst onMotionPref = (event) => {\n"
-    '\t\t\tif (event?.detail?.mode === "off" || (typeof document !== "undefined" && document.documentElement?.dataset?.motion === "off")) this._dshStopMotion();\n'
+    '\t\t\tif (event?.detail === "off" || event?.detail?.mode === "off" || (typeof document !== "undefined" && document.documentElement?.dataset?.motion === "off")) this._dshStopMotion();\n'
     "\t\t};\n"
     '\t\tif (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("dsh-sora:motion-pref", onMotionPref);\n'
     "\t\tlet observer = null;\n"
@@ -3159,7 +3195,7 @@ _WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_ANCHOR = "componentWillUnmount(){this.clea
 
 _WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_REPLACEMENT = (
     'componentDidMount(){const e=()=>{typeof document!="undefined"&&document.documentElement?.dataset?.motion==="off"&&this._dshStopMotion()},'
-    't=r=>{(r?.detail?.mode==="off"||typeof document!="undefined"&&document.documentElement?.dataset?.motion==="off")&&this._dshStopMotion()};'
+    't=r=>{(r?.detail==="off"||r?.detail?.mode==="off"||typeof document!="undefined"&&document.documentElement?.dataset?.motion==="off")&&this._dshStopMotion()};'
     'typeof window!="undefined"&&typeof window.addEventListener=="function"&&window.addEventListener("dsh-sora:motion-pref",t);'
     'let i=null;typeof MutationObserver=="function"&&typeof document!="undefined"&&document.documentElement&&'
     '(i=new MutationObserver(e),i.observe(document.documentElement,{attributes:!0,attributeFilter:["data-motion"]}));'
@@ -3198,7 +3234,13 @@ def patch_primitives_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
         raw,
         _ANIMATED_ROWS_MOTION_MARKER,
         str(index_js),
-        required_tokens=("_dshStopMotion",),
+        required_snippets=(
+            "_dshStopMotion",
+            "dsh-sora:motion-pref",
+            '"data-motion"',
+            'dataset?.motion === "off"',
+            'event?.detail === "off"',
+        ),
     ):
         return {"indexJsPatched": False}
 
@@ -3250,7 +3292,13 @@ def patch_web_frontend_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
         raw,
         _ANIMATED_ROWS_MOTION_MARKER,
         str(target_js),
-        required_tokens=("_dshStopMotion",),
+        required_snippets=(
+            "_dshStopMotion",
+            "dsh-sora:motion-pref",
+            '"data-motion"',
+            'dataset?.motion==="off"',
+            'r?.detail==="off"',
+        ),
     ):
         return {"webFrontendPatched": False}
 

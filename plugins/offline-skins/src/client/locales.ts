@@ -49,6 +49,7 @@ export const OFFLINE_SKINS_MESSAGES = {
     'bg.errorTooLarge': '图片大小超过 16 MiB 上限',
     'bg.errorUnsupported': '仅支持 PNG、JPEG、WebP 或 GIF 图片',
     'bg.errorUploadFailed': '背景图片保存失败，请重试',
+    'bg.errorClearFailed': '背景图片清除失败，请重试',
 
     'editor.title': '4 色 OKLab 实时调色板',
     'editor.basePolarity': '明暗基底',
@@ -138,6 +139,7 @@ export const OFFLINE_SKINS_MESSAGES = {
     'bg.errorTooLarge': 'Image exceeds the 16 MiB size limit',
     'bg.errorUnsupported': 'Only PNG, JPEG, WebP, or GIF images are supported',
     'bg.errorUploadFailed': 'Failed to save background image. Please try again.',
+    'bg.errorClearFailed': 'Failed to clear background image. Please try again.',
 
     'editor.title': '4-Color OKLab Live Palette',
     'editor.basePolarity': 'Base Polarity',

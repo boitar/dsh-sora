@@ -2176,15 +2176,22 @@ async function run() {
                 "o1.animate(); o2.animate();"
                 "if (l1.getAnimations().length !== 1 || o1.getAnimations().length !== 1) process.exit(76);"
                 "if (l2.getAnimations().length !== 1 || o2.getAnimations().length !== 1) process.exit(77);"
-                # Trigger via MutationObserver on primitives, and via dsh-sora:motion-pref on web-frontend
-                "globalThis.document.documentElement.dataset.motion = 'off';"
-                "observers[0].cb();"
-                "window.dispatchEvent({ type: 'dsh-sora:motion-pref', detail: { mode: 'off' } });"
+                # Trigger via REAL string detail 'off' event (matching motion-pref.ts writeMotionPreference)
+                # WITHOUT mutating dataset.motion first on inst2, AND verify MutationObserver on inst1!
+                "window.dispatchEvent({ type: 'dsh-sora:motion-pref', detail: 'off' });"
                 "if (l1.getAnimations().length !== 0 || o1.getAnimations().length !== 0) process.exit(78);"
                 "if (l2.getAnimations().length !== 0 || o2.getAnimations().length !== 0) process.exit(79);"
                 "if (l1.anims[0].onfinish !== null || l2.anims[0].onfinish !== null) process.exit(80);"
                 "if (o1.replaced < 1 || o2.replaced < 1) process.exit(81);"
                 "if (inst1.clearCalls < 1 || inst2.clearCalls < 1) process.exit(82);"
+                # Restart animations in standard mode and also verify MutationObserver(data-motion='off') stops them
+                "if (!inst1.getSnapshotBeforeUpdate(prev)?.animated) process.exit(85);"
+                "if (!inst2.getSnapshotBeforeUpdate(prev)?.animated) process.exit(86);"
+                "o1.animate(); o2.animate();"
+                "globalThis.document.documentElement.dataset.motion = 'off';"
+                "for (const obs of observers) obs.cb();"
+                "if (l1.getAnimations().length !== 0 || o1.getAnimations().length !== 0) process.exit(87);"
+                "if (l2.getAnimations().length !== 0 || o2.getAnimations().length !== 0) process.exit(88);"
                 # Unmount disconnects observers & removes listeners cleanly
                 "inst1.componentWillUnmount();"
                 "inst2.componentWillUnmount();"
@@ -2241,17 +2248,22 @@ async function run() {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # 1. patch_sidebar_panel_prefs duplicate v3 marker
+            # 1. patch_sidebar_panel_prefs duplicate v3 marker & corrupted partial body
             sb_pkg = root / "dsh-client-ui-sidebar"
             (sb_pkg / "lib").mkdir(parents=True)
-            (sb_pkg / "lib" / "client.js").write_text(
+            sb_js = sb_pkg / "lib" / "client.js"
+            sb_js.write_text(
                 "/* dsh-sora-sidebar-panel-prefs-v3 */\n/* dsh-sora-sidebar-panel-prefs-v3 */\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_sidebar_panel_prefs(sb_pkg)
 
-            # 2. patch_primitives_fence_line_numbers duplicate marker
+            sb_js.write_text("/* dsh-sora-sidebar-panel-prefs-v3 */\n// truncated body\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*WhisperChevronDivider"):
+                patch_sidebar_panel_prefs(sb_pkg)
+
+            # 2. patch_primitives_fence_line_numbers duplicate marker & corrupted partial body
             prim_pkg = root / "dsh-client-ui-primitives"
             (prim_pkg / "lib").mkdir(parents=True)
             prim_index = prim_pkg / "lib" / "index.js"
@@ -2262,7 +2274,14 @@ async function run() {
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_primitives_fence_line_numbers(prim_pkg)
 
-            # 3. patch_primitives_animated_rows_motion duplicate marker & corrupted partial patch
+            prim_index.write_text(
+                f"{_FENCE_LINE_NUMBERS_MARKER}\nlineNumbers: !(diff ?? isDiffFenceLanguage(lang))\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*max\\(40px,"):
+                patch_primitives_fence_line_numbers(prim_pkg)
+
+            # 3. patch_primitives_animated_rows_motion duplicate marker & corrupted partial body
             prim_index.write_text(
                 f"{_ANIMATED_ROWS_MOTION_MARKER}\n{_ANIMATED_ROWS_MOTION_MARKER}\n_dshStopMotion\n",
                 encoding="utf-8",
@@ -2270,21 +2289,32 @@ async function run() {
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_primitives_animated_rows_motion(prim_pkg)
 
-            prim_index.write_text(f"{_ANIMATED_ROWS_MOTION_MARKER}\n// missing stop helper\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*_dshStopMotion"):
+            prim_index.write_text(
+                f'{_ANIMATED_ROWS_MOTION_MARKER}\n_dshStopMotion\ndsh-sora:motion-pref\n"data-motion"\ndataset?.motion === "off"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, 'Corrupted partial patch.*event\\?\\.detail === "off"'):
                 patch_primitives_animated_rows_motion(prim_pkg)
 
-            # 4. patch_web_frontend_boot_motion duplicate marker
+            # 4. patch_web_frontend_boot_motion duplicate marker & corrupted partial body
             wf_pkg = root / "dsh-web-frontend"
             (wf_pkg / "dist" / "assets").mkdir(parents=True)
-            (wf_pkg / "dist" / "index.html").write_text(
+            wf_html = wf_pkg / "dist" / "index.html"
+            wf_html.write_text(
                 f"<html><head>{_BOOT_MOTION_MARKER}{_BOOT_MOTION_MARKER}</head></html>",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_web_frontend_boot_motion(wf_pkg)
 
-            # 5. patch_web_frontend_fence_line_numbers duplicate marker
+            wf_html.write_text(
+                f"<html><head>{_BOOT_MOTION_MARKER}<script>dsh-sora:motion-pref:v1</script></head></html>",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*dataset\\.motion='off'"):
+                patch_web_frontend_boot_motion(wf_pkg)
+
+            # 5. patch_web_frontend_fence_line_numbers duplicate marker & corrupted partial body
             wf_js = wf_pkg / "dist" / "assets" / "index-DupMarker.js"
             wf_js.write_text(
                 f"const e={{FenceCodeBlock:1}};\n{_FENCE_LINE_NUMBERS_MARKER}\n{_FENCE_LINE_NUMBERS_MARKER}\n",
@@ -2293,7 +2323,14 @@ async function run() {
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_web_frontend_fence_line_numbers(wf_pkg)
 
-            # 6. patch_web_frontend_animated_rows_motion duplicate marker & corrupted partial patch
+            wf_js.write_text(
+                f"const e={{FenceCodeBlock:1}};\n{_FENCE_LINE_NUMBERS_MARKER}\nlineNumbers:!(\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*max\\(40px,"):
+                patch_web_frontend_fence_line_numbers(wf_pkg)
+
+            # 6. patch_web_frontend_animated_rows_motion duplicate marker & corrupted partial body
             wf_js.write_text(
                 f"const e={{AnimatedRows:1}};\n{_ANIMATED_ROWS_MOTION_MARKER}\n{_ANIMATED_ROWS_MOTION_MARKER}\n_dshStopMotion\n",
                 encoding="utf-8",
@@ -2302,10 +2339,10 @@ async function run() {
                 patch_web_frontend_animated_rows_motion(wf_pkg)
 
             wf_js.write_text(
-                f"const e={{AnimatedRows:1}};\n{_ANIMATED_ROWS_MOTION_MARKER}\n",
+                f'const e={{AnimatedRows:1}};\n{_ANIMATED_ROWS_MOTION_MARKER}\n_dshStopMotion\ndsh-sora:motion-pref\n"data-motion"\ndataset?.motion==="off"\n',
                 encoding="utf-8",
             )
-            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*_dshStopMotion"):
+            with self.assertRaisesRegex(RuntimeError, 'Corrupted partial patch.*r\\?\\.detail==="off"'):
                 patch_web_frontend_animated_rows_motion(wf_pkg)
 
 
