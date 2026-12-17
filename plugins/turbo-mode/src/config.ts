@@ -36,6 +36,11 @@ export interface TurboModePluginConfig {
   readonly helperBin?: string
   /** Optional spill directory override (defaults to os.tmpdir()/dsh-sora-turbo). */
   readonly spillDir?: string
+  /**
+   * Internal test-only opt-in to allow unpinned Node read-only fallback when Go helper is unavailable (B02).
+   * Ignored whenever `DSH_SORA_REQUIRE_TURBO_HELPER=1` is set; defaults to `false` (strict fail-closed).
+   */
+  readonly allowUnpinnedNodeFallback?: boolean
 }
 
 export const DEFAULT_TURBO_CONFIG: TurboModeConfigValues = Object.freeze({

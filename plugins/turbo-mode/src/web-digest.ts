@@ -623,6 +623,8 @@ export interface DigestedWebPage {
   readonly lines: readonly string[]
   readonly headings: readonly WebHeadingEntry[]
   readonly byteLength: number
+  /** Unique 16-hex version binding memory entry and disk cache file identity (I05). */
+  readonly version?: string
 }
 
 type HtmlToken =
@@ -1755,6 +1757,8 @@ export interface WebDigestServiceOptions {
   readonly lookupImpl?: LookupAllFn
   /** Optional unlink hook for deterministic disk-quota failure tests (Important-02). */
   readonly unlinkImpl?: typeof unlink
+  /** Optional lstat hook for deterministic quota lstat-failure tests (I06). */
+  readonly lstatImpl?: typeof lstat
 }
 
 export interface WebFetchArgs {
@@ -1792,6 +1796,7 @@ export class WebDigestService {
   private readonly transportImpl: PinnedTransportFn
   private readonly lookupImpl: LookupAllFn
   private readonly unlinkImpl: typeof unlink
+  private readonly lstatImpl: typeof lstat
   private readonly keyToDiskFile = new Map<string, string>()
   private readonly memCache = new Map<string, DigestedWebPage>()
   private memBytes = 0
@@ -1805,6 +1810,7 @@ export class WebDigestService {
     this.transportImpl = options.transportImpl ?? defaultPinnedTransport
     this.lookupImpl = options.lookupImpl ?? defaultLookupAll
     this.unlinkImpl = options.unlinkImpl ?? unlink
+    this.lstatImpl = options.lstatImpl ?? lstat
   }
 
   private runDiskSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -1826,7 +1832,12 @@ export class WebDigestService {
     return this.memBytes
   }
 
-  /** Dispose in-memory cache and remove owned private `mkdtemp` cache directory (B06, R2-I05). */
+  /** Number of tracked key -> disk-file entries in `keyToDiskFile` (I06). */
+  get trackedDiskIndexSize(): number {
+    return this.keyToDiskFile.size
+  }
+
+  /** Dispose in-memory cache and remove owned private `mkdtemp` cache directory (B06, R2-I05, I06). */
   async dispose(): Promise<void> {
     if (this.disposed) {
       await this.diskChain
@@ -1835,9 +1846,11 @@ export class WebDigestService {
     this.disposed = true
     this.memCache.clear()
     this.memBytes = 0
+    this.keyToDiskFile.clear()
 
     const pendingInit = this.dirInitPromise
     await this.runDiskSerialized(async () => {
+      this.keyToDiskFile.clear()
       let dirToRemove = this.ownedCacheDir
       if (!dirToRemove && pendingInit) {
         dirToRemove = await pendingInit.catch(() => null)
@@ -1922,9 +1935,12 @@ export class WebDigestService {
     return entry
   }
 
-  private deleteMemCached(key: string): void {
+  private deleteMemCached(key: string, expectedVersion?: string): void {
     const existing = this.memCache.get(key)
     if (!existing) return
+    if (expectedVersion !== undefined && existing.version !== expectedVersion) {
+      return
+    }
     this.memCache.delete(key)
     this.memBytes = Math.max(0, this.memBytes - existing.byteLength)
   }
@@ -1948,6 +1964,21 @@ export class WebDigestService {
     }
   }
 
+  private extractVersionFromFileName(fileName: string, key: string): string {
+    const prefix = `web-${key}-`
+    if (fileName.startsWith(prefix) && fileName.endsWith('.json')) {
+      return fileName.slice(prefix.length, -'.json'.length)
+    }
+    return ''
+  }
+
+  private removeKeyIndexByFileName(fileName: string): void {
+    for (const [k, tracked] of this.keyToDiskFile.entries()) {
+      if (tracked === fileName) {
+        this.keyToDiskFile.delete(k)
+      }
+    }
+  }
   private isFileForKey(name: string, key: string): boolean {
     return name === `web-${key}.json` || (name.startsWith(`web-${key}-`) && STRICT_WEB_CACHE_FILE_RE.test(name))
   }
@@ -2056,7 +2087,8 @@ export class WebDigestService {
           await safeUnlinkIfSame()
           return null
         }
-        return validated
+        const version = this.extractVersionFromFileName(fileName, key)
+        return version ? { ...validated, version } : validated
       } catch {
         return null
       } finally {
@@ -2068,8 +2100,8 @@ export class WebDigestService {
   /**
    * Atomically write versioned disk cache entry via serialized pre-write quota
    * reservation + exclusive `O_CREAT|O_EXCL` temp file (`0600`) + `rename`.
-   * If quota pruning cannot free enough slots/bytes (e.g. unlink fails),
-   * refuses to write the new cache file so quotas are NEVER exceeded (B06, Important-02).
+   * If quota pruning cannot free enough slots/bytes (e.g. unlink or lstat fails),
+   * refuses to write the new cache file so quotas are NEVER exceeded (B06, Important-02, I06).
    */
   private putDiskCached(key: string, entry: DigestedWebPage): Promise<void> {
     return this.runDiskSerialized(async () => {
@@ -2077,7 +2109,9 @@ export class WebDigestService {
       const dir = await this.resolveVerifiedCacheDir(true)
       if (!dir) return
 
-      const versionSuffix = randomBytes(8).toString('hex')
+      const versionSuffix = entry.version && /^[0-9a-f]{16}$/.test(entry.version)
+        ? entry.version
+        : randomBytes(8).toString('hex')
       const fileName = `web-${key}-${versionSuffix}.json`
       if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
       const serialized = JSON.stringify(entry)
@@ -2095,7 +2129,7 @@ export class WebDigestService {
         fsConstants.O_WRONLY |
         (fsConstants.O_NOFOLLOW ?? 0)
 
-      // Reserve exact count + byte headroom BEFORE committing new file; refuse write if quota cannot be met (Important-02).
+      // Reserve exact count + byte headroom BEFORE committing new file; refuse write if quota cannot be met (Important-02, I06).
       const hasHeadroom = await this.pruneDiskCache(dir, Date.now(), key, incomingBytes)
       if (!hasHeadroom || this.disposed) return
 
@@ -2114,31 +2148,39 @@ export class WebDigestService {
     })
   }
 
-  private removeDiskCached(key: string): Promise<void> {
+  /**
+   * Remove ONLY the specific versioned disk cache file matching `expectedVersion`
+   * so an older concurrent request failing revalidation NEVER deletes a freshly
+   * refreshed newer version for the same key (I05).
+   */
+  private removeDiskCached(key: string, expectedVersion?: string): Promise<void> {
     return this.runDiskSerialized(async () => {
       const dir = await this.resolveVerifiedCacheDir(false)
       if (!dir) return
-      const names = await readdir(dir).catch(() => [] as string[])
-      for (const name of names) {
-        if (!this.isFileForKey(name, key)) continue
-        const full = join(dir, name)
-        const st = await lstat(full).catch(() => null)
-        if (!st || st.isSymbolicLink() || !st.isFile()) continue
-        try {
-          await this.unlinkImpl(full)
-        } catch {
-          // Leave untouched if unlink fails
+      const targetFileName =
+        expectedVersion && /^[0-9a-f]{16}$/.test(expectedVersion)
+          ? `web-${key}-${expectedVersion}.json`
+          : `web-${key}.json`
+      if (!STRICT_WEB_CACHE_FILE_RE.test(targetFileName)) return
+      const full = join(dir, targetFileName)
+      const st = await this.lstatImpl(full).catch(() => null)
+      if (!st || st.isSymbolicLink() || !st.isFile()) return
+      try {
+        await this.unlinkImpl(full)
+        if (this.keyToDiskFile.get(key) === targetFileName) {
+          this.keyToDiskFile.delete(key)
         }
+      } catch {
+        // Leave untouched if unlink fails
       }
-      this.keyToDiskFile.delete(key)
     })
   }
 
   /**
-   * Prune expired, superseded, and over-quota entries in the verified private cache dir,
-   * only crediting quota when unlink actually succeeds. Returns `true` ONLY when total
-   * remaining entries <= `maxEntries - 1` and remaining bytes <= `maxBytes - incomingBytes`
-   * (B06, I15, R2-I12, Important-02).
+   * Prune expired, superseded, and over-quota entries in the verified private cache dir:
+   * - Fail-closed if `lstat` fails on any matching cache file (never underestimate disk usage, I06).
+   * - Fail-closed if removing an older version of `replacingKey` fails (I06).
+   * - Sync-cleans `keyToDiskFile` whenever any expired or evicted file is deleted (I06).
    */
   private async pruneDiskCache(
     dir: string,
@@ -2155,19 +2197,26 @@ export class WebDigestService {
       for (const name of names) {
         const full = join(dir, name)
         if (STRICT_WEB_TMP_FILE_RE.test(name)) {
-          const st = await lstat(full).catch(() => null)
+          const st = await this.lstatImpl(full).catch(() => null)
           if (st && !st.isSymbolicLink() && st.isFile() && now - st.mtimeMs >= STALE_TMP_TTL_MS) {
             await this.unlinkImpl(full).catch(() => {})
           }
           continue
         }
         if (!STRICT_WEB_CACHE_FILE_RE.test(name)) continue
-        const st = await lstat(full).catch(() => null)
-        if (!st || st.isSymbolicLink() || !st.isFile()) continue
 
-        // Remove previous version(s) of the same cache key or expired entries first.
-        const shouldRemove = (replacingKey !== '' && this.isFileForKey(name, replacingKey)) || now - st.mtimeMs >= this.ttlMs
-        if (shouldRemove) {
+        // Fail closed on lstat failure for any matching cache file so quota is never bypassed (I06).
+        let st: Awaited<ReturnType<typeof lstat>>
+        try {
+          st = await this.lstatImpl(full)
+        } catch {
+          return false
+        }
+        if (st.isSymbolicLink() || !st.isFile()) continue
+
+        const isOldSameKey = replacingKey !== '' && this.isFileForKey(name, replacingKey)
+        const isExpired = now - st.mtimeMs >= this.ttlMs
+        if (isOldSameKey || isExpired) {
           let removed = false
           try {
             await this.unlinkImpl(full)
@@ -2176,12 +2225,14 @@ export class WebDigestService {
             removed = false
           }
           if (removed) {
-            if (replacingKey && this.keyToDiskFile.get(replacingKey) === name) {
-              this.keyToDiskFile.delete(replacingKey)
-            }
+            this.removeKeyIndexByFileName(name)
             continue
           }
-          // Unlink failed: keep counting the surviving file in quota accounting (Important-02)!
+          // If removing an older version of the same key failed, refuse writing a duplicate new version (I06).
+          if (isOldSameKey) {
+            return false
+          }
+          // Expired file could not be unlinked: keep counting it toward quota!
         }
         liveEntries.push({ path: full, name, mtimeMs: st.mtimeMs, size: st.size })
         totalBytes += st.size
@@ -2198,12 +2249,7 @@ export class WebDigestService {
             await this.unlinkImpl(ent.path)
             remaining -= 1
             totalBytes = Math.max(0, totalBytes - ent.size)
-            for (const [k, tracked] of this.keyToDiskFile.entries()) {
-              if (tracked === ent.name) {
-                this.keyToDiskFile.delete(k)
-                break
-              }
-            }
+            this.removeKeyIndexByFileName(ent.name)
           } catch {
             // Unlink failed: do NOT decrement remaining or totalBytes!
           }
@@ -2337,6 +2383,7 @@ export class WebDigestService {
       return {
         ...base,
         byteLength: computeDigestedPageByteCost(base),
+        version: randomBytes(8).toString('hex'),
       }
     }
   }
@@ -2380,8 +2427,8 @@ export class WebDigestService {
           page = memHit
           cacheHit = true
         } else {
-          this.deleteMemCached(key)
-          await this.removeDiskCached(key)
+          this.deleteMemCached(key, memHit.version)
+          await this.removeDiskCached(key, memHit.version)
         }
       } else {
         const diskHit = await this.getDiskCached(key, cleanUrl, now)
@@ -2399,7 +2446,7 @@ export class WebDigestService {
             page = diskHit
             cacheHit = true
           } else {
-            await this.removeDiskCached(key)
+            await this.removeDiskCached(key, diskHit.version)
           }
         }
       }

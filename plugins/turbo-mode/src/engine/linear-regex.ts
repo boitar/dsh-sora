@@ -38,7 +38,12 @@ export class LinearRegexError extends Error {
   }
 }
 
-type CharPredicate = (cp: number) => boolean
+interface StepBudget {
+  steps: number
+  readonly limit: number
+}
+
+type CharPredicate = (cp: number, budget: StepBudget) => boolean
 
 type NfaState =
   | { readonly kind: 'match' }
@@ -76,8 +81,14 @@ function isHexDigit(cp: number): boolean {
 }
 
 /**
- * Canonical Unicode simple case-folding mapping (covers ASCII, Greek final sigma
- * `Σ`/`σ`/`ς`, Kelvin `K`, long s `ſ`, micro `µ`, and general 1:1 Unicode case pairs).
+ * Code points excluded from Unicode Simple Case Folding (`CaseFolding.txt` C+S):
+ * Turkish `İ` (U+0130) and dotless `ı` (U+0131) do NOT fold to ASCII `I`/`i` (I04).
+ */
+const NON_SIMPLE_FOLD_CODEPOINTS = new Set<number>([0x0130, 0x0131])
+
+/**
+ * Canonical Unicode Simple Case Folding multi-way mapping (covers ASCII,
+ * Greek `Σ`/`σ`/`ς`, Kelvin `K`/`k`, long s `ſ`/`s`, micro `µ`/`μ`, `ẛ`/`ṡ`, etc.).
  */
 const SPECIAL_CASE_FOLD = new Map<number, number>([
   [0x03c2, 0x03c3], // Greek final sigma ς -> σ
@@ -92,26 +103,34 @@ const SPECIAL_CASE_FOLD = new Map<number, number>([
   [0x03f0, 0x03ba], // Greek kappa symbol ϰ -> κ
   [0x03f1, 0x03c1], // Greek rho symbol ϱ -> ρ
   [0x03f5, 0x03b5], // Greek lunate epsilon ϵ -> ε
-  [0x1e9b, 0x1e61], // Latin small long s with dot above
+  [0x1e9b, 0x1e61], // Latin small long s with dot above ẛ -> ṡ
+  [0x1e60, 0x1e61], // Latin capital S with dot above Ṡ -> ṡ
 ])
 
 function foldCodePoint(cp: number, caseSensitive: boolean): number {
   if (caseSensitive) return cp
   if (cp >= 65 && cp <= 90) return cp + 32
-  if (cp < 128) return cp
+  if (cp < 128 || NON_SIMPLE_FOLD_CODEPOINTS.has(cp)) return cp
   const special = SPECIAL_CASE_FOLD.get(cp)
   if (special !== undefined) return special
   const lower = String.fromCodePoint(cp).toLowerCase()
   const lowerCp = lower.codePointAt(0)
-  if (lowerCp !== undefined && lower.length === (lowerCp > 0xffff ? 2 : 1)) {
+  if (lowerCp !== undefined && lower.length === (lowerCp > 0xffff ? 2 : 1) && !NON_SIMPLE_FOLD_CODEPOINTS.has(lowerCp)) {
     const folded = SPECIAL_CASE_FOLD.get(lowerCp)
     return folded !== undefined ? folded : lowerCp
   }
   return cp
 }
 
-/** Return all case-equivalent code points for a single code point (used to build folded intervals). */
-function caseEquivalents(cp: number): number[] {
+/**
+ * Return exact Unicode Simple Case Folding equivalence class for `cp` (I04).
+ * Uses round-trip verification (`foldCodePoint(ucp, false) === base`) so
+ * Turkish dotless `ı` (U+0131) NEVER falsely folds to `I` and `İ` NEVER folds to `i`.
+ */
+function simpleFoldEquivalents(cp: number): readonly number[] {
+  if (NON_SIMPLE_FOLD_CODEPOINTS.has(cp)) {
+    return [cp]
+  }
   const base = foldCodePoint(cp, false)
   const eq = new Set<number>([cp, base])
   if (base >= 97 && base <= 122) {
@@ -119,11 +138,15 @@ function caseEquivalents(cp: number): number[] {
   } else {
     const upper = String.fromCodePoint(base).toUpperCase()
     const ucp = upper.codePointAt(0)
-    if (ucp !== undefined && upper.length === (ucp > 0xffff ? 2 : 1)) {
+    if (
+      ucp !== undefined &&
+      upper.length === (ucp > 0xffff ? 2 : 1) &&
+      !NON_SIMPLE_FOLD_CODEPOINTS.has(ucp) &&
+      foldCodePoint(ucp, false) === base
+    ) {
       eq.add(ucp)
     }
   }
-  // Include any special aliases folding to the same base (e.g. σ <-> ς <-> Σ).
   for (const [alias, target] of SPECIAL_CASE_FOLD.entries()) {
     if (target === base) eq.add(alias)
   }
@@ -637,52 +660,13 @@ class RegexParser {
   }
 
   private addSingleCodeIntervals(intervals: CodePointInterval[], cp: number): void {
-    if (this.caseSensitive) {
-      intervals.push({ lo: cp, hi: cp })
-      return
-    }
-    for (const eq of caseEquivalents(cp)) {
-      intervals.push({ lo: eq, hi: eq })
-    }
+    intervals.push({ lo: cp, hi: cp })
   }
 
   private addRangeIntervals(intervals: CodePointInterval[], lo: number, hi: number): void {
+    // Store exact raw intervals (no >4096 approximation!). Case-insensitive matching
+    // evaluates `simpleFoldEquivalents(cp)` against merged intervals in O(log R) at match time (I04).
     intervals.push({ lo, hi })
-    if (this.caseSensitive) return
-
-    // Fold ASCII letter overlap deterministically in O(1)
-    if (lo <= 90 && hi >= 65) {
-      const aLo = Math.max(lo, 65) + 32
-      const aHi = Math.min(hi, 90) + 32
-      intervals.push({ lo: aLo, hi: aHi })
-    }
-    if (lo <= 122 && hi >= 97) {
-      const aLo = Math.max(lo, 97) - 32
-      const aHi = Math.min(hi, 122) - 32
-      intervals.push({ lo: aLo, hi: aHi })
-    }
-    // For bounded non-ASCII ranges, expand Unicode case equivalents up to 4096 code points;
-    // for giant Unicode spans, fold endpoints and include matching special aliases.
-    if (hi >= 128) {
-      const nonAsciiLo = Math.max(lo, 128)
-      if (hi - nonAsciiLo <= 4096) {
-        for (let cp = nonAsciiLo; cp <= hi; cp++) {
-          for (const eq of caseEquivalents(cp)) {
-            if (eq < lo || eq > hi) {
-              intervals.push({ lo: eq, hi: eq })
-            }
-          }
-        }
-      } else {
-        for (const [alias, target] of SPECIAL_CASE_FOLD.entries()) {
-          if ((alias >= lo && alias <= hi) || (target >= lo && target <= hi)) {
-            for (const eq of caseEquivalents(target)) {
-              intervals.push({ lo: eq, hi: eq })
-            }
-          }
-        }
-      }
-    }
   }
 
   private parseCharClass(): AstNode {
@@ -702,18 +686,39 @@ class RegexParser {
         const cs = this.caseSensitive
         const hasExtra = extraPreds.length > 0
         const hasIntervals = merged.length > 0
-        const combined: CharPredicate = (cp) => {
+        const combined: CharPredicate = (cp, budget) => {
           let hit = false
           if (hasIntervals) {
             hit = inMergedIntervals(merged, cp)
             if (!hit && !cs) {
-              const folded = foldCodePoint(cp, false)
-              if (folded !== cp) hit = inMergedIntervals(merged, folded)
+              const eqs = simpleFoldEquivalents(cp)
+              for (let i = 0; i < eqs.length; i++) {
+                budget.steps += 1
+                if (budget.steps > budget.limit) {
+                  throw new LinearRegexError(
+                    'REGEX_REQUIRES_TURBO_HELPER',
+                    `Linear regex simulation exceeded ${budget.limit} step budget`,
+                  )
+                }
+                const candidate = eqs[i]!
+                if (candidate !== cp && inMergedIntervals(merged, candidate)) {
+                  hit = true
+                  break
+                }
+              }
             }
           }
           if (!hit && hasExtra) {
             for (let i = 0; i < extraPreds.length; i++) {
-              if (extraPreds[i]!(cp)) {
+              // Charge every extra predicate evaluation against shared step budget (I04).
+              budget.steps += 1
+              if (budget.steps > budget.limit) {
+                throw new LinearRegexError(
+                  'REGEX_REQUIRES_TURBO_HELPER',
+                  `Linear regex simulation exceeded ${budget.limit} step budget`,
+                )
+              }
+              if (extraPreds[i]!(cp, budget)) {
                 hit = true
                 break
               }
@@ -845,15 +850,15 @@ export class CompiledLinearRegex {
     startIdx: number,
     cpLen: number,
     pos: number,
-    budget: { steps: number },
+    budget: StepBudget,
   ): void {
     const stack: number[] = [stateIdx]
     while (stack.length > 0) {
       budget.steps += 1
-      if (budget.steps > MAX_NFA_STEPS_PER_LINE) {
+      if (budget.steps > budget.limit) {
         throw new LinearRegexError(
           'REGEX_REQUIRES_TURBO_HELPER',
-          `Linear regex simulation exceeded ${MAX_NFA_STEPS_PER_LINE} step budget`,
+          `Linear regex simulation exceeded ${budget.limit} step budget`,
         )
       }
       const idx = stack.pop()!
@@ -889,7 +894,7 @@ export class CompiledLinearRegex {
    * Executes natively on Unicode code points with guaranteed linear worst-case time
    * and a hard per-line step budget (R2-I06, Important-01).
    */
-  findIndex(text: string): number {
+  findIndex(text: string, maxSteps: number = MAX_NFA_STEPS_PER_LINE): number {
     const { cps, utf16Offsets } = toCodePoints(text)
     const cpLen = cps.length
     let curList = this.curList
@@ -902,7 +907,7 @@ export class CompiledLinearRegex {
     curList.length = 0
     let gen = this.bumpStamp()
     let bestMatchCpStart = -1
-    const budget = { steps: 0 }
+    const budget: StepBudget = { steps: 0, limit: Math.max(1, maxSteps) }
 
     for (let pos = 0; pos <= cpLen; pos++) {
       if (bestMatchCpStart === -1 || pos < bestMatchCpStart) {
@@ -933,17 +938,17 @@ export class CompiledLinearRegex {
       const nextGen = this.bumpStamp()
       for (let i = 0; i < curList.length; i++) {
         budget.steps += 1
-        if (budget.steps > MAX_NFA_STEPS_PER_LINE) {
+        if (budget.steps > budget.limit) {
           throw new LinearRegexError(
             'REGEX_REQUIRES_TURBO_HELPER',
-            `Linear regex simulation exceeded ${MAX_NFA_STEPS_PER_LINE} step budget`,
+            `Linear regex simulation exceeded ${budget.limit} step budget`,
           )
         }
         const idx = curList[i]!
         const sStart = curStart[idx]!
         if (bestMatchCpStart !== -1 && sStart >= bestMatchCpStart) continue
         const st = this.states[idx]!
-        if (st.kind === 'char' && st.pred(cp)) {
+        if (st.kind === 'char' && st.pred(cp, budget)) {
           this.addState(nextList, nextStamp, nextStart, nextGen, st.out, sStart, cpLen, pos + 1, budget)
         }
       }
@@ -958,8 +963,8 @@ export class CompiledLinearRegex {
     return bestMatchCpStart < utf16Offsets.length ? utf16Offsets[bestMatchCpStart]! : text.length
   }
 
-  test(text: string): boolean {
-    return this.findIndex(text) >= 0
+  test(text: string, maxSteps: number = MAX_NFA_STEPS_PER_LINE): boolean {
+    return this.findIndex(text, maxSteps) >= 0
   }
 }
 

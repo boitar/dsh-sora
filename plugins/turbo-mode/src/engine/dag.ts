@@ -21,6 +21,7 @@
  */
 
 import { TurboHelperClient, TurboHelperError, type BeforeWriteAuthorizeFn } from './client.ts'
+import { LinearRegexError } from './linear-regex.ts'
 import {
   NodeEngineError,
   nodeOutline,
@@ -228,8 +229,13 @@ export interface BatchRuntimeOptions {
   readonly signal?: AbortSignal
   /** Real-time authorization callback invoked right before each `exec` job dispatches & before stdin.write (B03/R2-B02). */
   readonly authorizeExec?: (job: TurboBatchJobInput) => ExecAuthorizationDecision
-  /** When true (or DSH_SORA_REQUIRE_TURBO_HELPER=1), refuse Node read-only fallback (B05). */
+  /** When true (or by default unless `allowUnpinnedNodeFallback: true`), refuse Node read-only fallback (B05, B02). */
   readonly requireTurboHelper?: boolean
+  /**
+   * Internal test-only opt-in to permit unpinned Node read-only fallback when Go helper is unavailable (B02).
+   * Ignored whenever `DSH_SORA_REQUIRE_TURBO_HELPER=1` is set; defaults to `false` (strict fail-closed).
+   */
+  readonly allowUnpinnedNodeFallback?: boolean
   /** Shared plugin-instance concurrency pool bounding cross-batch parallelism (R2-B05). */
   readonly concurrencyPool?: GlobalConcurrencyPool
 }
@@ -789,7 +795,13 @@ async function executeOneJob(
 
   const { goOp, payload } = buildGoOpAndPayload(job, perJobParallel)
   const helper = runtime.helperClient
-  const requireHelper = runtime.requireTurboHelper ?? process.env.DSH_SORA_REQUIRE_TURBO_HELPER === '1'
+  // Default STRICT fail-closed requiring kernel os.Root Go Helper (B02):
+  // Node fallback is ONLY reachable when explicitly opted in via `allowUnpinnedNodeFallback: true`
+  // AND `DSH_SORA_REQUIRE_TURBO_HELPER` is NOT `'1'`.
+  const envStrictHelper = process.env.DSH_SORA_REQUIRE_TURBO_HELPER === '1'
+  const requireHelper =
+    envStrictHelper ||
+    (runtime.requireTurboHelper ?? !Boolean(runtime.allowUnpinnedNodeFallback))
 
   // Exec strictly requires Go Helper (B04 + I04), NEVER replays after dispatch (B02),
   // and re-authorizes synchronously right before stdin.write() (R2-B02).
@@ -918,7 +930,10 @@ async function executeOneJob(
       status: 'error',
       engine: 'none',
       durationMs: Date.now() - startedAt,
-      error: { code: 'TURBO_HELPER_REQUIRED', message: 'DSH_SORA_REQUIRE_TURBO_HELPER=1 requires an available Go turbo helper' },
+      error: {
+        code: 'TURBO_HELPER_REQUIRED',
+        message: 'Go turbo helper (os.Root) is required for workspace operations; unpinned Node fallback is disabled by default',
+      },
     }
   }
 
@@ -937,7 +952,7 @@ async function executeOneJob(
     const data = await runSingleReadonlyJobViaNode(job, effectiveWorkspaceRoot, perJobParallel, signal)
     return classifyDataOutcome(job, 'node-fallback', Date.now() - startedAt, data)
   } catch (err) {
-    const code = err instanceof NodeEngineError ? err.code : 'IO_ERROR'
+    const code = err instanceof NodeEngineError || err instanceof LinearRegexError ? err.code : 'IO_ERROR'
     return {
       id: job.id,
       op: job.op,

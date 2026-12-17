@@ -175,6 +175,9 @@ export class TurboHelperClient {
   private frameBytes = 0
   private stderrTail = ''
   private pending = new Map<string, PendingEntry>()
+  // Tracks dispatched `exec` IDs until helper explicitly responds or process exits,
+  // even after caller abort/timeout removes the entry from `pending` (I07).
+  private unconfirmedExecIds = new Map<string, { readonly proc: ChildProcess; readonly gen: number }>()
   private lifecycle: 'open' | 'closing' | 'closed' = 'open'
   private closePromise: Promise<void> | null = null
   private restartTimestamps: number[] = []
@@ -217,20 +220,46 @@ export class TurboHelperClient {
     return this.lastPid
   }
 
+  get pendingCount(): number {
+    return this.pending.size
+  }
+
+  get queuedCount(): number {
+    return this.normalWriteQueue.length + this.priorityWriteQueue.length
+  }
+
+  private clearUnconfirmedExecsFor(proc: ChildProcess, gen: number): void {
+    for (const [id, rec] of this.unconfirmedExecIds.entries()) {
+      if (rec.proc === proc && rec.gen === gen) {
+        this.unconfirmedExecIds.delete(id)
+      }
+    }
+  }
+
+  private hasUnconfirmedExecFor(proc: ChildProcess, gen: number): boolean {
+    for (const rec of this.unconfirmedExecIds.values()) {
+      if (rec.proc === proc && rec.gen === gen) return true
+    }
+    return false
+  }
+
   /**
    * Terminate the active child process when configuration sync fails so no
-   * subsequent request can execute on an out-of-sync helper (R2-I08, Important-03).
-   * If any request was already dispatched in flight, closes stdin first and gives
-   * the helper a brief 300ms EOF grace window to reap child process groups before SIGKILL.
+   * subsequent request can execute on an out-of-sync helper (R2-I08, Important-03, I07).
+   * If ANY request (including previously cancelled/timed-out unconfirmed `exec`)
+   * was dispatched to this helper, closes stdin first and waits up to 300ms EOF grace
+   * for clean process-group reaping before escalating to SIGKILL.
    */
   private async terminateStaleChild(proc: ChildProcess, gen: number, reason: string): Promise<void> {
     const isCurrent = this.child === proc && this.generation === gen
     const wasSpawned = isCurrent ? this.childSpawned : true
-    let hadDispatchedInflight = false
-    for (const entry of this.pending.values()) {
-      if (entry.proc === proc && entry.generation === gen && entry.dispatchedToHelper) {
-        hadDispatchedInflight = true
-        break
+    let hadDispatchedInflight = this.hasUnconfirmedExecFor(proc, gen)
+    if (!hadDispatchedInflight) {
+      for (const entry of this.pending.values()) {
+        if (entry.proc === proc && entry.generation === gen && entry.dispatchedToHelper) {
+          hadDispatchedInflight = true
+          break
+        }
       }
     }
 
@@ -250,6 +279,7 @@ export class TurboHelperClient {
           if (done) return
           done = true
           clearTimeout(graceTimer)
+          this.clearUnconfirmedExecsFor(proc, gen)
           resolve()
         }
         const graceTimer = setTimeout(() => {
@@ -272,6 +302,7 @@ export class TurboHelperClient {
       return
     }
 
+    this.clearUnconfirmedExecsFor(proc, gen)
     try { proc.stdout?.destroy() } catch { /* ignore */ }
     try { proc.stderr?.destroy() } catch { /* ignore */ }
     try { proc.stdin?.destroy() } catch { /* ignore */ }
@@ -497,6 +528,7 @@ export class TurboHelperClient {
     })
 
     proc.on('error', (err) => {
+      this.clearUnconfirmedExecsFor(proc, gen)
       if (this.child !== proc || this.generation !== gen) return
       const wasSpawned = this.childSpawned
       this.resetFrameBuffer()
@@ -509,6 +541,7 @@ export class TurboHelperClient {
     })
 
     proc.on('close', (code, signal) => {
+      this.clearUnconfirmedExecsFor(proc, gen)
       const isCurrent = this.child === proc && this.generation === gen
       const wasSpawned = isCurrent ? this.childSpawned : true
       if (isCurrent) {
@@ -655,12 +688,26 @@ export class TurboHelperClient {
             decision = next.beforeWriteAuthorize()
           } catch (authErr) {
             next.invalidated = true
-            const msg = authErr instanceof Error ? authErr.message : String(authErr)
-            this.rejectQueuedPendingEntry(
-              next.requestId,
-              next.entry,
-              new TurboHelperError('PERMISSION_REVOKED', `Pre-write authorization threw: ${msg}`, 'APPLICATION'),
-            )
+            // Clean up pending/timer/listeners FIRST before stringifying authErr (I01: handles Object.create(null)!).
+            const active = this.pending.get(next.requestId)
+            if (active === next.entry) {
+              this.pending.delete(next.requestId)
+              active.aborted = true
+              active.queueItem = undefined
+              clearTimeout(active.timer)
+              active.cleanupAbort()
+            } else {
+              next.entry.queueItem = undefined
+            }
+            let msg = 'Authorization callback threw non-stringifiable error'
+            try {
+              msg = authErr instanceof Error ? authErr.message : String(authErr)
+            } catch {
+              msg = 'Authorization callback threw non-stringifiable error'
+            }
+            if (active === next.entry) {
+              active.reject(new TurboHelperError('PERMISSION_REVOKED', `Pre-write authorization threw: ${msg}`, 'APPLICATION'))
+            }
             continue
           }
           if (!decision || !decision.ok) {
@@ -813,6 +860,7 @@ export class TurboHelperClient {
   }
 
   private failFrameTooLarge(proc: ChildProcess, gen: number, observedBytes: number): void {
+    this.clearUnconfirmedExecsFor(proc, gen)
     this.resetFrameBuffer()
     this.clearWriteQueues()
     if (this.child === proc && this.generation === gen) {
@@ -845,6 +893,12 @@ export class TurboHelperClient {
       return
     }
     if (!resp.id) return
+    // Clear unconfirmed exec tracking as soon as helper actually replies for this ID,
+    // even if the caller already timed out / cancelled and removed it from `pending` (I07).
+    const unconfirmed = this.unconfirmedExecIds.get(resp.id)
+    if (unconfirmed && unconfirmed.proc === proc && unconfirmed.gen === gen) {
+      this.unconfirmedExecIds.delete(resp.id)
+    }
     const entry = this.pending.get(resp.id)
     if (!entry || entry.proc !== proc || entry.generation !== gen) return
 
@@ -1041,6 +1095,9 @@ export class TurboHelperClient {
         invalidated: false,
         onBeforeWrite: () => {
           entry.dispatchedToHelper = true
+          if (op === 'exec') {
+            this.unconfirmedExecIds.set(id, { proc, gen })
+          }
         },
         onWriteError: (writeErr) => {
           const active = this.pending.get(id)
@@ -1157,6 +1214,7 @@ export class TurboHelperClient {
   private async shutdown(): Promise<void> {
     const proc = this.child
     this.clearWriteQueues()
+    this.unconfirmedExecIds.clear()
     for (const [id, entry] of this.pending.entries()) {
       this.pending.delete(id)
       entry.queueItem = undefined

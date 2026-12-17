@@ -394,7 +394,7 @@ test('Permission matrix (incl. auto preset) + live mid-DAG exec re-authorization
         omitSandboxPolicy: tc.omitSandboxPolicy,
         omitPermissionPresets: tc.omitPermissionPresets,
       })
-      const handle = apply(host.ctx, { enabled: true, allowDirectExec: tc.allowDirectExec, helperBin: '' })
+      const handle = apply(host.ctx, { enabled: true, allowDirectExec: tc.allowDirectExec, helperBin: compiledHelperBin })
       try {
         const batchDef = host.registeredTools.get('sora_turbo_batch').def
         const execCtx = { name: 'sora_turbo_batch', arguments: execArgs, agent: { session }, signal: new AbortController().signal }
@@ -827,11 +827,32 @@ test('Hardened Node read-only fallback: exec fails closed (B04), subpath & trail
     workspaceRoot: ws,
   })
 
+  // B02: By default (without explicit test-only `allowUnpinnedNodeFallback: true`),
+  // missing/unavailable Go helper MUST fail closed with TURBO_HELPER_REQUIRED!
+  const defaultStrictHost = createMockHost({ workspaceRoot: ws })
+  const defaultStrictHandle = apply(defaultStrictHost.ctx, {
+    enabled: true,
+    helperBin: join(ws, 'nonexistent-helper-bin'),
+  })
+  try {
+    const defaultBatch = defaultStrictHost.registeredTools.get('sora_turbo_batch').def
+    const defaultDenied = await defaultBatch.execute(
+      { jobs: [{ id: 'default-scan', op: 'scan' }] },
+      { name: 'sora_turbo_batch', arguments: {}, agent: { session }, signal: new AbortController().signal },
+    )
+    assert.equal(defaultDenied.ok, false)
+    assert.equal(defaultDenied.results[0].status, 'error')
+    assert.equal(defaultDenied.results[0].error.code, 'TURBO_HELPER_REQUIRED')
+  } finally {
+    await defaultStrictHandle.dispose()
+  }
+
   const handle = apply(host.ctx, {
     enabled: true,
     allowDirectExec: true,
     maxParallel: 4,
     helperBin: join(ws, 'nonexistent-helper-bin'),
+    allowUnpinnedNodeFallback: true,
   })
 
   try {
@@ -1728,7 +1749,7 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
       await client1.close()
     }
 
-    // 2. R2-B02 + Blocking-01: All 5 revocation modes + sync abort inside authorize + deadline expiry + throwing authorize!
+    // 2. R2-B02 + Blocking-01 + I01: All 5 revocation modes + sync abort inside authorize + deadline expiry + throwing Error & Object.create(null)!
     for (const mode of [
       'preset-readonly',
       'sandbox-readonly',
@@ -1738,6 +1759,7 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
       'sync-abort-inside-auth',
       'deadline-expired-event-loop-lag',
       'auth-throws-no-wedge',
+      'auth-throws-null-proto',
     ]) {
       const mock2 = createBackpressureMockSpawn()
       const client2 = new TurboHelperClient({
@@ -1774,15 +1796,21 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
           continue
         }
 
-        if (mode === 'auth-throws-no-wedge') {
-          // Throwing beforeWriteAuthorize rejects the exec cleanly AND does NOT wedge flushingWrites!
+        if (mode === 'auth-throws-no-wedge' || mode === 'auth-throws-null-proto') {
+          // Throwing Error OR non-stringifiable Object.create(null) rejects cleanly with PERMISSION_REVOKED,
+          // leaves ZERO pending/listeners/queued items, AND never wedges flushingWrites (Blocking-01, I01)!
+          const throwAc = new AbortController()
           const pThrow = client2.call(
             'exec',
             ws,
             { program: '/bin/echo', args: ['boom'] },
             {
               timeoutMs: 5000,
+              signal: throwAc.signal,
               beforeWriteAuthorize: () => {
+                if (mode === 'auth-throws-null-proto') {
+                  throw Object.create(null)
+                }
                 throw new Error('simulated auth callback crash')
               },
             },
@@ -1796,6 +1824,8 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
             () => pThrow,
             (err) => err && err.code === 'PERMISSION_REVOKED',
           )
+          assert.equal(getEventListeners(throwAc.signal, 'abort').length, 0, `[${mode}] abort listener must be cleaned up`)
+          assert.equal(client2.queuedCount, 0, `[${mode}] write queue must be drained to 0`)
           // Subsequent ping MUST still flush cleanly (proving flushingWrites was NOT wedged)!
           assert.equal(mock2.writtenFrames.length, 2, 'second ping must flush after throwing auth callback')
           assert.equal(mock2.writtenFrames.some((f) => f.op === 'exec'), false)
@@ -1804,6 +1834,7 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
           await pPing
           const afterOut = await pAfter
           assert.equal(afterOut.pong, true)
+          assert.equal(client2.pendingCount, 0, `[${mode}] pending map must be 0 after completion`)
           continue
         }
 
@@ -1953,28 +1984,40 @@ test('R2-B05 & R2-I13: Cross-batch GlobalConcurrencyPool cap, exact 64 KiB prefi
     assert.ok(peak >= 1 && peak <= 2, `expected peak concurrency <= 2 across batches, got ${peak}`)
     assert.equal(pool.activeTokens, 0)
 
-    // Real concurrent dual runTurboBatch sharing ONE GlobalConcurrencyPool(2)
+    // Real concurrent dual runTurboBatch sharing ONE GlobalConcurrencyPool(2):
+    // Track live peakTokens during concurrent execution (Test #2: never only assert final activeTokens === 0!).
     await writeFile(join(ws, 'seed.txt'), 'hello\n', 'utf8')
     const sharedPool2 = new GlobalConcurrencyPool(2)
+    let dualPeakTokens = 0
+    const origAcquire = sharedPool2.acquire.bind(sharedPool2)
+    sharedPool2.acquire = async (...acquireArgs) => {
+      const granted = await origAcquire(...acquireArgs)
+      if (sharedPool2.activeTokens > dualPeakTokens) {
+        dualPeakTokens = sharedPool2.activeTokens
+      }
+      assert.ok(sharedPool2.activeTokens <= 2, `dual runTurboBatch oversubscribed shared pool: ${sharedPool2.activeTokens}`)
+      return granted
+    }
     const [b1, b2] = await Promise.all([
       runTurboBatch(
         { jobs: [{ id: 'a1', op: 'scan' }, { id: 'a2', op: 'scan' }] },
-        { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, concurrencyPool: sharedPool2 },
+        { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, allowUnpinnedNodeFallback: true, concurrencyPool: sharedPool2 },
       ),
       runTurboBatch(
         { jobs: [{ id: 'b1', op: 'scan' }, { id: 'b2', op: 'scan' }] },
-        { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, concurrencyPool: sharedPool2 },
+        { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, allowUnpinnedNodeFallback: true, concurrencyPool: sharedPool2 },
       ),
     ])
     assert.equal(b1.results.every((r) => r.status === 'ok'), true)
     assert.equal(b2.results.every((r) => r.status === 'ok'), true)
+    assert.ok(dualPeakTokens >= 1 && dualPeakTokens <= 2, `expected live dual-batch peakTokens in 1..2, got ${dualPeakTokens}`)
     assert.equal(sharedPool2.activeTokens, 0)
 
     // Blocking-04: Global pool=8, batch maxParallel=4, two simultaneous scans MUST sum <= 4 (never 5)!
     const pool8 = new GlobalConcurrencyPool(8)
     const dualScan = await runTurboBatch(
       { maxParallel: 4, jobs: [{ id: 's1', op: 'scan' }, { id: 's2', op: 'scan' }] },
-      { workspaceRoot: ws, defaultMaxParallel: 4, helperClient: null, concurrencyPool: pool8 },
+      { workspaceRoot: ws, defaultMaxParallel: 4, helperClient: null, allowUnpinnedNodeFallback: true, concurrencyPool: pool8 },
     )
     const dualSum =
       Number(dualScan.results[0].data.workersUsed ?? 0) + Number(dualScan.results[1].data.workersUsed ?? 0)
@@ -2074,7 +2117,8 @@ test('R2-I06: Linear Thompson NFA regex engine prevents ReDoS and rejects non-re
       )
     }
 
-    // 2b. Important-01: Unicode code-point matching (supplementary plane emoji) & Greek case folding & 512 UTF-8 byte ceiling!
+    // 2b. Important-01 + I04: Unicode code-point matching, accurate Unicode Simple Case Folding (`[ı]` vs `I` = false,
+    //     `[\u0080-\u1E00]` vs `ḁ` = true!), extraPreds step-budget cap, and DAG error-code preservation!
     assert.equal(compileLinearRegex('^.$', true).test('😀'), true, '^.$ must match single emoji code point')
     assert.equal(compileLinearRegex('^[😀]$', true).test('😀'), true, '^[😀]$ must match 😀')
     assert.equal(compileLinearRegex('[😀]', true).test('😁'), false, '[😀] must NOT match 😁 via shared high surrogate!')
@@ -2082,6 +2126,28 @@ test('R2-I06: Linear Thompson NFA regex engine prevents ReDoS and rejects non-re
     assert.equal(compileLinearRegex('σ', false).test('Σ'), true, 'case-insensitive σ must match Σ')
     assert.equal(compileLinearRegex('σ', false).test('ς'), true, 'case-insensitive σ must match final sigma ς')
     assert.equal(compileLinearRegex('ς', false).test('Σ'), true, 'case-insensitive ς must match Σ')
+    // I04 differential regressions: Turkish dotless ı MUST NOT match I; wide range >4096 MUST fold ḁ <-> Ḁ!
+    assert.equal(compileLinearRegex('[ı]', false).test('I'), false, 'I04: [ı] must NOT fold to ASCII I')
+    assert.equal(compileLinearRegex('[I]', false).test('ı'), false, 'I04: [I] must NOT fold to Turkish dotless ı')
+    assert.equal(compileLinearRegex('[\\u0080-\\u1E00]', false).test('ḁ'), true, 'I04: [\\u0080-\\u1E00] must match ḁ (U+1E01 <-> U+1E00)')
+    // I04 step-budget exhaustion throws REGEX_REQUIRES_TURBO_HELPER (including extraPreds!)
+    assert.throws(
+      () => compileLinearRegex('[\\d\\w\\s]+$', true).findIndex('a'.repeat(50), 20),
+      (err) => err && err.code === 'REGEX_REQUIRES_TURBO_HELPER',
+    )
+    // I04 DAG preserves REGEX_REQUIRES_TURBO_HELPER when linear-regex fails at compile or match time!
+    await writeFile(join(ws, 'step.txt'), `${'a'.repeat(12_000)}!\n`, 'utf8')
+    const heavyPat = '(a|a|a|a|a|a|a|a|a|a){20}b' // ~400 states * 12,000 chars > 2,000,000 steps!
+    const dagStepRes = await runTurboBatch(
+      { jobs: [{ id: 's-step', op: 'search', patterns: [heavyPat] }] },
+      { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, allowUnpinnedNodeFallback: true },
+    )
+    assert.equal(dagStepRes.results[0].status, 'error')
+    assert.equal(
+      dagStepRes.results[0].error.code,
+      'REGEX_REQUIRES_TURBO_HELPER',
+      `expected DAG to preserve REGEX_REQUIRES_TURBO_HELPER, got ${JSON.stringify(dagStepRes.results[0].error)}`,
+    )
     assert.throws(
       () => compileLinearRegex('界'.repeat(171), true), // 171 * 3 = 513 UTF-8 bytes > 512
       (err) => err && err.code === 'INVALID_REQUEST',
@@ -2116,8 +2182,8 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
   const httpServer = createServer((req, res) => {
     if (req.url === '/long-title') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      // Long Chinese title (3000B) + 3500 double quotes whose JSON escaping doubles byte size (Important-04, Test #6)!
-      res.end(`<html><head><title>${'标题'.repeat(500)}</title></head><body><h1>Head</h1><p>${'"'.repeat(3500)}</p></body></html>`)
+      // Long Chinese title (3000B) + ANSI ESC/OSC sequences + 3500 double quotes (Important-04, I08, Test #6)!
+      res.end(`<html><head><title>${'标题'.repeat(500)}</title></head><body><h1>Head</h1><p>\x1b]0;EvilTitle\x07\x1b[31m${'"'.repeat(3500)}\x1b[0m</p></body></html>`)
       return
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
@@ -2213,14 +2279,125 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
         await rm(failUnlinkDir, { recursive: true, force: true })
       }
 
-      // 5c. I13 residual: DNS lookup returning an IPv6 address with `%` zone suffix MUST be rejected fail-closed!
+      // 5c. I13 residual (N01): Public IPv6 + `%` zone suffix (NOT fe80:: link-local!) MUST be rejected fail-closed!
       await assert.rejects(
         () =>
           validateFetchTargetUrl('http://zoned.example.org/doc', '', async () => [
-            { address: 'fe80::1%eth0', family: 6 },
+            { address: '2606:4700:4700::1111%eth0', family: 6 },
           ]),
         (err) => err && err.code === 'SSRF_BLOCKED',
       )
+
+      // 5d. I06: lstat failure during quota scan refuses writing new cache file, and 40-key churn bounds trackedDiskIndexSize + dispose clears!
+      const lstatFailDir = await mkdtemp(join(tmpdir(), 'turbo-r5-lstatfail-'))
+      const { lstat: realLstat } = await import('node:fs/promises')
+      let failCacheLstat = false
+      const lstatDigest = new WebDigestService({
+        cacheDir: lstatFailDir,
+        maxEntries: 2,
+        lstatImpl: async (p, opts) => {
+          if (failCacheLstat && String(p).includes('web-')) {
+            throw new Error('EIO simulated lstat failure')
+          }
+          return realLstat(p, opts)
+        },
+      })
+      try {
+        await lstatDigest.fetchOrQuery({ url: `http://127.0.0.1:${httpPort}/ls1`, allowedCidrs: '127.0.0.1/32' })
+        failCacheLstat = true
+        await lstatDigest.fetchOrQuery({ url: `http://127.0.0.1:${httpPort}/ls2`, allowedCidrs: '127.0.0.1/32' })
+        const lsFiles = (await readdir(lstatFailDir)).filter((f) => /^web-[0-9a-f]{64}(?:-[0-9a-f]{16})?\.json$/.test(f))
+        assert.equal(lsFiles.length, 1, 'I06: lstat failure on existing cache file MUST refuse writing 2nd file!')
+      } finally {
+        await lstatDigest.dispose()
+        await rm(lstatFailDir, { recursive: true, force: true })
+      }
+
+      const churnDir = await mkdtemp(join(tmpdir(), 'turbo-r5-churn-'))
+      const churnDigest = new WebDigestService({ cacheDir: churnDir, maxEntries: 4 })
+      try {
+        for (let i = 0; i < 40; i++) {
+          await churnDigest.fetchOrQuery({ url: `http://127.0.0.1:${httpPort}/churn-${i}`, allowedCidrs: '127.0.0.1/32' })
+        }
+        assert.ok(
+          churnDigest.trackedDiskIndexSize <= 4,
+          `I06: keyToDiskFile leaked across 40 evicted keys: size=${churnDigest.trackedDiskIndexSize}`,
+        )
+        await churnDigest.dispose()
+        assert.equal(churnDigest.trackedDiskIndexSize, 0, 'I06: dispose() must clear keyToDiskFile to 0')
+      } finally {
+        await churnDigest.dispose()
+        await rm(churnDir, { recursive: true, force: true })
+      }
+
+      // 5e. I05: Concurrent stale revalidation failure MUST NOT delete a freshly refreshed newer disk cache version!
+      const raceDir = await mkdtemp(join(tmpdir(), 'turbo-r5-verrace-'))
+      let hopLookupMode = 'ok'
+      let releaseStaleReval = null
+      const staleRevalEntered = new Promise((r) => {
+        globalThis.__turboStaleRevalEntered = r
+      })
+      let staleGateArmed = false
+      const verServer = createServer((req, res) => {
+        if (req.url === '/v-jump') {
+          res.writeHead(302, { location: `http://vhop.example.org:${verServer.address().port}/v-final` })
+          res.end()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'text/html' })
+        res.end('<h1>Fresh Version</h1><p>must survive stale eviction</p>')
+      })
+      await new Promise((r) => verServer.listen(0, '127.0.0.1', r))
+      const raceDigest = new WebDigestService({
+        cacheDir: raceDir,
+        lookupImpl: async (host) => {
+          if (host === 'vhop.example.org' && staleGateArmed) {
+            staleGateArmed = false
+            globalThis.__turboStaleRevalEntered?.()
+            await new Promise((r) => {
+              releaseStaleReval = r
+            })
+            return [{ address: '169.254.169.254', family: 4 }]
+          }
+          if (host === 'vhop.example.org' && hopLookupMode === 'bad') {
+            return [{ address: '169.254.169.254', family: 4 }]
+          }
+          return [{ address: '127.0.0.1', family: 4 }]
+        },
+      })
+      try {
+        const vUrl = `http://vstart.example.org:${verServer.address().port}/v-jump`
+        // Populate V1 cache
+        await raceDigest.fetchOrQuery({ url: vUrl, allowedCidrs: '127.0.0.1/32' })
+        const filesAfterV1 = (await readdir(raceDir)).filter((f) => /^web-[0-9a-f]{64}-[0-9a-f]{16}\.json$/.test(f))
+        assert.equal(filesAfterV1.length, 1)
+
+        // Start Req A (hits V1, pauses inside revalidateCachedPageChain)
+        staleGateArmed = true
+        const reqAPromise = raceDigest.fetchOrQuery({ url: vUrl, allowedCidrs: '127.0.0.1/32' })
+        await staleRevalEntered
+
+        // While Req A is paused revalidating V1, Req B refreshes and writes V2!
+        hopLookupMode = 'ok'
+        await raceDigest.fetchOrQuery({ url: vUrl, refresh: true, allowedCidrs: '127.0.0.1/32' })
+        const filesAfterV2 = (await readdir(raceDir)).filter((f) => /^web-[0-9a-f]{64}-[0-9a-f]{16}\.json$/.test(f))
+        assert.equal(filesAfterV2.length, 1)
+        const v2File = filesAfterV2[0]
+        assert.notEqual(v2File, filesAfterV1[0], 'refresh must write a distinct versioned filename')
+
+        // Now switch hopLookupMode='bad' so Req A's post-eviction re-fetch also fails with SSRF_BLOCKED
+        // (so Req A does NOT write a V3), then release Req A -> its V1 eviction MUST NOT delete V2!
+        hopLookupMode = 'bad'
+        releaseStaleReval()
+        await assert.rejects(() => reqAPromise, (err) => err && err.code === 'SSRF_BLOCKED')
+        const filesAfterReqA = (await readdir(raceDir)).filter((f) => /^web-[0-9a-f]{64}-[0-9a-f]{16}\.json$/.test(f))
+        assert.deepEqual(filesAfterReqA, [v2File], 'I05: stale V1 eviction MUST NEVER delete newer V2 cache file!')
+      } finally {
+        delete globalThis.__turboStaleRevalEntered
+        verServer.close()
+        await raceDigest.dispose()
+        await rm(raceDir, { recursive: true, force: true })
+      }
     } finally {
       await digest.dispose()
     }
@@ -2255,7 +2432,8 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
       allowWebDigest: true,
       webAllowedCidrs: '127.0.0.1/32',
       maxOutputBytes: 4096,
-      helperBin: '',
+      helperBin: compiledHelperBin,
+      allowDirectExec: true,
     })
     try {
       const fetchDef = host.registeredTools.get('sora_turbo_fetch').def
@@ -2267,8 +2445,43 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
       assert.equal(out.truncated, true)
       const totalJsonBytes = Buffer.byteLength(JSON.stringify(out), 'utf8')
       assert.ok(totalJsonBytes <= 4096, `Important-04: total JSON.stringify(out) exceeded 4096B (got ${totalJsonBytes}B)`)
+      // I08: Zero ANSI/OSC ESC residue in BOTH returned content AND spill file!
+      assert.equal(out.content.includes('\x1b'), false, 'I08: secondary truncated content must have ZERO ESC residue!')
+      if (out.spillPath) {
+        const spilled = await readFile(out.spillPath, 'utf8')
+        assert.equal(spilled.includes('\x1b'), false, 'I08: web spill file must have ZERO ESC residue!')
+      }
 
-      // Important-04 (Test #6): batch top-level truncated MUST reflect child scan truncation even when rendered text is short!
+      // I08: Extreme long spillPath must be dropped so total JSON.stringify(out) STILL stays <= maxOutputBytes!
+      const deepSpillBase = await mkdtemp(join(tmpdir(), 'turbo-deep-spill-'))
+      let deepDir = deepSpillBase
+      for (let d = 0; d < 20; d++) {
+        deepDir = join(deepDir, `segment-${d}-${'p'.repeat(18)}`)
+      }
+      await mkdir(deepDir, { recursive: true, mode: 0o700 })
+      const tinyBudgetHost = createMockHost({ workspaceRoot: ws })
+      const tinyHandle = apply(tinyBudgetHost.ctx, {
+        enabled: true,
+        allowWebDigest: true,
+        webAllowedCidrs: '127.0.0.1/32',
+        maxOutputBytes: 4096,
+        spillDir: deepDir,
+        helperBin: compiledHelperBin,
+      })
+      try {
+        const tinyFetch = tinyBudgetHost.registeredTools.get('sora_turbo_fetch').def
+        const tinyOut = await tinyFetch.execute(
+          { url: `http://127.0.0.1:${httpPort}/long-title` },
+          { name: 'sora_turbo_fetch', arguments: {}, agent: { session: { id: 's', header: { cwd: ws } } }, signal: new AbortController().signal },
+        )
+        const tinyJsonBytes = Buffer.byteLength(JSON.stringify(tinyOut), 'utf8')
+        assert.ok(tinyJsonBytes <= 4096, `I08: extreme spillPath pushed JSON over 4096B (${tinyJsonBytes}B)`)
+      } finally {
+        await tinyHandle.dispose()
+        await rm(deepSpillBase, { recursive: true, force: true })
+      }
+
+      // Important-04 (Test #6): batch top-level truncated MUST reflect child scan truncation AND exec stdoutTruncated!
       for (let i = 0; i < 5; i++) {
         await writeFile(join(ws, `f-${i}.txt`), `file ${i}\n`, 'utf8')
       }
@@ -2279,6 +2492,25 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
       )
       assert.equal(childTruncOut.results[0].data.truncated, true)
       assert.equal(childTruncOut.truncated, true, 'top-level batch truncated must merge child data.truncated!')
+
+      host.setPreset('danger-full-access')
+      host.setSandboxMode('danger-full-access')
+      const execTruncOut = await batchDef.execute(
+        {
+          jobs: [
+            {
+              id: 'trunc-stdout',
+              op: 'exec',
+              program: process.execPath,
+              args: ['-e', 'process.stdout.write("A".repeat(4096))'],
+              maxOutputBytes: 512,
+            },
+          ],
+        },
+        { name: 'sora_turbo_batch', arguments: {}, agent: { session: { id: 's', header: { cwd: ws } } }, signal: new AbortController().signal },
+      )
+      assert.equal(execTruncOut.results[0].data.stdoutTruncated, true)
+      assert.equal(execTruncOut.truncated, true, 'top-level batch truncated must merge child stdoutTruncated!')
 
       // Important-05 (Test #8): execute() validates rawArgs BEFORE config override/syncConfig & enforces safe integers!
       await assert.rejects(
@@ -2340,7 +2572,27 @@ test('R2-I05 (Test #7): Controlled hanging mkdtemp + dispose() race leaves zero 
   assert.ok(createdDirPath.length > 0, 'gated mkdtemp must have created a real dir to test cleanup')
   await assert.rejects(() => access(createdDirPath), 'dir created during concurrent dispose() must be deleted from disk!')
 
-  // 2. Non-Windows rejects 0777 world-writable explicit spillDir
+  // 2. I06: When eviction unlink fails, spill manager strictly caps at MAX_SPILL_FILES (64) and refuses 65th file!
+  const quotaSpillDir = await mkdtemp(join(tmpdir(), 'turbo-spill-quota-'))
+  try {
+    const quotaMgr = new PrivateSpillManager(quotaSpillDir, {
+      unlinkImpl: async () => {
+        throw new Error('EACCES simulated spill unlink failure')
+      },
+    })
+    for (let i = 0; i < 64; i++) {
+      const p = await quotaMgr.writeSpill(`f${i}`, `payload-${i}`)
+      assert.ok(p, `expected spill file #${i + 1} within 64 limit to succeed`)
+    }
+    const denied65 = await quotaMgr.writeSpill('f64', 'must-be-refused')
+    assert.equal(denied65, null, 'I06: 65th spill file MUST be refused when unlink fails!')
+    const spillFiles = (await readdir(quotaSpillDir)).filter((f) => /^spill-.*\.txt$/.test(f))
+    assert.equal(spillFiles.length, 64, 'I06: disk spill file count must strictly remain 64')
+  } finally {
+    await rm(quotaSpillDir, { recursive: true, force: true })
+  }
+
+  // 3. Non-Windows rejects 0777 world-writable explicit spillDir
   if (process.platform !== 'win32') {
     const looseDir = await mkdtemp(join(tmpdir(), 'turbo-loose-spill-'))
     try {
@@ -2445,6 +2697,8 @@ rl.on('line', (line) => {
     const aheadHandle = apply(aheadHost.ctx, { enabled: true, cacheMaxMb: aheadCache, helperBin: aheadHelper })
     try {
       await aheadHandle.helperClient.ping()
+      const aheadPid = aheadHandle.helperClient.lastSpawnedPid
+      assert.ok(aheadPid && aheadPid > 0)
       aheadCache.set(0)
       const aheadBatch = aheadHost.registeredTools.get('sora_turbo_batch').def
       await assert.rejects(
@@ -2455,8 +2709,118 @@ rl.on('line', (line) => {
           ),
         /CONFIG_SYNC_FAILED/i,
       )
+      // N03: Confirm over-advanced ACK helper was actually terminated!
+      await new Promise((r) => setTimeout(r, 80))
+      let aheadAlive = false
+      try {
+        process.kill(aheadPid, 0)
+        aheadAlive = true
+      } catch {
+        aheadAlive = false
+      }
+      assert.equal(aheadAlive, false, `over-advanced ACK helper pid ${aheadPid} must be terminated`)
     } finally {
       await aheadHandle.dispose()
+    }
+
+    // N03: Low-generation ACK (0 < expected 2) MUST also be rejected & terminate helper!
+    const lowHelper = join(ws, 'low-cfg-helper.sh')
+    await writeFile(
+      lowHelper,
+      `#!${process.execPath}
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'ping') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 1, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    return;
+  }
+  if (req.op === 'configure') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 1, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    return;
+  }
+});
+`,
+      'utf8',
+    )
+    await chmod(lowHelper, 0o700)
+    const lowCache = makeVolatile(16)
+    const lowHost = createMockHost({ workspaceRoot: ws })
+    const lowHandle = apply(lowHost.ctx, { enabled: true, cacheMaxMb: lowCache, helperBin: lowHelper })
+    try {
+      await lowHandle.helperClient.ping()
+      const lowPid = lowHandle.helperClient.lastSpawnedPid
+      lowCache.set(0)
+      const lowBatch = lowHost.registeredTools.get('sora_turbo_batch').def
+      await assert.rejects(
+        () =>
+          lowBatch.execute(
+            { jobs: [{ id: 's-low', op: 'scan' }] },
+            { name: 'sora_turbo_batch', arguments: {}, agent: { session }, signal: new AbortController().signal },
+          ),
+        /CONFIG_SYNC_FAILED/i,
+      )
+      await new Promise((r) => setTimeout(r, 80))
+      let lowAlive = false
+      try { process.kill(lowPid, 0); lowAlive = true } catch { lowAlive = false }
+      assert.equal(lowAlive, false, `low-gen ACK helper pid ${lowPid} must be terminated`)
+    } finally {
+      await lowHandle.dispose()
+    }
+
+    // I07 (N03): Cancelled but unconfirmed in-flight `exec` followed by configure failure MUST close stdin
+    // first for clean EOF grace teardown instead of immediate SIGKILL!
+    const eofMarker = join(ws, 'stdin-eof-seen.txt')
+    const graceHelper = join(ws, 'grace-cfg-helper.sh')
+    await writeFile(
+      graceHelper,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'ping') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 1, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    return;
+  }
+  if (req.op === 'exec') {
+    // Deliberately do NOT reply yet so exec remains unconfirmed even after caller aborts!
+    return;
+  }
+  if (req.op === 'configure') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { code: 'INVALID_REQUEST', message: 'fail configure' } }) + '\\n');
+    return;
+  }
+});
+rl.on('close', () => {
+  fs.writeFileSync(${JSON.stringify(eofMarker)}, 'GRACEFUL_EOF_OK', 'utf8');
+  process.exit(0);
+});
+`,
+      'utf8',
+    )
+    await chmod(graceHelper, 0o700)
+    const graceClient = new TurboHelperClient({ helperBin: graceHelper })
+    try {
+      await graceClient.ping()
+      const execAc = new AbortController()
+      const execPromise = graceClient.call('exec', ws, { program: '/bin/sleep', args: ['10'] }, { signal: execAc.signal })
+      execPromise.catch(() => {})
+      // Yield so exec frame is dispatched, then cancel caller while helper has NOT replied yet!
+      await new Promise((r) => setTimeout(r, 30))
+      execAc.abort(new Error('cancel unconfirmed exec'))
+      await assert.rejects(() => execPromise, (err) => err && err.code === 'CANCELLED')
+
+      // Now trigger configure failure -> MUST take graceful stdin.end() path and let helper observe EOF!
+      await assert.rejects(
+        () => graceClient.syncConfig(0, 4),
+        (err) => err && (err.code === 'INVALID_REQUEST' || err.code === 'CONFIG_SYNC_FAILED'),
+      )
+      assert.equal(await readFile(eofMarker, 'utf8'), 'GRACEFUL_EOF_OK', 'I07: unconfirmed cancelled exec must trigger graceful stdin EOF before SIGKILL!')
+    } finally {
+      await graceClient.close()
     }
   } finally {
     await handle.dispose()
@@ -2475,7 +2839,11 @@ test('R2-I11 & R2-I12: Explicit missing outline targets fail job & block after o
       ['node-fallback', join(ws, 'missing-helper')],
     ]) {
       const host = createMockHost({ workspaceRoot: ws })
-      const handle = apply(host.ctx, { enabled: true, helperBin })
+      const handle = apply(host.ctx, {
+        enabled: true,
+        helperBin,
+        allowUnpinnedNodeFallback: label === 'node-fallback',
+      })
       try {
         const batchDef = host.registeredTools.get('sora_turbo_batch').def
         const res = await batchDef.execute(

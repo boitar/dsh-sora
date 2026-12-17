@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -16,6 +18,8 @@ import (
 const (
 	// MaxFrameBytes bounds a single JSON-lines request or response frame (16 MiB).
 	MaxFrameBytes = 16 * 1024 * 1024
+	// MaxPriorityQueuedBytes bounds total buffered bytes waiting in frameWriter's priority lane (1 MiB, I02).
+	MaxPriorityQueuedBytes = 1 << 20
 	// MaxRequestIDLen bounds request ID length to prevent memory abuse.
 	MaxRequestIDLen = 128
 	// MaxInflightRequests bounds concurrent non-cancel requests in ServeLoop.
@@ -229,23 +233,26 @@ func readLineBounded(r *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 // frameWriter serializes concurrent JSON-lines writes onto stdout with a
-// dedicated high-priority lane for cancel responses and abortable shutdown so
-// stalled stdout pipes can never deadlock ServeLoop teardown (R2-I09).
+// dedicated high-priority lane for cancel/error responses, cumulative priority
+// byte caps (I02), and interruptible writer shutdown so stalled stdout pipes
+// never leak goroutines or deadlock ServeLoop teardown (R2-I09, Blocking-06, I03).
 type frameWriter struct {
-	w         io.Writer
-	priority  chan writeJob
-	normal    chan writeJob
-	stopCh    chan struct{}
-	done      chan struct{}
-	stopOnce  sync.Once
-	closeOnce sync.Once
-	errMu     sync.Mutex
-	writeErr  error
+	w             io.Writer
+	priority      chan writeJob
+	normal        chan writeJob
+	priorityBytes atomic.Int64
+	stopCh        chan struct{}
+	done          chan struct{}
+	stopOnce      sync.Once
+	closeOnce     sync.Once
+	errMu         sync.Mutex
+	writeErr      error
 }
 
 type writeJob struct {
-	data []byte
-	done chan error
+	data     []byte
+	done     chan error
+	prioSize int64
 }
 
 func newFrameWriter(w io.Writer) *frameWriter {
@@ -260,8 +267,51 @@ func newFrameWriter(w io.Writer) *frameWriter {
 	return fw
 }
 
+func (fw *frameWriter) tryReservePriorityBytes(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	for {
+		cur := fw.priorityBytes.Load()
+		if cur+n > MaxPriorityQueuedBytes {
+			return false
+		}
+		if fw.priorityBytes.CompareAndSwap(cur, cur+n) {
+			return true
+		}
+	}
+}
+
+func (fw *frameWriter) releasePriorityBytes(n int64) {
+	if n <= 0 {
+		return
+	}
+	fw.priorityBytes.Add(-n)
+}
+
+func (fw *frameWriter) drainPriorityAccounting() {
+	for {
+		select {
+		case job := <-fw.priority:
+			fw.releasePriorityBytes(job.prioSize)
+			if job.done != nil {
+				if prev := fw.currentErr(); prev != nil {
+					job.done <- prev
+				} else {
+					job.done <- io.ErrClosedPipe
+				}
+			}
+		default:
+			return
+		}
+	}
+}
+
 func (fw *frameWriter) loop() {
-	defer close(fw.done)
+	defer func() {
+		fw.drainPriorityAccounting()
+		close(fw.done)
+	}()
 	for {
 		// Always drain high-priority lane (cancel responses) before normal frames.
 		select {
@@ -271,6 +321,7 @@ func (fw *frameWriter) loop() {
 			if !ok {
 				return
 			}
+			fw.releasePriorityBytes(job.prioSize)
 			fw.deliver(job)
 			continue
 		default:
@@ -282,6 +333,7 @@ func (fw *frameWriter) loop() {
 			if !ok {
 				return
 			}
+			fw.releasePriorityBytes(job.prioSize)
 			fw.deliver(job)
 		case job, ok := <-fw.normal:
 			if !ok {
@@ -293,6 +345,7 @@ func (fw *frameWriter) loop() {
 						if !pok {
 							return
 						}
+						fw.releasePriorityBytes(p.prioSize)
 						fw.deliver(p)
 					default:
 						return
@@ -352,8 +405,19 @@ func (fw *frameWriter) currentErr() error {
 	return fw.writeErr
 }
 
+func (fw *frameWriter) interruptBlockedWriter() {
+	if dl, ok := fw.w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = dl.SetWriteDeadline(time.Now())
+	}
+	// Close non-stdio closer targets (e.g. io.PipeWriter) to deterministically unblock
+	// a stalled Write() call so the writer goroutine exits cleanly without leaking (I03).
+	if c, ok := fw.w.(io.Closer); ok && fw.w != os.Stdout && fw.w != os.Stderr {
+		_ = c.Close()
+	}
+}
+
 // Abort immediately unblocks all queued and waiting writers so shutdown never
-// deadlocks on a stalled stdout pipe (R2-I09).
+// deadlocks on a stalled stdout pipe (R2-I09, I03).
 func (fw *frameWriter) Abort(err error) {
 	if err == nil {
 		err = io.ErrClosedPipe
@@ -364,15 +428,26 @@ func (fw *frameWriter) Abort(err error) {
 	})
 }
 
+func safeFallbackResponseID(id string) string {
+	if len(id) > 64 {
+		return ""
+	}
+	return id
+}
+
 func encodeFrame(resp Response) ([]byte, error) {
 	encoded, err := json.Marshal(resp)
 	if err != nil {
+		errMsg := fmt.Sprintf("marshal response: %v", err)
+		if len(errMsg) > 512 {
+			errMsg, _ = truncateUTF8Bytes(errMsg, 512)
+		}
 		fallback := Response{
-			ID: resp.ID,
+			ID: safeFallbackResponseID(resp.ID),
 			OK: false,
 			Error: &ErrorPayload{
 				Code:    CodeIOError,
-				Message: fmt.Sprintf("marshal response: %v", err),
+				Message: errMsg,
 			},
 		}
 		encoded, err = json.Marshal(fallback)
@@ -382,7 +457,7 @@ func encodeFrame(resp Response) ([]byte, error) {
 	}
 	if len(encoded) > MaxFrameBytes {
 		fallback := Response{
-			ID: resp.ID,
+			ID: safeFallbackResponseID(resp.ID),
 			OK: false,
 			Error: &ErrorPayload{
 				Code:    CodeFrameTooLarge,
@@ -392,6 +467,10 @@ func encodeFrame(resp Response) ([]byte, error) {
 		encoded, err = json.Marshal(fallback)
 		if err != nil {
 			return nil, err
+		}
+		// Re-verify fallback frame itself respects MaxFrameBytes (I02).
+		if len(encoded) > MaxFrameBytes {
+			return nil, errFrameTooLarge
 		}
 	}
 	return append(encoded, '\n'), nil
@@ -414,8 +493,9 @@ func (fw *frameWriter) WritePriorityContext(ctx context.Context, resp Response) 
 }
 
 // TryEnqueuePriority attempts a strictly non-blocking enqueue onto the priority
-// lane so ServeLoop's read loop NEVER blocks on a stalled stdout pipe (Blocking-06).
-// Returns false if the writer is stopped/errored or the priority queue is saturated.
+// lane bounded by BOTH 64 entries AND MaxPriorityQueuedBytes (1 MiB), so
+// ServeLoop's read loop NEVER blocks or buffers unbounded bytes on a stalled
+// stdout pipe (Blocking-06, I02).
 func (fw *frameWriter) TryEnqueuePriority(resp Response) bool {
 	if fw.currentErr() != nil {
 		return false
@@ -432,15 +512,22 @@ func (fw *frameWriter) TryEnqueuePriority(resp Response) bool {
 		fw.recordErr(err)
 		return false
 	}
-	job := writeJob{data: encoded, done: nil}
+	sz := int64(len(encoded))
+	if !fw.tryReservePriorityBytes(sz) {
+		return false
+	}
+	job := writeJob{data: encoded, done: nil, prioSize: sz}
 	select {
 	case <-fw.stopCh:
+		fw.releasePriorityBytes(sz)
 		return false
 	case <-fw.done:
+		fw.releasePriorityBytes(sz)
 		return false
 	case fw.priority <- job:
 		return true
 	default:
+		fw.releasePriorityBytes(sz)
 		return false
 	}
 }
@@ -457,21 +544,29 @@ func (fw *frameWriter) writeLane(ctx context.Context, resp Response, highPriorit
 		return err
 	}
 	doneCh := make(chan error, 1)
-	job := writeJob{data: encoded, done: doneCh}
 	if highPriority {
+		sz := int64(len(encoded))
+		if !fw.tryReservePriorityBytes(sz) {
+			return io.ErrClosedPipe
+		}
+		job := writeJob{data: encoded, done: doneCh, prioSize: sz}
 		select {
 		case fw.priority <- job:
 		case <-ctx.Done():
+			fw.releasePriorityBytes(sz)
 			return ctx.Err()
 		case <-fw.stopCh:
+			fw.releasePriorityBytes(sz)
 			if e := fw.currentErr(); e != nil {
 				return e
 			}
 			return io.ErrClosedPipe
 		case <-fw.done:
+			fw.releasePriorityBytes(sz)
 			return io.ErrClosedPipe
 		}
 	} else {
+		job := writeJob{data: encoded, done: doneCh}
 		select {
 		case fw.normal <- job:
 		case <-ctx.Done():
@@ -505,10 +600,17 @@ func (fw *frameWriter) Close() {
 		fw.stopOnce.Do(func() {
 			close(fw.stopCh)
 		})
-		// Wait briefly for loop exit without hanging forever if fw.w.Write is blocked on an unread pipe.
+		// Give a brief grace window for in-flight write to complete; if still stuck
+		// on a blocked pipe, actively interrupt the underlying writer so loop() exits cleanly (I03).
 		select {
 		case <-fw.done:
-		case <-time.After(150 * time.Millisecond):
+			return
+		case <-time.After(80 * time.Millisecond):
+		}
+		fw.interruptBlockedWriter()
+		select {
+		case <-fw.done:
+		case <-time.After(80 * time.Millisecond):
 		}
 	})
 }

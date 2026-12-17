@@ -133,20 +133,27 @@ func isWindowsDriveRelativePath(p string) bool {
 	return len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':' && (len(p) == 2 || (p[2] != '\\' && p[2] != '/'))
 }
 
-// isStrictWindowsAbsDir reports whether dir is an unambiguous absolute Windows
-// directory (`X:\...` or `\\server\share...`), rejecting `.`, `..`, relative
-// directories, drive-relative paths (`C:foo`), and root-relative `\foo` paths.
-func isStrictWindowsAbsDir(dir string) bool {
-	if len(dir) < 3 {
+// isStrictWindowsAbsPath reports whether p (after FromSlash) is an unambiguous
+// local Windows drive-letter absolute path (`X:\...`), explicitly rejecting:
+// - Device namespaces (`\\?\`, `\\.\`)
+// - UNC / network paths (`\\server\share`, malformed `\\i\..\c$`, `\\..\..\a`, `\\server`)
+// - Drive-relative (`C:foo.exe`), root-relative (`\foo.exe`), and relative paths
+// - Embedded NUL or ADS colons after index 1 (B01, Blocking-02).
+func isStrictWindowsAbsPath(p string) bool {
+	if len(p) < 3 {
 		return false
 	}
-	if isASCIIAlpha(dir[0]) && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/') {
-		return true
+	if strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, `//`) {
+		return false
 	}
-	if strings.HasPrefix(dir, `\\`) && len(dir) > 2 {
-		return true
+	if !isASCIIAlpha(p[0]) || p[1] != ':' || p[2] != '\\' {
+		return false
 	}
-	return false
+	// Disallow NUL bytes or alternate-data-stream colons after the drive specifier.
+	if strings.ContainsRune(p, 0) || strings.ContainsRune(p[2:], ':') {
+		return false
+	}
+	return true
 }
 
 // isSafeWindowsPathExt validates a single PATHEXT entry: must start with '.',
@@ -213,15 +220,22 @@ func findExecutableCandidate(base string, exts []string) (string, bool) {
 }
 
 // resolveWindowsExecutable deterministically resolves program to an absolute
-// path before CreateProcessW (R2-B03, Blocking-02):
-// - Rejects drive-relative paths like `C:foo.exe` fail-closed.
+// drive-qualified path before CreateProcessW (R2-B03, Blocking-02, B01):
+// - Rejects device namespaces (`\\?\`, `\\.\`), all UNC paths (including malformed
+//   `\\i\..\c$`, `\\..\..\a`, `\\server`), drive-relative (`C:foo.exe`), and root-relative (`\foo.exe`).
+// - Re-validates `isStrictWindowsAbsPath(cleaned) && filepath.IsAbs(cleaned)` AFTER `filepath.Clean`.
 // - Relative paths with separators (e.g. "./bin/foo.exe") resolve against verified `dirFinal`,
 //   NOT the helper's own current directory.
-// - Bare command names search ONLY unambiguous absolute directories in sanitized `env` PATH
-//   (skipping `.`, `..`, empty, relative, and drive-relative PATH entries; NEVER calling filepath.Abs).
+// - Bare command names search ONLY unambiguous drive-letter absolute directories in sanitized
+//   `env` PATH (skipping `.`, `..`, empty, relative, drive-relative, and UNC entries; NEVER calling filepath.Abs).
 func resolveWindowsExecutable(program, dirFinal string, env []string) (string, error) {
 	exts := parseWindowsPathExts(env)
 	normalized := filepath.FromSlash(program)
+
+	// Explicitly reject device namespaces (`\\?\`, `\\.\`) and all UNC paths (B01).
+	if strings.HasPrefix(normalized, `\\`) {
+		return "", protoErr(CodeInvalidPath, "UNC or device-namespace executable path %q is disallowed on Windows", program)
+	}
 
 	// Explicitly reject ambiguous Windows drive-relative paths (`C:foo.exe`, `C:`) (Blocking-02).
 	if isWindowsDriveRelativePath(normalized) {
@@ -229,13 +243,16 @@ func resolveWindowsExecutable(program, dirFinal string, env []string) (string, e
 	}
 
 	// Reject root-relative paths like `\foo.exe` that depend on process current drive.
-	if strings.HasPrefix(normalized, `\`) && !strings.HasPrefix(normalized, `\\`) {
+	if strings.HasPrefix(normalized, `\`) {
 		return "", protoErr(CodeInvalidPath, "drive-root-relative executable path %q is disallowed on Windows", program)
 	}
 
-	// Unambiguous absolute path (`X:\...` or `\\...`)
-	if isStrictWindowsAbsDir(normalized) || filepath.IsAbs(normalized) {
+	// Unambiguous drive-letter absolute path (`X:\...`) with mandatory post-Clean re-validation (B01).
+	if isStrictWindowsAbsPath(normalized) {
 		cleaned := filepath.Clean(normalized)
+		if !isStrictWindowsAbsPath(cleaned) || !filepath.IsAbs(cleaned) {
+			return "", protoErr(CodeInvalidPath, "normalized executable path %q is not a strict absolute Windows path", program)
+		}
 		if found, ok := findExecutableCandidate(cleaned, exts); ok {
 			return found, nil
 		}
@@ -244,7 +261,13 @@ func resolveWindowsExecutable(program, dirFinal string, env []string) (string, e
 
 	// Relative path containing separator -> anchor strictly to verified child cwd `dirFinal` (R2-B03).
 	if strings.ContainsAny(program, `\/`) {
+		if strings.ContainsRune(program, ':') {
+			return "", protoErr(CodeInvalidPath, "invalid colon in relative executable path %q", program)
+		}
 		joined := filepath.Clean(filepath.Join(dirFinal, normalized))
+		if !isStrictWindowsAbsPath(joined) || !filepath.IsAbs(joined) {
+			return "", protoErr(CodeInvalidPath, "resolved executable path %q escaped strict drive-absolute form", program)
+		}
 		if found, ok := findExecutableCandidate(joined, exts); ok {
 			return found, nil
 		}
@@ -256,7 +279,7 @@ func resolveWindowsExecutable(program, dirFinal string, env []string) (string, e
 		return "", protoErr(CodeInvalidPath, "invalid executable name %q", program)
 	}
 
-	// Bare command name -> search ONLY strictly absolute directories in sanitized PATH (Blocking-02).
+	// Bare command name -> search ONLY strictly drive-absolute directories in sanitized PATH (Blocking-02, B01).
 	pathVal := ""
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
@@ -274,12 +297,19 @@ func resolveWindowsExecutable(program, dirFinal string, env []string) (string, e
 			continue
 		}
 		dir = filepath.FromSlash(dir)
-		if isWindowsDriveRelativePath(dir) || !isStrictWindowsAbsDir(dir) || !filepath.IsAbs(dir) {
-			// Skip relative / drive-relative / root-relative PATH entries (never fall back to helper cwd!).
+		if isWindowsDriveRelativePath(dir) || !isStrictWindowsAbsPath(dir) || !filepath.IsAbs(dir) {
+			// Skip relative / drive-relative / root-relative / UNC PATH entries (never fall back to helper cwd!).
 			continue
 		}
 		cleanedDir := filepath.Clean(dir)
-		if found, ok := findExecutableCandidate(filepath.Join(cleanedDir, normalized), exts); ok {
+		if !isStrictWindowsAbsPath(cleanedDir) || !filepath.IsAbs(cleanedDir) {
+			continue
+		}
+		candBase := filepath.Clean(filepath.Join(cleanedDir, normalized))
+		if !isStrictWindowsAbsPath(candBase) || !filepath.IsAbs(candBase) {
+			continue
+		}
+		if found, ok := findExecutableCandidate(candBase, exts); ok {
 			return found, nil
 		}
 	}

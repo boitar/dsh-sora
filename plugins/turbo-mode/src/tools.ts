@@ -39,7 +39,7 @@ import {
   type TurboBatchJobOutcome,
   type TurboBatchRunResult,
 } from './engine/dag.ts'
-import { finalizeBudgetedOutput, truncateUtf8Bytes, type PrivateSpillManager } from './output.ts'
+import { finalizeBudgetedOutput, stripAnsiAndOsc, truncateUtf8Bytes, type PrivateSpillManager } from './output.ts'
 import {
   checkTurboBatchPermission,
   checkTurboFetchPermission,
@@ -367,6 +367,7 @@ export interface RegisterTurboToolsDeps {
   readonly concurrencyPool: GlobalConcurrencyPool
   readonly lifecycleSignal: AbortSignal
   readonly requireTurboHelper?: boolean
+  readonly allowUnpinnedNodeFallback?: boolean
 }
 
 export interface RegisteredTurboTools {
@@ -381,7 +382,18 @@ export interface RegisteredTurboTools {
  * with step-time `when` predicates and strict enforced JSON Schema contracts.
  */
 export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurboTools {
-  const { ctx, tools, readConfig, helperClient, webDigest, spillManager, concurrencyPool, lifecycleSignal, requireTurboHelper } = deps
+  const {
+    ctx,
+    tools,
+    readConfig,
+    helperClient,
+    webDigest,
+    spillManager,
+    concurrencyPool,
+    lifecycleSignal,
+    requireTurboHelper,
+    allowUnpinnedNodeFallback,
+  } = deps
 
   const batchTool = createTool({
     name: 'sora_turbo_batch',
@@ -574,6 +586,7 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
           signal: fusedSignal,
           authorizeExec,
           requireTurboHelper,
+          allowUnpinnedNodeFallback,
           concurrencyPool,
         },
       )
@@ -692,11 +705,15 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         signal: fusedSignal,
       })
 
+      // Sanitize ANSI/OSC control sequences ONCE so spill files AND secondary
+      // budget truncation share identical clean text with 0 ESC/OSC residue (I08).
+      const sanitizedContent = stripAnsiAndOsc(res.content)
+
       // Enforce strict total serialized JSON byte budget <= cfg.maxOutputBytes,
-      // accounting for JSON string escaping expansion (e.g. `"` -> `\"`) (R2-I12, Important-04).
+      // accounting for JSON string escaping expansion (e.g. `"` -> `\"`) and extreme spillPath length (Important-04, I08).
       const hardTotalBytes = cfg.maxOutputBytes
       const maxTitleBytes = Math.min(256, Math.max(64, Math.floor(hardTotalBytes / 8)))
-      const boundedTitle = truncateUtf8Bytes(res.title, maxTitleBytes)
+      const boundedTitle = truncateUtf8Bytes(stripAnsiAndOsc(res.title), maxTitleBytes)
       const boundedUrl = truncateUtf8Bytes(res.url, 1024)
       const boundedFinalUrl = truncateUtf8Bytes(res.finalUrl, 1024)
       let titleText = boundedTitle.text
@@ -711,13 +728,13 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         256
       const initialContentBudget = Math.max(256, hardTotalBytes - metaBytes)
 
-      const budgeted = await finalizeBudgetedOutput(res.content, {
+      const budgeted = await finalizeBudgetedOutput(sanitizedContent, {
         maxOutputBytes: initialContentBudget,
         label: 'turbo-fetch',
         spillManager,
       })
       let contentText = budgeted.text
-      let spillPath = budgeted.spillPath
+      let spillPath: string | null = budgeted.spillPath
       if (budgeted.truncated) wasTruncated = true
 
       const buildFetchPayload = () => ({
@@ -737,9 +754,8 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
       if (Buffer.byteLength(JSON.stringify(outPayload), 'utf8') > hardTotalBytes) {
         wasTruncated = true
         if (!spillPath) {
-          spillPath = await spillManager.writeSpill('turbo-fetch', res.content)
+          spillPath = await spillManager.writeSpill('turbo-fetch', sanitizedContent)
         }
-        // First ensure empty-content envelope fits by shrinking title/url if needed.
         const emptyEnvelopeBytes = () =>
           Buffer.byteLength(
             JSON.stringify({
@@ -756,19 +772,26 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
             }),
             'utf8',
           )
-        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(titleText, 'utf8') > 32) {
-          titleText = truncateUtf8Bytes(titleText, Math.floor(Buffer.byteLength(titleText, 'utf8') / 2)).text
+        // Drop optional spillPath first if an extreme spillPath prevents envelope from fitting (I08).
+        if (spillPath && emptyEnvelopeBytes() > hardTotalBytes) {
+          spillPath = null
         }
-        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(finalUrlText, 'utf8') > 64) {
-          finalUrlText = truncateUtf8Bytes(finalUrlText, Math.floor(Buffer.byteLength(finalUrlText, 'utf8') / 2)).text
+        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(titleText, 'utf8') > 0) {
+          const cur = Buffer.byteLength(titleText, 'utf8')
+          titleText = truncateUtf8Bytes(titleText, Math.floor(cur / 2)).text
         }
-        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(urlText, 'utf8') > 64) {
-          urlText = truncateUtf8Bytes(urlText, Math.floor(Buffer.byteLength(urlText, 'utf8') / 2)).text
+        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(finalUrlText, 'utf8') > 0) {
+          const cur = Buffer.byteLength(finalUrlText, 'utf8')
+          finalUrlText = truncateUtf8Bytes(finalUrlText, Math.floor(cur / 2)).text
+        }
+        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(urlText, 'utf8') > 0) {
+          const cur = Buffer.byteLength(urlText, 'utf8')
+          urlText = truncateUtf8Bytes(urlText, Math.floor(cur / 2)).text
         }
 
-        // Binary-search exact UTF-8 byte cap for contentText so final JSON.stringify strictly <= hardTotalBytes!
+        // Binary-search exact UTF-8 byte cap on sanitizedContent so JSON.stringify strictly <= hardTotalBytes!
         const suffix = spillPath ? `\n[truncated; full: ${spillPath}]` : '\n[truncated]'
-        const candidateSource = res.content
+        const candidateSource = sanitizedContent
         const fitsWith = (text: string): boolean => {
           contentText = text
           return Buffer.byteLength(JSON.stringify(buildFetchPayload()), 'utf8') <= hardTotalBytes
@@ -791,6 +814,13 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         }
         contentText = bestText
         outPayload = buildFetchPayload()
+
+        // Final absolute safety check: drop spillPath if still over budget.
+        if (spillPath && Buffer.byteLength(JSON.stringify(outPayload), 'utf8') > hardTotalBytes) {
+          spillPath = null
+          contentText = ''
+          outPayload = buildFetchPayload()
+        }
       }
 
       return outPayload

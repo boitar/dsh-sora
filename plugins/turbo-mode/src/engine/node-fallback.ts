@@ -1230,6 +1230,11 @@ export async function nodeOutline(
         if (!explicit && symbols.length === 0) return
         rawFiles[idx] = { path: rel, language: lang, totalLines: lines.length, symbols }
       } catch (err) {
+        // Propagate regex engine errors (e.g. REGEX_REQUIRES_TURBO_HELPER on step-budget overflow)
+        // instead of swallowing or rewriting them as IO_ERROR (I04)!
+        if (err instanceof LinearRegexError) {
+          throw new NodeEngineError(err.code, err.message)
+        }
         if (explicit) {
           rawFiles[idx] = {
             path: rel,

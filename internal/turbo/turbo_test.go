@@ -671,12 +671,12 @@ func TestServeLoopRejectsEmptyIDOversizedIDAndOversizedFrame(t *testing.T) {
 		t.Fatalf("expected INVALID_REQUEST for empty ID, got %+v", rEmpty)
 	}
 
-	// 2. Over-length ID rejected (I12).
+	// 2. Over-length ID rejected and NEVER echoed back in error frame (I12, I02).
 	longID := strings.Repeat("a", MaxRequestIDLen+10)
 	_, _ = stdinW.Write([]byte(`{"id":"` + longID + `","op":"ping"}` + "\n"))
 	rLong := <-responses
-	if rLong.OK || rLong.Error == nil || rLong.Error.Code != CodeInvalidRequest {
-		t.Fatalf("expected INVALID_REQUEST for oversized ID, got %+v", rLong)
+	if rLong.OK || rLong.Error == nil || rLong.Error.Code != CodeInvalidRequest || rLong.ID != "" {
+		t.Fatalf("expected INVALID_REQUEST with empty ID for oversized ID, got %+v", rLong)
 	}
 
 	// 3. Oversized frame (> MaxFrameBytes) rejected cleanly without killing loop (I12).
@@ -815,9 +815,11 @@ func TestServeLoopBlockedStdoutExitsCleanlyOnStdinEOF(t *testing.T) {
 }
 
 func TestServeLoopBlockedStdoutAllErrorPathsExitFast(t *testing.T) {
-	// Blocking-06: With a completely unread/blocked stdout pipe, readLoop MUST NEVER block
-	// when receiving pings, malformed JSON, empty ID, duplicate ID, 17 concurrent requests
-	// (HELPER_BUSY), and 33 concurrent cancels; closing stdin exits cleanly in < 1.5s!
+	// Blocking-06, I02, I03 (Test #3): With a completely unread/blocked stdout pipe,
+	// send writes from a goroutine under an end-to-end 1500ms timeout covering:
+	// initial ping -> duplicate ID BEFORE hitting 16-slot limit -> malformed JSON ->
+	// empty ID -> 18 normal requests (HELPER_BUSY) -> 80+ saturated cancel/error frames
+	// that overflow the 64-entry priority queue and trigger immediate io.ErrClosedPipe abort!
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 	defer stdoutR.Close()
@@ -829,38 +831,81 @@ func TestServeLoopBlockedStdoutAllErrorPathsExitFast(t *testing.T) {
 		_ = stdoutW.Close()
 	}()
 
-	send := func(line string) {
-		_, _ = stdinW.Write([]byte(line + "\n"))
-	}
-
-	// Fill stdout pipe with an initial ping, then hammer EVERY synchronous readLoop error path!
-	send(`{"id":"init-ping","op":"ping"}`)
-	time.Sleep(25 * time.Millisecond)
-
-	// Malformed JSON + empty ID
-	send(`{not-valid-json`)
-	send(`{"id":"","op":"ping"}`)
-
-	// Duplicate ID + 17 normal requests exceeding MaxInflightRequests (16 -> HELPER_BUSY)
-	for i := 0; i < 18; i++ {
-		send(fmt.Sprintf(`{"id":"burst-%d","op":"ping"}`, i))
-	}
-	send(`{"id":"burst-0","op":"ping"}`)
-
-	// 33 concurrent cancel frames exceeding MaxInflightCancels (32 -> saturated cancel busy)
-	for i := 0; i < 35; i++ {
-		send(fmt.Sprintf(`{"id":"c-%d","op":"cancel","payload":{"targetId":"burst-0"}}`, i))
-	}
-
 	start := time.Now()
-	_ = stdinW.Close()
+	go func() {
+		defer stdinW.Close()
+		send := func(line string) bool {
+			_, err := stdinW.Write([]byte(line + "\n"))
+			return err == nil
+		}
+		if !send(`{"id":"init-ping","op":"ping"}`) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+
+		// Hit DUPLICATE_ID while inflight < 16 (before HELPER_BUSY triggers!)
+		if !send(`{"id":"dup-target","op":"ping"}`) {
+			return
+		}
+		if !send(`{"id":"dup-target","op":"ping"}`) {
+			return
+		}
+
+		// Malformed JSON + empty ID + oversized ID
+		if !send(`{not-valid-json`) {
+			return
+		}
+		if !send(`{"id":"","op":"ping"}`) {
+			return
+		}
+		if !send(`{"id":"` + strings.Repeat("z", MaxRequestIDLen+16) + `","op":"ping"}`) {
+			return
+		}
+
+		// Fill 16+ inflight requests to trigger HELPER_BUSY
+		for i := 0; i < 20; i++ {
+			if !send(fmt.Sprintf(`{"id":"burst-%d","op":"ping"}`, i)) {
+				return
+			}
+		}
+
+		// Saturate 32 cancel slots + overflow 64-entry priority lane -> must abort ServeLoop!
+		for i := 0; i < 90; i++ {
+			if !send(fmt.Sprintf(`{"id":"c-%d","op":"cancel","payload":{"targetId":"dup-target"}}`, i)) {
+				return
+			}
+		}
+	}()
+
 	select {
-	case <-loopDone:
+	case err := <-loopDone:
+		if err == nil {
+			t.Fatalf("expected non-nil broken-pipe abort error when priority queue overflows on blocked stdout, got nil")
+		}
 	case <-time.After(1500 * time.Millisecond):
+		_ = stdinW.Close()
 		t.Fatalf("ServeLoop hung under blocked stdout + error/busy/cancel storm!")
 	}
 	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
-		t.Fatalf("ServeLoop blocked-stdout teardown took too long: %s", elapsed)
+		t.Fatalf("ServeLoop blocked-stdout storm took too long: %s", elapsed)
+	}
+
+	// I03: RunHelper with invalid startup flag on blocked stdout must exit code 2 quickly without hanging!
+	badInR, badInW := io.Pipe()
+	badOutR, badOutW := io.Pipe()
+	defer badInW.Close()
+	defer badOutR.Close()
+	badDone := make(chan int, 1)
+	go func() {
+		badDone <- RunHelper([]string{"--definitely-invalid-flag"}, badInR, badOutW)
+	}()
+	select {
+	case code := <-badDone:
+		if code != 2 {
+			t.Fatalf("expected exit code 2 for invalid helper flags, got %d", code)
+		}
+	case <-time.After(1000 * time.Millisecond):
+		t.Fatalf("RunHelper hung on invalid startup flag with blocked stdout!")
 	}
 }
 
@@ -961,38 +1006,68 @@ func TestMainGoStartBackendASTUnconditionallyRequiresTurboHelper(t *testing.T) {
 		t.Fatalf("could not find startBackend closure in cmd/dsh-sora/main.go")
 	}
 
-	unconditionalRequireFound := false
-	extraEnvWired := false
+	// Test #1 (Data-flow AST check): verify the exact variable initialized with
+	// `"DSH_SORA_REQUIRE_TURBO_HELPER=1"` at top-level block scope is preserved
+	// (never overwritten except by `append(envVar, ...)`) and flows directly into `ExtraEnv: <envVar>`.
+	envVarName := ""
+	extraEnvWiredToSameVar := false
 	for _, stmt := range startBackendBody.List {
-		// Check top-level (unconditional, non-IfStmt) statement initializing DSH_SORA_REQUIRE_TURBO_HELPER=1.
-		if _, isIf := stmt.(*ast.IfStmt); !isIf {
+		if assign, ok := stmt.(*ast.AssignStmt); ok && len(assign.Lhs) == 1 && len(assign.Rhs) == 1 {
+			if lhsIdent, ok := assign.Lhs[0].(*ast.Ident); ok {
+				if comp, ok := assign.Rhs[0].(*ast.CompositeLit); ok {
+					for _, elt := range comp.Elts {
+						if lit, ok := elt.(*ast.BasicLit); ok && lit.Value == `"DSH_SORA_REQUIRE_TURBO_HELPER=1"` {
+							envVarName = lhsIdent.Name
+						}
+					}
+				}
+			}
+		}
+		if envVarName != "" {
+			// Ensure no nested statement overwrites envVarName with anything other than `append(envVarName, ...)`
 			ast.Inspect(stmt, func(n ast.Node) bool {
-				lit, ok := n.(*ast.BasicLit)
-				if ok && lit.Value == `"DSH_SORA_REQUIRE_TURBO_HELPER=1"` {
-					unconditionalRequireFound = true
+				assign, ok := n.(*ast.AssignStmt)
+				if !ok || assign.Tok == token.DEFINE || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+					return true
+				}
+				lhsIdent, ok := assign.Lhs[0].(*ast.Ident)
+				if !ok || lhsIdent.Name != envVarName {
+					return true
+				}
+				call, ok := assign.Rhs[0].(*ast.CallExpr)
+				if !ok {
+					t.Fatalf("%s was overwritten with non-append expression in startBackend", envVarName)
+				}
+				fnIdent, ok := call.Fun.(*ast.Ident)
+				if !ok || fnIdent.Name != "append" || len(call.Args) < 1 {
+					t.Fatalf("%s was overwritten with non-append call in startBackend", envVarName)
+				}
+				arg0, ok := call.Args[0].(*ast.Ident)
+				if !ok || arg0.Name != envVarName {
+					t.Fatalf("append into %s did not preserve original %s slice", envVarName, envVarName)
+				}
+				return true
+			})
+			// Verify harness.Options binds `ExtraEnv: <envVarName>`
+			ast.Inspect(stmt, func(n ast.Node) bool {
+				kv, ok := n.(*ast.KeyValueExpr)
+				if !ok {
+					return true
+				}
+				key, ok := kv.Key.(*ast.Ident)
+				val, vok := kv.Value.(*ast.Ident)
+				if ok && vok && key.Name == "ExtraEnv" && val.Name == envVarName {
+					extraEnvWiredToSameVar = true
 					return false
 				}
 				return true
 			})
 		}
-		// Check harness.Options sets ExtraEnv field.
-		ast.Inspect(stmt, func(n ast.Node) bool {
-			kv, ok := n.(*ast.KeyValueExpr)
-			if !ok {
-				return true
-			}
-			key, ok := kv.Key.(*ast.Ident)
-			if ok && key.Name == "ExtraEnv" {
-				extraEnvWired = true
-				return false
-			}
-			return true
-		})
 	}
-	if !unconditionalRequireFound {
-		t.Fatalf("startBackend must unconditionally set DSH_SORA_REQUIRE_TURBO_HELPER=1 outside any if-branch")
+	if envVarName == "" {
+		t.Fatalf("startBackend must unconditionally initialize a top-level slice variable with DSH_SORA_REQUIRE_TURBO_HELPER=1")
 	}
-	if !extraEnvWired {
-		t.Fatalf("startBackend must wire ExtraEnv into harness.Options")
+	if !extraEnvWiredToSameVar {
+		t.Fatalf("startBackend must wire ExtraEnv: %s directly into harness.Options", envVarName)
 	}
 }

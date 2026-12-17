@@ -83,11 +83,14 @@ async function assertOwnedPrivateDir(dirPath: string, expected?: DirIdentity | n
 export interface PrivateSpillManagerOptions {
   /** Optional mkdtemp hook for deterministic init+dispose race tests. */
   readonly mkdtempImpl?: typeof mkdtemp
+  /** Optional unlink hook for deterministic spill quota failure tests (I06). */
+  readonly unlinkImpl?: typeof unlink
 }
 
 export class PrivateSpillManager {
   private readonly explicitDir: string | null
   private readonly mkdtempImpl: typeof mkdtemp
+  private readonly unlinkImpl: typeof unlink
   private ownedDir: string | null = null
   private pinnedId: DirIdentity | null = null
   private dirInitPromise: Promise<string> | null = null
@@ -98,6 +101,7 @@ export class PrivateSpillManager {
   constructor(explicitDir?: string, options?: PrivateSpillManagerOptions) {
     this.explicitDir = typeof explicitDir === 'string' && explicitDir.trim().length > 0 ? explicitDir : null
     this.mkdtempImpl = options?.mkdtempImpl ?? mkdtemp
+    this.unlinkImpl = options?.unlinkImpl ?? unlink
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -166,9 +170,14 @@ export class PrivateSpillManager {
           this.lastCleanupAt = now
           await cleanupExpiredSpills(dir, ttlMs, now)
         }
-        // Reserve exact incomingBytes BEFORE writing so disk usage never exceeds ceiling (R2-I12).
-        await enforceSpillQuota(dir, MAX_SPILL_FILES - 1, Math.max(0, MAX_SPILL_TOTAL_BYTES - incomingBytes))
-        if (this.disposed) return null
+        // Reserve exact incomingBytes BEFORE writing; refuse write if quota cannot be met (R2-I12, I06).
+        const hasQuota = await enforceSpillQuota(
+          dir,
+          MAX_SPILL_FILES - 1,
+          Math.max(0, MAX_SPILL_TOTAL_BYTES - incomingBytes),
+          this.unlinkImpl,
+        )
+        if (!hasQuota || this.disposed) return null
         return await writeExclusiveSpillFile(dir, label, content, this.pinnedId)
       } catch {
         return null
@@ -222,32 +231,50 @@ async function writeExclusiveSpillFile(
   return fullPath
 }
 
-async function enforceSpillQuota(dir: string, maxFiles: number, maxBytes: number): Promise<void> {
+async function enforceSpillQuota(
+  dir: string,
+  maxFiles: number,
+  maxBytes: number,
+  unlinkFn: typeof unlink = unlink,
+): Promise<boolean> {
   let names: string[]
   try {
     names = await readdir(dir)
   } catch {
-    return
+    return false
   }
   const tracked: Array<{ full: string; mtimeMs: number; size: number }> = []
   let totalBytes = 0
   for (const name of names) {
     if (!STRICT_SPILL_NAME_RE.test(name)) continue
     const full = join(dir, name)
-    const st = await lstat(full).catch(() => null)
-    if (!st || st.isSymbolicLink() || !st.isFile()) continue
+    let st: Awaited<ReturnType<typeof lstat>>
+    try {
+      st = await lstat(full)
+    } catch {
+      // Fail closed if lstat fails on a matching spill file (I06).
+      return false
+    }
+    if (st.isSymbolicLink() || !st.isFile()) continue
     tracked.push({ full, mtimeMs: st.mtimeMs, size: st.size })
     totalBytes += st.size
   }
-  if (tracked.length <= maxFiles && totalBytes <= maxBytes) return
-  tracked.sort((a, b) => a.mtimeMs - b.mtimeMs)
   let count = tracked.length
-  for (const entry of tracked) {
-    if (count <= maxFiles && totalBytes <= maxBytes) break
-    await unlink(entry.full).catch(() => {})
-    count -= 1
-    totalBytes -= entry.size
+  if (count > maxFiles || totalBytes > maxBytes) {
+    tracked.sort((a, b) => a.mtimeMs - b.mtimeMs)
+    for (const entry of tracked) {
+      if (count <= maxFiles && totalBytes <= maxBytes) break
+      try {
+        await unlinkFn(entry.full)
+        // ONLY decrement count & bytes after unlink genuinely succeeds (I06)!
+        count -= 1
+        totalBytes = Math.max(0, totalBytes - entry.size)
+      } catch {
+        // Surviving file remains counted against quota!
+      }
+    }
   }
+  return count <= maxFiles && totalBytes <= maxBytes
 }
 
 /** Remove ANSI CSI, OSC, and single-byte escape sequences and normalize CRLF. */

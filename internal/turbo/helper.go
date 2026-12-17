@@ -9,9 +9,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // HelperVersion identifies the internal Go turbo helper protocol version.
@@ -408,10 +410,10 @@ readLoop:
 			continue
 		}
 
-		// Validate non-empty bounded request ID for every frame (I12).
+		// Validate non-empty bounded request ID for every frame; NEVER echo oversized IDs (I12, I02).
 		if req.ID == "" || len(req.ID) > MaxRequestIDLen {
 			if !writer.TryEnqueuePriority(errorResponse(
-				req.ID,
+				"",
 				protoErr(CodeInvalidRequest, "request id must be 1..%d bytes", MaxRequestIDLen),
 			)) {
 				recordWriteErr(io.ErrClosedPipe)
@@ -519,15 +521,31 @@ func RunHelper(args []string, stdin io.Reader, stdout io.Writer) int {
 		maxParallel = fs.Int("max-parallel", DefaultWorkers(), "default worker concurrency (1..8)")
 	)
 	if err := fs.Parse(args); err != nil {
-		fw := newFrameWriter(stdout)
-		_ = fw.WritePriority(Response{
+		// Bounded startup error frame write: never hang on a blocked stdout pipe (I03).
+		encoded, encErr := encodeFrame(Response{
 			OK: false,
 			Error: &ErrorPayload{
 				Code:    CodeInvalidRequest,
 				Message: fmt.Sprintf("parse turbo helper flags: %v", err),
 			},
 		})
-		fw.Close()
+		if encErr == nil {
+			written := make(chan struct{})
+			go func() {
+				_, _ = stdout.Write(encoded)
+				close(written)
+			}()
+			select {
+			case <-written:
+			case <-time.After(150 * time.Millisecond):
+				if dl, ok := stdout.(interface{ SetWriteDeadline(time.Time) error }); ok {
+					_ = dl.SetWriteDeadline(time.Now())
+				}
+				if c, ok := stdout.(io.Closer); ok && stdout != os.Stdout && stdout != os.Stderr {
+					_ = c.Close()
+				}
+			}
+		}
 		return 2
 	}
 

@@ -253,6 +253,7 @@ export function apply(
       spillManager,
       concurrencyPool,
       lifecycleSignal: lifecycleController.signal,
+      allowUnpinnedNodeFallback: Boolean(config.allowUnpinnedNodeFallback),
     })
     cleanups.push(registeredTools.dispose)
 
