@@ -72,6 +72,7 @@ import {
   applyCustomPalette,
   applyMotionPreferenceToDocument,
   findMatchingBuiltinTheme,
+  isActivePaletteResolved,
   normalizeContextMeterMode,
   normalizeMotionPreference,
   readActiveBrandName,
@@ -376,7 +377,11 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-composer-card-max-width: 760px !important'))
     assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-composer-side-clearance: 28px'))
     assert.ok(MINIMAL_SHELL_CSS.includes('scrollbar-gutter: stable both-edges'))
-    assert.ok(MINIMAL_SHELL_CSS.includes('[data-conversation-scroll]:has([data-conversation-composer-overlay]) > [data-composer-seat]'))
+    assert.ok(
+      MINIMAL_SHELL_CSS.includes(
+        '[data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *):has([data-conversation-composer-overlay]) > [data-composer-seat]',
+      ),
+    )
     // VDI guardrails & data-motion="off"
     assert.ok(MINIMAL_SHELL_CSS.includes('--dsw-mask-blur: none'))
     assert.ok(MINIMAL_SHELL_CSS.includes('--dsw-menu-backdrop-filter: none'))
@@ -2612,6 +2617,29 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
         })
         assert.equal(res.status, 400, `Host PUT /state must return 400 for unreadable palette ${JSON.stringify(bad)}`)
       }
+
+      // B1 repro 2: switching to a builtin theme while omitting customPalette preserves legacy customPalette on disk
+      const switchRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activeThemeId: 'dark-default' }),
+      })
+      assert.equal(switchRes.status, 200)
+      const afterSwitch = await store.getState()
+      assert.equal(afterSwitch.activeThemeId, 'dark-default')
+      assert.deepEqual(
+        afterSwitch.customPalette,
+        counterexamples[0],
+        'Switching to dark-default without customPalette must preserve legacy customPalette on disk',
+      )
+
+      // Omitting customPalette when activeThemeId is "custom" must still be rejected with 400
+      const customWithoutPalette = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activeThemeId: CUSTOM_THEME_ID }),
+      })
+      assert.equal(customWithoutPalette.status, 400)
     } finally {
       if (server) await new Promise((r) => server.close(r))
       await rm(dir, { recursive: true, force: true })
@@ -2685,6 +2713,19 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
       // Controlled delayed startup GET mock backed by the real Host server!
       let releaseDelayedStartupGet = null
       let startupGetCaptured = false
+      let resolveStartupGetCaptured = null
+      const startupGetParked = new Promise((r) => {
+        resolveStartupGetCaptured = r
+      })
+      let resolveStartupGetDone = null
+      const startupGetDone = new Promise((r) => {
+        resolveStartupGetDone = r
+      })
+      let completedPutCount = 0
+      let resolveThreePutsDone = null
+      const threePutsDone = new Promise((r) => {
+        resolveThreePutsDone = r
+      })
       const putPayloads = []
 
       __resetOfflineSkinsSyncStateForTest()
@@ -2720,7 +2761,9 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
           const staleText = await staleResp.text()
           await new Promise((resolve) => {
             releaseDelayedStartupGet = resolve
+            resolveStartupGetCaptured?.()
           })
+          queueMicrotask(() => resolveStartupGetDone?.())
           return new Response(staleText, {
             status: 200,
             headers: { 'content-type': 'application/json' },
@@ -2728,11 +2771,16 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
         }
         if (u.endsWith('/state') && (method === 'PUT' || method === 'PATCH')) {
           putPayloads.push(JSON.parse(String(init.body)))
-          return realFetch(`${base}${API_STATE_PATH}`, {
+          const resp = await realFetch(`${base}${API_STATE_PATH}`, {
             method,
             headers: { 'content-type': 'application/json' },
             body: init.body,
           })
+          completedPutCount += 1
+          if (completedPutCount === 3) {
+            queueMicrotask(() => resolveThreePutsDone?.())
+          }
+          return resp
         }
         if (u.includes('/background/current')) {
           return new Response(null, { status: 200 })
@@ -2787,8 +2835,8 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
         },
       })
 
-      // Wait until startup GET is parked in flight
-      await new Promise((r) => setTimeout(r, 20))
+      // Deterministic barrier: wait until startup GET is parked in flight
+      await startupGetParked
       assert.equal(startupGetCaptured, true)
 
       const motionRow = registered.find((r) => r.spec.id === MOTION_SETTING_ID)
@@ -2799,7 +2847,10 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
       offBtn.props.onClick()
       stdBtn.props.onClick()
       offBtn.props.onClick()
-      await new Promise((r) => setTimeout(r, 40))
+      await threePutsDone
+      // Flush the final `.finally()` microtask turn after the 3rd PUT resolves
+      await Promise.resolve()
+      await Promise.resolve()
 
       // Every motion PUT must be incremental `{ motion }` only — never sending `activeThemeId: 'dark-default'`
       assert.deepEqual(putPayloads, [{ motion: 'off' }, { motion: 'standard' }, { motion: 'off' }])
@@ -2814,7 +2865,9 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
 
       // Now release the stale delayed startup GET (which carried motion='standard')
       releaseDelayedStartupGet()
-      await new Promise((r) => setTimeout(r, 30))
+      await startupGetDone
+      // Flush startup `.then(res => res.json())` reconciliation microtasks
+      for (let i = 0; i < 6; i += 1) await Promise.resolve()
 
       // Stale GET MUST NOT revert data-motion or localStorage back to 'standard'
       assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')
@@ -2871,10 +2924,15 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] [role="status"][class*="_mask"]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] [data-dsh-boot-spinner]'))
 
-    // I8: 760px padding selector excludes nested [data-step-process-body] & [data-step-process-content]
+    // I8 + R2-N2: 760px selectors exclude nested [data-step-process-body], [data-step-process-content], and nested [class*="embeddedBody"] descendants
     assert.ok(
       MINIMAL_SHELL_CSS.includes(
-        ':not([data-step-process-body]):not([class*="embeddedBody"]):has(> [data-chat-flow]:not([data-step-process-content]))',
+        ':not([data-step-process-body]):not([class*="embeddedBody"]):not([class*="embeddedBody"] *):has(> [data-chat-flow]:not([data-step-process-content]))',
+      ),
+    )
+    assert.ok(
+      MINIMAL_SHELL_CSS.includes(
+        '[data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *) {',
       ),
     )
 
@@ -2927,5 +2985,28 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
       fg: '#e4eef5',
       accent: '#56b6c2',
     })
+
+    // R2-I1: unresolved local-* without cached snapshot reports resolved=false; cached snapshot resolves immediately
+    assert.equal(isActivePaletteResolved({ activeThemeId: 'local-my', customPalette: null }, []), false)
+    assert.equal(isActivePaletteResolved({ activeThemeId: 'local-my', customPalette: null }, localThemes), true)
+    const cachedSnap = {
+      id: 'local-my',
+      palette: {
+        appearance: 'dark',
+        bg: '#141a1e',
+        bgElevated: '#0f1418',
+        fg: '#e4eef5',
+        accent: '#56b6c2',
+      },
+    }
+    assert.equal(
+      isActivePaletteResolved({ activeThemeId: 'local-my', customPalette: null, localPaletteSnapshot: cachedSnap }, []),
+      true,
+    )
+    assert.equal(
+      resolveActiveCorePalette({ activeThemeId: 'local-my', customPalette: null, localPaletteSnapshot: cachedSnap }, [])
+        .bg,
+      '#141a1e',
+    )
   })
 })

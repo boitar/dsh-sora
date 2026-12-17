@@ -577,8 +577,16 @@ export function validateAppearanceStateUpdate(
       return { ok: false, error: 'activeThemeId must be a non-empty string' }
     }
     activeThemeId = obj.activeThemeId.trim()
-    customPalette = null
-    if (obj.customPalette !== undefined && obj.customPalette !== null) {
+    if (obj.customPalette === undefined) {
+      if (activeThemeId === CUSTOM_THEME_ID) {
+        return { ok: false, error: 'customPalette is required when activeThemeId is "custom"' }
+      }
+      // Preserve existing persisted customPalette verbatim when caller omits it
+      // while switching to a builtin/local theme (never erase legacy disk config).
+      customPalette = existing ? existing.customPalette : null
+    } else if (obj.customPalette === null) {
+      customPalette = null
+    } else {
       const validated = validateCorePalette(obj.customPalette)
       if (!validated.ok) return { ok: false, error: validated.error }
       customPalette = validated.palette

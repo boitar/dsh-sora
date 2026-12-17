@@ -2129,9 +2129,6 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-client-ui-sidebar client bundle missing: {client_js}")
 
     raw = client_js.read_text(encoding="utf-8")
-    if "/* dsh-sora-sidebar-panel-prefs-v3 */" in raw:
-        return {"clientJsPatched": False}
-
     for legacy_marker in (
         "/* dsh-sora-sidebar-panel-prefs-v2 */",
         "/* dsh-sora-sidebar-panel-prefs */",
@@ -2142,6 +2139,9 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
                 "rebuild or reinstall a clean upstream @deepseek-ai/dsh-client-ui-sidebar runtime before applying "
                 "/* dsh-sora-sidebar-panel-prefs-v3 */."
             )
+
+    if _check_idempotent_marker(raw, "/* dsh-sora-sidebar-panel-prefs-v3 */", str(client_js)):
+        return {"clientJsPatched": False}
 
     replacements: tuple[tuple[str, str, str], ...] = (
         ("panel-pins-store", _SIDEBAR_PANEL_PINS_ANCHOR, _SIDEBAR_PANEL_PINS_REPLACEMENT),
@@ -2884,6 +2884,37 @@ _WEB_FRONTEND_WIDTH_RE = re.compile(
 )
 
 
+def _check_idempotent_marker(
+    raw: str,
+    marker: str,
+    target_desc: str,
+    *,
+    required_tokens: tuple[str, ...] = (),
+) -> bool:
+    """
+    Validate patch marker uniqueness before returning an idempotent no-op.
+
+    Returns False when the marker is absent (unpatched), True when it appears
+    exactly once and all required_tokens are present, and raises RuntimeError
+    when the marker is duplicated or partially corrupted.
+    """
+    occurrences = raw.count(marker)
+    if occurrences == 0:
+        return False
+    if occurrences != 1:
+        raise RuntimeError(
+            f"Corrupted or duplicate patch marker {marker!r} in {target_desc}: "
+            f"expected 1 occurrence, found {occurrences}"
+        )
+    for token in required_tokens:
+        if token not in raw:
+            raise RuntimeError(
+                f"Corrupted partial patch for {marker!r} in {target_desc}: "
+                f"missing required token {token!r}"
+            )
+    return True
+
+
 def patch_primitives_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
     """
     Patch `@deepseek-ai/dsh-client-ui-primitives/lib/index.js` so Markdown
@@ -2899,7 +2930,7 @@ def patch_primitives_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-client-ui-primitives entry missing: {index_js}")
 
     raw = index_js.read_text(encoding="utf-8")
-    if _FENCE_LINE_NUMBERS_MARKER in raw:
+    if _check_idempotent_marker(raw, _FENCE_LINE_NUMBERS_MARKER, str(index_js)):
         return {"indexJsPatched": False}
 
     fence_count = raw.count(_PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR)
@@ -2957,7 +2988,7 @@ def patch_web_frontend_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
     target_js = _find_unique_web_frontend_bundle(assets_dir, "FenceCodeBlock:", _FENCE_LINE_NUMBERS_MARKER)
 
     raw = target_js.read_text(encoding="utf-8")
-    if _FENCE_LINE_NUMBERS_MARKER in raw:
+    if _check_idempotent_marker(raw, _FENCE_LINE_NUMBERS_MARKER, str(target_js)):
         return {"webFrontendPatched": False}
 
     fence_matches = list(_WEB_FRONTEND_FENCE_RE.finditer(raw))
@@ -3043,7 +3074,7 @@ def patch_web_frontend_boot_motion(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-web-frontend index.html missing: {index_html}")
 
     raw = index_html.read_text(encoding="utf-8")
-    if _BOOT_MOTION_MARKER in raw:
+    if _check_idempotent_marker(raw, _BOOT_MOTION_MARKER, str(index_html)):
         return {"indexHtmlPatched": False}
 
     head_close_count = raw.count("</head>")
@@ -3060,7 +3091,8 @@ def patch_web_frontend_boot_motion(pkg_dir: Path) -> dict[str, bool]:
     return {"indexHtmlPatched": True}
 
 
-_ANIMATED_ROWS_MOTION_MARKER = "/* dsh-sora-animated-rows-motion-v1 */"
+_ANIMATED_ROWS_MOTION_LEGACY_MARKER = "/* dsh-sora-animated-rows-motion-v1 */"
+_ANIMATED_ROWS_MOTION_MARKER = "/* dsh-sora-animated-rows-motion-v2 */"
 
 _PRIMITIVES_ANIMATED_ROWS_ANCHOR = (
     'typeof list.animate !== "function" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return null;'
@@ -3072,9 +3104,71 @@ _PRIMITIVES_ANIMATED_ROWS_REPLACEMENT = (
     'window.matchMedia("(prefers-reduced-motion: reduce)").matches) return null;'
 )
 
+_PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_ANCHOR = (
+    "\tcomponentWillUnmount() {\n"
+    "\t\tthis.clear();\n"
+    "\t}\n"
+    "\treadPositions() {"
+)
+
+_PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_REPLACEMENT = (
+    "\tcomponentDidMount() {\n"
+    "\t\tconst stopIfOff = () => {\n"
+    '\t\t\tif (typeof document !== "undefined" && document.documentElement?.dataset?.motion === "off") this._dshStopMotion();\n'
+    "\t\t};\n"
+    "\t\tconst onMotionPref = (event) => {\n"
+    '\t\t\tif (event?.detail?.mode === "off" || (typeof document !== "undefined" && document.documentElement?.dataset?.motion === "off")) this._dshStopMotion();\n'
+    "\t\t};\n"
+    '\t\tif (typeof window !== "undefined" && typeof window.addEventListener === "function") window.addEventListener("dsh-sora:motion-pref", onMotionPref);\n'
+    "\t\tlet observer = null;\n"
+    '\t\tif (typeof MutationObserver === "function" && typeof document !== "undefined" && document.documentElement) {\n'
+    "\t\t\tobserver = new MutationObserver(stopIfOff);\n"
+    '\t\t\tobserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-motion"] });\n'
+    "\t\t}\n"
+    "\t\tthis._dshUnwatchMotion = () => {\n"
+    '\t\t\tif (typeof window !== "undefined" && typeof window.removeEventListener === "function") window.removeEventListener("dsh-sora:motion-pref", onMotionPref);\n'
+    "\t\t\tif (observer) { observer.disconnect(); observer = null; }\n"
+    "\t\t};\n"
+    "\t\tstopIfOff();\n"
+    "\t}\n"
+    "\t_dshStopMotion() {\n"
+    "\t\tthis.clear();\n"
+    "\t\tfor (const root of [this.list?.current, this.overlay?.current]) {\n"
+    '\t\t\tif (root && typeof root.getAnimations === "function") {\n'
+    "\t\t\t\tfor (const anim of root.getAnimations({ subtree: true })) {\n"
+    "\t\t\t\t\ttry { anim.onfinish = null; anim.cancel(); } catch {}\n"
+    "\t\t\t\t}\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+    '\t\tif (this.overlay?.current && typeof this.overlay.current.replaceChildren === "function") this.overlay.current.replaceChildren();\n'
+    "\t}\n"
+    "\tcomponentWillUnmount() {\n"
+    "\t\tthis._dshUnwatchMotion?.();\n"
+    "\t\tthis._dshUnwatchMotion = null;\n"
+    "\t\tthis.clear();\n"
+    "\t}\n"
+    "\treadPositions() {"
+)
+
 _WEB_FRONTEND_ANIMATED_ROWS_RE = re.compile(
     r'typeof (?P<el>[A-Za-z_$][\w$]*)\.animate!="function"\|\|'
     r'window\.matchMedia\("\(prefers-reduced-motion: reduce\)"\)\.matches\)return null;'
+)
+
+_WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_ANCHOR = "componentWillUnmount(){this.clear()}readPositions(){"
+
+_WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_REPLACEMENT = (
+    'componentDidMount(){const e=()=>{typeof document!="undefined"&&document.documentElement?.dataset?.motion==="off"&&this._dshStopMotion()},'
+    't=r=>{(r?.detail?.mode==="off"||typeof document!="undefined"&&document.documentElement?.dataset?.motion==="off")&&this._dshStopMotion()};'
+    'typeof window!="undefined"&&typeof window.addEventListener=="function"&&window.addEventListener("dsh-sora:motion-pref",t);'
+    'let i=null;typeof MutationObserver=="function"&&typeof document!="undefined"&&document.documentElement&&'
+    '(i=new MutationObserver(e),i.observe(document.documentElement,{attributes:!0,attributeFilter:["data-motion"]}));'
+    'this._dshUnwatchMotion=()=>{typeof window!="undefined"&&typeof window.removeEventListener=="function"&&window.removeEventListener("dsh-sora:motion-pref",t),'
+    'i&&(i.disconnect(),i=null)};e()}'
+    '_dshStopMotion(){this.clear();for(const e of[this.list?.current,this.overlay?.current])if(e&&typeof e.getAnimations=="function")'
+    'for(const t of e.getAnimations({subtree:!0}))try{t.onfinish=null,t.cancel()}catch{};'
+    'this.overlay?.current&&typeof this.overlay.current.replaceChildren=="function"&&this.overlay.current.replaceChildren()}'
+    'componentWillUnmount(){this._dshUnwatchMotion?.(),this._dshUnwatchMotion=null,this.clear()}readPositions(){'
 )
 
 
@@ -3082,17 +3176,30 @@ def patch_primitives_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
     """
     Patch `@deepseek-ai/dsh-client-ui-primitives/lib/index.js` so `AnimatedRows`
     short-circuits Web Animations API (`element.animate()`) whenever
-    `document.documentElement.dataset.motion === "off"`.
+    `document.documentElement.dataset.motion === "off"` and immediately cancels
+    any in-flight WAAPI movement or exit animations when motion is turned off.
 
     Idempotent; raises FileNotFoundError if `lib/index.js` is missing and
-    RuntimeError if the anchor does not match uniquely (`count == 1`).
+    RuntimeError if the anchors do not match uniquely (`count == 1`), or if a
+    stale v1 or duplicate/corrupted marker is present.
     """
     index_js = pkg_dir / "lib" / "index.js"
     if not index_js.is_file():
         raise FileNotFoundError(f"Expected dsh-client-ui-primitives entry missing: {index_js}")
 
     raw = index_js.read_text(encoding="utf-8")
-    if _ANIMATED_ROWS_MOTION_MARKER in raw:
+    if _ANIMATED_ROWS_MOTION_LEGACY_MARKER in raw:
+        raise RuntimeError(
+            f"Stale pre-patched dsh-client-ui-primitives runtime detected ({_ANIMATED_ROWS_MOTION_LEGACY_MARKER}) "
+            f"in {index_js}; rebuild or reinstall a clean upstream @deepseek-ai/dsh-client-ui-primitives runtime "
+            f"before applying {_ANIMATED_ROWS_MOTION_MARKER}."
+        )
+    if _check_idempotent_marker(
+        raw,
+        _ANIMATED_ROWS_MOTION_MARKER,
+        str(index_js),
+        required_tokens=("_dshStopMotion",),
+    ):
         return {"indexJsPatched": False}
 
     occurrences = raw.count(_PRIMITIVES_ANIMATED_ROWS_ANCHOR)
@@ -3101,8 +3208,19 @@ def patch_primitives_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
             f"Failed to patch dsh-client-ui-primitives lib/index.js ({index_js}): "
             f"expected 1 AnimatedRows WAAPI anchor match, found {occurrences}"
         )
+    lifecycle_occurrences = raw.count(_PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_ANCHOR)
+    if lifecycle_occurrences != 1:
+        raise RuntimeError(
+            f"Failed to patch dsh-client-ui-primitives lib/index.js ({index_js}): "
+            f"expected 1 AnimatedRows lifecycle anchor match, found {lifecycle_occurrences}"
+        )
 
     patched = raw.replace(_PRIMITIVES_ANIMATED_ROWS_ANCHOR, _PRIMITIVES_ANIMATED_ROWS_REPLACEMENT, 1)
+    patched = patched.replace(
+        _PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_ANCHOR,
+        _PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_REPLACEMENT,
+        1,
+    )
     index_js.write_text(patched, encoding="utf-8")
     return {"indexJsPatched": True}
 
@@ -3111,16 +3229,29 @@ def patch_web_frontend_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
     """
     Patch the prebuilt `@deepseek-ai/dsh-web-frontend/dist/assets/index-*.js`
     shared runtime chunk so `AnimatedRows` skips Web Animations API
-    (`element.animate()`) whenever `document.documentElement.dataset.motion === "off"`.
+    (`element.animate()`) whenever `document.documentElement.dataset.motion === "off"`
+    and immediately cancels any in-flight WAAPI animations when motion is turned off.
 
     Idempotent; raises FileNotFoundError if `dist/assets/index-*.js` is missing
-    and RuntimeError if candidate bundle or WAAPI anchor does not match uniquely.
+    and RuntimeError if candidate bundle or WAAPI/lifecycle anchors do not match
+    uniquely, or if a stale v1 or duplicate/corrupted marker is present.
     """
     assets_dir = pkg_dir / "dist" / "assets"
     target_js = _find_unique_web_frontend_bundle(assets_dir, "AnimatedRows:", _ANIMATED_ROWS_MOTION_MARKER)
 
     raw = target_js.read_text(encoding="utf-8")
-    if _ANIMATED_ROWS_MOTION_MARKER in raw:
+    if _ANIMATED_ROWS_MOTION_LEGACY_MARKER in raw:
+        raise RuntimeError(
+            f"Stale pre-patched dsh-web-frontend runtime detected ({_ANIMATED_ROWS_MOTION_LEGACY_MARKER}) "
+            f"in {target_js}; rebuild or reinstall a clean upstream @deepseek-ai/dsh-web-frontend runtime "
+            f"before applying {_ANIMATED_ROWS_MOTION_MARKER}."
+        )
+    if _check_idempotent_marker(
+        raw,
+        _ANIMATED_ROWS_MOTION_MARKER,
+        str(target_js),
+        required_tokens=("_dshStopMotion",),
+    ):
         return {"webFrontendPatched": False}
 
     matches = list(_WEB_FRONTEND_ANIMATED_ROWS_RE.finditer(raw))
@@ -3128,6 +3259,12 @@ def patch_web_frontend_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
         raise RuntimeError(
             f"Failed to patch dsh-web-frontend ({target_js}): "
             f"expected 1 AnimatedRows WAAPI anchor match, found {len(matches)}"
+        )
+    lifecycle_occurrences = raw.count(_WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_ANCHOR)
+    if lifecycle_occurrences != 1:
+        raise RuntimeError(
+            f"Failed to patch dsh-web-frontend ({target_js}): "
+            f"expected 1 AnimatedRows lifecycle anchor match, found {lifecycle_occurrences}"
         )
     m = matches[0]
     el_var = m.group("el")
@@ -3137,5 +3274,10 @@ def patch_web_frontend_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
         'window.matchMedia("(prefers-reduced-motion: reduce)").matches)return null;'
     )
     patched = raw[: m.start()] + replacement + raw[m.end() :]
+    patched = patched.replace(
+        _WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_ANCHOR,
+        _WEB_FRONTEND_ANIMATED_ROWS_LIFECYCLE_REPLACEMENT,
+        1,
+    )
     target_js.write_text(patched, encoding="utf-8")
     return {"webFrontendPatched": True}

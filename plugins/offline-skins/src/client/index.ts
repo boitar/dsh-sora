@@ -116,28 +116,47 @@ function memoizeComponent<T>(React: ReactLike, component: T): T {
   return typeof React.memo === 'function' ? React.memo(component) : component
 }
 
-// Shared monotonic mutation generations across boot reconciliation, settings mount GET,
-// theme/background saves, and incremental motion toggles so delayed GET responses never
-// overwrite newer user actions and rapid motion toggles serialize cleanly to Host.
+// Shared per-domain monotonic mutation generations, in-flight counters, and offline-pending
+// flags across boot reconciliation, settings mount GET, theme/background saves, and incremental
+// motion toggles. Prevents cross-section stale GETs, out-of-order PUT responses, and offline
+// staging races from overwriting newer user actions.
 let sharedThemeMutationGen = 0
+let sharedThemeInFlight = 0
+let sharedThemeOfflinePending = false
+
 let sharedMotionMutationGen = 0
+let sharedMotionInFlight = 0
+let sharedMotionOfflinePending = false
 let sharedMotionRequestSeq = 0
 let sharedMotionSyncQueue: Promise<void> = Promise.resolve()
 
+let sharedBgMutationGen = 0
+let sharedBgInFlight = 0
+let sharedBgOfflinePending = false
+
 export function __resetOfflineSkinsSyncStateForTest(): void {
   sharedThemeMutationGen = 0
+  sharedThemeInFlight = 0
+  sharedThemeOfflinePending = false
   sharedMotionMutationGen = 0
+  sharedMotionInFlight = 0
+  sharedMotionOfflinePending = false
   sharedMotionRequestSeq = 0
   sharedMotionSyncQueue = Promise.resolve()
+  sharedBgMutationGen = 0
+  sharedBgInFlight = 0
+  sharedBgOfflinePending = false
 }
 
 export function getOfflineSkinsSyncGenerations(): {
   readonly themeGen: number
   readonly motionGen: number
+  readonly bgGen: number
 } {
   return {
     themeGen: sharedThemeMutationGen,
     motionGen: sharedMotionMutationGen,
+    bgGen: sharedBgMutationGen,
   }
 }
 
@@ -168,16 +187,32 @@ export interface OfflineSkinsClientContext {
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
 }
 
+export interface LocalPaletteSnapshot {
+  readonly id: string
+  readonly palette: CorePalette
+}
+
 export interface StoredClientAppearance {
   readonly version: 2
   readonly activeThemeId: string
   readonly customPalette: CorePalette | null
+  readonly localPaletteSnapshot?: LocalPaletteSnapshot | null
   readonly background?: ClientCustomBackground | null
   readonly motion?: MotionPreference
   readonly migrationNotice?: {
     readonly fromId: string
     readonly toId: string
   } | null
+}
+
+function parseLocalPaletteSnapshot(raw: unknown): LocalPaletteSnapshot | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.id !== 'string' || !obj.id.startsWith('local-')) return null
+  const checked = validateCorePalette(obj.palette)
+  if (!checked.ok) return null
+  if (!validatePaletteContrast(derivePaletteTokens(checked.palette)).ok) return null
+  return { id: obj.id, palette: checked.palette }
 }
 
 export function readActiveBrandName(): string {
@@ -275,12 +310,13 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         if (checked.ok) customPalette = checked.palette
       }
       const background = parseClientBackground(parsed.background)
+      const localPaletteSnapshot = parseLocalPaletteSnapshot(parsed.localPaletteSnapshot)
       const motion = parsed.motion === 'off' || parsed.motion === 'standard' ? parsed.motion : storedMotion
       if (id === CUSTOM_THEME_ID && customPalette) {
-        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette, background, motion }
+        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette, localPaletteSnapshot, background, motion }
       }
       if (id.startsWith('local-')) {
-        return { version: 2, activeThemeId: id, customPalette, background, motion }
+        return { version: 2, activeThemeId: id, customPalette, localPaletteSnapshot, background, motion }
       }
       const migrated = resolveMigratedThemeId(id)
       const notice = migrated.migratedFromRemovedSkin && migrated.originalId
@@ -290,6 +326,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         version: 2,
         activeThemeId: migrated.themeId,
         customPalette,
+        localPaletteSnapshot,
         background,
         motion,
         ...(notice ? { migrationNotice: notice } : {}),
@@ -334,12 +371,14 @@ export function writeStoredAppearance(
   if (!storage) return
   try {
     const motion = normalizeMotionPreference(state.motion ?? readMotionPreference(storage))
+    const localPaletteSnapshot = parseLocalPaletteSnapshot(state.localPaletteSnapshot)
     storage.setItem(
       STORAGE_KEY_V2,
       JSON.stringify({
         version: 2,
         activeThemeId: state.activeThemeId,
         customPalette: state.customPalette,
+        ...(localPaletteSnapshot ? { localPaletteSnapshot } : {}),
         background: state.background ?? null,
         motion,
         ...(state.migrationNotice ? { migrationNotice: state.migrationNotice } : {}),
@@ -370,6 +409,7 @@ function applyStoredToDocument(
   doc: DocumentLike | undefined,
   state: StoredClientAppearance,
   localThemes: readonly LocalJsonThemeView[] = [],
+  options?: { readonly syncMotion?: boolean },
 ): void {
   if (!doc) return
   if (state.activeThemeId === CUSTOM_THEME_ID && state.customPalette) {
@@ -378,6 +418,10 @@ function applyStoredToDocument(
     const found = localThemes.find((lt) => lt.id === state.activeThemeId)
     if (found) {
       applyPaletteTheme(doc, found.id, found, { enforceReadableFallback: true })
+    } else if (state.localPaletteSnapshot && state.localPaletteSnapshot.id === state.activeThemeId) {
+      applyPaletteTheme(doc, state.activeThemeId, state.localPaletteSnapshot.palette, {
+        enforceReadableFallback: true,
+      })
     } else {
       applyBuiltinTheme(doc, state.activeThemeId)
     }
@@ -385,7 +429,7 @@ function applyStoredToDocument(
     applyBuiltinTheme(doc, state.activeThemeId)
   }
   applyCustomBackgroundToDocument(doc, state.background ?? null)
-  if (state.motion) {
+  if (options?.syncMotion !== false && state.motion) {
     applyMotionPreferenceToDocument(doc as unknown as MotionDocumentLike, state.motion)
   }
 }
@@ -430,8 +474,17 @@ export function findMatchingBuiltinTheme(palette: CorePalette): BuiltinThemeDefi
   return BUILTIN_THEMES.find((bt) => sameCorePalette(bt, palette)) ?? null
 }
 
+export function isActivePaletteResolved(
+  state: Pick<StoredClientAppearance, 'activeThemeId' | 'customPalette' | 'localPaletteSnapshot'>,
+  localThemes: readonly LocalJsonThemeView[] = [],
+): boolean {
+  if (!state.activeThemeId.startsWith('local-')) return true
+  if (localThemes.some((lt) => lt.id === state.activeThemeId)) return true
+  return Boolean(state.localPaletteSnapshot && state.localPaletteSnapshot.id === state.activeThemeId)
+}
+
 export function resolveActiveCorePalette(
-  state: Pick<StoredClientAppearance, 'activeThemeId' | 'customPalette'>,
+  state: Pick<StoredClientAppearance, 'activeThemeId' | 'customPalette' | 'localPaletteSnapshot'>,
   localThemes: readonly LocalJsonThemeView[] = [],
 ): CorePalette {
   if (state.activeThemeId === CUSTOM_THEME_ID && state.customPalette) {
@@ -448,6 +501,9 @@ export function resolveActiveCorePalette(
         accent: foundLocal.accent,
       }
     }
+    if (state.localPaletteSnapshot && state.localPaletteSnapshot.id === state.activeThemeId) {
+      return state.localPaletteSnapshot.palette
+    }
   }
   const activeBuiltin =
     getBuiltinThemeById(state.activeThemeId) ?? getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
@@ -458,6 +514,31 @@ export function resolveActiveCorePalette(
     fg: activeBuiltin.fg,
     accent: activeBuiltin.accent,
   }
+}
+
+function buildLocalSnapshot(
+  activeThemeId: string,
+  localThemes: readonly LocalJsonThemeView[],
+  fallbackSnapshot?: LocalPaletteSnapshot | null,
+): LocalPaletteSnapshot | null {
+  if (!activeThemeId.startsWith('local-')) return fallbackSnapshot ?? null
+  const found = localThemes.find((lt) => lt.id === activeThemeId)
+  if (found) {
+    return {
+      id: found.id,
+      palette: {
+        appearance: found.appearance,
+        bg: found.bg,
+        bgElevated: found.bgElevated,
+        fg: found.fg,
+        accent: found.accent,
+      },
+    }
+  }
+  if (fallbackSnapshot && fallbackSnapshot.id === activeThemeId) {
+    return fallbackSnapshot
+  }
+  return null
 }
 
 function resolveTokensForPalette(palette: CorePalette): DerivedPaletteTokens {
@@ -722,6 +803,10 @@ export const UI_CSS = `
 }
 .dsh-os-accent-dot[data-active="true"] {
   box-shadow: 0 0 0 2px var(--dsh-bg, #ffffff), 0 0 0 4px var(--dsh-accent, #2f5bd8);
+}
+.dsh-os-accent-dot:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 .dsh-os-bg-card {
   border-radius: 10px;
@@ -1236,6 +1321,7 @@ interface QuickAccentBarProps {
   readonly baseAppearance: ThemeAppearance
   readonly baseBg: string
   readonly activeAccent: string
+  readonly disabled: boolean
   readonly onSelectQuickAccent: (baseLightHex: string) => void
   readonly onResetDefault: () => void
 }
@@ -1267,9 +1353,11 @@ interface PaletteEditorProps {
   readonly baselinePalette: CorePalette
   readonly syncToken: number
   readonly saving: boolean
+  readonly needsHostRetry: boolean
   readonly saveStatus: SaveStatusState
   readonly liveDraftRef: { current: CorePalette }
   readonly onDirtyChange: (dirty: boolean) => void
+  readonly onDraftEdit: (palette: CorePalette, hasInvalidHex: boolean) => void
   readonly onPreviewPalette: (palette: CorePalette) => void
   readonly onSavePalette: (palette: CorePalette) => void
   readonly onResetDefault: () => void
@@ -1524,7 +1612,7 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
   )
 
   const QuickAccentBar = memoizeComponent(React, function QuickAccentBar(props: QuickAccentBarProps): unknown {
-    const { locale, baseAppearance, baseBg, activeAccent, onSelectQuickAccent, onResetDefault } = props
+    const { locale, baseAppearance, baseBg, activeAccent, disabled, onSelectQuickAccent, onResetDefault } = props
     return React.createElement(
       'div',
       { className: 'dsh-os-accent-bar', 'data-quick-accents': 'true' },
@@ -1537,7 +1625,7 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
           { className: 'dsh-os-accent-pills', role: 'group', 'aria-label': t(locale, 'panel.accentLabel') },
           ...QUICK_ACCENT_PRESETS.map((preset) => {
             const displayHex = resolveQuickAccent(preset.lightHex, baseAppearance, baseBg)
-            const active = activeAccent.toLowerCase() === displayHex.toLowerCase()
+            const active = !disabled && activeAccent.toLowerCase() === displayHex.toLowerCase()
             const labelKey = `accent.${preset.id}` as OfflineSkinsLocaleKey
             const label = t(locale, labelKey)
             return React.createElement('button', {
@@ -1546,11 +1634,14 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
               className: 'dsh-os-accent-dot',
               'data-quick-accent': preset.id,
               'data-active': active ? 'true' : undefined,
+              disabled,
               'aria-label': label,
               'aria-pressed': active ? 'true' : 'false',
               title: `${label} (${displayHex})`,
               style: { background: displayHex },
-              onClick: () => onSelectQuickAccent(preset.lightHex),
+              onClick: () => {
+                if (!disabled) onSelectQuickAccent(preset.lightHex)
+              },
             })
           }),
         ),
@@ -1624,6 +1715,7 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
                   {
                     type: 'button',
                     className: 'dsh-os-btn',
+                    'data-bg-clear': 'true',
                     disabled: bgUploading,
                     onClick: onClear,
                   },
@@ -1666,6 +1758,7 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
                   React.createElement('span', null, t(locale, 'bg.opacity')),
                   React.createElement('input', {
                     type: 'range',
+                    'data-bg-opacity-slider': 'true',
                     min: 4,
                     max: 40,
                     step: 1,
@@ -1829,9 +1922,11 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
       baselinePalette,
       syncToken,
       saving,
+      needsHostRetry,
       saveStatus,
       liveDraftRef,
       onDirtyChange,
+      onDraftEdit,
       onPreviewPalette,
       onSavePalette,
       onResetDefault,
@@ -1858,22 +1953,33 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
     const lastSyncTokenRef = React.useRef(syncToken)
 
     React.useEffect(() => {
-      if (lastSyncTokenRef.current === syncToken) return
-      lastSyncTokenRef.current = syncToken
-      draftRef.current = baselinePalette
-      liveDraftRef.current = baselinePalette
-      const nextHex = {
-        bg: baselinePalette.bg,
-        bgElevated: baselinePalette.bgElevated,
-        fg: baselinePalette.fg,
-        accent: baselinePalette.accent,
+      if (lastSyncTokenRef.current !== syncToken) {
+        lastSyncTokenRef.current = syncToken
+        draftRef.current = baselinePalette
+        liveDraftRef.current = baselinePalette
+        const nextHex = {
+          bg: baselinePalette.bg,
+          bgElevated: baselinePalette.bgElevated,
+          fg: baselinePalette.fg,
+          accent: baselinePalette.accent,
+        }
+        hexInputsRef.current = nextHex
+        dirtyLocalRef.current = false
+        setDraftPalette(baselinePalette)
+        setHexInputs(nextHex)
+        setDirtyLocal(false)
+        return
       }
-      hexInputsRef.current = nextHex
-      dirtyLocalRef.current = false
-      setDraftPalette(baselinePalette)
-      setHexInputs(nextHex)
-      setDirtyLocal(false)
-    }, [syncToken, baselinePalette, liveDraftRef])
+      // Baseline changed while preserving in-flight user edits (B2-D):
+      // recompute dirty state against the new baseline without touching draft/hex inputs.
+      const anyInvalid = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputsRef.current[k]) === null)
+      const nextDirty = anyInvalid || !sameCorePalette(draftRef.current, baselinePalette)
+      if (dirtyLocalRef.current !== nextDirty) {
+        dirtyLocalRef.current = nextDirty
+        setDirtyLocal(nextDirty)
+        onDirtyChange(nextDirty)
+      }
+    }, [syncToken, baselinePalette, liveDraftRef, onDirtyChange])
 
     const updateDirtyState = React.useCallback(
       (nextDirty: boolean) => {
@@ -1892,8 +1998,10 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
         const nextHexInputs = { ...hexInputsRef.current, [key]: hex }
         hexInputsRef.current = nextHexInputs
         setHexInputs(nextHexInputs)
+        const anyInvalid = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(nextHexInputs[k]) === null)
         const norm = normalizeHex(hex)
         if (!norm) {
+          onDraftEdit(draftRef.current, true)
           updateDirtyState(true)
           return
         }
@@ -1901,12 +2009,12 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
         draftRef.current = nextPalette
         liveDraftRef.current = nextPalette
         setDraftPalette(nextPalette)
-        const anyInvalid = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(nextHexInputs[k]) === null)
         const nextDirty = anyInvalid || !sameCorePalette(nextPalette, baselineRef.current)
+        onDraftEdit(nextPalette, anyInvalid)
         updateDirtyState(nextDirty)
         onPreviewPalette(nextPalette)
       },
-      [liveDraftRef, onClearSaveStatus, onPreviewPalette, updateDirtyState],
+      [liveDraftRef, onClearSaveStatus, onDraftEdit, onPreviewPalette, updateDirtyState],
     )
 
     const updateDraftPolarity = React.useCallback(
@@ -1918,10 +2026,11 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
         setDraftPalette(nextPalette)
         const anyInvalid = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputsRef.current[k]) === null)
         const nextDirty = anyInvalid || !sameCorePalette(nextPalette, baselineRef.current)
+        onDraftEdit(nextPalette, anyInvalid)
         updateDirtyState(nextDirty)
         onPreviewPalette(nextPalette)
       },
-      [liveDraftRef, onClearSaveStatus, onPreviewPalette, updateDirtyState],
+      [liveDraftRef, onClearSaveStatus, onDraftEdit, onPreviewPalette, updateDirtyState],
     )
 
     const importPresetIntoDraft = React.useCallback(
@@ -1948,10 +2057,11 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
         setDraftPalette(next)
         setHexInputs(nextHex)
         const nextDirty = !sameCorePalette(next, baselineRef.current)
+        onDraftEdit(next, false)
         updateDirtyState(nextDirty)
         onPreviewPalette(next)
       },
-      [liveDraftRef, onClearSaveStatus, onPreviewPalette, updateDirtyState],
+      [liveDraftRef, onClearSaveStatus, onDraftEdit, onPreviewPalette, updateDirtyState],
     )
 
     const derived: DerivedPaletteTokens = React.useMemo(
@@ -1965,7 +2075,7 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
     )
 
     const hasInvalidHex = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputs[k]) === null)
-    const canSave = !saving && dirtyLocal && !hasInvalidHex && contrastValidation.ok
+    const canSave = !saving && (dirtyLocal || needsHostRetry) && !hasInvalidHex && contrastValidation.ok
 
     const wcagChecks = React.useMemo(
       (): ReadonlyArray<readonly [OfflineSkinsLocaleKey, number, 3 | 4.5]> => [
@@ -1981,11 +2091,11 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
 
     const handleSaveClick = React.useCallback(() => {
       const invalidNow = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputsRef.current[k]) === null)
-      if (invalidNow || !dirtyLocalRef.current) return
+      if (invalidNow || (!dirtyLocalRef.current && !needsHostRetry)) return
       const tokensNow = resolveTokensForPalette(draftRef.current)
       if (!validatePaletteContrast(tokensNow).ok) return
       onSavePalette(draftRef.current)
-    }, [onSavePalette])
+    }, [needsHostRetry, onSavePalette])
 
     const derivedChips: ReadonlyArray<readonly [string, string]> = [
       ['raised', derived.raised],
@@ -2345,8 +2455,10 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const [localTruncated, setLocalTruncated] = React.useState(false)
     const [dirty, setDirty] = React.useState(false)
     const [saving, setSaving] = React.useState(false)
+    const [needsHostRetry, setNeedsHostRetry] = React.useState(() => sharedThemeOfflinePending)
     const [saveStatus, setSaveStatus] = React.useState<SaveStatusState>({ kind: 'idle' })
     const [editorSyncToken, setEditorSyncToken] = React.useState(0)
+    const [editorHasInvalidHex, setEditorHasInvalidHex] = React.useState(false)
     const [bgUploading, setBgUploading] = React.useState(false)
     const [bgError, setBgError] = React.useState<string | null>(null)
     const [bgDraft, setBgDraft] = React.useState<ClientCustomBackground | null>(() => savedState.background ?? null)
@@ -2355,6 +2467,15 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       () => resolveActiveCorePalette(savedState, localThemes),
       [savedState, localThemes],
     )
+    const activePaletteResolved = React.useMemo(
+      () => isActivePaletteResolved(savedState, localThemes),
+      [savedState, localThemes],
+    )
+
+    const [quickAccentBase, setQuickAccentBase] = React.useState<{
+      readonly appearance: ThemeAppearance
+      readonly bg: string
+    }>(() => ({ appearance: baselinePalette.appearance, bg: baselinePalette.bg }))
 
     const dirtyRef = React.useRef(dirty)
     dirtyRef.current = dirty
@@ -2362,6 +2483,11 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     savedStateRef.current = savedState
     const localThemesRef = React.useRef(localThemes)
     localThemesRef.current = localThemes
+    const activePaletteResolvedRef = React.useRef(activePaletteResolved)
+    activePaletteResolvedRef.current = activePaletteResolved
+    const editorHasInvalidHexRef = React.useRef(editorHasInvalidHex)
+    editorHasInvalidHexRef.current = editorHasInvalidHex
+    const draftEditGenRef = React.useRef(0)
     const liveDraftRef = React.useRef<CorePalette>(baselinePalette)
     if (!dirty) {
       liveDraftRef.current = baselinePalette
@@ -2370,6 +2496,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const rafRef = React.useRef<number | null>(null)
     const previewSeqRef = React.useRef(0)
     const bgRafRef = React.useRef<number | null>(null)
+    const bgPreviewSeqRef = React.useRef(0)
     const bgDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
     const pendingBgPatchRef = React.useRef<Partial<Pick<ClientCustomBackground, 'opacity' | 'blurPx' | 'surfaceOpacity'>>>({})
     const bgDraftRef = React.useRef<ClientCustomBackground | null>(bgDraft)
@@ -2383,6 +2510,14 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         cancelAnimationFrame(rafRef.current)
       }
       rafRef.current = null
+    }, [])
+
+    const cancelPendingBgPreview = React.useCallback(() => {
+      bgPreviewSeqRef.current += 1
+      if (bgRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(bgRafRef.current)
+      }
+      bgRafRef.current = null
     }, [])
 
     const clearSaveStatus = React.useCallback(() => {
@@ -2403,133 +2538,208 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
     }, [])
 
+    const syncQuickAccentBase = React.useCallback((appearance: ThemeAppearance, bg: string) => {
+      setQuickAccentBase((prev) =>
+        prev.appearance === appearance && prev.bg.toLowerCase() === bg.toLowerCase()
+          ? prev
+          : { appearance, bg },
+      )
+    }, [])
+
+    const handleDraftEdit = React.useCallback(
+      (nextPalette: CorePalette, hasInvalidHex: boolean) => {
+        draftEditGenRef.current += 1
+        if (editorHasInvalidHexRef.current !== hasInvalidHex) {
+          editorHasInvalidHexRef.current = hasInvalidHex
+          setEditorHasInvalidHex(hasInvalidHex)
+        }
+        syncQuickAccentBase(nextPalette.appearance, nextPalette.bg)
+      },
+      [syncQuickAccentBase],
+    )
+
     React.useEffect(() => {
       ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
     }, [])
 
     // Load catalog (local JSON themes + skipped files) & reconcile with Host persisted state
-    // using shared monotonic mutation generations so stale GET responses never overwrite user edits.
+    // independently in parallel using per-domain mutation generations, in-flight counters, and
+    // offline-pending flags so:
+    // 1) A pending /catalog never delays /state from revealing an unresolved `local-*` theme
+    //    (so quick accents immediately guard against falling back to dark-default — R2-I1).
+    // 2) Stale or cross-section GET responses never overwrite newer user actions (B2).
     React.useEffect(() => {
       if (typeof fetch !== 'function') return
       let cancelled = false
       const capturedThemeGen = sharedThemeMutationGen
       const capturedMotionGen = sharedMotionMutationGen
-      ;(async () => {
+      const capturedBgGen = sharedBgMutationGen
+
+      const loadCatalog = async () => {
         try {
-          const [catRes, stateRes] = await Promise.all([
-            fetch(API_CATALOG_URL, { credentials: 'same-origin' }),
-            fetch(API_STATE_URL, { credentials: 'same-origin' }),
-          ])
-          if (cancelled) return
-          let loadedLocals: readonly LocalJsonThemeView[] = []
-          if (catRes.ok) {
-            const cat = (await catRes.json()) as {
-              localThemes?: LocalJsonThemeView[]
-              skippedFiles?: SkippedSkinFileView[]
-              truncated?: boolean
-            }
-            if (cancelled) return
-            loadedLocals = Array.isArray(cat.localThemes) ? cat.localThemes : []
-            setLocalThemes(loadedLocals)
-            localThemesRef.current = loadedLocals
-            setSkippedFiles(Array.isArray(cat.skippedFiles) ? cat.skippedFiles : [])
-            setLocalTruncated(Boolean(cat.truncated))
+          const catRes = await fetch(API_CATALOG_URL, { credentials: 'same-origin' })
+          if (cancelled || !catRes.ok) return
+          const cat = (await catRes.json()) as {
+            localThemes?: LocalJsonThemeView[]
+            skippedFiles?: SkippedSkinFileView[]
+            truncated?: boolean
           }
-          if (stateRes.ok && !cancelled) {
-            const hostState = (await stateRes.json()) as {
-              activeThemeId?: string
-              customPalette?: CorePalette | null
-              background?: unknown
-              motion?: unknown
+          if (cancelled) return
+          const loadedLocals = Array.isArray(cat.localThemes) ? cat.localThemes : []
+          setLocalThemes(loadedLocals)
+          localThemesRef.current = loadedLocals
+          setSkippedFiles(Array.isArray(cat.skippedFiles) ? cat.skippedFiles : [])
+          setLocalTruncated(Boolean(cat.truncated))
+
+          if (loadedLocals.length > 0 && savedStateRef.current.activeThemeId.startsWith('local-')) {
+            const snap = buildLocalSnapshot(
+              savedStateRef.current.activeThemeId,
+              loadedLocals,
+              savedStateRef.current.localPaletteSnapshot,
+            )
+            if (snap) {
+              const updated: StoredClientAppearance = {
+                ...savedStateRef.current,
+                localPaletteSnapshot: snap,
+                motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+              }
+              setSavedState(updated)
+              savedStateRef.current = updated
+              writeStoredAppearance(updated)
             }
-            if (cancelled) return
-            if (hostState && typeof hostState.activeThemeId === 'string') {
-              let nextBg = parseClientBackground(hostState.background)
-              if (nextBg) {
-                try {
-                  const headRes = await fetch(buildBackgroundImageUrl(nextBg.revision), {
-                    method: 'HEAD',
-                    credentials: 'same-origin',
-                  })
-                  if (headRes.status === 404) {
-                    nextBg = null
-                  }
-                } catch {
-                  // Ignore transient network errors
-                }
-              }
-              if (cancelled) return
-              const themeFresh = capturedThemeGen === sharedThemeMutationGen
-              const motionFresh = capturedMotionGen === sharedMotionMutationGen
-              if (!themeFresh && !motionFresh) return
-
-              const nextMotion: MotionPreference = motionFresh
-                ? hostState.motion === 'off' || hostState.motion === 'standard'
-                  ? hostState.motion
-                  : (savedStateRef.current.motion ?? readMotionPreference())
-                : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
-
-              if (motionFresh) {
-                writeMotionPreference(nextMotion)
-                if (typeof document !== 'undefined') {
-                  applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
-                }
-              }
-
-              const merged: StoredClientAppearance = themeFresh
-                ? {
-                    version: 2,
-                    activeThemeId: hostState.activeThemeId,
-                    customPalette: hostState.customPalette ?? null,
-                    background: nextBg,
-                    motion: nextMotion,
-                    migrationNotice: savedStateRef.current.migrationNotice ?? null,
-                  }
-                : {
-                    ...savedStateRef.current,
-                    motion: nextMotion,
-                  }
-
-              setSavedState(merged)
-              savedStateRef.current = merged
-              if (themeFresh) {
-                setBgDraft(nextBg)
-                bgDraftRef.current = nextBg
-              }
-              writeStoredAppearance(merged)
-
-              if (!dirtyRef.current && themeFresh) {
-                const resolvedCore = resolveActiveCorePalette(merged, loadedLocals)
-                liveDraftRef.current = resolvedCore
-                setEditorSyncToken((v) => v + 1)
-                if (typeof document !== 'undefined') {
-                  applyStoredToDocument(document as unknown as DocumentLike, merged, loadedLocals)
-                }
+            if (!dirtyRef.current) {
+              const resolvedCore = resolveActiveCorePalette(savedStateRef.current, loadedLocals)
+              liveDraftRef.current = resolvedCore
+              syncQuickAccentBase(resolvedCore.appearance, resolvedCore.bg)
+              setEditorSyncToken((v) => v + 1)
+              if (typeof document !== 'undefined') {
+                applyStoredToDocument(document as unknown as DocumentLike, savedStateRef.current, loadedLocals, {
+                  syncMotion: false,
+                })
               }
             }
-          } else if (!dirtyRef.current && loadedLocals.length > 0 && savedStateRef.current.activeThemeId.startsWith('local-')) {
-            const resolvedCore = resolveActiveCorePalette(savedStateRef.current, loadedLocals)
-            liveDraftRef.current = resolvedCore
-            setEditorSyncToken((v) => v + 1)
           }
         } catch {
           // Offline / test fallback
         }
-      })()
+      }
+
+      const loadState = async () => {
+        try {
+          const stateRes = await fetch(API_STATE_URL, { credentials: 'same-origin' })
+          if (cancelled || !stateRes.ok) return
+          const hostState = (await stateRes.json()) as {
+            activeThemeId?: string
+            customPalette?: CorePalette | null
+            background?: unknown
+            motion?: unknown
+          }
+          if (cancelled || !hostState || typeof hostState.activeThemeId !== 'string') return
+
+          let nextBg = parseClientBackground(hostState.background)
+          if (nextBg) {
+            try {
+              const headRes = await fetch(buildBackgroundImageUrl(nextBg.revision), {
+                method: 'HEAD',
+                credentials: 'same-origin',
+              })
+              if (headRes.status === 404) {
+                nextBg = null
+              }
+            } catch {
+              // Ignore transient network errors
+            }
+          }
+          if (cancelled) return
+
+          const canMergeTheme =
+            capturedThemeGen === sharedThemeMutationGen &&
+            sharedThemeInFlight === 0 &&
+            !sharedThemeOfflinePending
+          const canMergeMotion =
+            capturedMotionGen === sharedMotionMutationGen &&
+            sharedMotionInFlight === 0 &&
+            !sharedMotionOfflinePending
+          const canMergeBg =
+            capturedBgGen === sharedBgMutationGen &&
+            sharedBgInFlight === 0 &&
+            !sharedBgOfflinePending
+          if (!canMergeTheme && !canMergeMotion && !canMergeBg) return
+
+          const liveMotion = readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+          const nextMotion: MotionPreference = canMergeMotion
+            ? hostState.motion === 'off' || hostState.motion === 'standard'
+              ? hostState.motion
+              : (savedStateRef.current.motion ?? liveMotion)
+            : liveMotion
+
+          if (canMergeMotion) {
+            writeMotionPreference(nextMotion)
+            if (typeof document !== 'undefined') {
+              applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
+            }
+          }
+
+          const currentLocals = localThemesRef.current
+          const nextActiveId = canMergeTheme ? hostState.activeThemeId : savedStateRef.current.activeThemeId
+          const nextCustomPalette = canMergeTheme
+            ? (hostState.customPalette ?? null)
+            : savedStateRef.current.customPalette
+          const resolvedBg = canMergeBg ? nextBg : (savedStateRef.current.background ?? null)
+          const nextLocalSnapshot = buildLocalSnapshot(
+            nextActiveId,
+            currentLocals,
+            savedStateRef.current.localPaletteSnapshot,
+          )
+
+          const merged: StoredClientAppearance = {
+            version: 2,
+            activeThemeId: nextActiveId,
+            customPalette: nextCustomPalette,
+            localPaletteSnapshot: nextLocalSnapshot,
+            background: resolvedBg,
+            motion: nextMotion,
+            migrationNotice: savedStateRef.current.migrationNotice ?? null,
+          }
+
+          setSavedState(merged)
+          savedStateRef.current = merged
+          if (canMergeBg) {
+            setBgDraft(resolvedBg)
+            bgDraftRef.current = resolvedBg
+          }
+          writeStoredAppearance(merged)
+
+          if (!dirtyRef.current && (canMergeTheme || canMergeBg)) {
+            const resolvedCore = resolveActiveCorePalette(merged, currentLocals)
+            liveDraftRef.current = resolvedCore
+            syncQuickAccentBase(resolvedCore.appearance, resolvedCore.bg)
+            setEditorSyncToken((v) => v + 1)
+            if (typeof document !== 'undefined') {
+              applyStoredToDocument(document as unknown as DocumentLike, merged, currentLocals, {
+                syncMotion: canMergeMotion,
+              })
+            }
+          }
+        } catch {
+          // Offline / test fallback
+        }
+      }
+
+      void loadCatalog()
+      void loadState()
+
       return () => {
         cancelled = true
       }
-    }, [])
+    }, [syncQuickAccentBase])
 
     // Revert unsaved draft & release peek mode/listeners automatically on unmount / modal close
     React.useEffect(() => {
       return () => {
         cancelPendingPreview()
+        cancelPendingBgPreview()
         stopPeek()
-        if (bgRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(bgRafRef.current)
-          bgRafRef.current = null
-        }
         if (bgDebounceRef.current !== null) {
           clearTimeout(bgDebounceRef.current)
           bgDebounceRef.current = null
@@ -2543,11 +2753,12 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             document as unknown as DocumentLike,
             savedStateRef.current,
             localThemesRef.current,
+            { syncMotion: false },
           )
           showFloatingToast(document, t(locale, 'panel.draftRevertedToast'))
         }
       }
-    }, [cancelPendingPreview, locale, stopPeek])
+    }, [cancelPendingBgPreview, cancelPendingPreview, locale, stopPeek])
 
     // Live rAF-throttled in-place CSS variable update (cancelled on preset/save/reset/unmount)
     const scheduleLivePreview = React.useCallback((nextPalette: CorePalette) => {
@@ -2576,43 +2787,88 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const persistState = React.useCallback(
       async (
         next: StoredClientAppearance,
-        options?: { readonly preserveDraftOnFailure?: boolean },
+        options?: {
+          readonly preserveDraftOnFailure?: boolean
+          readonly expectedDraftEditGen?: number
+          readonly includeCustomPaletteInPayload?: boolean
+        },
       ): Promise<boolean> => {
         cancelPendingPreview()
         clearSaveStatus()
-        sharedThemeMutationGen += 1
-        const motion = normalizeMotionPreference(next.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2))
-        const withMotion: StoredClientAppearance = { ...next, motion }
 
-        if (typeof fetch !== 'function') {
-          setSavedState(withMotion)
-          savedStateRef.current = withMotion
-          setDirty(false)
-          dirtyRef.current = false
-          setEditorSyncToken((v) => v + 1)
-          writeStoredAppearance(withMotion)
-          if (typeof document !== 'undefined') {
-            applyStoredToDocument(document as unknown as DocumentLike, withMotion, localThemesRef.current)
+        // Hard client-side WCAG gate for all custom palette persistence paths (online AND offline).
+        if (next.activeThemeId === CUSTOM_THEME_ID) {
+          if (!next.customPalette || !validatePaletteContrast(resolveTokensForPalette(next.customPalette)).ok) {
+            setSaveStatus({ kind: 'error', message: t(locale, 'editor.saveBlockedContrast') })
+            return false
           }
-          setSaveStatus({ kind: 'saved' })
-          savedTimerRef.current = setTimeout(() => setSaveStatus({ kind: 'idle' }), 1600)
-          return true
         }
 
+        const reqThemeGen = ++sharedThemeMutationGen
+        const capturedBgGen = sharedBgMutationGen
+        const liveMotion = readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+        const localSnapshot = buildLocalSnapshot(
+          next.activeThemeId,
+          localThemesRef.current,
+          next.localPaletteSnapshot ?? savedStateRef.current.localPaletteSnapshot,
+        )
+        const staged: StoredClientAppearance = {
+          ...next,
+          localPaletteSnapshot: localSnapshot,
+          motion: liveMotion,
+        }
+
+        // No `fetch` available (pure offline/static host): stage locally without falsely claiming Host sync.
+        if (typeof fetch !== 'function') {
+          sharedThemeOfflinePending = true
+          setNeedsHostRetry(true)
+          setSavedState(staged)
+          savedStateRef.current = staged
+          setDirty(false)
+          dirtyRef.current = false
+          editorHasInvalidHexRef.current = false
+          setEditorHasInvalidHex(false)
+          const resolvedCore = resolveActiveCorePalette(staged, localThemesRef.current)
+          liveDraftRef.current = resolvedCore
+          syncQuickAccentBase(resolvedCore.appearance, resolvedCore.bg)
+          setEditorSyncToken((v) => v + 1)
+          writeStoredAppearance(staged)
+          if (typeof document !== 'undefined') {
+            applyStoredToDocument(document as unknown as DocumentLike, staged, localThemesRef.current, {
+              syncMotion: false,
+            })
+          }
+          setSaveStatus({ kind: 'local-only', message: t(locale, 'panel.saveLocalOnly') })
+          return false
+        }
+
+        sharedThemeInFlight += 1
         setSaving(true)
         try {
-          // Omit `background` on theme/palette writes so Host preserves existing background
-          // state verbatim (including legacy opacity values like 0.45).
+          // Theme writes OMIT `motion` and `background` so Host atomically preserves active
+          // motion preference and legacy background opacity (e.g. 0.45). Switching to a
+          // builtin/local theme also OMITS `customPalette` so legacy disk customPalette stays intact.
+          const includeCustom =
+            options?.includeCustomPaletteInPayload ?? staged.activeThemeId === CUSTOM_THEME_ID
+          const requestBody: Record<string, unknown> = {
+            activeThemeId: staged.activeThemeId,
+          }
+          if (includeCustom) {
+            requestBody.customPalette = staged.customPalette
+          }
+
           const resp = await fetch(API_STATE_URL, {
             method: 'PUT',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              activeThemeId: withMotion.activeThemeId,
-              customPalette: withMotion.customPalette,
-              motion,
-            }),
+            body: JSON.stringify(requestBody),
           })
+
+          // Drop stale out-of-order responses whenever a newer theme mutation started.
+          if (reqThemeGen !== sharedThemeMutationGen) {
+            return false
+          }
+
           if (!resp.ok) {
             const msg =
               resp.status === 401 || resp.status === 403
@@ -2621,8 +2877,18 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                   ? t(locale, 'panel.saveRejected')
                   : t(locale, 'panel.saveFailed')
             setSaveStatus({ kind: 'error', message: msg })
-            if (!options?.preserveDraftOnFailure && typeof document !== 'undefined') {
-              applyStoredToDocument(document as unknown as DocumentLike, savedStateRef.current, localThemesRef.current)
+            if (
+              !options?.preserveDraftOnFailure &&
+              (options?.expectedDraftEditGen === undefined || options.expectedDraftEditGen === draftEditGenRef.current)
+            ) {
+              const revertedCore = resolveActiveCorePalette(savedStateRef.current, localThemesRef.current)
+              liveDraftRef.current = revertedCore
+              syncQuickAccentBase(revertedCore.appearance, revertedCore.bg)
+              if (typeof document !== 'undefined') {
+                applyStoredToDocument(document as unknown as DocumentLike, savedStateRef.current, localThemesRef.current, {
+                  syncMotion: false,
+                })
+              }
             }
             return false
           }
@@ -2641,7 +2907,12 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               motion?: unknown
             }
           } catch {
+            if (reqThemeGen !== sharedThemeMutationGen) return false
             setSaveStatus({ kind: 'error', message: t(locale, 'panel.saveFailed') })
+            return false
+          }
+
+          if (reqThemeGen !== sharedThemeMutationGen) {
             return false
           }
 
@@ -2650,60 +2921,114 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             return false
           }
 
-          const confirmedBg = parseClientBackground(confirmed.background)
-          const confirmedMotion =
-            confirmed.motion === 'off' || confirmed.motion === 'standard' ? confirmed.motion : motion
+          sharedThemeOfflinePending = false
+          setNeedsHostRetry(false)
+
+          const canMergeBg =
+            capturedBgGen === sharedBgMutationGen && sharedBgInFlight === 0 && !sharedBgOfflinePending
+          const confirmedBg = canMergeBg
+            ? parseClientBackground(confirmed.background)
+            : (savedStateRef.current.background ?? null)
+          // Never let a theme PUT response revert a newer motion preference.
+          const currentMotion = readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+          const confirmedSnapshot = buildLocalSnapshot(
+            confirmed.activeThemeId,
+            localThemesRef.current,
+            staged.localPaletteSnapshot,
+          )
           const reconciled: StoredClientAppearance = {
-            ...withMotion,
+            ...staged,
             activeThemeId: confirmed.activeThemeId,
             customPalette:
-              confirmed.customPalette !== undefined ? confirmed.customPalette : withMotion.customPalette,
+              confirmed.customPalette !== undefined ? confirmed.customPalette : savedStateRef.current.customPalette,
+            localPaletteSnapshot: confirmedSnapshot,
             background: confirmedBg,
-            motion: confirmedMotion,
+            motion: currentMotion,
           }
           setSavedState(reconciled)
           savedStateRef.current = reconciled
-          setBgDraft(confirmedBg)
-          bgDraftRef.current = confirmedBg
-          setDirty(false)
-          dirtyRef.current = false
-          const resolvedCore = resolveActiveCorePalette(reconciled, localThemesRef.current)
-          liveDraftRef.current = resolvedCore
-          setEditorSyncToken((v) => v + 1)
-          writeStoredAppearance(reconciled)
-          if (typeof document !== 'undefined') {
-            applyStoredToDocument(document as unknown as DocumentLike, reconciled, localThemesRef.current)
+          if (canMergeBg) {
+            setBgDraft(confirmedBg)
+            bgDraftRef.current = confirmedBg
           }
+          writeStoredAppearance(reconciled)
+
+          // If the user kept editing in PaletteEditor while this PUT was in flight (B2-D),
+          // update the saved baseline without resetting their newer draft/hex inputs or dirty state.
+          const editedDuringFlight =
+            options?.expectedDraftEditGen !== undefined &&
+            options.expectedDraftEditGen !== draftEditGenRef.current
+          if (!editedDuringFlight) {
+            setDirty(false)
+            dirtyRef.current = false
+            editorHasInvalidHexRef.current = false
+            setEditorHasInvalidHex(false)
+            const resolvedCore = resolveActiveCorePalette(reconciled, localThemesRef.current)
+            liveDraftRef.current = resolvedCore
+            syncQuickAccentBase(resolvedCore.appearance, resolvedCore.bg)
+            setEditorSyncToken((v) => v + 1)
+            if (typeof document !== 'undefined') {
+              applyStoredToDocument(document as unknown as DocumentLike, reconciled, localThemesRef.current, {
+                syncMotion: false,
+              })
+            }
+          }
+
           setSaveStatus({ kind: 'saved' })
           savedTimerRef.current = setTimeout(() => setSaveStatus({ kind: 'idle' }), 1600)
           return true
         } catch {
-          // Network/offline failure: stage locally for immediate visual continuity without
-          // falsely claiming Host sync succeeded, and preserve retryable draft when requested.
-          writeStoredAppearance(withMotion)
-          if (typeof document !== 'undefined') {
-            applyStoredToDocument(document as unknown as DocumentLike, withMotion, localThemesRef.current)
+          if (reqThemeGen !== sharedThemeMutationGen) {
+            return false
           }
-          if (!options?.preserveDraftOnFailure) {
-            setSavedState(withMotion)
-            savedStateRef.current = withMotion
+          // Network/offline failure: commit locally so DOM & localStorage remain strictly consistent
+          // across panel close/reopen, while marking `needsHostRetry` so Save remains retryable.
+          sharedThemeOfflinePending = true
+          setNeedsHostRetry(true)
+          const currentMotion = readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+          const offlineStaged: StoredClientAppearance = {
+            ...staged,
+            motion: currentMotion,
+          }
+          setSavedState(offlineStaged)
+          savedStateRef.current = offlineStaged
+          writeStoredAppearance(offlineStaged)
+
+          const editedDuringFlight =
+            options?.expectedDraftEditGen !== undefined &&
+            options.expectedDraftEditGen !== draftEditGenRef.current
+          if (!editedDuringFlight) {
             setDirty(false)
             dirtyRef.current = false
+            editorHasInvalidHexRef.current = false
+            setEditorHasInvalidHex(false)
+            const resolvedCore = resolveActiveCorePalette(offlineStaged, localThemesRef.current)
+            liveDraftRef.current = resolvedCore
+            syncQuickAccentBase(resolvedCore.appearance, resolvedCore.bg)
             setEditorSyncToken((v) => v + 1)
+            if (typeof document !== 'undefined') {
+              applyStoredToDocument(document as unknown as DocumentLike, offlineStaged, localThemesRef.current, {
+                syncMotion: false,
+              })
+            }
           }
           setSaveStatus({ kind: 'local-only', message: t(locale, 'panel.saveLocalOnly') })
           return false
         } finally {
-          setSaving(false)
+          sharedThemeInFlight = Math.max(0, sharedThemeInFlight - 1)
+          if (sharedThemeInFlight === 0) {
+            setSaving(false)
+          }
         }
       },
-      [cancelPendingPreview, clearSaveStatus, locale],
+      [cancelPendingPreview, clearSaveStatus, locale, syncQuickAccentBase],
     )
 
     const selectPresetOrLocal = React.useCallback(
       (id: string, palette: CorePalette) => {
         cancelPendingPreview()
         liveDraftRef.current = palette
+        syncQuickAccentBase(palette.appearance, palette.bg)
         if (typeof document !== 'undefined') {
           if (id.startsWith('local-')) {
             applyPaletteTheme(document as unknown as DocumentLike, id, palette, { enforceReadableFallback: true })
@@ -2711,23 +3036,35 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             applyBuiltinTheme(document as unknown as DocumentLike, id)
           }
         }
-        const curCustom = savedStateRef.current.customPalette
-        const safeCustom =
-          curCustom && validatePaletteContrast(derivePaletteTokens(curCustom)).ok ? curCustom : null
-        void persistState({
-          version: 2,
-          activeThemeId: id,
-          customPalette: safeCustom,
-          background: savedStateRef.current.background ?? null,
-          motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
-          migrationNotice: null,
-        })
+        const localSnapshot = id.startsWith('local-') ? { id, palette } : savedStateRef.current.localPaletteSnapshot
+        void persistState(
+          {
+            version: 2,
+            activeThemeId: id,
+            customPalette: savedStateRef.current.customPalette,
+            localPaletteSnapshot: localSnapshot ?? null,
+            background: savedStateRef.current.background ?? null,
+            motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+            migrationNotice: null,
+          },
+          { includeCustomPaletteInPayload: false },
+        )
       },
-      [cancelPendingPreview, persistState],
+      [cancelPendingPreview, persistState, syncQuickAccentBase],
     )
 
     const selectQuickAccent = React.useCallback(
       (baseLightHex: string) => {
+        // R2-I3: Block quick accent while editor has invalid hex input
+        if (editorHasInvalidHexRef.current) {
+          setSaveStatus({ kind: 'error', message: t(locale, 'editor.saveBlockedInvalidHex') })
+          return
+        }
+        // R2-I1: Never fall back to dark-default when active local-* base has not resolved yet
+        if (!dirtyRef.current && !activePaletteResolvedRef.current) {
+          return
+        }
+
         cancelPendingPreview()
         const basePalette: CorePalette = dirtyRef.current
           ? liveDraftRef.current
@@ -2735,66 +3072,87 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
 
         const resolvedAccent = resolveQuickAccent(baseLightHex, basePalette.appearance, basePalette.bg)
         const nextPalette: CorePalette = { ...basePalette, accent: resolvedAccent }
+
+        // B1: Validate final 4-color contrast BEFORE applying to DOM, persisting, or touching localStorage
+        const contrastCheck = validatePaletteContrast(resolveTokensForPalette(nextPalette))
+        if (!contrastCheck.ok) {
+          setSaveStatus({ kind: 'error', message: t(locale, 'editor.saveBlockedContrast') })
+          return
+        }
+
         liveDraftRef.current = nextPalette
+        syncQuickAccentBase(nextPalette.appearance, nextPalette.bg)
 
         const matchingBuiltin = findMatchingBuiltinTheme(nextPalette)
         if (matchingBuiltin) {
           if (typeof document !== 'undefined') {
             applyBuiltinTheme(document as unknown as DocumentLike, matchingBuiltin.id)
           }
-          const curCustom = savedStateRef.current.customPalette
-          const safeCustom =
-            curCustom && validatePaletteContrast(derivePaletteTokens(curCustom)).ok ? curCustom : null
-          void persistState({
-            version: 2,
-            activeThemeId: matchingBuiltin.id,
-            customPalette: safeCustom,
-            background: savedStateRef.current.background ?? null,
-            motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
-            migrationNotice: null,
-          })
+          void persistState(
+            {
+              version: 2,
+              activeThemeId: matchingBuiltin.id,
+              customPalette: savedStateRef.current.customPalette,
+              localPaletteSnapshot: savedStateRef.current.localPaletteSnapshot ?? null,
+              background: savedStateRef.current.background ?? null,
+              motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+              migrationNotice: null,
+            },
+            { includeCustomPaletteInPayload: false },
+          )
           return
         }
 
         if (typeof document !== 'undefined') {
           applyCustomPalette(document as unknown as DocumentLike, nextPalette)
         }
-        void persistState({
-          version: 2,
-          activeThemeId: CUSTOM_THEME_ID,
-          customPalette: nextPalette,
-          background: savedStateRef.current.background ?? null,
-          motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
-          migrationNotice: null,
-        })
+        void persistState(
+          {
+            version: 2,
+            activeThemeId: CUSTOM_THEME_ID,
+            customPalette: nextPalette,
+            localPaletteSnapshot: savedStateRef.current.localPaletteSnapshot ?? null,
+            background: savedStateRef.current.background ?? null,
+            motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+            migrationNotice: null,
+          },
+          { includeCustomPaletteInPayload: true },
+        )
       },
-      [cancelPendingPreview, persistState],
+      [cancelPendingPreview, locale, persistState, syncQuickAccentBase],
     )
 
     const handleSavePalette = React.useCallback(
       (palette: CorePalette) => {
         cancelPendingPreview()
+        if (editorHasInvalidHexRef.current) {
+          setSaveStatus({ kind: 'error', message: t(locale, 'editor.saveBlockedInvalidHex') })
+          return
+        }
         const tokens = resolveTokensForPalette(palette)
         if (!validatePaletteContrast(tokens).ok) {
           setSaveStatus({ kind: 'error', message: t(locale, 'editor.saveBlockedContrast') })
           return
         }
 
+        const expectedDraftEditGen = draftEditGenRef.current
         const matchingBuiltin = findMatchingBuiltinTheme(palette)
         if (matchingBuiltin) {
-          const curCustom = savedStateRef.current.customPalette
-          const safeCustom =
-            curCustom && validatePaletteContrast(derivePaletteTokens(curCustom)).ok ? curCustom : null
           void persistState(
             {
               version: 2,
               activeThemeId: matchingBuiltin.id,
-              customPalette: safeCustom,
+              customPalette: savedStateRef.current.customPalette,
+              localPaletteSnapshot: savedStateRef.current.localPaletteSnapshot ?? null,
               background: savedStateRef.current.background ?? null,
-              motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+              motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
               migrationNotice: null,
             },
-            { preserveDraftOnFailure: true },
+            {
+              preserveDraftOnFailure: true,
+              expectedDraftEditGen,
+              includeCustomPaletteInPayload: false,
+            },
           )
           return
         }
@@ -2804,11 +3162,16 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             version: 2,
             activeThemeId: CUSTOM_THEME_ID,
             customPalette: palette,
+            localPaletteSnapshot: savedStateRef.current.localPaletteSnapshot ?? null,
             background: savedStateRef.current.background ?? null,
-            motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+            motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             migrationNotice: null,
           },
-          { preserveDraftOnFailure: true },
+          {
+            preserveDraftOnFailure: true,
+            expectedDraftEditGen,
+            includeCustomPaletteInPayload: true,
+          },
         )
       },
       [cancelPendingPreview, locale, persistState],
@@ -2816,8 +3179,10 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
 
     const scheduleBgPreview = React.useCallback((nextBg: ClientCustomBackground | null) => {
       if (typeof document === 'undefined') return
+      const seq = ++bgPreviewSeqRef.current
       const run = () => {
         bgRafRef.current = null
+        if (seq !== bgPreviewSeqRef.current) return
         applyCustomBackgroundToDocument(document as unknown as DocumentLike, nextBg)
       }
       if (typeof requestAnimationFrame === 'function') {
@@ -2840,16 +3205,21 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       if (!targetBg || Object.keys(patch).length === 0) return
       pendingBgPatchRef.current = {}
 
-      sharedThemeMutationGen += 1
+      const reqBgGen = ++sharedBgMutationGen
       const cur = savedStateRef.current
       const next: StoredClientAppearance = {
         ...cur,
         background: targetBg,
+        motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
       setSavedState(next)
       savedStateRef.current = next
       writeStoredAppearance(next)
-      if (typeof fetch !== 'function') return
+      if (typeof fetch !== 'function') {
+        sharedBgOfflinePending = true
+        return
+      }
+      sharedBgInFlight += 1
       void fetch(API_STATE_URL, {
         method: 'PUT',
         credentials: 'same-origin',
@@ -2857,9 +3227,22 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         body: JSON.stringify({
           background: patch,
         }),
-      }).catch(() => {
-        // ignore offline error
       })
+        .then((resp) => {
+          if (resp.ok && reqBgGen === sharedBgMutationGen) {
+            sharedBgOfflinePending = false
+          } else if (!resp.ok && reqBgGen === sharedBgMutationGen) {
+            sharedBgOfflinePending = true
+          }
+        })
+        .catch(() => {
+          if (reqBgGen === sharedBgMutationGen) {
+            sharedBgOfflinePending = true
+          }
+        })
+        .finally(() => {
+          sharedBgInFlight = Math.max(0, sharedBgInFlight - 1)
+        })
     }, [])
 
     const updateBgSlider = React.useCallback(
@@ -2885,12 +3268,14 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const handleBackgroundFileSelected = React.useCallback(
       async (file: File | null | undefined) => {
         if (!file || typeof fetch !== 'function') return
+        cancelPendingBgPreview()
         setBgError(null)
         if (file.size > MAX_CLIENT_BACKGROUND_BYTES) {
           setBgError(t(locale, 'bg.errorTooLarge'))
           return
         }
-        sharedThemeMutationGen += 1
+        const reqBgGen = ++sharedBgMutationGen
+        sharedBgInFlight += 1
         setBgUploading(true)
         try {
           const resp = await fetch(API_BACKGROUND_URL, {
@@ -2899,6 +3284,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             headers: { 'content-type': 'application/octet-stream' },
             body: file,
           })
+          if (reqBgGen !== sharedBgMutationGen) return
           if (resp.status === 413) {
             setBgError(t(locale, 'bg.errorTooLarge'))
             return
@@ -2912,28 +3298,15 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             return
           }
           const updated = (await resp.json()) as {
-            activeThemeId?: string
-            customPalette?: CorePalette | null
             background?: unknown
-            motion?: unknown
           }
+          if (reqBgGen !== sharedBgMutationGen) return
+          sharedBgOfflinePending = false
           const nextBg = parseClientBackground(updated.background)
           const merged: StoredClientAppearance = {
-            version: 2,
-            activeThemeId:
-              typeof updated.activeThemeId === 'string'
-                ? updated.activeThemeId
-                : savedStateRef.current.activeThemeId,
-            customPalette:
-              updated.customPalette !== undefined
-                ? updated.customPalette
-                : savedStateRef.current.customPalette,
+            ...savedStateRef.current,
             background: nextBg,
-            motion:
-              updated.motion === 'off' || updated.motion === 'standard'
-                ? updated.motion
-                : savedStateRef.current.motion,
-            migrationNotice: savedStateRef.current.migrationNotice ?? null,
+            motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
           }
           setSavedState(merged)
           savedStateRef.current = merged
@@ -2946,15 +3319,17 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         } catch {
           setBgError(t(locale, 'bg.errorUploadFailed'))
         } finally {
+          sharedBgInFlight = Math.max(0, sharedBgInFlight - 1)
           setBgUploading(false)
         }
       },
-      [locale],
+      [cancelPendingBgPreview, locale],
     )
 
     const handleClearBackground = React.useCallback(async () => {
+      cancelPendingBgPreview()
       setBgError(null)
-      sharedThemeMutationGen += 1
+      const reqBgGen = ++sharedBgMutationGen
       pendingBgPatchRef.current = {}
       if (bgDebounceRef.current !== null) {
         clearTimeout(bgDebounceRef.current)
@@ -2963,6 +3338,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       const cleared: StoredClientAppearance = {
         ...savedStateRef.current,
         background: null,
+        motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
       setSavedState(cleared)
       savedStateRef.current = cleared
@@ -2972,16 +3348,29 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       if (typeof document !== 'undefined') {
         applyCustomBackgroundToDocument(document as unknown as DocumentLike, null)
       }
-      if (typeof fetch !== 'function') return
+      if (typeof fetch !== 'function') {
+        sharedBgOfflinePending = true
+        return
+      }
+      sharedBgInFlight += 1
       try {
-        await fetch(API_BACKGROUND_URL, {
+        const resp = await fetch(API_BACKGROUND_URL, {
           method: 'DELETE',
           credentials: 'same-origin',
         })
+        if (resp.ok && reqBgGen === sharedBgMutationGen) {
+          sharedBgOfflinePending = false
+        } else if (!resp.ok && reqBgGen === sharedBgMutationGen) {
+          sharedBgOfflinePending = true
+        }
       } catch {
-        // local state already cleared
+        if (reqBgGen === sharedBgMutationGen) {
+          sharedBgOfflinePending = true
+        }
+      } finally {
+        sharedBgInFlight = Math.max(0, sharedBgInFlight - 1)
       }
-    }, [])
+    }, [cancelPendingBgPreview])
 
     const onBgFileSelected = React.useCallback(
       (file: File | null | undefined) => {
@@ -2995,9 +3384,11 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     }, [handleClearBackground])
 
     const handleMissingBackgroundFallback = React.useCallback(() => {
+      cancelPendingBgPreview()
       const cleared: StoredClientAppearance = {
         ...savedStateRef.current,
         background: null,
+        motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
       setSavedState(cleared)
       savedStateRef.current = cleared
@@ -3007,7 +3398,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       if (typeof document !== 'undefined') {
         applyCustomBackgroundToDocument(document as unknown as DocumentLike, null)
       }
-    }, [])
+    }, [cancelPendingBgPreview])
 
     const handleResetDefault = React.useCallback(() => {
       cancelPendingPreview()
@@ -3206,12 +3597,13 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         onSelect: selectPresetOrLocal,
       }),
 
-      // 5 Quick Accents & Reset Default (memoized)
+      // 5 Quick Accents & Reset Default (memoized; reflects live draft base & disables when unresolved/invalid hex)
       React.createElement(subs.QuickAccentBar, {
         locale,
-        baseAppearance: baselinePalette.appearance,
-        baseBg: baselinePalette.bg,
-        activeAccent: baselinePalette.accent,
+        baseAppearance: dirty ? quickAccentBase.appearance : baselinePalette.appearance,
+        baseBg: dirty ? quickAccentBase.bg : baselinePalette.bg,
+        activeAccent: dirty ? liveDraftRef.current.accent : baselinePalette.accent,
+        disabled: editorHasInvalidHex || (!dirty && !activePaletteResolved),
         onSelectQuickAccent: selectQuickAccent,
         onResetDefault: handleResetDefault,
       }),
@@ -3235,9 +3627,11 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         baselinePalette,
         syncToken: editorSyncToken,
         saving,
+        needsHostRetry,
         saveStatus,
         liveDraftRef,
         onDirtyChange: setDirty,
+        onDraftEdit: handleDraftEdit,
         onPreviewPalette: scheduleLivePreview,
         onSavePalette: handleSavePalette,
         onResetDefault: handleResetDefault,
@@ -3347,6 +3741,7 @@ function createMotionPreferenceRow(ctx: OfflineSkinsClientContext) {
       sharedMotionMutationGen += 1
       const reqSeq = ++sharedMotionRequestSeq
       const capturedThemeGen = sharedThemeMutationGen
+      const capturedBgGen = sharedBgMutationGen
       const committed = writeMotionPreference(nextMode)
       setMode(committed)
       if (typeof document !== 'undefined') {
@@ -3356,46 +3751,65 @@ function createMotionPreferenceRow(ctx: OfflineSkinsClientContext) {
       // entry into empty localStorage before Host reconciliation completes.
       patchStoredMotionIfPresent(committed)
 
-      if (typeof fetch === 'function') {
-        sharedMotionSyncQueue = sharedMotionSyncQueue
-          .then(async () => {
-            try {
-              const resp = await fetch(API_STATE_URL, {
-                method: 'PUT',
-                credentials: 'same-origin',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ motion: committed }),
-              })
-              if (!resp.ok) return
-              const confirmed = (await resp.json()) as {
-                activeThemeId?: string
-                customPalette?: CorePalette | null
-                background?: unknown
-                motion?: unknown
-              }
-              if (reqSeq !== sharedMotionRequestSeq) return
-              if (
-                capturedThemeGen === sharedThemeMutationGen &&
-                confirmed &&
-                typeof confirmed.activeThemeId === 'string'
-              ) {
-                const prev = readStoredAppearance()
-                const merged: StoredClientAppearance = {
-                  version: 2,
-                  activeThemeId: confirmed.activeThemeId,
-                  customPalette: confirmed.customPalette ?? null,
-                  background: parseClientBackground(confirmed.background),
-                  motion: committed,
-                  migrationNotice: prev.migrationNotice ?? null,
-                }
-                writeStoredAppearance(merged)
-              }
-            } catch {
-              // localStorage already persisted
-            }
-          })
-          .catch(() => {})
+      if (typeof fetch !== 'function') {
+        sharedMotionOfflinePending = true
+        return
       }
+
+      sharedMotionInFlight += 1
+      sharedMotionSyncQueue = sharedMotionSyncQueue
+        .then(async () => {
+          try {
+            const resp = await fetch(API_STATE_URL, {
+              method: 'PUT',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ motion: committed }),
+            })
+            if (!resp.ok) {
+              if (reqSeq === sharedMotionRequestSeq) sharedMotionOfflinePending = true
+              return
+            }
+            const confirmed = (await resp.json()) as {
+              activeThemeId?: string
+              customPalette?: CorePalette | null
+              background?: unknown
+              motion?: unknown
+            }
+            if (reqSeq !== sharedMotionRequestSeq) return
+            sharedMotionOfflinePending = false
+            const canMergeTheme =
+              capturedThemeGen === sharedThemeMutationGen &&
+              sharedThemeInFlight === 0 &&
+              !sharedThemeOfflinePending
+            const canMergeBg =
+              capturedBgGen === sharedBgMutationGen &&
+              sharedBgInFlight === 0 &&
+              !sharedBgOfflinePending
+            if (
+              canMergeTheme &&
+              confirmed &&
+              typeof confirmed.activeThemeId === 'string'
+            ) {
+              const prev = readStoredAppearance()
+              const merged: StoredClientAppearance = {
+                version: 2,
+                activeThemeId: confirmed.activeThemeId,
+                customPalette: confirmed.customPalette ?? null,
+                localPaletteSnapshot: prev.localPaletteSnapshot ?? null,
+                background: canMergeBg ? parseClientBackground(confirmed.background) : (prev.background ?? null),
+                motion: committed,
+                migrationNotice: prev.migrationNotice ?? null,
+              }
+              writeStoredAppearance(merged)
+            }
+          } catch {
+            if (reqSeq === sharedMotionRequestSeq) sharedMotionOfflinePending = true
+          } finally {
+            sharedMotionInFlight = Math.max(0, sharedMotionInFlight - 1)
+          }
+        })
+        .catch(() => {})
     }, [])
 
     const options: ReadonlyArray<readonly [MotionPreference, OfflineSkinsLocaleKey]> = [
@@ -3456,11 +3870,13 @@ export function apply(ctx: OfflineSkinsClientContext): void {
     applyStoredToDocument(document as unknown as DocumentLike, { ...initial, motion: initialMotion })
   }
 
-  // Reconcile asynchronously with Host persisted state (if available), guarded by shared
-  // monotonic mutation generations so delayed GET responses never overwrite newer user changes.
+  // Reconcile asynchronously with Host persisted state (if available), guarded by per-domain
+  // mutation generations, in-flight counters, and offline-pending flags so delayed GET
+  // responses never overwrite newer user changes.
   if (typeof document !== 'undefined' && typeof fetch === 'function') {
     const capturedThemeGen = sharedThemeMutationGen
     const capturedMotionGen = sharedMotionMutationGen
+    const capturedBgGen = sharedBgMutationGen
     void (async () => {
       try {
         const resp = await fetch(API_STATE_URL, { credentials: 'same-origin' })
@@ -3486,51 +3902,80 @@ export function apply(ctx: OfflineSkinsClientContext): void {
               // Keep cached state on transient fetch error
             }
           }
-          const themeFresh = capturedThemeGen === sharedThemeMutationGen
-          const motionFresh = capturedMotionGen === sharedMotionMutationGen
-          if (!themeFresh && !motionFresh) return
+          const canMergeTheme =
+            capturedThemeGen === sharedThemeMutationGen &&
+            sharedThemeInFlight === 0 &&
+            !sharedThemeOfflinePending
+          const canMergeMotion =
+            capturedMotionGen === sharedMotionMutationGen &&
+            sharedMotionInFlight === 0 &&
+            !sharedMotionOfflinePending
+          const canMergeBg =
+            capturedBgGen === sharedBgMutationGen &&
+            sharedBgInFlight === 0 &&
+            !sharedBgOfflinePending
+          if (!canMergeTheme && !canMergeMotion && !canMergeBg) return
 
           const prev = readStoredAppearance()
-          const nextMotion: MotionPreference = motionFresh
+          const liveMotion = readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+          const nextMotion: MotionPreference = canMergeMotion
             ? hostState.motion === 'off' || hostState.motion === 'standard'
               ? hostState.motion
               : normalizeMotionPreference(prev.motion)
-            : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+            : liveMotion
 
-          if (motionFresh) {
+          if (canMergeMotion) {
             writeMotionPreference(nextMotion)
             applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
           }
 
-          if (!themeFresh) {
+          if (!canMergeTheme && !canMergeBg) {
             patchStoredMotionIfPresent(nextMotion)
             return
           }
 
           const next: StoredClientAppearance = {
             version: 2,
-            activeThemeId: hostState.activeThemeId,
-            customPalette: hostState.customPalette ?? null,
-            background: nextBg,
+            activeThemeId: canMergeTheme ? hostState.activeThemeId : prev.activeThemeId,
+            customPalette: canMergeTheme ? (hostState.customPalette ?? null) : prev.customPalette,
+            localPaletteSnapshot: prev.localPaletteSnapshot ?? null,
+            background: canMergeBg ? nextBg : (prev.background ?? null),
             motion: nextMotion,
             migrationNotice: prev.migrationNotice ?? null,
           }
           writeStoredAppearance(next)
-          if (hostState.activeThemeId.startsWith('local-')) {
+          if (canMergeTheme && hostState.activeThemeId.startsWith('local-')) {
             const catRes = await fetch(API_CATALOG_URL, { credentials: 'same-origin' })
             const cat = catRes.ok ? ((await catRes.json()) as { localThemes?: LocalJsonThemeView[] }) : {}
-            if (capturedThemeGen !== sharedThemeMutationGen) return
-            const liveMotion =
-              capturedMotionGen === sharedMotionMutationGen
-                ? nextMotion
-                : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
-            applyStoredToDocument(
-              document as unknown as DocumentLike,
-              { ...next, motion: liveMotion },
-              Array.isArray(cat.localThemes) ? cat.localThemes : [],
-            )
+            if (
+              capturedThemeGen !== sharedThemeMutationGen ||
+              sharedThemeInFlight > 0 ||
+              sharedThemeOfflinePending
+            ) {
+              return
+            }
+            const loadedLocals = Array.isArray(cat.localThemes) ? cat.localThemes : []
+            const localSnap = buildLocalSnapshot(next.activeThemeId, loadedLocals, next.localPaletteSnapshot)
+            const stillCanMergeMotion =
+              capturedMotionGen === sharedMotionMutationGen &&
+              sharedMotionInFlight === 0 &&
+              !sharedMotionOfflinePending
+            const liveMotionNow = stillCanMergeMotion
+              ? nextMotion
+              : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+            const withSnap: StoredClientAppearance = {
+              ...next,
+              localPaletteSnapshot: localSnap,
+              motion: liveMotionNow,
+            }
+            writeStoredAppearance(withSnap)
+            applyStoredToDocument(document as unknown as DocumentLike, withSnap, loadedLocals, {
+              syncMotion: stillCanMergeMotion,
+            })
           } else {
-            applyStoredToDocument(document as unknown as DocumentLike, next)
+            applyStoredToDocument(document as unknown as DocumentLike, next, [], {
+              syncMotion: canMergeMotion,
+            })
           }
         }
       } catch {

@@ -2056,8 +2056,10 @@ async function run() {
     def test_patch_animated_rows_motion_waapi_and_uniqueness(self) -> None:
         import subprocess
         from build_common import (
+            _ANIMATED_ROWS_MOTION_LEGACY_MARKER,
             _ANIMATED_ROWS_MOTION_MARKER,
             _PRIMITIVES_ANIMATED_ROWS_ANCHOR,
+            _PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_ANCHOR,
             find_host_node24,
             patch_primitives_animated_rows_motion,
             patch_web_frontend_animated_rows_motion,
@@ -2070,7 +2072,13 @@ async function run() {
             prim_js = prim_pkg / "lib" / "index.js"
             prim_src = (
                 "export class AnimatedRows {\n"
-                "  constructor(list) { this.armed = true; this.list = { current: list }; this.props = { rowKeys: ['b', 'a'], resetKey: 1, ready: true }; }\n"
+                "  constructor(list, overlay) {\n"
+                "    this.armed = true;\n"
+                "    this.list = { current: list };\n"
+                "    this.overlay = { current: overlay };\n"
+                "    this.props = { rowKeys: ['b', 'a'], resetKey: 1, ready: true };\n"
+                "    this.clearCalls = 0;\n"
+                "  }\n"
                 "  getSnapshotBeforeUpdate(previous) {\n"
                 "    const list = this.list.current;\n"
                 "    if (!this.armed || previous.resetKey !== this.props.resetKey || !previous.ready || !this.props.ready || list === null || "
@@ -2078,6 +2086,15 @@ async function run() {
                 + "\n    list.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100 });\n"
                 "    return { animated: true };\n"
                 "  }\n"
+                "\tcomponentWillUnmount() {\n"
+                "\t\tthis.clear();\n"
+                "\t}\n"
+                "\treadPositions() {\n"
+                "\t\treturn new Map();\n"
+                "\t}\n"
+                "\tclear() {\n"
+                "\t\tthis.clearCalls += 1;\n"
+                "\t}\n"
                 "}\n"
             )
             prim_js.write_text(prim_src, encoding="utf-8")
@@ -2092,11 +2109,12 @@ async function run() {
             assets.mkdir(parents=True)
             wf_bundle = assets / "index-AnimHash.js"
             wf_src = (
-                'export class pH{constructor(l){this.armed=!0;this.list={current:l};this.props={rowKeys:["b"],resetKey:1,ready:!0}}'
+                'export class pH{constructor(l,o){this.armed=!0;this.list={current:l};this.overlay={current:o};this.props={rowKeys:["b"],resetKey:1,ready:!0};this.clearCalls=0}'
                 'getSnapshotBeforeUpdate(e){const t=this.list.current;'
                 'if(!this.armed||e.resetKey!==this.props.resetKey||!e.ready||!this.props.ready||t===null||'
                 'typeof t.animate!="function"||window.matchMedia("(prefers-reduced-motion: reduce)").matches)return null;'
-                't.animate([{opacity:0},{opacity:1}],{duration:100});return{animated:!0}}}\n'
+                't.animate([{opacity:0},{opacity:1}],{duration:100});return{animated:!0}}'
+                'componentWillUnmount(){this.clear()}readPositions(){return new Map()}clear(){this.clearCalls+=1}}\n'
                 'export const exported={AnimatedRows:pH};\n'
             )
             wf_bundle.write_text(wf_src, encoding="utf-8")
@@ -2110,25 +2128,84 @@ async function run() {
             subprocess.run([str(node), "--check", str(prim_js)], check=True)
             subprocess.run([str(node), "--check", str(wf_bundle)], check=True)
 
-            # Behavioral verification: 0 animate() calls when dataset.motion === 'off'
+            # Behavioral verification:
+            # 1) 0 animate() calls when dataset.motion === 'off'
+            # 2) Switching to data-motion='off' mid-flight cancels all running WAAPI animations, clears overlay, and unmounts cleanly
             verify_js = (
                 f"import {{ AnimatedRows as PrimAR }} from {json.dumps(prim_js.as_uri())};"
                 f"import {{ exported as wfExp }} from {json.dumps(wf_bundle.as_uri())};"
-                "globalThis.window = { matchMedia: () => ({ matches: false }) };"
+                "const listeners = new Map();"
+                "const observers = [];"
+                "globalThis.MutationObserver = class {"
+                "  constructor(cb) { this.cb = cb; this.connected = false; observers.push(this); }"
+                "  observe() { this.connected = true; }"
+                "  disconnect() { this.connected = false; }"
+                "};"
+                "globalThis.window = {"
+                "  matchMedia: () => ({ matches: false }),"
+                "  addEventListener: (t, fn) => { if (!listeners.has(t)) listeners.set(t, new Set()); listeners.get(t).add(fn); },"
+                "  removeEventListener: (t, fn) => { listeners.get(t)?.delete(fn); },"
+                "  dispatchEvent: (ev) => { for (const fn of [...(listeners.get(ev.type) ?? [])]) fn(ev); },"
+                "};"
                 "globalThis.document = { documentElement: { dataset: { motion: 'off' } } };"
                 "let animateCalls = 0;"
-                "const fakeList = { animate: () => { animateCalls += 1; return {}; } };"
+                "const makeFakeRoot = () => {"
+                "  const anims = [];"
+                "  return {"
+                "    anims,"
+                "    replaced: 0,"
+                "    animate: () => { animateCalls += 1; const a = { cancelled: false, onfinish: () => {}, cancel() { this.cancelled = true; } }; anims.push(a); return a; },"
+                "    getAnimations: () => anims.filter(a => !a.cancelled),"
+                "    replaceChildren: function() { this.replaced += 1; },"
+                "  };"
+                "};"
                 "const prev = { rowKeys: ['a', 'b'], resetKey: 1, ready: true };"
-                "if (new PrimAR(fakeList).getSnapshotBeforeUpdate(prev) !== null) process.exit(71);"
-                "if (new wfExp.AnimatedRows(fakeList).getSnapshotBeforeUpdate(prev) !== null) process.exit(72);"
+                "if (new PrimAR(makeFakeRoot(), makeFakeRoot()).getSnapshotBeforeUpdate(prev) !== null) process.exit(71);"
+                "if (new wfExp.AnimatedRows(makeFakeRoot(), makeFakeRoot()).getSnapshotBeforeUpdate(prev) !== null) process.exit(72);"
                 "if (animateCalls !== 0) process.exit(73);"
-                # Standard motion still allows animation
+                # Standard motion allows animation, then switching to off cancels in-flight WAAPI animations & overlay
                 "globalThis.document.documentElement.dataset.motion = 'standard';"
-                "if (!new PrimAR(fakeList).getSnapshotBeforeUpdate(prev)?.animated) process.exit(74);"
-                "if (!new wfExp.AnimatedRows(fakeList).getSnapshotBeforeUpdate(prev)?.animated) process.exit(75);"
-                "if (animateCalls !== 2) process.exit(76);"
+                "const l1 = makeFakeRoot(), o1 = makeFakeRoot();"
+                "const l2 = makeFakeRoot(), o2 = makeFakeRoot();"
+                "const inst1 = new PrimAR(l1, o1);"
+                "const inst2 = new wfExp.AnimatedRows(l2, o2);"
+                "inst1.componentDidMount();"
+                "inst2.componentDidMount();"
+                "if (!inst1.getSnapshotBeforeUpdate(prev)?.animated) process.exit(74);"
+                "if (!inst2.getSnapshotBeforeUpdate(prev)?.animated) process.exit(75);"
+                "o1.animate(); o2.animate();"
+                "if (l1.getAnimations().length !== 1 || o1.getAnimations().length !== 1) process.exit(76);"
+                "if (l2.getAnimations().length !== 1 || o2.getAnimations().length !== 1) process.exit(77);"
+                # Trigger via MutationObserver on primitives, and via dsh-sora:motion-pref on web-frontend
+                "globalThis.document.documentElement.dataset.motion = 'off';"
+                "observers[0].cb();"
+                "window.dispatchEvent({ type: 'dsh-sora:motion-pref', detail: { mode: 'off' } });"
+                "if (l1.getAnimations().length !== 0 || o1.getAnimations().length !== 0) process.exit(78);"
+                "if (l2.getAnimations().length !== 0 || o2.getAnimations().length !== 0) process.exit(79);"
+                "if (l1.anims[0].onfinish !== null || l2.anims[0].onfinish !== null) process.exit(80);"
+                "if (o1.replaced < 1 || o2.replaced < 1) process.exit(81);"
+                "if (inst1.clearCalls < 1 || inst2.clearCalls < 1) process.exit(82);"
+                # Unmount disconnects observers & removes listeners cleanly
+                "inst1.componentWillUnmount();"
+                "inst2.componentWillUnmount();"
+                "if ((listeners.get('dsh-sora:motion-pref')?.size ?? 0) !== 0) process.exit(83);"
+                "if (observers.some(o => o.connected)) process.exit(84);"
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # Stale v1 marker fails loud with clear upgrade guidance
+            prim_js.write_text(_ANIMATED_ROWS_MOTION_LEGACY_MARKER + "\n" + prim_src, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Stale pre-patched.*dsh-sora-animated-rows-motion-v1"):
+                patch_primitives_animated_rows_motion(prim_pkg)
+
+            wf_bundle.write_text(_ANIMATED_ROWS_MOTION_LEGACY_MARKER + "\n" + wf_src, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Stale pre-patched.*dsh-sora-animated-rows-motion-v1"):
+                patch_web_frontend_animated_rows_motion(wf_pkg)
+
+            # Missing lifecycle anchor fails loud
+            prim_js.write_text(prim_src.replace(_PRIMITIVES_ANIMATED_ROWS_LIFECYCLE_ANCHOR, "\treadPositions() {"), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 AnimatedRows lifecycle anchor match, found 0"):
+                patch_primitives_animated_rows_motion(prim_pkg)
 
             # N1: Duplicate anchor in primitives fails loud
             prim_js.write_text(_PRIMITIVES_ANIMATED_ROWS_ANCHOR + "\n" + _PRIMITIVES_ANIMATED_ROWS_ANCHOR, encoding="utf-8")
@@ -2136,6 +2213,7 @@ async function run() {
                 patch_primitives_animated_rows_motion(prim_pkg)
 
             # N1: Duplicate candidate bundle in web-frontend fails loud
+            wf_bundle.write_text(wf_src, encoding="utf-8")
             dup_wf = assets / "index-AnimDup.js"
             dup_wf.write_text("const e={AnimatedRows:1};\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "expected 1 matching index-\\*\\.js candidate, found 2"):
@@ -2145,6 +2223,89 @@ async function run() {
             # N1: Duplicate WAAPI anchor inside web-frontend bundle fails loud
             wf_bundle.write_text(wf_src + "\n" + wf_src, encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "expected 1 AnimatedRows WAAPI anchor match, found 2"):
+                patch_web_frontend_animated_rows_motion(wf_pkg)
+
+    def test_all_six_patches_reject_duplicate_or_corrupted_markers(self) -> None:
+        from build_common import (
+            _ANIMATED_ROWS_MOTION_MARKER,
+            _BOOT_MOTION_MARKER,
+            _FENCE_LINE_NUMBERS_MARKER,
+            patch_primitives_animated_rows_motion,
+            patch_primitives_fence_line_numbers,
+            patch_sidebar_panel_prefs,
+            patch_web_frontend_animated_rows_motion,
+            patch_web_frontend_boot_motion,
+            patch_web_frontend_fence_line_numbers,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. patch_sidebar_panel_prefs duplicate v3 marker
+            sb_pkg = root / "dsh-client-ui-sidebar"
+            (sb_pkg / "lib").mkdir(parents=True)
+            (sb_pkg / "lib" / "client.js").write_text(
+                "/* dsh-sora-sidebar-panel-prefs-v3 */\n/* dsh-sora-sidebar-panel-prefs-v3 */\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_sidebar_panel_prefs(sb_pkg)
+
+            # 2. patch_primitives_fence_line_numbers duplicate marker
+            prim_pkg = root / "dsh-client-ui-primitives"
+            (prim_pkg / "lib").mkdir(parents=True)
+            prim_index = prim_pkg / "lib" / "index.js"
+            prim_index.write_text(
+                f"{_FENCE_LINE_NUMBERS_MARKER}\n{_FENCE_LINE_NUMBERS_MARKER}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_primitives_fence_line_numbers(prim_pkg)
+
+            # 3. patch_primitives_animated_rows_motion duplicate marker & corrupted partial patch
+            prim_index.write_text(
+                f"{_ANIMATED_ROWS_MOTION_MARKER}\n{_ANIMATED_ROWS_MOTION_MARKER}\n_dshStopMotion\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_primitives_animated_rows_motion(prim_pkg)
+
+            prim_index.write_text(f"{_ANIMATED_ROWS_MOTION_MARKER}\n// missing stop helper\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*_dshStopMotion"):
+                patch_primitives_animated_rows_motion(prim_pkg)
+
+            # 4. patch_web_frontend_boot_motion duplicate marker
+            wf_pkg = root / "dsh-web-frontend"
+            (wf_pkg / "dist" / "assets").mkdir(parents=True)
+            (wf_pkg / "dist" / "index.html").write_text(
+                f"<html><head>{_BOOT_MOTION_MARKER}{_BOOT_MOTION_MARKER}</head></html>",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_web_frontend_boot_motion(wf_pkg)
+
+            # 5. patch_web_frontend_fence_line_numbers duplicate marker
+            wf_js = wf_pkg / "dist" / "assets" / "index-DupMarker.js"
+            wf_js.write_text(
+                f"const e={{FenceCodeBlock:1}};\n{_FENCE_LINE_NUMBERS_MARKER}\n{_FENCE_LINE_NUMBERS_MARKER}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_web_frontend_fence_line_numbers(wf_pkg)
+
+            # 6. patch_web_frontend_animated_rows_motion duplicate marker & corrupted partial patch
+            wf_js.write_text(
+                f"const e={{AnimatedRows:1}};\n{_ANIMATED_ROWS_MOTION_MARKER}\n{_ANIMATED_ROWS_MOTION_MARKER}\n_dshStopMotion\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_web_frontend_animated_rows_motion(wf_pkg)
+
+            wf_js.write_text(
+                f"const e={{AnimatedRows:1}};\n{_ANIMATED_ROWS_MOTION_MARKER}\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*_dshStopMotion"):
                 patch_web_frontend_animated_rows_motion(wf_pkg)
 
 

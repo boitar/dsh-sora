@@ -596,25 +596,26 @@ html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"
   opacity: 0;
 }
 
-/* Symmetric scrollbar gutter keeps scrolling prose & sticky composer dead-aligned */
-html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll] {
+/* Symmetric scrollbar gutter keeps scrolling prose & sticky composer dead-aligned,
+   excluding nested embeddedBody sub-sessions even when rendered inside the primary chat region */
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *) {
   scrollbar-gutter: stable both-edges;
   margin-right: 0;
 }
 
 /* Align primary chat flow horizontal padding to the exact 28px side clearance,
    strictly excluding nested step-process groups ([data-step-process-content]) and embedded bodies */
-html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll] :not([data-step-process-body]):not([class*="embeddedBody"]):has(> [data-chat-flow]:not([data-step-process-content])) {
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *) :not([data-step-process-body]):not([class*="embeddedBody"]):not([class*="embeddedBody"] *):has(> [data-chat-flow]:not([data-step-process-content])) {
   padding-left: var(--dsh-composer-side-clearance, 28px);
   padding-right: var(--dsh-composer-side-clearance, 28px);
 }
 
 /* Calibrate Trajectory / overlay views where composerSeat is position:absolute */
-html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:has([data-conversation-composer-overlay]) {
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *):has([data-conversation-composer-overlay]) {
   scrollbar-gutter: auto;
 }
 
-html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:has([data-conversation-composer-overlay]) > [data-composer-seat] {
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *):has([data-conversation-composer-overlay]) > [data-composer-seat] {
   left: var(--dsh-scrollbar-width, 6px);
   right: var(--dsh-scrollbar-width, 6px);
 }

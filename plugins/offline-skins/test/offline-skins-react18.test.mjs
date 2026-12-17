@@ -73,10 +73,10 @@ nm = out / "node_modules"
 compile_and_install_builtin_plugin(repo / "plugins" / "offline-skins", nm, node_bin)
 client_bundle = nm / "@dsh-sora" / "dsh-offline-skins" / "lib" / "client.js"
 
-# 2. Locate tarballs from local npm cache index
+# 2. Locate tarballs from local npm cache index (pinned exact React 18.3.1 & DSH 0.2.2-rc.5)
 wanted = {
-    "react": ("/react-", ".tgz"),
-    "react-dom": ("/react-dom-", ".tgz"),
+    "react": ("/react-18.3.1.tgz",),
+    "react-dom": ("/react-dom-18.3.1.tgz",),
     "web-frontend": ("dsh-web-frontend-0.2.2-rc.5.tgz",),
     "primitives": ("dsh-client-ui-primitives-0.2.2-rc.5.tgz",),
     "attachment": ("dsh-client-ui-attachment-0.2.2-rc.5.tgz",),
@@ -183,6 +183,16 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         if (url.pathname === '/harness.html') {
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
           res.end('<!doctype html><html><head><meta charset="utf-8"></head><body><div id="app"></div></body></html>')
+          return
+        }
+        if (url.pathname === '/api/dsh-sora/offline-skins/background/current') {
+          // Minimal valid 1x1 transparent PNG so <img class="dsh-os-bg-thumb"> loads cleanly in Chromium
+          const png1x1 = Buffer.from(
+            'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+            'base64',
+          )
+          res.writeHead(200, { 'content-type': 'image/png' })
+          res.end(png1x1)
           return
         }
         if (url.pathname === '/boot/index.html') {
@@ -484,19 +494,8 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           peekBtn.dispatchEvent(new Event('lostpointercapture'))
           peekResults.afterLostCapture = [document.documentElement.getAttribute('data-dsh-peek-shell'), activeListeners.win, activeListeners.doc]
 
-          // Hold peek + make dirty draft + unmount -> clears peek, 0 listeners, reverts DOM + shows toast
-          setNativeValue(document.querySelector('[data-color-picker="accent"]'), '#30a46c')
-          await flush(20)
-          triggerDown()
-          root.unmount()
-          await flush(20)
-          peekResults.afterUnmount = [
-            document.documentElement.getAttribute('data-dsh-peek-shell'),
-            activeListeners.win,
-            activeListeners.doc,
-            document.documentElement.getAttribute('data-dsh-theme'),
-            Boolean(document.querySelector('[role="status"]')),
-          ]
+          // Keep root mounted so Playwright can run a real page.mouse Pointer Capture drag test next
+          window.__PART_A_STATE__ = { root, activeListeners, setNativeValue, flush, triggerDown }
 
           return {
             initialSaveDisabled,
@@ -524,6 +523,48 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             peekResults,
           }
         }, clientBundleCode)
+
+        // R2-I5: Real Playwright page.mouse drag outside button verifies true browser Pointer Capture
+        const peekLoc = page.locator('[data-peek-hold="true"]')
+        await peekLoc.scrollIntoViewIfNeeded()
+        const peekBox = await peekLoc.boundingBox()
+        assert.ok(peekBox && peekBox.width > 0 && peekBox.height > 0, 'peek button must have visible layout box')
+        await page.mouse.move(peekBox.x + peekBox.width / 2, peekBox.y + peekBox.height / 2)
+        await page.mouse.down()
+        const peekDuringMouseDown = await page.evaluate(() => document.documentElement.getAttribute('data-dsh-peek-shell'))
+        assert.equal(peekDuringMouseDown, 'true', 'real mouse down on peek button activates peek mode')
+        await page.mouse.move(peekBox.x + peekBox.width + 180, peekBox.y + peekBox.height + 120)
+        const peekDuringOutsideDrag = await page.evaluate(() => document.documentElement.getAttribute('data-dsh-peek-shell'))
+        assert.equal(peekDuringOutsideDrag, 'true', 'dragging mouse outside peek button keeps peek active via Pointer Capture')
+        await page.mouse.up()
+        const afterRealMouseUp = await page.evaluate(() => [
+          document.documentElement.getAttribute('data-dsh-peek-shell'),
+          window.__PART_A_STATE__.activeListeners.win,
+          window.__PART_A_STATE__.activeListeners.doc,
+        ])
+        assert.deepEqual(
+          afterRealMouseUp,
+          [null, 0, 0],
+          'real mouse up outside button releases peek mode with 0 leaked listeners',
+        )
+
+        // Hold peek + make dirty draft + unmount -> clears peek, 0 listeners, reverts DOM + shows toast
+        const afterUnmount = await page.evaluate(async () => {
+          const { root, activeListeners, setNativeValue, flush, triggerDown } = window.__PART_A_STATE__
+          setNativeValue(document.querySelector('[data-color-picker="accent"]'), '#30a46c')
+          await flush(20)
+          triggerDown()
+          root.unmount()
+          await flush(20)
+          return [
+            document.documentElement.getAttribute('data-dsh-peek-shell'),
+            activeListeners.win,
+            activeListeners.doc,
+            document.documentElement.getAttribute('data-dsh-theme'),
+            Boolean(document.querySelector('[role="status"]')),
+          ]
+        })
+        resA.peekResults.afterUnmount = afterUnmount
 
         assert.equal(resA.initialSaveDisabled, true, 'I1: unmodified flagship Save button must be disabled')
         assert.equal(resA.focusedBefore, true)
@@ -705,14 +746,18 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           // I2: Editor hex input must now reflect local-my's #102028 after catalog+state reconcile
           const editorBgAfterReconcile = document.querySelector('[data-hex-input="bg"]').value
 
-          // Click quick accent on local-my -> preserves local-my bg/bgElevated/fg, only changes accent!
+          // Click quick accent on local-my -> preserves local-my bg/bgElevated/fg, only changes accent, NEVER reverts motion!
           document.querySelector('[data-quick-accent="amber"]').click()
           await flush(50)
 
+          const hostAfterQuickAccent = structuredClone(hostState)
+          const quickAccentPut = statePuts.at(-1)
           root.unmount()
           return {
             motionPuts: statePuts.slice(0, 3),
             hostAfterMotion,
+            hostAfterQuickAccent,
+            quickAccentPut,
             motionAfterDelayedGet,
             storedMotionAfterDelayedGet,
             editorBgAfterReconcile,
@@ -735,6 +780,12 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.equal(resB.quickAccentPalette.bgElevated, '#0a161c', 'I2: quick accent on local-my must keep local bgElevated')
         assert.equal(resB.quickAccentPalette.fg, '#e6f3f8', 'I2: quick accent on local-my must keep local fg')
         assert.notEqual(resB.quickAccentPalette.accent, '#4ecdc4', 'I2: quick accent must update accent')
+        assert.equal(resB.quickAccentPut.motion, undefined, 'B2 / R2-I5: quick accent PUT must omit motion field')
+        assert.equal(
+          resB.hostAfterQuickAccent.motion,
+          'off',
+          'B2 / R2-I5: clicking quick accent MUST keep Host motion === "off" (no false green)',
+        )
         assert.equal(resB.legacyOpacityPreserved, 0.45, 'I9: legacy 0.45 opacity must stay intact across motion & accent writes')
         await context.close()
       }
@@ -822,12 +873,38 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           await flush(50)
           const animateCallsWhenOff = animateCalls
 
-          // Switch to standard motion -> reordering MUST now invoke WAAPI animate() (> 0)
+          // Switch to standard motion -> reordering & removing a row MUST start live WAAPI animations (> 0)
           document.documentElement.removeAttribute('data-motion')
           animateCalls = 0
-          renderList(['d', 'c', 'a'])
-          await flush(50)
+          renderList(['d', 'a', 'e'])
+          await flush(15)
           const animateCallsWhenStandard = animateCalls
+          const runningBeforeMotionOff = mount
+            .getAnimations({ subtree: true })
+            .filter((a) => a.playState === 'running').length
+
+          // B3 (Round 2): Flipping data-motion="off" while WAAPI animations are ALREADY RUNNING
+          // must immediately cancel every running animation & clear the exit overlay (0 running after 2 frames)!
+          document.documentElement.dataset.motion = 'off'
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+          const runningAfterMotionOffViaAttr = mount
+            .getAnimations({ subtree: true })
+            .filter((a) => a.playState === 'running').length
+          const overlayChildrenAfterAttrOff = mount.querySelector('[aria-hidden="true"]')?.children.length ?? -1
+
+          // Also verify stopping in-flight WAAPI animations via dsh-sora:motion-pref event
+          document.documentElement.removeAttribute('data-motion')
+          renderList(['e', 'd', 'f'])
+          await flush(15)
+          const runningBeforeEventOff = mount
+            .getAnimations({ subtree: true })
+            .filter((a) => a.playState === 'running').length
+          document.documentElement.dataset.motion = 'off'
+          window.dispatchEvent(new CustomEvent('dsh-sora:motion-pref', { detail: { mode: 'off' } }))
+          const runningImmediatelyAfterEventOff = mount
+            .getAnimations({ subtree: true })
+            .filter((a) => a.playState === 'running').length
+          const overlayChildrenAfterEventOff = mount.querySelector('[aria-hidden="true"]')?.children.length ?? -1
 
           // 3. Real patched FenceCodeBlock from dsh-web-frontend bundle: >=40px line numbers + clean pre.textContent
           const codeMount = document.createElement('div')
@@ -878,6 +955,12 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             spinnerAnimName,
             animateCallsWhenOff,
             animateCallsWhenStandard,
+            runningBeforeMotionOff,
+            runningAfterMotionOffViaAttr,
+            overlayChildrenAfterAttrOff,
+            runningBeforeEventOff,
+            runningImmediatelyAfterEventOff,
+            overlayChildrenAfterEventOff,
             fenceCheck,
           }
         })
@@ -894,6 +977,27 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           realRuntimeCheck.animateCallsWhenStandard > 0,
           `B3.2: real AnimatedRows should animate normally when motion is standard (got ${realRuntimeCheck.animateCallsWhenStandard})`,
         )
+        assert.ok(
+          realRuntimeCheck.runningBeforeMotionOff >= 1,
+          `B3 (Round 2): expected >=1 live running WAAPI animation in standard mode (got ${realRuntimeCheck.runningBeforeMotionOff})`,
+        )
+        assert.equal(
+          realRuntimeCheck.runningAfterMotionOffViaAttr,
+          0,
+          'B3 (Round 2): flipping data-motion="off" must cancel all in-flight AnimatedRows WAAPI animations (0 running)',
+        )
+        assert.equal(
+          realRuntimeCheck.overlayChildrenAfterAttrOff,
+          0,
+          'B3 (Round 2): flipping data-motion="off" must clear exit overlay clones',
+        )
+        assert.ok(realRuntimeCheck.runningBeforeEventOff >= 1)
+        assert.equal(
+          realRuntimeCheck.runningImmediatelyAfterEventOff,
+          0,
+          'B3 (Round 2): dsh-sora:motion-pref off event must synchronously stop all in-flight WAAPI animations',
+        )
+        assert.equal(realRuntimeCheck.overlayChildrenAfterEventOff, 0)
         assert.equal(realRuntimeCheck.fenceCheck.blockCount, 2)
         assert.equal(realRuntimeCheck.fenceCheck.tsHasLineNumbers, true, 'FenceCodeBlock enables data-line-numbers for non-diff code')
         assert.equal(realRuntimeCheck.fenceCheck.tsWidthVar, 'max(40px,2ch)')
@@ -953,29 +1057,43 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
               dropMaskBackdrop: getComputedStyle(dropMask).backdropFilter,
             }
 
-            // I8: 760px chat scroller vs nested step-process-body padding
+            // I8 + R2-N2: 760px chat scroller vs nested step-process-body & nested embeddedBody
             const conv = document.createElement('div')
             conv.setAttribute('data-conversation-content', '')
             conv.setAttribute('data-conversation-region', 'chat')
             conv.innerHTML = `
-              <div data-conversation-scroll="">
+              <div class="primary-scroll" data-conversation-scroll="">
                 <div class="chat-scroll-outer">
                   <div data-chat-flow="">
                     <div data-step-process-body="">
                       <div data-step-process-content="" data-chat-flow=""></div>
+                    </div>
+                    <div class="sub_embeddedBody">
+                      <div class="embedded-scroll" data-conversation-scroll="">
+                        <div class="embedded-inner">
+                          <div data-chat-flow=""></div>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
               </div>
             `
             document.body.appendChild(conv)
+            const primaryScroll = conv.querySelector('.primary-scroll')
             const outerScroll = conv.querySelector('.chat-scroll-outer')
             const nestedStepBody = conv.querySelector('[data-step-process-body]')
+            const embeddedScroll = conv.querySelector('.embedded-scroll')
+            const embeddedInner = conv.querySelector('.embedded-inner')
             const i8 = {
+              primaryGutter: getComputedStyle(primaryScroll).scrollbarGutter,
               outerPaddingLeft: getComputedStyle(outerScroll).paddingLeft,
               outerPaddingRight: getComputedStyle(outerScroll).paddingRight,
               nestedPaddingLeft: getComputedStyle(nestedStepBody).paddingLeft,
               nestedPaddingRight: getComputedStyle(nestedStepBody).paddingRight,
+              embeddedGutter: getComputedStyle(embeddedScroll).scrollbarGutter,
+              embeddedPaddingLeft: getComputedStyle(embeddedInner).paddingLeft,
+              embeddedPaddingRight: getComputedStyle(embeddedInner).paddingRight,
             }
 
             // B3.3: Peek modal transition in standard vs data-motion="off"
@@ -1026,10 +1144,14 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.equal(computed.i7.dropMaskAnim, 'none', 'I7: drop overlay mask fade-in must be disabled by VDI guardrail')
         assert.equal(computed.i7.dropMaskBackdrop, 'none', 'I7: drop overlay backdrop-filter must be none')
 
+        assert.equal(computed.i8.primaryGutter, 'stable both-edges', 'I8: primary chat scroller uses stable both-edges gutter')
         assert.equal(computed.i8.outerPaddingLeft, '28px', 'I8: primary chat scroller gets 28px horizontal clearance')
         assert.equal(computed.i8.outerPaddingRight, '28px')
         assert.equal(computed.i8.nestedPaddingLeft, '0px', 'I8: nested [data-step-process-body] must NOT lose 28px left')
         assert.equal(computed.i8.nestedPaddingRight, '0px', 'I8: nested [data-step-process-body] must NOT lose 28px right')
+        assert.equal(computed.i8.embeddedGutter, 'auto', 'R2-N2: nested embeddedBody scroller must keep scrollbar-gutter: auto')
+        assert.equal(computed.i8.embeddedPaddingLeft, '0px', 'R2-N2: nested embeddedBody scroller must keep padding-left: 0px')
+        assert.equal(computed.i8.embeddedPaddingRight, '0px', 'R2-N2: nested embeddedBody scroller must keep padding-right: 0px')
 
         assert.equal(computed.b33.peekStandardTransition, '0.09s', 'B3.3: standard motion keeps 90ms peek transition')
         assert.equal(computed.b33.peekMotionOffOpacity, '0.06', 'B3.3: motion=off still dims settings modal to 0.06')
@@ -1053,6 +1175,747 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         )
 
         await cssCtx.close()
+      }
+
+      // ────────────────────────────────────────────────────────────────────────
+      // Part D: Round-2 Codex Review Regressions in Real React 18 + Chromium
+      //   - D1: B1 (quick accent WCAG gate + switching theme preserves legacy customPalette) + R2-I4 (#999999 -> #704000)
+      //   - D2: B2 Repro A (cross-section in-flight motion PUT + Appearance mount GET + quick accent)
+      //   - D3: B2 Repro B (out-of-order theme PUTs) + Repro C (delayed theme PUT vs motion off) + Repro D (edits during in-flight Save)
+      //   - D4: R2-I1 (local-* pending /catalog guard + snapshot cache) + R2-I2 (stale bg rAF after clear) + R2-I3 (invalid hex quick accent + fetch=undefined + offline close/reopen consistency)
+      // ────────────────────────────────────────────────────────────────────────
+      {
+        const ctxD1 = await browser.newContext()
+        const pageD1 = await ctxD1.newPage()
+        await pageD1.goto(`${baseUrl}/harness.html`)
+        await pageD1.addScriptTag({ content: reactCode })
+        await pageD1.addScriptTag({ content: reactDomCode })
+
+        const resD1 = await pageD1.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          const legacyUnreadable = {
+            appearance: 'light',
+            bg: '#ffffff',
+            bgElevated: '#ffffff',
+            fg: '#ffffff',
+            accent: '#777777',
+          }
+          let hostState = {
+            version: 2,
+            activeThemeId: 'custom',
+            customPalette: structuredClone(legacyUnreadable),
+            background: null,
+            motion: 'standard',
+          }
+          const putBodies = []
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              putBodies.push(body)
+              // Mirror Host src/index.ts semantics: omit customPalette preserves existing on non-custom theme
+              if (body.activeThemeId !== undefined) hostState.activeThemeId = body.activeThemeId
+              if (body.customPalette !== undefined) hostState.customPalette = body.customPalette
+              if (body.motion !== undefined) hostState.motion = body.motion
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
+          const setNativeValue = (el, val) => {
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+            desc.set.call(el, val)
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          }
+
+          root.render(window.React.createElement(AppearanceSection))
+          await flush(50)
+
+          // B1 repro 2: Switch to dark-default flagship -> MUST omit customPalette & preserve legacy disk customPalette
+          document.querySelector('[data-flagship-card="dark-default"]').click()
+          await flush(45)
+          const switchPutBody = putBodies.at(-1)
+          const legacyAfterFlagshipSwitch = structuredClone(hostState.customPalette)
+
+          // B1 repro 1: Set fg=#161618 (same as dark-default bg) -> quick accent cyan MUST be blocked!
+          const putCountBeforeBadQuick = putBodies.length
+          setNativeValue(document.querySelector('[data-hex-input="fg"]'), '#161618')
+          await flush(25)
+          document.querySelector('[data-quick-accent="cyan"]').click()
+          await flush(35)
+          const putCountAfterBadQuick = putBodies.length
+          const statusAfterBadQuick = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
+          const storedAfterBadQuick = JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')
+
+          // R2-I4: On dark appearance with bg=#999999 & fg=#111111, amber pill title & background must match submitted #704000
+          setNativeValue(document.querySelector('[data-hex-input="bg"]'), '#999999')
+          setNativeValue(document.querySelector('[data-hex-input="fg"]'), '#111111')
+          await flush(25)
+          const amberBtn = document.querySelector('[data-quick-accent="amber"]')
+          const amberTitle = amberBtn.getAttribute('title') ?? ''
+          const amberBgColor = getComputedStyle(amberBtn).backgroundColor
+          amberBtn.click()
+          await flush(45)
+          const amberSubmittedAccent = putBodies.at(-1)?.customPalette?.accent ?? null
+
+          root.unmount()
+          return {
+            switchPutBody,
+            legacyAfterFlagshipSwitch,
+            legacyUnreadable,
+            badQuickSentPut: putCountAfterBadQuick - putCountBeforeBadQuick,
+            statusAfterBadQuick,
+            storedAfterBadQuick,
+            amberTitle,
+            amberBgColor,
+            amberSubmittedAccent,
+          }
+        }, clientBundleCode)
+
+        assert.equal(resD1.switchPutBody.activeThemeId, 'dark-default')
+        assert.equal(
+          resD1.switchPutBody.customPalette,
+          undefined,
+          'B1 repro 2: switching to dark-default must omit customPalette from PUT body',
+        )
+        assert.equal(resD1.switchPutBody.motion, undefined, 'B2: theme PUT must omit motion')
+        assert.deepEqual(
+          resD1.legacyAfterFlagshipSwitch,
+          resD1.legacyUnreadable,
+          'B1 repro 2: Host disk must retain original legacy customPalette intact',
+        )
+        assert.equal(resD1.badQuickSentPut, 0, 'B1 repro 1: unreadable draft must block quick accent PUT completely')
+        assert.equal(resD1.statusAfterBadQuick, 'error', 'B1 repro 1: blocked quick accent must show contrast error')
+        assert.notEqual(
+          resD1.storedAfterBadQuick?.customPalette?.fg,
+          '#161618',
+          'B1 repro 1: blocked quick accent must NOT write unreadable palette into localStorage v2',
+        )
+        assert.ok(
+          resD1.amberTitle.includes('#704000'),
+          `R2-I4: amber pill title must reflect live #999999 dark base (#704000), got ${resD1.amberTitle}`,
+        )
+        assert.equal(resD1.amberBgColor, 'rgb(112, 64, 0)', 'R2-I4: amber pill visual swatch must equal #704000')
+        assert.equal(resD1.amberSubmittedAccent, '#704000', 'R2-I4: clicking amber pill must submit exact displayed #704000')
+        await ctxD1.close()
+      }
+
+      {
+        // D2: B2 Repro A (cross-section in-flight motion PUT + Appearance mount GET + quick accent)
+        const ctxD2 = await browser.newContext()
+        const pageD2 = await ctxD2.newPage()
+        await pageD2.goto(`${baseUrl}/harness.html`)
+        await pageD2.addScriptTag({ content: reactCode })
+        await pageD2.addScriptTag({ content: reactDomCode })
+
+        const resD2 = await pageD2.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'local-my',
+            customPalette: null,
+            background: null,
+            motion: 'standard',
+          }
+          const localMy = {
+            id: 'local-my',
+            name: 'Local Ocean',
+            fileName: 'ocean.json',
+            appearance: 'dark',
+            bg: '#102028',
+            bgElevated: '#0a161c',
+            fg: '#e6f3f8',
+            accent: '#4ecdc4',
+          }
+          let releaseMotionPut = null
+          let motionPutParked = false
+          const putHistory = []
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [localMy], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              putHistory.push(body)
+              if (body.motion === 'off' && !motionPutParked) {
+                motionPutParked = true
+                await new Promise((resolve) => { releaseMotionPut = resolve })
+              }
+              if (body.activeThemeId !== undefined) hostState.activeThemeId = body.activeThemeId
+              if (body.customPalette !== undefined) hostState.customPalette = body.customPalette
+              if (body.motion !== undefined) hostState.motion = body.motion
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const MotionRow = registered.find((r) => r.spec.id === 'dsh-sora-interface-motion').comp
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
+          const waitFor = async (pred, timeoutMs = 2000) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return true
+              await new Promise((r) => setTimeout(r, 15))
+            }
+            return pred()
+          }
+
+          // Step 1: Mount General Settings (MotionRow) and wait for startup GET to finish
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(MotionRow))
+          await waitFor(() => Boolean(document.querySelector('[data-motion-option="off"]')))
+
+          // Step 2: Click "off" -> motion PUT is parked in flight while Host still has motion: 'standard'
+          document.querySelector('[data-motion-option="off"]').click()
+          await waitFor(() => motionPutParked)
+
+          // Step 3: Navigate to AppearanceSection while motion PUT is STILL IN FLIGHT!
+          // AppearanceSection mounts and issues GET /state returning stale motion: 'standard'
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#102028')
+
+          const domMotionAfterStaleAppearanceGet = document.documentElement.dataset.motion
+          const prefMotionAfterStaleAppearanceGet = localStorage.getItem('dsh-sora:motion-pref:v1')
+          const v2MotionAfterStaleAppearanceGet = JSON.parse(
+            localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}',
+          ).motion
+
+          // Step 4: Release parked motion PUT -> Host updates to motion: 'off'
+          releaseMotionPut()
+          await flush(45)
+          const domMotionAfterPutDone = document.documentElement.dataset.motion
+          const hostMotionAfterPutDone = hostState.motion
+
+          // Step 5: Click quick amber accent -> PUT must omit motion & Host + DOM must remain 'off'!
+          document.querySelector('[data-quick-accent="amber"]').click()
+          await flush(45)
+
+          root.unmount()
+          return {
+            motionPutParked,
+            domMotionAfterStaleAppearanceGet,
+            prefMotionAfterStaleAppearanceGet,
+            v2MotionAfterStaleAppearanceGet,
+            domMotionAfterPutDone,
+            hostMotionAfterPutDone,
+            lastPut: putHistory.at(-1),
+            finalHostMotion: hostState.motion,
+            finalDomMotion: document.documentElement.dataset.motion,
+            finalPaletteBg: hostState.customPalette?.bg ?? null,
+          }
+        }, clientBundleCode)
+
+        assert.equal(resD2.motionPutParked, true)
+        assert.equal(resD2.domMotionAfterStaleAppearanceGet, 'off', 'B2-A: Appearance mount GET must NOT revert DOM data-motion')
+        assert.equal(resD2.prefMotionAfterStaleAppearanceGet, 'off', 'B2-A: Appearance mount GET must NOT revert motion-pref key')
+        assert.equal(resD2.v2MotionAfterStaleAppearanceGet, 'off', 'B2-A: Appearance mount GET must NOT revert v2 cache motion')
+        assert.equal(resD2.domMotionAfterPutDone, 'off')
+        assert.equal(resD2.hostMotionAfterPutDone, 'off')
+        assert.equal(resD2.lastPut.motion, undefined, 'B2-A: quick accent PUT must omit motion')
+        assert.equal(resD2.finalHostMotion, 'off', 'B2-A: Host motion must remain off after quick accent')
+        assert.equal(resD2.finalDomMotion, 'off', 'B2-A: DOM motion must remain off after quick accent')
+        assert.equal(resD2.finalPaletteBg, '#102028', 'B2-A: quick accent preserves local-my bg')
+        await ctxD2.close()
+      }
+
+      {
+        // D3: B2 Repro B (out-of-order theme PUTs) + Repro C (delayed theme PUT vs motion off) + Repro D (edits during in-flight Save)
+        const ctxD3 = await browser.newContext()
+        const pageD3 = await ctxD3.newPage()
+        await pageD3.goto(`${baseUrl}/harness.html`)
+        await pageD3.addScriptTag({ content: reactCode })
+        await pageD3.addScriptTag({ content: reactDomCode })
+
+        const resD3 = await pageD3.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'dark-default',
+            customPalette: null,
+            background: null,
+            motion: 'standard',
+          }
+          const pendingPuts = []
+          let holdNextThemePut = false
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              // Apply mutation on Host immediately, capture response snapshot at this instant, optionally hold response delivery
+              if (body.activeThemeId !== undefined) hostState.activeThemeId = body.activeThemeId
+              if (body.customPalette !== undefined) hostState.customPalette = body.customPalette
+              if (body.motion !== undefined) hostState.motion = body.motion
+              const respSnapshot = JSON.stringify(hostState)
+              if (holdNextThemePut && body.activeThemeId !== undefined) {
+                holdNextThemePut = false
+                await new Promise((resolve) => { pendingPuts.push(resolve) })
+              }
+              return new Response(respSnapshot, {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const MotionRow = registered.find((r) => r.spec.id === 'dsh-sora-interface-motion').comp
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
+          const waitFor = async (pred, timeoutMs = 2000) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return true
+              await new Promise((r) => setTimeout(r, 15))
+            }
+            return pred()
+          }
+          const setNativeValue = (el, val) => {
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+            desc.set.call(el, val)
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          }
+
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(
+            window.React.createElement(
+              'div',
+              null,
+              window.React.createElement(MotionRow),
+              window.React.createElement(AppearanceSection),
+            ),
+          )
+          await waitFor(() => Boolean(document.querySelector('[data-flagship-card="light-default"]')))
+
+          // Repro B: Click light-default (hold response #1), then click dark-default (resolves immediately), then release #1
+          holdNextThemePut = true
+          document.querySelector('[data-flagship-card="light-default"]').click()
+          await waitFor(() => pendingPuts.length === 1)
+          document.querySelector('[data-flagship-card="dark-default"]').click()
+          await waitFor(() => hostState.activeThemeId === 'dark-default')
+          await flush(25)
+          const releaseReproB = pendingPuts.shift()
+          releaseReproB()
+          await flush(45)
+          const reproB = {
+            hostTheme: hostState.activeThemeId,
+            domTheme: document.documentElement.getAttribute('data-dsh-theme'),
+            editorBg: document.querySelector('[data-hex-input="bg"]').value,
+            storedTheme: JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}').activeThemeId,
+          }
+
+          // Repro C: Click light-default (hold response carrying motion:'standard'), then turn motion 'off', then release delayed theme response
+          holdNextThemePut = true
+          document.querySelector('[data-flagship-card="light-default"]').click()
+          await waitFor(() => pendingPuts.length === 1)
+          document.querySelector('[data-motion-option="off"]').click()
+          await waitFor(() => hostState.motion === 'off')
+          const releaseReproC = pendingPuts.shift()
+          releaseReproC()
+          await flush(45)
+          const reproC = {
+            domMotion: document.documentElement.dataset.motion,
+            prefMotion: localStorage.getItem('dsh-sora:motion-pref:v1'),
+            v2Motion: JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}').motion,
+            hostMotion: hostState.motion,
+          }
+
+          // Repro D: Switch to dark-default, edit bg to #131314, click Save (hold response), edit bg to #121315, release #131314 response
+          document.querySelector('[data-flagship-card="dark-default"]').click()
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#161618')
+          const bgInput = document.querySelector('[data-hex-input="bg"]')
+          const saveBtn = document.querySelector('[data-save-palette="true"]')
+          setNativeValue(bgInput, '#131314')
+          await waitFor(() => saveBtn.disabled === false)
+          holdNextThemePut = true
+          saveBtn.click()
+          await waitFor(() => pendingPuts.length === 1)
+          setNativeValue(bgInput, '#121315')
+          await waitFor(() => document.querySelector('[data-hex-input="bg"]')?.value === '#121315')
+          const releaseReproD = pendingPuts.shift()
+          releaseReproD()
+          await flush(45)
+          const reproD = {
+            editorBgAfterOldResolve: document.querySelector('[data-hex-input="bg"]').value,
+            saveDisabledAfterOldResolve: document.querySelector('[data-save-palette="true"]').disabled,
+          }
+
+          root.unmount()
+          return { reproB, reproC, reproD }
+        }, clientBundleCode)
+
+        assert.equal(resD3.reproB.hostTheme, 'dark-default')
+        assert.equal(resD3.reproB.domTheme, 'dark-default', 'B2-B: out-of-order light-default response must NOT roll back DOM')
+        assert.equal(resD3.reproB.editorBg, '#161618', 'B2-B: out-of-order response must NOT roll back editor')
+        assert.equal(resD3.reproB.storedTheme, 'dark-default', 'B2-B: out-of-order response must NOT roll back localStorage')
+
+        assert.equal(resD3.reproC.domMotion, 'off', 'B2-C: delayed theme response must NOT restore motion=standard in DOM')
+        assert.equal(resD3.reproC.prefMotion, 'off', 'B2-C: delayed theme response must NOT overwrite motion-pref key')
+        assert.equal(resD3.reproC.v2Motion, 'off', 'B2-C: delayed theme response must NOT overwrite v2 cache motion')
+        assert.equal(resD3.reproC.hostMotion, 'off')
+
+        assert.equal(
+          resD3.reproD.editorBgAfterOldResolve,
+          '#121315',
+          'B2-D: edits made while Save PUT is in flight must NOT be clobbered when old PUT resolves',
+        )
+        assert.equal(
+          resD3.reproD.saveDisabledAfterOldResolve,
+          false,
+          'B2-D: Save button must stay enabled so the newer #121315 edit can be saved',
+        )
+        await ctxD3.close()
+      }
+
+      {
+        // D4: R2-I1 (local-* before /catalog) + R2-I2 (stale bg rAF after clear) + R2-I3 (invalid hex quick accent + fetch=undefined + offline close/reopen)
+        const ctxD4 = await browser.newContext()
+        const pageD4 = await ctxD4.newPage()
+        await pageD4.goto(`${baseUrl}/harness.html`)
+        await pageD4.addScriptTag({ content: reactCode })
+        await pageD4.addScriptTag({ content: reactDomCode })
+
+        const resD4 = await pageD4.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'local-my',
+            customPalette: null,
+            background: {
+              fileName: 'custom-bg-aabbccddeeff0011.png',
+              mimeType: 'image/png',
+              revision: 'aabbccddeeff0011',
+              opacity: 0.2,
+              blurPx: 0,
+              surfaceOpacity: 0.88,
+            },
+            motion: 'standard',
+          }
+          const localMy = {
+            id: 'local-my',
+            name: 'Local Ocean',
+            fileName: 'ocean.json',
+            appearance: 'dark',
+            bg: '#102028',
+            bgElevated: '#0a161c',
+            fg: '#e6f3f8',
+            accent: '#4ecdc4',
+          }
+
+          let releaseCatalog = null
+          let catalogRequests = 0
+          const catalogGate = new Promise((resolve) => { releaseCatalog = resolve })
+          const putBodies = []
+          const mockFetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              catalogRequests += 1
+              await catalogGate
+              return new Response(JSON.stringify({ localThemes: [localMy], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.includes('/background/current')) {
+              return new Response(null, { status: 200 })
+            }
+            if (u.endsWith('/background') && method === 'DELETE') {
+              hostState.background = null
+              return new Response(JSON.stringify({ ok: true }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && (method === 'PUT' || method === 'PATCH')) {
+              const body = JSON.parse(String(init.body))
+              putBodies.push(body)
+              if (body.activeThemeId !== undefined) hostState.activeThemeId = body.activeThemeId
+              if (body.customPalette !== undefined) hostState.customPalette = body.customPalette
+              if (body.background !== undefined && hostState.background) {
+                hostState.background = { ...hostState.background, ...body.background }
+              }
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+          window.fetch = mockFetch
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          })
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const flush = (ms = 35) => new Promise((r) => setTimeout(r, ms))
+          const setNativeValue = (el, val) => {
+            const desc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')
+            desc.set.call(el, val)
+            el.dispatchEvent(new Event('input', { bubbles: true }))
+            el.dispatchEvent(new Event('change', { bubbles: true }))
+          }
+
+          let root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          // Deterministically wait for AppearanceSection's /state fetch & React commit (while /catalog stays parked!)
+          const waitForCondition = async (pred, timeoutMs = 2000) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return true
+              await new Promise((r) => setTimeout(r, 15))
+            }
+            return pred()
+          }
+          await waitForCondition(
+            () => Boolean(document.querySelector('[data-bg-opacity-slider="true"]')) && catalogRequests >= 1,
+          )
+
+          // R2-I1: /catalog is still held -> quick accent MUST be disabled & clicking must NOT write #161618
+          const amberBeforeCatalog = document.querySelector('[data-quick-accent="amber"]')
+          const quickDisabledBeforeCatalog = amberBeforeCatalog.disabled
+          amberBeforeCatalog.click()
+          await flush(25)
+          const putsBeforeCatalog = putBodies.length
+
+          // Release /catalog -> quick accent becomes enabled, snapshot cached in localStorage, click keeps #102028
+          releaseCatalog()
+          await waitForCondition(() => document.querySelector('[data-quick-accent="amber"]')?.disabled === false)
+          const quickDisabledAfterCatalog = document.querySelector('[data-quick-accent="amber"]').disabled
+          const cachedSnapshotAfterCatalog = JSON.parse(
+            localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}',
+          ).localPaletteSnapshot
+          document.querySelector('[data-quick-accent="amber"]').click()
+          await waitForCondition(() => hostState.activeThemeId === 'custom')
+          const bgAfterCatalogQuickAccent = hostState.customPalette?.bg ?? null
+
+          // R2-I2: Hold rAF, change bg opacity slider (queues bg preview rAF), click Clear Background, flush stale rAFs -> data-dsh-bg MUST remain null!
+          const queuedBgRafs = []
+          const origRaf = window.requestAnimationFrame
+          const origCancelRaf = window.cancelAnimationFrame
+          let seq = 0
+          window.requestAnimationFrame = (cb) => {
+            const id = ++seq
+            queuedBgRafs.push({ id, cb, cancelled: false })
+            return id
+          }
+          window.cancelAnimationFrame = (id) => {
+            const found = queuedBgRafs.find((x) => x.id === id)
+            if (found) found.cancelled = true
+          }
+          const opacitySlider = document.querySelector('[data-bg-opacity-slider="true"]')
+          setNativeValue(opacitySlider, '30')
+          await flush(15)
+          const queuedBgRafCount = queuedBgRafs.length
+          document.querySelector('[data-bg-clear="true"]').click()
+          await flush(40)
+          // Force-invoke every queued rAF callback even ignoring cancelled flag to verify bgPreviewSeqRef guard too
+          for (const item of queuedBgRafs) item.cb(performance.now())
+          const bgAttrAfterStaleBgRaf = document.documentElement.getAttribute('data-dsh-bg')
+          window.requestAnimationFrame = origRaf
+          window.cancelAnimationFrame = origCancelRaf
+
+          // R2-I3(a): Invalid hex (#zzzzzz) disables quick accent & preserves invalid input
+          const bgHexInput = document.querySelector('[data-hex-input="bg"]')
+          setNativeValue(bgHexInput, '#zzzzzz')
+          await flush(20)
+          const quickDisabledOnInvalidHex = document.querySelector('[data-quick-accent="cyan"]').disabled
+          const putsBeforeInvalidQuick = putBodies.length
+          document.querySelector('[data-quick-accent="cyan"]').click()
+          await flush(20)
+          const putsAfterInvalidQuick = putBodies.length
+          const hexInputStillInvalid = document.querySelector('[data-hex-input="bg"]').value
+
+          // R2-I3(b) & (c): Restore valid #141923, remove window.fetch -> Save shows 'local-only' (never 'saved'),
+          // and unmount + remount keeps DOM & localStorage 100% consistent (#141923) with Save still retryable!
+          setNativeValue(bgHexInput, '#141923')
+          await flush(20)
+          window.fetch = undefined
+          document.querySelector('[data-save-palette="true"]').click()
+          await flush(35)
+          const statusWithoutFetch = document.querySelector('[data-save-status]')?.getAttribute('data-save-status')
+          const retryableWithoutFetch = document.querySelector('[data-save-palette="true"]').disabled === false
+
+          // Unmount (close panel) & check DOM vs localStorage consistency
+          root.unmount()
+          await flush(25)
+          const cssAfterOfflineClose = document.getElementById('dsh-sora-offline-theme-css')?.textContent ?? ''
+          const storedAfterOfflineClose = JSON.parse(
+            localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}',
+          )
+
+          // Remount (reopen panel while still offline)
+          root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await flush(35)
+          const editorBgAfterOfflineReopen = document.querySelector('[data-hex-input="bg"]').value
+          const saveRetryableAfterOfflineReopen = document.querySelector('[data-save-palette="true"]').disabled === false
+          const cssAfterOfflineReopen = document.getElementById('dsh-sora-offline-theme-css')?.textContent ?? ''
+
+          root.unmount()
+          window.fetch = mockFetch
+          return {
+            catalogHeld: catalogRequests >= 1,
+            quickDisabledBeforeCatalog,
+            putsBeforeCatalog,
+            quickDisabledAfterCatalog,
+            cachedSnapshotAfterCatalog,
+            bgAfterCatalogQuickAccent,
+            queuedBgRafCount,
+            bgAttrAfterStaleBgRaf,
+            quickDisabledOnInvalidHex,
+            invalidQuickSentPuts: putsAfterInvalidQuick - putsBeforeInvalidQuick,
+            hexInputStillInvalid,
+            statusWithoutFetch,
+            retryableWithoutFetch,
+            domHasStagedAfterClose: cssAfterOfflineClose.includes('--bg: #141923;'),
+            storedBgAfterClose: storedAfterOfflineClose?.customPalette?.bg ?? null,
+            editorBgAfterOfflineReopen,
+            saveRetryableAfterOfflineReopen,
+            domHasStagedAfterReopen: cssAfterOfflineReopen.includes('--bg: #141923;'),
+          }
+        }, clientBundleCode)
+
+        assert.equal(resD4.catalogHeld, true)
+        assert.equal(
+          resD4.quickDisabledBeforeCatalog,
+          true,
+          `R2-I1: quick accent must be disabled until local-* /catalog resolves (got ${JSON.stringify(resD4)})`,
+        )
+        assert.equal(resD4.putsBeforeCatalog, 0, 'R2-I1: clicking quick accent before /catalog resolves must send 0 PUTs')
+        assert.equal(resD4.quickDisabledAfterCatalog, false, 'R2-I1: quick accent re-enables once /catalog resolves')
+        assert.equal(resD4.cachedSnapshotAfterCatalog?.palette?.bg, '#102028', 'R2-I1: validated local-* snapshot cached in localStorage')
+        assert.equal(resD4.bgAfterCatalogQuickAccent, '#102028', 'R2-I1: quick accent preserves local-my #102028 base')
+
+        assert.ok(resD4.queuedBgRafCount >= 1, 'R2-I2: expected queued background preview rAF')
+        assert.equal(resD4.bgAttrAfterStaleBgRaf, null, 'R2-I2: stale background preview rAF must NOT re-apply cleared background')
+
+        assert.equal(resD4.quickDisabledOnInvalidHex, true, 'R2-I3: invalid hex must disable quick accent buttons')
+        assert.equal(resD4.invalidQuickSentPuts, 0, 'R2-I3: invalid hex must prevent quick accent submission')
+        assert.equal(resD4.hexInputStillInvalid, '#zzzzzz', 'R2-I3: blocked quick accent must not clobber invalid hex input')
+        assert.equal(resD4.statusWithoutFetch, 'local-only', 'R2-I3: missing window.fetch must report local-only, never saved')
+        assert.equal(resD4.retryableWithoutFetch, true, 'R2-I3: missing window.fetch must keep Save retryable')
+        assert.equal(resD4.domHasStagedAfterClose, true, 'R2-I3: closing panel after offline save must keep DOM on staged #141923')
+        assert.equal(resD4.storedBgAfterClose, '#141923', 'R2-I3: localStorage must match DOM (#141923) after offline close')
+        assert.equal(resD4.editorBgAfterOfflineReopen, '#141923', 'R2-I3: reopening panel offline must keep #141923 in editor')
+        assert.equal(resD4.saveRetryableAfterOfflineReopen, true, 'R2-I3: reopening panel offline must keep Save retryable')
+        assert.equal(resD4.domHasStagedAfterReopen, true, 'R2-I3: reopening panel offline must keep DOM on #141923')
+        await ctxD4.close()
       }
     } finally {
       if (browser) await browser.close()
