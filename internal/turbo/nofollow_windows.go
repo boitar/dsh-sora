@@ -2,7 +2,7 @@
 
 package turbo
 
-func openNoFollowFlag() int {
+func openReadFlags() int {
 	return 0
 }
 

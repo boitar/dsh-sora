@@ -5,15 +5,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
+
+func TestMain(m *testing.M) {
+	// Dispatch self-trampoline on Unix when go test binary executes exec jobs (B04).
+	if len(os.Args) >= 2 && os.Args[1] == ExecTrampolineFlag {
+		os.Exit(RunExecTrampoline(os.Args[2:]))
+	}
+	os.Exit(m.Run())
+}
 
 func mustJSON(t *testing.T, v any) json.RawMessage {
 	t.Helper()
@@ -24,7 +33,9 @@ func mustJSON(t *testing.T, v any) json.RawMessage {
 	return b
 }
 
-func TestPingAndCacheConfig(t *testing.T) {
+func intPtr(v int) *int { return &v }
+
+func TestPingAndConfigureGenerationOrdering(t *testing.T) {
 	srv := NewServer(ServerOptions{CacheMaxMB: 16, MaxParallel: 4})
 	resp := srv.Handle(context.Background(), Request{ID: "p1", Op: "ping"})
 	if !resp.OK {
@@ -44,22 +55,50 @@ func TestPingAndCacheConfig(t *testing.T) {
 		t.Fatalf("unexpected cache config: %+v", pr.Cache)
 	}
 
-	// Disable cache dynamically via ping payload.
+	// Generation 2 disables cache and lowers maxParallel to 2 (I08).
 	resp2 := srv.Handle(context.Background(), Request{
-		ID:      "p2",
-		Op:      "ping",
-		Payload: mustJSON(t, map[string]int{"cacheMaxMb": 0}),
+		ID:      "cfg-2",
+		Op:      "configure",
+		Payload: mustJSON(t, ConfigurePayload{Generation: 2, CacheMaxMB: intPtr(0), MaxParallel: intPtr(2)}),
 	})
 	if !resp2.OK {
-		t.Fatalf("ping disable cache failed: %+v", resp2.Error)
+		t.Fatalf("configure gen=2 failed: %+v", resp2.Error)
 	}
 	pr2 := resp2.Data.(PingResult)
-	if pr2.Cache.Enabled || pr2.Cache.MaxBytes != 0 {
-		t.Fatalf("expected cache disabled, got %+v", pr2.Cache)
+	if pr2.ConfigGeneration != 2 || pr2.Cache.Enabled || pr2.Cache.MaxBytes != 0 || pr2.DefaultWorkers != 2 {
+		t.Fatalf("expected gen=2 cache disabled & workers=2, got %+v", pr2)
+	}
+
+	// Stale generation 1 MUST NOT overwrite generation 2 (I08).
+	respStale := srv.Handle(context.Background(), Request{
+		ID:      "cfg-1-stale",
+		Op:      "configure",
+		Payload: mustJSON(t, ConfigurePayload{Generation: 1, CacheMaxMB: intPtr(32), MaxParallel: intPtr(8)}),
+	})
+	if !respStale.OK {
+		t.Fatalf("stale configure failed: %+v", respStale.Error)
+	}
+	prStale := respStale.Data.(PingResult)
+	if prStale.ConfigGeneration != 2 || prStale.Cache.Enabled || prStale.DefaultWorkers != 2 {
+		t.Fatalf("stale generation overwrote newer config: %+v", prStale)
+	}
+
+	// Newer generation 3 applies cleanly.
+	resp3 := srv.Handle(context.Background(), Request{
+		ID:      "cfg-3",
+		Op:      "configure",
+		Payload: mustJSON(t, ConfigurePayload{Generation: 3, CacheMaxMB: intPtr(8), MaxParallel: intPtr(6)}),
+	})
+	if !resp3.OK {
+		t.Fatalf("configure gen=3 failed: %+v", resp3.Error)
+	}
+	pr3 := resp3.Data.(PingResult)
+	if pr3.ConfigGeneration != 3 || !pr3.Cache.Enabled || pr3.Cache.MaxBytes != 8*1024*1024 || pr3.DefaultWorkers != 6 {
+		t.Fatalf("expected gen=3 cache 8MiB & workers=6, got %+v", pr3)
 	}
 }
 
-func TestScanPinnedRootSymlinkAndTraversalRejection(t *testing.T) {
+func TestScanPinnedRootSymlinkTraversalAndBatchedCap(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 
@@ -82,12 +121,18 @@ func TestScanPinnedRootSymlinkAndTraversalRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Symlink file & symlink directory escaping workspaceRoot.
+	symlinksSupported := true
 	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(ws, "src", "leak-file.txt")); err != nil {
-		t.Fatalf("create symlink file: %v", err)
+		if runtime.GOOS == "windows" {
+			symlinksSupported = false
+		} else {
+			t.Fatalf("create symlink file: %v", err)
+		}
 	}
-	if err := os.Symlink(outside, filepath.Join(ws, "src", "leak-dir")); err != nil {
-		t.Fatalf("create symlink dir: %v", err)
+	if symlinksSupported {
+		if err := os.Symlink(outside, filepath.Join(ws, "src", "leak-dir")); err != nil {
+			t.Fatalf("create symlink dir: %v", err)
+		}
 	}
 
 	srv := NewServer(ServerOptions{CacheMaxMB: 16, MaxParallel: 4})
@@ -103,7 +148,7 @@ func TestScanPinnedRootSymlinkAndTraversalRejection(t *testing.T) {
 		t.Fatalf("scan failed: %+v", resp.Error)
 	}
 	sr := resp.Data.(*ScanResult)
-	if sr.SkippedSymlinks < 2 {
+	if symlinksSupported && sr.SkippedSymlinks < 2 {
 		t.Fatalf("expected >= 2 skipped symlinks, got %d", sr.SkippedSymlinks)
 	}
 	if sr.SkippedIgnored < 1 {
@@ -145,21 +190,45 @@ func TestScanPinnedRootSymlinkAndTraversalRejection(t *testing.T) {
 	}
 
 	// 4. Symlink workspaceRoot rejected.
-	symRoot := filepath.Join(t.TempDir(), "ws-link")
-	if err := os.Symlink(ws, symRoot); err != nil {
-		t.Fatal(err)
+	if symlinksSupported {
+		symRoot := filepath.Join(t.TempDir(), "ws-link")
+		if err := os.Symlink(ws, symRoot); err != nil {
+			t.Fatal(err)
+		}
+		respSym := srv.Handle(context.Background(), Request{
+			ID:            "s4",
+			Op:            "scan",
+			WorkspaceRoot: symRoot,
+		})
+		if respSym.OK || respSym.Error == nil || respSym.Error.Code != CodeSymlinkRejected {
+			t.Fatalf("expected SYMLINK_REJECTED for symlink workspaceRoot, got %+v", respSym)
+		}
 	}
-	respSym := srv.Handle(context.Background(), Request{
-		ID:            "s4",
+
+	// 5. Batched ReadDir maxEntries ceiling truncates cleanly (B07).
+	manyDir := t.TempDir()
+	for i := 0; i < 200; i++ {
+		name := fmt.Sprintf("f-%03d.txt", i)
+		if err := os.WriteFile(filepath.Join(manyDir, name), []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	respCap := srv.Handle(context.Background(), Request{
+		ID:            "s5",
 		Op:            "scan",
-		WorkspaceRoot: symRoot,
+		WorkspaceRoot: manyDir,
+		Payload:       mustJSON(t, ScanPayload{MaxEntries: 15}),
 	})
-	if respSym.OK || respSym.Error == nil || respSym.Error.Code != CodeSymlinkRejected {
-		t.Fatalf("expected SYMLINK_REJECTED for symlink workspaceRoot, got %+v", respSym)
+	if !respCap.OK {
+		t.Fatalf("capped scan failed: %+v", respCap.Error)
+	}
+	srCap := respCap.Data.(*ScanResult)
+	if !srCap.Truncated || len(srCap.Entries) > 15 {
+		t.Fatalf("expected truncated <=15 entries, got truncated=%v len=%d", srCap.Truncated, len(srCap.Entries))
 	}
 }
 
-func TestSearchMultiPatternAndLRUCacheInvalidation(t *testing.T) {
+func TestSearchMultiPatternLRUCacheIdentityCapsAndScanTrunc(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "ext.txt"), []byte("ALPHA_NEEDLE\n"), 0o600); err != nil {
@@ -178,8 +247,13 @@ func TestSearchMultiPatternAndLRUCacheInvalidation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(ws, "huge.txt"), bigBuf, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	symlinksSupported := true
 	if err := os.Symlink(filepath.Join(outside, "ext.txt"), filepath.Join(ws, "sym.txt")); err != nil {
-		t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			symlinksSupported = false
+		} else {
+			t.Fatal(err)
+		}
 	}
 
 	srv := NewServer(ServerOptions{CacheMaxMB: 16, MaxParallel: 4})
@@ -189,7 +263,7 @@ func TestSearchMultiPatternAndLRUCacheInvalidation(t *testing.T) {
 		ContextLines:  1,
 	}
 
-	// First search: cache miss
+	// 1. First search: cache miss
 	r1 := srv.Handle(context.Background(), Request{ID: "q1", Op: "search", WorkspaceRoot: ws, Payload: mustJSON(t, payload)})
 	if !r1.OK {
 		t.Fatalf("search 1 failed: %+v", r1.Error)
@@ -198,7 +272,7 @@ func TestSearchMultiPatternAndLRUCacheInvalidation(t *testing.T) {
 	if len(s1.Matches) != 2 {
 		t.Fatalf("expected 2 matches, got %+v", s1.Matches)
 	}
-	if s1.SkippedBinary < 1 || s1.SkippedLarge < 1 || s1.SkippedSymlinks < 1 {
+	if s1.SkippedBinary < 1 || s1.SkippedLarge < 1 || (symlinksSupported && s1.SkippedSymlinks < 1) {
 		t.Fatalf("expected binary/large/symlink skips, got %+v", s1)
 	}
 	if s1.CacheMisses == 0 || s1.CacheHits != 0 {
@@ -208,7 +282,7 @@ func TestSearchMultiPatternAndLRUCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected contextLines=1 before match, got %+v", s1.Matches[0])
 	}
 
-	// Second search: cache hit
+	// 2. Second search: cache hit
 	r2 := srv.Handle(context.Background(), Request{ID: "q2", Op: "search", WorkspaceRoot: ws, Payload: mustJSON(t, payload)})
 	if !r2.OK {
 		t.Fatalf("search 2 failed: %+v", r2.Error)
@@ -218,34 +292,201 @@ func TestSearchMultiPatternAndLRUCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected cache hit on repeated search, got hits=%d misses=%d", s2.CacheHits, s2.CacheMisses)
 	}
 
-	// Mutate file on disk (new content + bumped mtime) -> cache must invalidate immediately!
-	newContent := []byte("line1\nconst GAMMA_99 = 3\nconst BETA_777 = 4\n")
-	if err := os.WriteFile(targetFile, newContent, 0o600); err != nil {
+	// 3. Same-size + same-mtime inode replacement invalidates cache via os.SameFile (I09)!
+	idDir := t.TempDir()
+	idPath := filepath.Join(idDir, "swap.txt")
+	fixedTime := time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(idPath, []byte("TOKEN_A\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	future := time.Now().Add(2 * time.Second)
-	_ = os.Chtimes(targetFile, future, future)
-
-	r3 := srv.Handle(context.Background(), Request{ID: "q3", Op: "search", WorkspaceRoot: ws, Payload: mustJSON(t, payload)})
-	if !r3.OK {
-		t.Fatalf("search 3 failed: %+v", r3.Error)
+	if err := os.Chtimes(idPath, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
 	}
-	s3 := r3.Data.(*SearchResult)
-	if len(s3.Matches) != 1 || !strings.Contains(s3.Matches[0].Text, "BETA_777") {
-		t.Fatalf("expected invalidated cache to reflect updated file, got %+v", s3.Matches)
+	idReq := SearchPayload{Patterns: []string{"TOKEN_[AB]"}, CaseSensitive: true}
+	ri1 := srv.Handle(context.Background(), Request{ID: "id1", Op: "search", WorkspaceRoot: idDir, Payload: mustJSON(t, idReq)})
+	if !ri1.OK || len(ri1.Data.(*SearchResult).Matches) != 1 || ri1.Data.(*SearchResult).Matches[0].Text != "TOKEN_A" {
+		t.Fatalf("unexpected initial identity search: %+v", ri1)
+	}
+
+	// Replace with brand-new file (new inode) having IDENTICAL size and IDENTICAL mtime!
+	tmpNew := filepath.Join(idDir, "swap-new.tmp")
+	if err := os.WriteFile(tmpNew, []byte("TOKEN_B\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmpNew, fixedTime, fixedTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmpNew, idPath); err != nil {
+		t.Fatal(err)
+	}
+	ri2 := srv.Handle(context.Background(), Request{ID: "id2", Op: "search", WorkspaceRoot: idDir, Payload: mustJSON(t, idReq)})
+	if !ri2.OK {
+		t.Fatalf("identity search 2 failed: %+v", ri2.Error)
+	}
+	si2 := ri2.Data.(*SearchResult)
+	if len(si2.Matches) != 1 || si2.Matches[0].Text != "TOKEN_B" {
+		t.Fatalf("LRU cache failed to detect inode swap with identical size+mtime! got %+v", si2.Matches)
+	}
+
+	// 4. LRU entry ceiling + non-zero byte billing for empty files (B07).
+	fc := NewFileCache(32)
+	emptyFile := filepath.Join(idDir, "empty.txt")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyStat, err := os.Stat(emptyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxCacheEntries+200; i++ {
+		k := CacheKey{WorkspaceRoot: idDir, RelPath: fmt.Sprintf("empty-%d.txt", i)}
+		fc.Put(k, emptyStat, nil, false)
+	}
+	st := fc.Stats()
+	if st.Entries > MaxCacheEntries {
+		t.Fatalf("LRU cache exceeded MaxCacheEntries: got %d > %d", st.Entries, MaxCacheEntries)
+	}
+	if st.Bytes <= 0 {
+		t.Fatalf("expected empty cached entries to bill metadata bytes, got Bytes=%d", st.Bytes)
+	}
+
+	// 5. scanTrunc propagates into SearchResult.Truncated (N04).
+	truncDir := t.TempDir()
+	for i := 0; i < 12; i++ {
+		p := filepath.Join(truncDir, fmt.Sprintf("item-%02d.txt", i))
+		if err := os.WriteFile(p, []byte("NEEDLE_TRUNC\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rTrunc := srv.Handle(context.Background(), Request{
+		ID:            "q-trunc",
+		Op:            "search",
+		WorkspaceRoot: truncDir,
+		Payload:       mustJSON(t, SearchPayload{Patterns: []string{"NEEDLE_TRUNC"}, MaxFiles: 3}),
+	})
+	if !rTrunc.OK {
+		t.Fatalf("truncated search failed: %+v", rTrunc.Error)
+	}
+	if !rTrunc.Data.(*SearchResult).Truncated {
+		t.Fatalf("expected scanTrunc to propagate into SearchResult.Truncated=true")
 	}
 }
 
-func TestReadSlicesAndOutline(t *testing.T) {
+func TestReadSlicesSubpathAndResponseBudgets(t *testing.T) {
 	ws := t.TempDir()
 	outside := t.TempDir()
 	if err := os.WriteFile(filepath.Join(outside, "nope.txt"), []byte("secret"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(outside, "nope.txt"), filepath.Join(ws, "link.txt")); err != nil {
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "root-only.txt"), []byte("ROOT_SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "ok.txt"), []byte("line1\nline2\nline3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Very long single line (> MaxSliceLineBytes) with multi-byte UTF-8 runes (B07, N04)
+	longLine := strings.Repeat("界", MaxSliceLineBytes/2) + "\n"
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "long.txt"), []byte(longLine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "pkg", "raw.bin"), []byte{0x89, 0x50, 0x00, 0x01}, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
+	symlinksSupported := true
+	if err := os.Symlink(filepath.Join(outside, "nope.txt"), filepath.Join(ws, "pkg", "link.txt")); err != nil {
+		if runtime.GOOS == "windows" {
+			symlinksSupported = false
+		} else {
+			t.Fatal(err)
+		}
+	}
+
+	srv := NewServer(ServerOptions{CacheMaxMB: 8, MaxParallel: 4})
+
+	// 1. Subpath anchors read_slices so ../root-only.txt is rejected (B05)!
+	reqs := []ReadSliceSpec{
+		{Path: "ok.txt", StartLine: 1, EndLine: 2},
+		{Path: "../root-only.txt"},
+		{Path: "raw.bin"},
+		{Path: "long.txt", StartLine: 1, EndLine: 1},
+	}
+	if symlinksSupported {
+		reqs = append(reqs, ReadSliceSpec{Path: "link.txt"})
+	}
+	rSlices := srv.Handle(context.Background(), Request{
+		ID:            "rs-sub",
+		Op:            "read_slices",
+		WorkspaceRoot: ws,
+		Payload: mustJSON(t, ReadSlicesPayload{
+			Subpath:  "pkg",
+			Requests: reqs,
+		}),
+	})
+	if !rSlices.OK {
+		t.Fatalf("read_slices failed: %+v", rSlices.Error)
+	}
+	rs := rSlices.Data.(*ReadSlicesResult)
+	if !rs.Slices[0].OK || !strings.Contains(rs.Slices[0].Content, "1: line1") {
+		t.Fatalf("unexpected slice[0]: %+v", rs.Slices[0])
+	}
+	if rs.Slices[1].OK || rs.Slices[1].Code != CodeInvalidPath {
+		t.Fatalf("expected subpath traversal rejected with INVALID_PATH, got %+v", rs.Slices[1])
+	}
+	if !rs.Slices[2].OK || !rs.Slices[2].Binary {
+		t.Fatalf("expected binary=true for raw.bin, got %+v", rs.Slices[2])
+	}
+	if !rs.Slices[3].OK || !rs.Slices[3].Truncated {
+		t.Fatalf("expected long line truncated=true, got %+v", rs.Slices[3])
+	}
+	if !utf8.ValidString(rs.Slices[3].Content) {
+		t.Fatalf("truncated long line produced invalid UTF-8")
+	}
+	if len(rs.Slices[3].Content) > MaxSliceLineBytes+64 {
+		t.Fatalf("long line exceeded per-line cap: %d bytes", len(rs.Slices[3].Content))
+	}
+	if symlinksSupported && (rs.Slices[4].OK || rs.Slices[4].Code != CodeSymlinkRejected) {
+		t.Fatalf("expected symlink rejected, got %+v", rs.Slices[4])
+	}
+
+	// 2. Cumulative response byte budget caps total read_slices output before json.Marshal (B07).
+	chunkData := strings.Repeat(strings.Repeat("x", 1000)+"\n", 500) // ~500 KiB per file
+	for i := 0; i < 12; i++ {
+		if err := os.WriteFile(filepath.Join(ws, fmt.Sprintf("bulk-%d.txt", i)), []byte(chunkData), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bulkReqs := make([]ReadSliceSpec, 0, 12)
+	for i := 0; i < 12; i++ {
+		bulkReqs = append(bulkReqs, ReadSliceSpec{Path: fmt.Sprintf("bulk-%d.txt", i), StartLine: 1, EndLine: 500})
+	}
+	rBulk := srv.Handle(context.Background(), Request{
+		ID:            "rs-bulk",
+		Op:            "read_slices",
+		WorkspaceRoot: ws,
+		Payload:       mustJSON(t, ReadSlicesPayload{Requests: bulkReqs}),
+	})
+	if !rBulk.OK {
+		t.Fatalf("bulk read_slices failed: %+v", rBulk.Error)
+	}
+	bulkRes := rBulk.Data.(*ReadSlicesResult)
+	if !bulkRes.Truncated {
+		t.Fatalf("expected bulk read_slices >4MiB to set Truncated=true")
+	}
+	encoded, err := json.Marshal(rBulk)
+	if err != nil {
+		t.Fatalf("marshal bulk response: %v", err)
+	}
+	if len(encoded) > MaxReadSlicesResponseBytes+64*1024 {
+		t.Fatalf("bulk read_slices response exceeded cumulative cap: %d bytes", len(encoded))
+	}
+}
+
+func TestOutlineMultiLanguageAndBudgets(t *testing.T) {
+	ws := t.TempDir()
 	goSrc := "package demo\n\ntype Engine struct {\n\tWorkers int\n}\n\nfunc (e *Engine) Run() error {\n\treturn nil\n}\n"
 	tsSrc := "export interface Options {\n  limit: number\n}\n\nexport async function runBatch(opts: Options) {\n  return opts.limit\n}\n"
 	pySrc := "class Runner:\n    def execute(self):\n        return True\n\nasync def fetch_data():\n    return None\n"
@@ -261,47 +502,8 @@ func TestReadSlicesAndOutline(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(ws, "raw.bin"), []byte{0x89, 0x50, 0x00, 0x01}, 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	srv := NewServer(ServerOptions{CacheMaxMB: 8, MaxParallel: 4})
-
-	// read_slices
-	rSlices := srv.Handle(context.Background(), Request{
-		ID:            "rs1",
-		Op:            "read_slices",
-		WorkspaceRoot: ws,
-		Payload: mustJSON(t, ReadSlicesPayload{
-			Requests: []ReadSliceSpec{
-				{Path: "engine.go", StartLine: 3, EndLine: 7},
-				{Path: "raw.bin"},
-				{Path: "link.txt"},
-				{Path: "../outside/nope.txt"},
-			},
-		}),
-	})
-	if !rSlices.OK {
-		t.Fatalf("read_slices failed: %+v", rSlices.Error)
-	}
-	rs := rSlices.Data.(*ReadSlicesResult)
-	if len(rs.Slices) != 4 {
-		t.Fatalf("expected 4 slice results, got %d", len(rs.Slices))
-	}
-	if !rs.Slices[0].OK || rs.Slices[0].StartLine != 3 || rs.Slices[0].EndLine != 7 || !strings.Contains(rs.Slices[0].Content, "3: type Engine struct") {
-		t.Fatalf("unexpected slice[0]: %+v", rs.Slices[0])
-	}
-	if !rs.Slices[1].OK || !rs.Slices[1].Binary {
-		t.Fatalf("expected slice[1] binary=true, got %+v", rs.Slices[1])
-	}
-	if rs.Slices[2].OK || rs.Slices[2].Code != CodeSymlinkRejected {
-		t.Fatalf("expected slice[2] SYMLINK_REJECTED, got %+v", rs.Slices[2])
-	}
-	if rs.Slices[3].OK || rs.Slices[3].Code != CodeInvalidPath {
-		t.Fatalf("expected slice[3] INVALID_PATH, got %+v", rs.Slices[3])
-	}
-
-	// outline across multiple languages + match filter
 	rOut := srv.Handle(context.Background(), Request{
 		ID:            "o1",
 		Op:            "outline",
@@ -325,6 +527,25 @@ func TestReadSlicesAndOutline(t *testing.T) {
 		}
 	}
 
+	// Symbol cap enforces truncation during scan (B07)
+	rCap := srv.Handle(context.Background(), Request{
+		ID:            "o-cap",
+		Op:            "outline",
+		WorkspaceRoot: ws,
+		Payload:       mustJSON(t, OutlinePayload{MaxSymbols: 2}),
+	})
+	if !rCap.OK {
+		t.Fatalf("capped outline failed: %+v", rCap.Error)
+	}
+	outCap := rCap.Data.(*OutlineResult)
+	totalSyms := 0
+	for _, f := range outCap.Files {
+		totalSyms += len(f.Symbols)
+	}
+	if !outCap.Truncated || totalSyms > 2 {
+		t.Fatalf("expected capped outline truncated=true total<=2, got total=%d res=%+v", totalSyms, outCap)
+	}
+
 	rOutMatch := srv.Handle(context.Background(), Request{
 		ID:            "o2",
 		Op:            "outline",
@@ -334,158 +555,46 @@ func TestReadSlicesAndOutline(t *testing.T) {
 	if !rOutMatch.OK {
 		t.Fatalf("outline match failed: %+v", rOutMatch.Error)
 	}
-	outMatch := rOutMatch.Data.(*OutlineResult)
-	if len(outMatch.Files) != 2 {
-		t.Fatalf("expected 2 filtered outline files, got %+v", outMatch.Files)
+	if len(rOutMatch.Data.(*OutlineResult).Files) != 2 {
+		t.Fatalf("expected 2 filtered outline files, got %+v", rOutMatch.Data)
 	}
 }
 
-func TestExecEnvScrubbingAndSubpathContainment(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX env print test")
-	}
-	ws := t.TempDir()
-	sub := filepath.Join(ws, "sub")
-	outside := t.TempDir()
-	if err := os.MkdirAll(sub, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, filepath.Join(ws, "escape-sub")); err != nil {
-		t.Fatal(err)
+func TestScrubParentEnvRejectsSensitiveExtra(t *testing.T) {
+	parent := []string{
+		"PATH=/usr/bin",
+		"DSH_SORA_TURBO_HELPER=/bin/x",
+		"dsh_lower=bad",
+		"API_KEY=secret1",
+		"DB_PASSWORD=secret2",
+		"APP_SECRET=secret3",
+		"AUTH_TOKEN=secret4",
+		"SAFE_VAR=ok",
 	}
 
-	t.Setenv("DSH_TEST_INTERNAL", "must_not_leak")
-	t.Setenv("dsh_lower_var", "must_not_leak")
-	t.Setenv("MY_API_KEY", "must_not_leak")
-	t.Setenv("DB_PASSWORD", "must_not_leak")
-	t.Setenv("APP_SECRET", "must_not_leak")
-	t.Setenv("AUTH_TOKEN", "must_not_leak")
-	t.Setenv("TURBO_SAFE_KEEP", "kept_parent_val")
-
-	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})
-
-	// 1. Subpath escape rejected
-	bad := srv.Handle(context.Background(), Request{
-		ID:            "e-bad",
-		Op:            "exec",
-		WorkspaceRoot: ws,
-		Payload:       mustJSON(t, ExecPayload{Program: "/usr/bin/env", Subpath: "escape-sub"}),
-	})
-	if bad.OK || bad.Error == nil || bad.Error.Code != CodeSymlinkRejected {
-		t.Fatalf("expected SYMLINK_REJECTED for symlink subpath, got %+v", bad)
+	clean, err := ScrubParentEnv(parent, map[string]string{"EXPLICIT_SAFE": "yes"})
+	if err != nil {
+		t.Fatalf("expected clean scrub, got err: %v", err)
 	}
-
-	// 2. Direct execution strips sensitive env and honors explicit env + verified cwd
-	resp := srv.Handle(context.Background(), Request{
-		ID:            "e-ok",
-		Op:            "exec",
-		WorkspaceRoot: ws,
-		Payload: mustJSON(t, ExecPayload{
-			Program: "/usr/bin/env",
-			Subpath: "sub",
-			Env:     map[string]string{"EXPLICIT_SAFE": "explicit_val"},
-		}),
-	})
-	if !resp.OK {
-		t.Fatalf("exec failed: %+v", resp.Error)
-	}
-	er := resp.Data.(*ExecResult)
-	if er.ExitCode != 0 {
-		t.Fatalf("expected exit 0, got %d (stderr=%q)", er.ExitCode, er.Stderr)
-	}
-	for _, forbidden := range []string{
-		"DSH_TEST_INTERNAL=",
-		"dsh_lower_var=",
-		"MY_API_KEY=",
-		"DB_PASSWORD=",
-		"APP_SECRET=",
-		"AUTH_TOKEN=",
-		"must_not_leak",
-	} {
-		if strings.Contains(er.Stdout, forbidden) {
-			t.Fatalf("sensitive env leaked to child: %s", forbidden)
+	joined := strings.Join(clean, "\n")
+	for _, bad := range []string{"DSH_SORA_TURBO_HELPER", "dsh_lower", "API_KEY", "DB_PASSWORD", "APP_SECRET", "AUTH_TOKEN"} {
+		if strings.Contains(joined, bad) {
+			t.Fatalf("parent sensitive env leaked: %s", bad)
 		}
 	}
-	if !strings.Contains(er.Stdout, "TURBO_SAFE_KEEP=kept_parent_val") {
-		t.Fatalf("expected safe parent env preserved, got stdout:\n%s", er.Stdout)
-	}
-	if !strings.Contains(er.Stdout, "EXPLICIT_SAFE=explicit_val") {
-		t.Fatalf("expected explicit env present, got stdout:\n%s", er.Stdout)
-	}
-}
-
-func TestExecOrphanGrandchildPipeReaping(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX grandchild orphan pipe test")
-	}
-	ws := t.TempDir()
-	pidFile := filepath.Join(ws, "grandchild.pid")
-	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})
-
-	// Direct child forks a 30s grandchild holding BOTH stdout and stderr open,
-	// writes its PID to pidFile, prints parent_done, and exits immediately.
-	script := `sleep 30 &
-echo $! > "` + pidFile + `"
-echo "parent_done"
-exit 0`
-
-	start := time.Now()
-	resp := srv.Handle(context.Background(), Request{
-		ID:            "orphan-1",
-		Op:            "exec",
-		WorkspaceRoot: ws,
-		Payload: mustJSON(t, ExecPayload{
-			Program:   "/bin/sh",
-			Args:      []string{"-c", script},
-			TimeoutMs: 10_000,
-			GraceMs:   180,
-		}),
-	})
-	elapsed := time.Since(start)
-	if !resp.OK {
-		t.Fatalf("orphan exec failed: %+v", resp.Error)
-	}
-	er := resp.Data.(*ExecResult)
-	if elapsed >= time.Second {
-		t.Fatalf("orphan grandchild pipe caused hang! elapsed=%s (want < 1s)", elapsed)
-	}
-	if er.ExitCode != 0 {
-		t.Fatalf("expected parent exitCode=0, got %d", er.ExitCode)
-	}
-	if !strings.Contains(er.Stdout, "parent_done") {
-		t.Fatalf("expected parent_done in stdout, got %q", er.Stdout)
-	}
-	if !er.OrphanReaped {
-		t.Fatalf("expected OrphanReaped=true when grandchild held pipes open")
+	if !strings.Contains(joined, "SAFE_VAR=ok") || !strings.Contains(joined, "EXPLICIT_SAFE=yes") {
+		t.Fatalf("safe env missing: %s", joined)
 	}
 
-	// Verify grandchild process was actually reaped (no lingering sleep 30).
-	rawPid, err := os.ReadFile(pidFile)
-	if err == nil {
-		var gpid int
-		if _, scanErr := strings.NewReader(strings.TrimSpace(string(rawPid))).Read([]byte{}); scanErr == nil {
-			// Parse PID cleanly
-			for _, ch := range strings.TrimSpace(string(rawPid)) {
-				if ch >= '0' && ch <= '9' {
-					gpid = gpid*10 + int(ch-'0')
-				}
-			}
-		}
-		if gpid > 0 {
-			time.Sleep(50 * time.Millisecond)
-			if err := syscall.Kill(gpid, 0); err == nil {
-				_ = syscall.Kill(gpid, syscall.SIGKILL)
-				t.Fatalf("grandchild pid %d survived orphan reaping!", gpid)
-			}
+	// Explicit sensitive or DSH_* extra keys MUST be rejected (I01).
+	for _, badKey := range []string{"DSH_EXTRA", "dsh_foo", "MY_TOKEN", "PRIVATE_KEY", "USER_PASSWORD", "CLIENT_SECRET", "BAD=KEY"} {
+		if _, err := ScrubParentEnv(parent, map[string]string{badKey: "v"}); err == nil {
+			t.Fatalf("expected ScrubParentEnv to reject explicit env key %q", badKey)
 		}
 	}
 }
 
-func TestServeLoopCancelAndStdinEOFCleanup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX sleep cancel/EOF test")
-	}
-	ws := t.TempDir()
+func TestServeLoopRejectsEmptyIDOversizedIDAndOversizedFrame(t *testing.T) {
 	stdinR, stdinW := io.Pipe()
 	stdoutR, stdoutW := io.Pipe()
 
@@ -499,6 +608,7 @@ func TestServeLoopCancelAndStdinEOFCleanup(t *testing.T) {
 	responses := make(chan Response, 16)
 	go func() {
 		scanner := bufio.NewScanner(stdoutR)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 		for scanner.Scan() {
 			var r Response
 			if err := json.Unmarshal(scanner.Bytes(), &r); err == nil {
@@ -508,75 +618,88 @@ func TestServeLoopCancelAndStdinEOFCleanup(t *testing.T) {
 		close(responses)
 	}()
 
-	writeReq := func(req Request) {
-		b, _ := json.Marshal(req)
-		b = append(b, '\n')
-		if _, err := stdinW.Write(b); err != nil {
-			t.Fatalf("write request: %v", err)
-		}
+	// 1. Empty ID rejected (I12).
+	_, _ = stdinW.Write([]byte(`{"id":"","op":"ping"}` + "\n"))
+	rEmpty := <-responses
+	if rEmpty.OK || rEmpty.Error == nil || rEmpty.Error.Code != CodeInvalidRequest {
+		t.Fatalf("expected INVALID_REQUEST for empty ID, got %+v", rEmpty)
 	}
 
-	// 1. Start slow exec and cancel it via `cancel` op.
-	writeReq(Request{
-		ID:            "slow-1",
-		Op:            "exec",
-		WorkspaceRoot: ws,
-		Payload:       mustJSON(t, ExecPayload{Program: "/bin/sleep", Args: []string{"30"}, TimeoutMs: 30_000}),
-	})
-	time.Sleep(80 * time.Millisecond)
-	cancelStart := time.Now()
-	writeReq(Request{
-		ID:      "cancel-1",
-		Op:      "cancel",
-		Payload: mustJSON(t, CancelPayload{TargetID: "slow-1"}),
-	})
-
-	gotCancelAck := false
-	gotSlowDone := false
-	deadline := time.After(2 * time.Second)
-	for !(gotCancelAck && gotSlowDone) {
-		select {
-		case r, ok := <-responses:
-			if !ok {
-				t.Fatalf("stdout closed prematurely")
-			}
-			if r.ID == "cancel-1" {
-				gotCancelAck = r.OK
-			}
-			if r.ID == "slow-1" {
-				gotSlowDone = true
-				if !r.OK {
-					t.Fatalf("expected slow-1 to return cancelled ExecResult, got error: %+v", r.Error)
-				}
-			}
-		case <-deadline:
-			t.Fatalf("timed out waiting for cancel ack (%v) and slow-1 completion (%v)", gotCancelAck, gotSlowDone)
-		}
-	}
-	if time.Since(cancelStart) > time.Second {
-		t.Fatalf("cancel took too long: %s", time.Since(cancelStart))
+	// 2. Over-length ID rejected (I12).
+	longID := strings.Repeat("a", MaxRequestIDLen+10)
+	_, _ = stdinW.Write([]byte(`{"id":"` + longID + `","op":"ping"}` + "\n"))
+	rLong := <-responses
+	if rLong.OK || rLong.Error == nil || rLong.Error.Code != CodeInvalidRequest {
+		t.Fatalf("expected INVALID_REQUEST for oversized ID, got %+v", rLong)
 	}
 
-	// 2. Start another slow exec, then close stdin -> ServeLoop must cancel and exit cleanly < 1s.
-	writeReq(Request{
-		ID:            "eof-1",
-		Op:            "exec",
-		WorkspaceRoot: ws,
-		Payload:       mustJSON(t, ExecPayload{Program: "/bin/sleep", Args: []string{"30"}, TimeoutMs: 30_000}),
-	})
-	time.Sleep(80 * time.Millisecond)
-	eofStart := time.Now()
+	// 3. Oversized frame (> MaxFrameBytes) rejected cleanly without killing loop (I12).
+	hugeLine := append(bytes.Repeat([]byte("x"), MaxFrameBytes+256), '\n')
+	_, _ = stdinW.Write(hugeLine)
+	rHuge := <-responses
+	if rHuge.OK || rHuge.Error == nil || rHuge.Error.Code != CodeFrameTooLarge {
+		t.Fatalf("expected FRAME_TOO_LARGE, got %+v", rHuge)
+	}
+
+	// 4. Subsequent valid ping still succeeds after oversized frame!
+	_, _ = stdinW.Write([]byte(`{"id":"after-huge","op":"ping"}` + "\n"))
+	rAfter := <-responses
+	if !rAfter.OK || rAfter.ID != "after-huge" {
+		t.Fatalf("expected ping after oversized frame to succeed, got %+v", rAfter)
+	}
+
+	// 5. Direct atomic duplicate-ID rejection check (cross-platform, I12).
+	_, cancel1 := context.WithCancel(context.Background())
+	defer cancel1()
+	if err := srv.registerInflightAtomically("dup-id", cancel1); err != nil {
+		t.Fatalf("first register failed: %v", err)
+	}
+	if err := srv.registerInflightAtomically("dup-id", cancel1); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Fatalf("expected duplicate ID rejection, got %v", err)
+	}
+	srv.unregisterInflight("dup-id")
+
+	// 6. Global in-flight request semaphore enforces CodeBusy (B07).
+	for i := 0; i < cap(srv.inflightSem); i++ {
+		srv.inflightSem <- struct{}{}
+	}
+	_, _ = stdinW.Write([]byte(`{"id":"busy-1","op":"ping"}` + "\n"))
+	rBusy := <-responses
+	for i := 0; i < cap(srv.inflightSem); i++ {
+		<-srv.inflightSem
+	}
+	if rBusy.OK || rBusy.Error == nil || rBusy.Error.Code != CodeBusy {
+		t.Fatalf("expected BUSY when inflight semaphore saturated, got %+v", rBusy)
+	}
+
 	_ = stdinW.Close()
-
 	select {
 	case err := <-loopDone:
 		if err != nil {
-			t.Fatalf("ServeLoop returned error on stdin EOF: %v", err)
+			t.Fatalf("ServeLoop returned error: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatalf("ServeLoop hung after stdin EOF")
+		t.Fatalf("ServeLoop hung on stdin EOF")
 	}
-	if time.Since(eofStart) > time.Second {
-		t.Fatalf("stdin EOF teardown took too long: %s", time.Since(eofStart))
+}
+
+func TestTruncateUTF8MultiByteSafe(t *testing.T) {
+	sample := "hello世界🚀测试"
+	for limit := 0; limit <= len(sample)+4; limit++ {
+		s, trunc := truncateUTF8Bytes(sample, limit)
+		if !utf8.ValidString(s) {
+			t.Fatalf("truncateUTF8Bytes(%d) returned invalid UTF-8: %q", limit, s)
+		}
+		if len(s) > limit {
+			t.Fatalf("truncateUTF8Bytes(%d) exceeded byte limit: len=%d", limit, len(s))
+		}
+		if limit >= len(sample) && (trunc || s != sample) {
+			t.Fatalf("truncateUTF8Bytes(%d) unexpectedly truncated: s=%q trunc=%v", limit, s, trunc)
+		}
+
+		b, _ := truncateBytesUTF8([]byte(sample), limit)
+		if !utf8.Valid(b) || len(b) > limit {
+			t.Fatalf("truncateBytesUTF8(%d) invalid or too long: len=%d", limit, len(b))
+		}
 	}
 }

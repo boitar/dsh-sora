@@ -15,7 +15,7 @@ import (
 )
 
 // HelperVersion identifies the internal Go turbo helper protocol version.
-const HelperVersion = "2.0.0"
+const HelperVersion = "2.1.0"
 
 // ServerOptions configures a turbo Helper Server instance.
 type ServerOptions struct {
@@ -25,14 +25,22 @@ type ServerOptions struct {
 
 // PingResult reports runtime platform metadata, concurrency defaults, and cache stats.
 type PingResult struct {
-	Pong           bool       `json:"pong"`
-	Version        string     `json:"version"`
-	Platform       string     `json:"platform"`
-	Arch           string     `json:"arch"`
-	NumCPU         int        `json:"numCpu"`
-	DefaultWorkers int        `json:"defaultWorkers"`
-	MaxWorkers     int        `json:"maxWorkers"`
-	Cache          CacheStats `json:"cache"`
+	Pong             bool       `json:"pong"`
+	Version          string     `json:"version"`
+	Platform         string     `json:"platform"`
+	Arch             string     `json:"arch"`
+	NumCPU           int        `json:"numCpu"`
+	DefaultWorkers   int        `json:"defaultWorkers"`
+	MaxWorkers       int        `json:"maxWorkers"`
+	ConfigGeneration int64      `json:"configGeneration"`
+	Cache            CacheStats `json:"cache"`
+}
+
+// ConfigurePayload hot-updates cacheMaxMb / maxParallel guarded by monotonic generation (I08).
+type ConfigurePayload struct {
+	Generation  int64 `json:"generation,omitempty"`
+	CacheMaxMB  *int  `json:"cacheMaxMb,omitempty"`
+	MaxParallel *int  `json:"maxParallel,omitempty"`
 }
 
 // CancelPayload cancels an in-flight request by its original request ID.
@@ -46,43 +54,90 @@ type CancelResult struct {
 	Cancelled bool   `json:"cancelled"`
 }
 
-// Server dispatches multiplexed JSON-lines requests concurrently and tracks
-// per-request cancellation tokens.
+// Server dispatches multiplexed JSON-lines requests concurrently, enforces
+// global in-flight & worker concurrency caps, rejects duplicate request IDs,
+// and tracks per-request cancellation tokens.
 type Server struct {
+	configMu       sync.Mutex
+	configGen      int64
 	defaultWorkers int
+	workers        *workerGate
 	cache          *FileCache
 
-	inflightMu sync.Mutex
-	inflight   map[string]context.CancelFunc
+	inflightMu  sync.Mutex
+	inflight    map[string]context.CancelFunc
+	inflightSem chan struct{}
 }
 
-// NewServer constructs a turbo Server with VDI-safe defaults.
+// NewServer constructs a turbo Server with VDI-safe defaults and global caps.
 func NewServer(opts ServerOptions) *Server {
 	cacheMB := opts.CacheMaxMB
 	if cacheMB < 0 {
 		cacheMB = DefaultCacheMaxMB
 	}
+	w := clampWorkers(opts.MaxParallel)
 	return &Server{
-		defaultWorkers: clampWorkers(opts.MaxParallel),
+		defaultWorkers: w,
+		workers:        newWorkerGate(w),
 		cache:          NewFileCache(cacheMB),
 		inflight:       make(map[string]context.CancelFunc),
+		inflightSem:    make(chan struct{}, MaxInflightRequests),
 	}
+}
+
+func (s *Server) applyLiveConfig(p ConfigurePayload) int64 {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	if p.Generation > 0 && p.Generation < s.configGen {
+		// Reject stale out-of-order configuration updates (I08).
+		return s.configGen
+	}
+	if p.Generation > s.configGen {
+		s.configGen = p.Generation
+	}
+	if p.CacheMaxMB != nil {
+		s.cache.SetMaxMB(*p.CacheMaxMB)
+	}
+	if p.MaxParallel != nil {
+		clamped := clampWorkers(*p.MaxParallel)
+		s.defaultWorkers = clamped
+		s.workers.SetLimit(clamped)
+	}
+	return s.configGen
 }
 
 func (s *Server) resolveWorkers(requested int) int {
+	s.configMu.Lock()
+	maxAllowed := s.defaultWorkers
+	s.configMu.Unlock()
 	if requested > 0 {
-		return clampWorkers(requested)
+		clamped := clampWorkers(requested)
+		if clamped < maxAllowed {
+			return clamped
+		}
 	}
-	return s.defaultWorkers
+	return maxAllowed
 }
 
-func (s *Server) registerInflight(id string, cancel context.CancelFunc) {
-	if id == "" {
-		return
+func (s *Server) snapshotConfig() (workers int, gen int64) {
+	s.configMu.Lock()
+	defer s.configMu.Unlock()
+	return s.defaultWorkers, s.configGen
+}
+
+// registerInflightAtomically validates non-empty/bounded ID and atomically
+// reserves the ID in inflight map, rejecting duplicate active IDs (I12).
+func (s *Server) registerInflightAtomically(id string, cancel context.CancelFunc) error {
+	if id == "" || len(id) > MaxRequestIDLen {
+		return protoErr(CodeInvalidRequest, "request id must be 1..%d bytes", MaxRequestIDLen)
 	}
 	s.inflightMu.Lock()
+	defer s.inflightMu.Unlock()
+	if _, exists := s.inflight[id]; exists {
+		return protoErr(CodeDuplicateID, "duplicate in-flight request id %q", id)
+	}
 	s.inflight[id] = cancel
-	s.inflightMu.Unlock()
+	return nil
 }
 
 func (s *Server) unregisterInflight(id string) {
@@ -125,28 +180,28 @@ func (s *Server) cancelAllInflight() {
 // Handle executes one Request synchronously under ctx and returns a Response.
 func (s *Server) Handle(ctx context.Context, req Request) Response {
 	switch req.Op {
-	case "ping":
-		// Optionally allow callers to hot-tune cacheMaxMb via ping payload.
+	case "ping", "configure":
 		if len(bytes.TrimSpace(req.Payload)) > 0 {
-			var opts struct {
-				CacheMaxMB *int `json:"cacheMaxMb"`
+			var opts ConfigurePayload
+			if err := json.Unmarshal(req.Payload, &opts); err != nil {
+				return errorResponse(req.ID, protoErr(CodeInvalidRequest, "decode %s payload: %v", req.Op, err))
 			}
-			if err := json.Unmarshal(req.Payload, &opts); err == nil && opts.CacheMaxMB != nil {
-				s.cache.SetMaxMB(*opts.CacheMaxMB)
-			}
+			s.applyLiveConfig(opts)
 		}
+		dw, gen := s.snapshotConfig()
 		return Response{
 			ID: req.ID,
 			OK: true,
 			Data: PingResult{
-				Pong:           true,
-				Version:        HelperVersion,
-				Platform:       runtime.GOOS,
-				Arch:           runtime.GOARCH,
-				NumCPU:         runtime.NumCPU(),
-				DefaultWorkers: s.defaultWorkers,
-				MaxWorkers:     MaxWorkers,
-				Cache:          s.cache.Stats(),
+				Pong:             true,
+				Version:          HelperVersion,
+				Platform:         runtime.GOOS,
+				Arch:             runtime.GOARCH,
+				NumCPU:           runtime.NumCPU(),
+				DefaultWorkers:   dw,
+				MaxWorkers:       MaxWorkers,
+				ConfigGeneration: gen,
+				Cache:            s.cache.Stats(),
 			},
 		}
 
@@ -258,8 +313,9 @@ func errorResponse(id string, err error) Response {
 }
 
 // ServeLoop runs the multiplexed stdio JSON-lines dispatch loop.
-// Multiple requests may run concurrently; cancel requests execute immediately;
-// stdin EOF immediately cancels every in-flight task and waits for clean teardown.
+// Multiple requests may run concurrently up to MaxInflightRequests; cancel
+// requests preempt immediately on a high-priority lane; stdin EOF immediately
+// cancels every in-flight task and waits for clean teardown.
 func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
@@ -292,7 +348,7 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 				break
 			}
 			if errors.Is(err, errFrameTooLarge) {
-				if werr := writer.Write(Response{
+				if werr := writer.WritePriority(Response{
 					OK: false,
 					Error: &ErrorPayload{
 						Code:    CodeFrameTooLarge,
@@ -313,7 +369,7 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
-			if werr := writer.Write(Response{
+			if werr := writer.WritePriority(Response{
 				OK: false,
 				Error: &ErrorPayload{
 					Code:    CodeInvalidRequest,
@@ -326,10 +382,42 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 			continue
 		}
 
-		// Handle cancel inline on the reader loop so it can preempt heavy work immediately.
+		// Validate non-empty bounded request ID for every frame (I12).
+		if req.ID == "" || len(req.ID) > MaxRequestIDLen {
+			if werr := writer.WritePriority(errorResponse(
+				req.ID,
+				protoErr(CodeInvalidRequest, "request id must be 1..%d bytes", MaxRequestIDLen),
+			)); werr != nil {
+				recordWriteErr(werr)
+				break
+			}
+			continue
+		}
+
+		// Handle cancel immediately without consuming inflight slots or waiting behind normal writes (I12).
 		if req.Op == "cancel" {
 			resp := s.Handle(rootCtx, req)
-			if werr := writer.Write(resp); werr != nil {
+			wg.Add(1)
+			go func(r Response) {
+				defer wg.Done()
+				if rootCtx.Err() != nil {
+					return
+				}
+				if werr := writer.WritePriority(r); werr != nil {
+					recordWriteErr(werr)
+				}
+			}(resp)
+			continue
+		}
+
+		// Enforce global in-flight cap non-blockingly so helper stays responsive to cancel (B07).
+		select {
+		case s.inflightSem <- struct{}{}:
+		default:
+			if werr := writer.WritePriority(errorResponse(
+				req.ID,
+				protoErr(CodeBusy, "helper reached maximum of %d concurrent in-flight requests", MaxInflightRequests),
+			)); werr != nil {
 				recordWriteErr(werr)
 				break
 			}
@@ -337,17 +425,25 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 		}
 
 		reqCtx, reqCancel := context.WithCancel(rootCtx)
-		s.registerInflight(req.ID, reqCancel)
+		if regErr := s.registerInflightAtomically(req.ID, reqCancel); regErr != nil {
+			reqCancel()
+			<-s.inflightSem
+			if werr := writer.WritePriority(errorResponse(req.ID, regErr)); werr != nil {
+				recordWriteErr(werr)
+				break
+			}
+			continue
+		}
 
 		wg.Add(1)
 		go func(r Request, c context.Context, cancel context.CancelFunc) {
 			defer wg.Done()
+			defer func() { <-s.inflightSem }()
 			defer cancel()
 			defer s.unregisterInflight(r.ID)
 
 			resp := s.Handle(c, r)
 			if rootCtx.Err() != nil {
-				// Stdin already closed or stdout failed; avoid blocking on dead stdout.
 				return
 			}
 			if werr := writer.Write(resp); werr != nil {
@@ -357,10 +453,11 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 	}
 
 	// Stdin reached EOF or failed: cancel all in-flight tasks immediately and wait
-	// for every goroutine and child process tree to clean up before exiting.
+	// for every goroutine and child process tree to clean up before closing writer.
 	cancelRoot()
 	s.cancelAllInflight()
 	wg.Wait()
+	writer.Close()
 
 	if loopErr != nil {
 		return loopErr
@@ -381,13 +478,14 @@ func RunHelper(args []string, stdin io.Reader, stdout io.Writer) int {
 	)
 	if err := fs.Parse(args); err != nil {
 		fw := newFrameWriter(stdout)
-		_ = fw.Write(Response{
+		_ = fw.WritePriority(Response{
 			OK: false,
 			Error: &ErrorPayload{
 				Code:    CodeInvalidRequest,
 				Message: fmt.Sprintf("parse turbo helper flags: %v", err),
 			},
 		})
+		fw.Close()
 		return 2
 	}
 

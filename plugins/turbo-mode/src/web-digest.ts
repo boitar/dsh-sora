@@ -2,34 +2,60 @@
  * SSRF-hardened web page digesting (`sora_turbo_fetch`) for
  * `@dsh-sora/dsh-turbo-mode`.
  *
- * Security & performance guarantees:
+ * Security & performance guarantees (B01, B06, I07, I13, I14, I15, N04):
  * - Strictly allows only `http:` / `https:` schemes and rejects embedded credentials.
  * - Blocks `localhost`, `*.localhost`, `*.local`, `*.internal`, `*.home.arpa`,
  *   single-label hosts, cloud IMDS (`169.254.169.254`), loopback, RFC1918,
  *   CGNAT (`100.64.0.0/10`), link-local, multicast/reserved IPv4 & IPv6, and
- *   IPv4-mapped IPv6 addresses unless explicitly matched by `webAllowedCidrs`.
- * - Resolves DNS and validates EVERY returned IP before connecting, and re-runs
- *   full SSRF checks on every manual redirect hop (max 5 redirects).
- * - Caps downloads to 2 MiB and caches normalized Markdown + `L...` heading
- *   outlines in memory (max 32 entries / 16 MiB) + local tmpdir for 1 hour so
- *   follow-up `query` / `section` / `lines` lookups return in milliseconds.
+ *   IPv4-mapped IPv6 addresses unless explicitly matched by strict `webAllowedCidrs`.
+ * - Resolves DNS ONCE per hop, validates EVERY returned IP, and pins the actual
+ *   `node:http` / `node:https` TCP socket to the validated IP via custom `lookup`
+ *   while preserving original `Host` header, TLS SNI (`servername`), and strict
+ *   certificate verification (eliminating DNS rebinding TOCTOU).
+ * - Fails closed on DNS failures (no unverified ambient proxy bypass).
+ * - Re-validates every manual redirect hop (max 5 redirects) and streams bodies
+ *   with a hard pre-allocation 2 MiB ceiling (zero `arrayBuffer()` fallback).
+ * - Uses a linear O(N) HTML tokenizer/scanner with bounded tags/lines/headings/
+ *   code blocks and segment joining (zero ReDoS, zero `$&`/`$1` replacement bug).
+ * - Stores local disk cache in a per-instance private `0700` `mkdtemp` directory
+ *   with `O_CREAT|O_EXCL` atomic temp+rename writes, fd-verified `fstat` reads,
+ *   policy-bound cache keys, redirect-chain re-validation, accurate memory/disk
+ *   quotas, and automatic teardown on `dispose()`.
  *
  * @module @dsh-sora/dsh-turbo-mode/web-digest
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { lookup as dnsLookup } from 'node:dns/promises'
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { lstat, mkdir, mkdtemp, open, readdir, rename, rm, unlink } from 'node:fs/promises'
+import { request as httpRequest, type IncomingMessage } from 'node:http'
+import { request as httpsRequest, type RequestOptions as HttpsRequestOptions } from 'node:https'
 import { isIP } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Readable } from 'node:stream'
 
 export const MAX_WEB_FETCH_BYTES = 2 * 1024 * 1024 // 2 MiB
+export const MAX_WEB_DISK_CACHE_ENTRY_BYTES = 4 * 1024 * 1024 // 4 MiB hard cap before disk read
 export const MAX_WEB_REDIRECTS = 5
 export const DEFAULT_WEB_FETCH_TIMEOUT_MS = 15_000
 export const WEB_CACHE_TTL_MS = 60 * 60 * 1000 // 1 hour
 export const WEB_CACHE_MAX_ENTRIES = 32
 export const WEB_CACHE_MAX_BYTES = 16 * 1024 * 1024 // 16 MiB
+export const WEB_CACHE_DIR_PREFIX = 'dsh-sora-turbo-web-'
+
+export const MAX_HTML_TAGS = 50_000
+export const MAX_MD_LINES = 20_000
+export const MAX_HEADINGS = 500
+export const MAX_CODE_BLOCKS = 500
+
+const STRICT_WEB_CACHE_FILE_RE = /^web-[0-9a-f]{64}\.json$/
+const STRICT_WEB_TMP_FILE_RE = /^\.tmp-web-[0-9a-f]{64}-\d+-\d+-[0-9a-f]{12}\.json$/
+const STRICT_CIDR_PREFIX_RE = /^(?:0|[1-9]\d*)$/
+const STRICT_DOMAIN_RULE_RE = /^\.?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
+const DISK_PRUNE_THROTTLE_MS = 30_000
+const STALE_TMP_TTL_MS = 5 * 60 * 1000
 
 export class WebDigestError extends Error {
   readonly code: string
@@ -61,7 +87,7 @@ interface ParsedDomainRule {
   readonly exact: boolean
 }
 
-type AllowRule = ParsedCidrV4 | ParsedCidrV6 | ParsedDomainRule
+export type AllowRule = ParsedCidrV4 | ParsedCidrV6 | ParsedDomainRule
 
 function parseIpv4ToUint32(ip: string): number | null {
   const parts = ip.split('.')
@@ -125,30 +151,54 @@ function ipv6Mask(prefix: number): bigint {
   return (((1n << 128n) - 1n) << BigInt(128 - prefix)) & ((1n << 128n) - 1n)
 }
 
+/**
+ * Strictly parse `webAllowedCidrs` entries (IPv4/IPv6 CIDR, single IP, or
+ * domain/suffix). Rejects malformed prefixes (e.g. `192.0.2.0/`, `10.0.0.0/33`,
+ * `10.0.0.0/-1`, `10.0.0.0/8/16`, `10.0.0.0/1.5`) fail-closed with `INVALID_CIDR`
+ * (I13).
+ */
 export function parseAllowedCidrs(raw: string): readonly AllowRule[] {
   if (!raw || !raw.trim()) return []
   const rules: AllowRule[] = []
   for (const token of raw.split(/[\s,;]+/)) {
     const item = token.trim().toLowerCase()
     if (!item) continue
+
     if (item.includes('/')) {
-      const [addr, prefixStr] = item.split('/', 2)
+      const slashParts = item.split('/')
+      if (slashParts.length !== 2) {
+        throw new WebDigestError('INVALID_CIDR', `Malformed CIDR entry ${JSON.stringify(token)}: unexpected '/' count`)
+      }
+      const addr = slashParts[0]!
+      const prefixStr = slashParts[1]!
+      if (!addr || !STRICT_CIDR_PREFIX_RE.test(prefixStr)) {
+        throw new WebDigestError(
+          'INVALID_CIDR',
+          `Malformed CIDR prefix in ${JSON.stringify(token)}: prefix must be an unsigned decimal integer`,
+        )
+      }
       const prefix = Number(prefixStr)
-      if (!addr || !Number.isInteger(prefix)) continue
       const v4 = parseIpv4ToUint32(addr)
-      if (v4 !== null && prefix >= 0 && prefix <= 32) {
+      if (v4 !== null) {
+        if (prefix < 0 || prefix > 32) {
+          throw new WebDigestError('INVALID_CIDR', `IPv4 CIDR prefix out of range (0..32) in ${JSON.stringify(token)}`)
+        }
         const mask = ipv4Mask(prefix)
         rules.push({ kind: 'ipv4', base: (v4 & mask) >>> 0, mask })
         continue
       }
       const v6 = parseIpv6ToBigInt(addr)
-      if (v6 !== null && prefix >= 0 && prefix <= 128) {
+      if (v6 !== null) {
+        if (prefix < 0 || prefix > 128) {
+          throw new WebDigestError('INVALID_CIDR', `IPv6 CIDR prefix out of range (0..128) in ${JSON.stringify(token)}`)
+        }
         const mask = ipv6Mask(prefix)
         rules.push({ kind: 'ipv6', base: v6 & mask, mask })
         continue
       }
-      continue
+      throw new WebDigestError('INVALID_CIDR', `Invalid IP address in CIDR entry ${JSON.stringify(token)}`)
     }
+
     const v4 = parseIpv4ToUint32(item)
     if (v4 !== null) {
       rules.push({ kind: 'ipv4', base: v4, mask: 0xffffffff })
@@ -159,8 +209,17 @@ export function parseAllowedCidrs(raw: string): readonly AllowRule[] {
       rules.push({ kind: 'ipv6', base: v6, mask: (1n << 128n) - 1n })
       continue
     }
+
+    // Reject malformed IP-like strings (e.g. "999.0.0.1", "127.0.0.1:8080", "2001::zzz")
+    if (/^\d+(?:\.\d+)*$/.test(item) || item.includes(':')) {
+      throw new WebDigestError('INVALID_CIDR', `Invalid IP/CIDR entry ${JSON.stringify(token)}`)
+    }
+
     // Domain suffix rule (e.g. ".example.org", "*.example.org", or "docs.example.org")
     const cleaned = item.startsWith('*.') ? item.slice(1) : item
+    if (!STRICT_DOMAIN_RULE_RE.test(cleaned) || cleaned === '.') {
+      throw new WebDigestError('INVALID_CIDR', `Invalid domain allowlist entry ${JSON.stringify(token)}`)
+    }
     if (cleaned.startsWith('.')) {
       rules.push({ kind: 'domain', suffix: cleaned, exact: false })
     } else {
@@ -168,6 +227,22 @@ export function parseAllowedCidrs(raw: string): readonly AllowRule[] {
     }
   }
   return rules
+}
+
+/** Deterministic SHA-256 digest of normalized allowlist policy (I14). */
+export function computePolicyDigest(rules: readonly AllowRule[]): string {
+  const canonical = new Set<string>()
+  for (const r of rules) {
+    if (r.kind === 'ipv4') {
+      canonical.add(`v4:${r.base.toString(16)}/${r.mask.toString(16)}`)
+    } else if (r.kind === 'ipv6') {
+      canonical.add(`v6:${r.base.toString(16)}/${r.mask.toString(16)}`)
+    } else {
+      canonical.add(`dom:${r.exact ? 'exact' : 'suffix'}:${r.suffix}`)
+    }
+  }
+  const sorted = [...canonical].sort().join('\n')
+  return createHash('sha256').update(sorted).digest('hex')
 }
 
 function isDomainExplicitlyAllowed(hostname: string, rules: readonly AllowRule[]): boolean {
@@ -224,6 +299,31 @@ const BLOCKED_IPV4_CIDRS: ReadonlyArray<readonly [number, number, string]> = [
   [0xf0000000, ipv4Mask(4), '240.0.0.0/4 (reserved)'],
 ]
 
+/** High-risk ranges that remain blocked even for domain-allowlisted hosts unless explicitly IP/CIDR-allowlisted. */
+function classifyAlwaysDangerousIp(ip: string): string | null {
+  const v4 = parseIpv4ToUint32(ip)
+  if (v4 !== null) {
+    if (((v4 & ipv4Mask(8)) >>> 0) === 0x00000000) return '0.0.0.0/8 (unspecified)'
+    if (((v4 & ipv4Mask(8)) >>> 0) === 0x7f000000) return '127.0.0.0/8 (loopback)'
+    if (((v4 & ipv4Mask(16)) >>> 0) === 0xa9fe0000) return '169.254.0.0/16 (link-local / IMDS)'
+    return null
+  }
+  const v6 = parseIpv6ToBigInt(ip)
+  if (v6 !== null) {
+    if (v6 === 0n) return '::/128 (unspecified)'
+    if (v6 === 1n) return '::1/128 (loopback)'
+    if ((v6 & ipv6Mask(10)) === (0xfe80n << 112n)) return 'fe80::/10 (IPv6 link-local)'
+    if ((v6 >> 32n) === 0xffffn) {
+      const mapped = Number(v6 & 0xffffffffn) >>> 0
+      if (((mapped & ipv4Mask(8)) >>> 0) === 0x00000000) return 'IPv4-mapped 0.0.0.0/8 (unspecified)'
+      if (((mapped & ipv4Mask(8)) >>> 0) === 0x7f000000) return 'IPv4-mapped 127.0.0.0/8 (loopback)'
+      if (((mapped & ipv4Mask(16)) >>> 0) === 0xa9fe0000) return 'IPv4-mapped 169.254.0.0/16 (link-local / IMDS)'
+    }
+    return null
+  }
+  return 'unparseable IP address'
+}
+
 function classifyBlockedIpv4(v4: number): string | null {
   for (const [base, mask, label] of BLOCKED_IPV4_CIDRS) {
     if (((v4 & mask) >>> 0) === base) return label
@@ -261,24 +361,26 @@ const defaultLookupAll: LookupAllFn = async (hostname) => {
   return res.map((r) => ({ address: r.address, family: r.family }))
 }
 
-function hasActiveProxyFor(targetUrl: URL): boolean {
-  const noProxy = (process.env.NO_PROXY ?? process.env.no_proxy ?? '').trim()
-  if (noProxy === '*') return false
-  const envProxy = targetUrl.protocol === 'https:'
-    ? (process.env.HTTPS_PROXY ?? process.env.https_proxy ?? process.env.HTTP_PROXY ?? process.env.http_proxy ?? '')
-    : (process.env.HTTP_PROXY ?? process.env.http_proxy ?? '')
-  return envProxy.trim().length > 0
+export interface ValidatedFetchTarget {
+  readonly url: URL
+  readonly pinnedAddress: string
+  readonly pinnedFamily: 4 | 6
+  readonly resolvedAddresses: ReadonlyArray<{ readonly address: string; readonly family: 4 | 6 }>
 }
 
 /**
  * Strictly validate a target URL against SSRF rules (scheme, host, literal IP,
- * and DNS-resolved IP addresses) while respecting explicit `webAllowedCidrs`.
+ * and DNS-resolved IP addresses) and return the pinned target IP to bind the
+ * actual TCP socket without a second DNS resolution (B01).
+ *
+ * Always fails closed on DNS lookup failures (zero ambient proxy bypass).
  */
-export async function validateFetchTargetUrl(
+export async function resolveValidatedFetchTarget(
   rawUrl: string,
   allowedCidrsRaw: string = '',
   lookupFn: LookupAllFn = defaultLookupAll,
-): Promise<URL> {
+  preParsedRules?: readonly AllowRule[],
+): Promise<ValidatedFetchTarget> {
   let parsed: URL
   try {
     parsed = new URL(rawUrl.trim())
@@ -287,7 +389,10 @@ export async function validateFetchTargetUrl(
   }
 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new WebDigestError('SSRF_BLOCKED', `Disallowed URL protocol ${JSON.stringify(parsed.protocol)}; only http: and https: are allowed`)
+    throw new WebDigestError(
+      'SSRF_BLOCKED',
+      `Disallowed URL protocol ${JSON.stringify(parsed.protocol)}; only http: and https: are allowed`,
+    )
   }
   if (parsed.username || parsed.password) {
     throw new WebDigestError('SSRF_BLOCKED', 'URLs containing embedded credentials are not allowed')
@@ -298,18 +403,23 @@ export async function validateFetchTargetUrl(
     throw new WebDigestError('INVALID_URL', 'URL hostname is empty')
   }
 
-  const rules = parseAllowedCidrs(allowedCidrsRaw)
+  const rules = preParsedRules ?? parseAllowedCidrs(allowedCidrsRaw)
   const ipKind = isIP(hostRaw)
 
   if (ipKind !== 0) {
-    if (isIpExplicitlyAllowed(hostRaw, rules)) {
-      return parsed
+    const family: 4 | 6 = ipKind === 6 ? 6 : 4
+    if (!isIpExplicitlyAllowed(hostRaw, rules)) {
+      const blocked = classifyBlockedIp(hostRaw)
+      if (blocked) {
+        throw new WebDigestError('SSRF_BLOCKED', `Blocked target IP ${hostRaw}: ${blocked}`)
+      }
     }
-    const blocked = classifyBlockedIp(hostRaw)
-    if (blocked) {
-      throw new WebDigestError('SSRF_BLOCKED', `Blocked target IP ${hostRaw}: ${blocked}`)
+    return {
+      url: parsed,
+      pinnedAddress: hostRaw,
+      pinnedFamily: family,
+      resolvedAddresses: [{ address: hostRaw, family }],
     }
-    return parsed
   }
 
   const domainAllowed = isDomainExplicitlyAllowed(hostRaw, rules)
@@ -326,37 +436,74 @@ export async function validateFetchTargetUrl(
     }
   }
 
-  let addresses: ReadonlyArray<{ readonly address: string }>
+  let addresses: ReadonlyArray<{ readonly address: string; readonly family?: number }>
   try {
     addresses = await lookupFn(hostRaw)
   } catch (err) {
-    if (hasActiveProxyFor(parsed)) {
-      // Proxy resolves external FQDNs on the proxy host; local/blocked hosts were already rejected above.
-      return parsed
-    }
-    throw new WebDigestError('DNS_FAILED', `Failed to resolve hostname ${JSON.stringify(hostRaw)}: ${err instanceof Error ? err.message : String(err)}`)
+    // Fail closed unconditionally on DNS failure (B01: no unverified ambient proxy bypass).
+    throw new WebDigestError(
+      'DNS_FAILED',
+      `Failed to resolve hostname ${JSON.stringify(hostRaw)}: ${err instanceof Error ? err.message : String(err)}`,
+    )
   }
 
   if (!addresses || addresses.length === 0) {
     throw new WebDigestError('DNS_FAILED', `No DNS records returned for ${JSON.stringify(hostRaw)}`)
   }
 
+  const validated: Array<{ readonly address: string; readonly family: 4 | 6 }> = []
   for (const rec of addresses) {
-    if (isIpExplicitlyAllowed(rec.address, rules)) continue
-    if (domainAllowed) continue
-    const blocked = classifyBlockedIp(rec.address)
-    if (blocked) {
-      throw new WebDigestError(
-        'SSRF_BLOCKED',
-        `Hostname ${JSON.stringify(hostRaw)} resolved to blocked IP ${rec.address}: ${blocked}`,
-      )
+    const addr = typeof rec?.address === 'string' ? rec.address.trim() : ''
+    const kind = isIP(addr)
+    if (kind !== 4 && kind !== 6) {
+      throw new WebDigestError('SSRF_BLOCKED', `Hostname ${JSON.stringify(hostRaw)} resolved to invalid IP ${JSON.stringify(addr)}`)
     }
+    const family: 4 | 6 = kind === 6 ? 6 : 4
+
+    if (!isIpExplicitlyAllowed(addr, rules)) {
+      if (domainAllowed) {
+        const dangerous = classifyAlwaysDangerousIp(addr)
+        if (dangerous) {
+          throw new WebDigestError(
+            'SSRF_BLOCKED',
+            `Hostname ${JSON.stringify(hostRaw)} resolved to blocked IP ${addr}: ${dangerous}`,
+          )
+        }
+      } else {
+        const blocked = classifyBlockedIp(addr)
+        if (blocked) {
+          throw new WebDigestError(
+            'SSRF_BLOCKED',
+            `Hostname ${JSON.stringify(hostRaw)} resolved to blocked IP ${addr}: ${blocked}`,
+          )
+        }
+      }
+    }
+
+    validated.push({ address: addr, family })
   }
 
-  return parsed
+  return {
+    url: parsed,
+    pinnedAddress: validated[0]!.address,
+    pinnedFamily: validated[0]!.family,
+    resolvedAddresses: validated,
+  }
 }
 
-// ── Lightweight zero-dependency HTML -> Markdown + Heading Outline ──────────
+/**
+ * Convenience wrapper returning the validated `URL` after full SSRF + DNS checks.
+ */
+export async function validateFetchTargetUrl(
+  rawUrl: string,
+  allowedCidrsRaw: string = '',
+  lookupFn: LookupAllFn = defaultLookupAll,
+): Promise<URL> {
+  const target = await resolveValidatedFetchTarget(rawUrl, allowedCidrsRaw, lookupFn)
+  return target.url
+}
+
+// ── Linear O(N) Zero-Dependency HTML -> Markdown + Heading Outline (I07) ────
 
 const HTML_ENTITIES: Record<string, string> = {
   amp: '&',
@@ -372,7 +519,8 @@ const HTML_ENTITIES: Record<string, string> = {
 }
 
 function decodeHtmlEntities(text: string): string {
-  return text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (full, body: string) => {
+  if (!text.includes('&')) return text
+  return text.replace(/&(#x[0-9a-f]{1,8}|#\d{1,8}|[a-z]{1,16});/gi, (full, body: string) => {
     const low = body.toLowerCase()
     if (low in HTML_ENTITIES) return HTML_ENTITIES[low]!
     if (low.startsWith('#x')) {
@@ -396,6 +544,7 @@ export interface WebHeadingEntry {
 export interface DigestedWebPage {
   readonly url: string
   readonly finalUrl: string
+  readonly redirectChain: readonly string[]
   readonly title: string
   readonly contentType: string
   readonly fetchedAt: number
@@ -405,109 +554,604 @@ export interface DigestedWebPage {
   readonly byteLength: number
 }
 
+type HtmlToken =
+  | { readonly kind: 'text'; readonly text: string }
+  | { readonly kind: 'open'; readonly tag: string; readonly attrs: string; readonly selfClosing: boolean }
+  | { readonly kind: 'close'; readonly tag: string }
+
+const RAW_TEXT_TAGS = new Set(['script', 'style', 'noscript', 'template', 'textarea'])
+const SKIP_SUBTREE_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg', 'iframe'])
+const BOILERPLATE_CHROME_TAGS = new Set(['nav', 'footer', 'aside'])
+const BLOCK_CLOSE_TAGS = new Set([
+  'p',
+  'div',
+  'section',
+  'header',
+  'table',
+  'ul',
+  'ol',
+  'dl',
+  'dt',
+  'dd',
+  'article',
+  'main',
+])
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+}
+
+function isTagNameChar(code: number): boolean {
+  return (
+    isAsciiLetter(code) ||
+    (code >= 48 && code <= 57) ||
+    code === 45 || // '-'
+    code === 58 || // ':'
+    code === 95    // '_'
+  )
+}
+
+function isAsciiWs(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12
+}
+
+function indexOfAsciiIgnoreCase(haystack: string, needleLower: string, fromIndex: number): number {
+  const hLen = haystack.length
+  const nLen = needleLower.length
+  if (nLen === 0) return fromIndex
+  const limit = hLen - nLen
+  const firstCode = needleLower.charCodeAt(0)
+  for (let i = fromIndex; i <= limit; i++) {
+    let ch = haystack.charCodeAt(i)
+    if (ch >= 65 && ch <= 90) ch += 32
+    if (ch !== firstCode) continue
+    let matched = true
+    for (let j = 1; j < nLen; j++) {
+      let hc = haystack.charCodeAt(i + j)
+      if (hc >= 65 && hc <= 90) hc += 32
+      if (hc !== needleLower.charCodeAt(j)) {
+        matched = false
+        break
+      }
+    }
+    if (matched) return i
+  }
+  return -1
+}
+
+/**
+ * Linear O(N) HTML tokenizer bounded by `MAX_HTML_TAGS`.
+ * Zero backtracking regexes; raw-text elements (`<script>`, `<style>`, etc.)
+ * jump directly to their closing tag using zero-allocation ASCII matching.
+ */
+function scanHtmlTokens(html: string, maxTags: number = MAX_HTML_TAGS): HtmlToken[] {
+  const tokens: HtmlToken[] = []
+  const len = html.length
+  let i = 0
+  let tagCount = 0
+
+  while (i < len) {
+    const lt = html.indexOf('<', i)
+    if (lt === -1) {
+      if (i < len) tokens.push({ kind: 'text', text: html.slice(i) })
+      break
+    }
+    if (lt > i) {
+      tokens.push({ kind: 'text', text: html.slice(i, lt) })
+    }
+
+    if (lt + 1 >= len) {
+      tokens.push({ kind: 'text', text: '<' })
+      break
+    }
+
+    // Comment <!-- ... -->
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4)
+      if (end === -1) break
+      i = end + 3
+      continue
+    }
+
+    // Declaration / processing instruction (<!DOCTYPE ...>, <?...?>)
+    const nextCode = html.charCodeAt(lt + 1)
+    if (nextCode === 33 || nextCode === 63) {
+      const end = html.indexOf('>', lt + 2)
+      if (end === -1) break
+      i = end + 1
+      continue
+    }
+
+    // Closing tag </name ...>
+    if (nextCode === 47) {
+      let p = lt + 2
+      while (p < len && isAsciiWs(html.charCodeAt(p))) p += 1
+      const nameStart = p
+      while (p < len && isTagNameChar(html.charCodeAt(p))) p += 1
+      const tag = html.slice(nameStart, p).toLowerCase()
+      const end = html.indexOf('>', p)
+      if (end === -1) break
+      if (tag) {
+        tagCount += 1
+        if (tagCount > maxTags) break
+        tokens.push({ kind: 'close', tag })
+      }
+      i = end + 1
+      continue
+    }
+
+    // Opening tag must start with ASCII letter; otherwise treat '<' as literal text
+    if (!isAsciiLetter(nextCode)) {
+      tokens.push({ kind: 'text', text: '<' })
+      i = lt + 1
+      continue
+    }
+
+    let p = lt + 1
+    while (p < len && isTagNameChar(html.charCodeAt(p))) p += 1
+    const tag = html.slice(lt + 1, p).toLowerCase()
+
+    // Scan attributes respecting single/double quotes linearly
+    const attrStart = p
+    let quote = 0
+    while (p < len) {
+      const ch = html.charCodeAt(p)
+      if (quote !== 0) {
+        if (ch === quote) quote = 0
+      } else if (ch === 34 || ch === 39) {
+        quote = ch
+      } else if (ch === 62) {
+        break
+      }
+      p += 1
+    }
+    if (p >= len) {
+      // Unterminated tag at EOF
+      break
+    }
+
+    let attrEnd = p
+    let selfClosing = false
+    let trimEnd = attrEnd
+    while (trimEnd > attrStart && isAsciiWs(html.charCodeAt(trimEnd - 1))) trimEnd -= 1
+    if (trimEnd > attrStart && html.charCodeAt(trimEnd - 1) === 47) {
+      selfClosing = true
+      attrEnd = trimEnd - 1
+    }
+
+    const attrs = html.slice(attrStart, attrEnd)
+    tagCount += 1
+    if (tagCount > maxTags) break
+    tokens.push({ kind: 'open', tag, attrs, selfClosing })
+    i = p + 1
+
+    // Raw text tags: skip directly to matching </tag> in strict O(N) without copying substrings
+    if (!selfClosing && RAW_TEXT_TAGS.has(tag)) {
+      const closeNeedle = `</${tag}`
+      const closeStart = indexOfAsciiIgnoreCase(html, closeNeedle, i)
+      if (closeStart === -1) {
+        break
+      }
+      const closeGt = html.indexOf('>', closeStart + closeNeedle.length)
+      if (closeGt === -1) break
+      tokens.push({ kind: 'close', tag })
+      i = closeGt + 1
+    }
+  }
+
+  return tokens
+}
+
+/** Linear attribute extractor (handles double-quoted, single-quoted, and unquoted attrs). */
+function extractHtmlAttr(attrs: string, targetName: string): string | null {
+  const len = attrs.length
+  let i = 0
+  while (i < len) {
+    while (i < len && isAsciiWs(attrs.charCodeAt(i))) i += 1
+    if (i >= len) break
+    const nameStart = i
+    while (i < len) {
+      const c = attrs.charCodeAt(i)
+      if (isAsciiWs(c) || c === 61) break
+      i += 1
+    }
+    const name = attrs.slice(nameStart, i).toLowerCase()
+    while (i < len && isAsciiWs(attrs.charCodeAt(i))) i += 1
+    let value = ''
+    if (i < len && attrs.charCodeAt(i) === 61) {
+      i += 1
+      while (i < len && isAsciiWs(attrs.charCodeAt(i))) i += 1
+      if (i < len && (attrs.charCodeAt(i) === 34 || attrs.charCodeAt(i) === 39)) {
+        const q = attrs.charCodeAt(i)
+        i += 1
+        const valStart = i
+        while (i < len && attrs.charCodeAt(i) !== q) i += 1
+        value = attrs.slice(valStart, i)
+        if (i < len) i += 1
+      } else {
+        const valStart = i
+        while (i < len && !isAsciiWs(attrs.charCodeAt(i))) i += 1
+        value = attrs.slice(valStart, i)
+      }
+    }
+    if (name === targetName) return value
+  }
+  return null
+}
+
+function looksLikeHtmlBody(rawBody: string): boolean {
+  const sample = rawBody.slice(0, 4096).toLowerCase()
+  return (
+    sample.includes('<!doctype html') ||
+    sample.includes('<html') ||
+    sample.includes('<body') ||
+    sample.includes('<h1') ||
+    sample.includes('<h2') ||
+    sample.includes('<h3') ||
+    sample.includes('<p>') ||
+    sample.includes('<p ') ||
+    sample.includes('<article') ||
+    sample.includes('<main')
+  )
+}
+
+interface SubtreeSlice {
+  readonly start: number
+  readonly end: number
+  readonly textChars: number
+}
+
+/** Single-pass O(T) stack-based locator for the largest matching subtree. */
+function findBestSubtree(tokens: readonly HtmlToken[], tags: ReadonlySet<string>): SubtreeSlice | null {
+  let best: SubtreeSlice | null = null
+  const stack: Array<{ readonly tag: string; readonly start: number; textChars: number }> = []
+  let skipDepth = 0
+
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (tok.kind === 'open' && !tok.selfClosing) {
+      if (SKIP_SUBTREE_TAGS.has(tok.tag)) {
+        skipDepth += 1
+      }
+      if (tags.has(tok.tag)) {
+        stack.push({ tag: tok.tag, start: i + 1, textChars: 0 })
+      }
+    } else if (tok.kind === 'close') {
+      if (SKIP_SUBTREE_TAGS.has(tok.tag) && skipDepth > 0) {
+        skipDepth -= 1
+      }
+      if (tags.has(tok.tag)) {
+        // Pop back to the matching open tag if present
+        for (let k = stack.length - 1; k >= 0; k--) {
+          if (stack[k]!.tag === tok.tag) {
+            const frame = stack[k]!
+            stack.length = k
+            if (stack.length > 0) {
+              stack[stack.length - 1]!.textChars += frame.textChars
+            }
+            if (!best || frame.textChars > best.textChars) {
+              best = { start: frame.start, end: i, textChars: frame.textChars }
+            }
+            break
+          }
+        }
+      }
+    } else if (tok.kind === 'text' && skipDepth === 0 && stack.length > 0) {
+      stack[stack.length - 1]!.textChars += tok.text.trim().length
+    }
+  }
+
+  // Handle unclosed matching tags gracefully
+  while (stack.length > 0) {
+    const frame = stack.pop()!
+    if (stack.length > 0) {
+      stack[stack.length - 1]!.textChars += frame.textChars
+    }
+    if (!best || frame.textChars > best.textChars) {
+      best = { start: frame.start, end: tokens.length, textChars: frame.textChars }
+    }
+  }
+
+  return best
+}
+
+function collapseTextLineWhitespace(segment: string): string {
+  const rawLines = segment.split('\n')
+  for (let i = 0; i < rawLines.length; i++) {
+    rawLines[i] = rawLines[i]!.replace(/[ \t]+/g, ' ').trimEnd()
+  }
+  return rawLines.join('\n')
+}
+
 export function htmlToStructuredMarkdown(
   rawBody: string,
   contentType: string,
 ): { readonly title: string; readonly markdown: string; readonly lines: readonly string[]; readonly headings: readonly WebHeadingEntry[] } {
   const lowCt = contentType.toLowerCase()
-  const isHtml = lowCt.includes('text/html') || lowCt.includes('application/xhtml') || (!lowCt && /<html|<body|<h[1-6]|<p\b/i.test(rawBody))
+  const isHtml = lowCt.includes('text/html') || lowCt.includes('application/xhtml') || (!lowCt && looksLikeHtmlBody(rawBody))
 
   if (!isHtml) {
     const normalized = rawBody.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
-    const lines = normalized ? normalized.split('\n') : []
+    const rawLines = normalized ? normalized.split('\n') : []
+    const lines = rawLines.length > MAX_MD_LINES ? rawLines.slice(0, MAX_MD_LINES) : rawLines
+    const finalMd = lines.join('\n')
     const headings = extractMarkdownHeadings(lines)
     return {
       title: headings[0]?.text ?? '',
-      markdown: normalized,
+      markdown: finalMd,
       lines,
       headings,
     }
   }
 
-  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(rawBody)
-  const title = titleMatch ? decodeHtmlEntities(titleMatch[1]!.replace(/\s+/g, ' ').trim()) : ''
+  const tokens = scanHtmlTokens(rawBody, MAX_HTML_TAGS)
 
-  let html = rawBody
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(script|style|noscript|template|svg|iframe)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-
-  // Prefer <main> or <article> when substantial to cut sidebar/footer boilerplate.
-  const mainMatch = /<(?:main|article)\b[^>]*>([\s\S]*?)<\/(?:main|article)>/i.exec(html)
-  if (mainMatch && mainMatch[1]!.replace(/<[^>]+>/g, '').trim().length >= 160) {
-    html = mainMatch[1]!
-  } else {
-    const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(html)
-    if (bodyMatch) html = bodyMatch[1]!
-    html = html.replace(/<(nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-  }
-
-  // Preserve <pre><code> blocks before collapsing whitespace.
-  const codeBlocks: string[] = []
-  html = html.replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_m, inner: string) => {
-    const cleaned = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '')).replace(/\r\n/g, '\n').trimEnd()
-    const idx = codeBlocks.length
-    codeBlocks.push(`\n\`\`\`\n${cleaned}\n\`\`\`\n`)
-    return `\n__DSH_CODE_BLOCK_${idx}__\n`
-  })
-
-  // Headings h1..h6
-  html = html.replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl: string, inner: string) => {
-    const text = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-    if (!text) return '\n'
-    return `\n\n${'#'.repeat(Number(lvl))} ${text}\n\n`
-  })
-
-  // Links
-  html = html.replace(/<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href: string, inner: string) => {
-    const label = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim())
-    const cleanHref = decodeHtmlEntities(href.trim())
-    if (!label) return ''
-    if (/^(?:https?:\/\/|\/|#)/i.test(cleanHref)) {
-      return `[${label}](${cleanHref})`
+  // Extract <title> linearly
+  let title = ''
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (tok.kind === 'open' && !tok.selfClosing && tok.tag === 'title') {
+      const parts: string[] = []
+      for (let j = i + 1; j < tokens.length; j++) {
+        const inner = tokens[j]!
+        if (inner.kind === 'close' && inner.tag === 'title') break
+        if (inner.kind === 'text') parts.push(inner.text)
+      }
+      title = decodeHtmlEntities(parts.join('')).replace(/\s+/g, ' ').trim()
+      break
     }
-    return label
-  })
-
-  // Inline code
-  html = html.replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner: string) => {
-    const t = decodeHtmlEntities(inner.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim())
-    return t ? `\`${t}\`` : ''
-  })
-
-  // Lists, blockquotes, tables, paragraphs, breaks
-  html = html
-    .replace(/<li\b[^>]*>/gi, '\n- ')
-    .replace(/<\/li>/gi, '\n')
-    .replace(/<blockquote\b[^>]*>/gi, '\n> ')
-    .replace(/<\/blockquote>/gi, '\n\n')
-    .replace(/<tr\b[^>]*>/gi, '\n| ')
-    .replace(/<\/t[dh]>/gi, ' | ')
-    .replace(/<\/tr>/gi, '\n')
-    .replace(/<hr\b[^>]*\/?>/gi, '\n---\n')
-    .replace(/<br\b[^>]*\/?>/gi, '\n')
-    .replace(/<\/(?:p|div|section|header|table|ul|ol|dl|dt|dd)>/gi, '\n\n')
-    .replace(/<[^>]+>/g, '')
-
-  let text = decodeHtmlEntities(html)
-  // Normalize horizontal whitespace on non-code lines while preserving structure.
-  text = text
-    .split('\n')
-    .map((line) => line.replace(/[ \t]+/g, ' ').trimEnd())
-    .join('\n')
-
-  // Restore preserved code blocks.
-  for (let i = 0; i < codeBlocks.length; i++) {
-    text = text.replace(`__DSH_CODE_BLOCK_${i}__`, codeBlocks[i]!)
   }
 
-  text = text.replace(/\n{3,}/g, '\n\n').trim()
+  // Prefer substantial <main> or <article> to strip sidebar/footer boilerplate; else <body>
+  const mainSlice = findBestSubtree(tokens, new Set(['main', 'article']))
+  let sliceStart = 0
+  let sliceEnd = tokens.length
+  let stripBoilerplateChrome = true
+
+  if (mainSlice && mainSlice.textChars >= 160) {
+    sliceStart = mainSlice.start
+    sliceEnd = mainSlice.end
+    stripBoilerplateChrome = false
+  } else {
+    const bodySlice = findBestSubtree(tokens, new Set(['body']))
+    if (bodySlice) {
+      sliceStart = bodySlice.start
+      sliceEnd = bodySlice.end
+    }
+  }
+
+  // Output segments keep fenced code blocks isolated from whitespace collapsing
+  // and completely avoid `String.prototype.replace` `$&`/`$1` replacement hazards (I07).
+  const segments: Array<{ readonly kind: 'text' | 'code'; readonly content: string }> = []
+  let textBuf: string[] = []
+  const flushTextBuf = (): void => {
+    if (textBuf.length > 0) {
+      segments.push({ kind: 'text', content: textBuf.join('') })
+      textBuf = []
+    }
+  }
+
+  let skipDepth = 0
+  let chromeSkipDepth = 0
+  let preDepth = 0
+  let preBuf: string[] = []
+  let codeBlockCount = 0
+
+  let headingLevel = 0
+  let headingBuf: string[] = []
+
+  let inlineCodeDepth = 0
+  let inlineCodeBuf: string[] = []
+
+  let linkHref: string | null = null
+  let linkActive = false
+  let linkBuf: string[] = []
+
+  const emitInline = (s: string): void => {
+    if (headingLevel > 0) {
+      headingBuf.push(s)
+    } else if (linkActive) {
+      linkBuf.push(s)
+    } else {
+      textBuf.push(s)
+    }
+  }
+
+  for (let i = sliceStart; i < sliceEnd; i++) {
+    const tok = tokens[i]!
+
+    if (tok.kind === 'open') {
+      if (SKIP_SUBTREE_TAGS.has(tok.tag)) {
+        if (!tok.selfClosing) skipDepth += 1
+        continue
+      }
+      if (stripBoilerplateChrome && BOILERPLATE_CHROME_TAGS.has(tok.tag)) {
+        if (!tok.selfClosing) chromeSkipDepth += 1
+        continue
+      }
+      if (skipDepth > 0 || chromeSkipDepth > 0) continue
+
+      if (preDepth > 0) {
+        if (tok.tag === 'pre' && !tok.selfClosing) preDepth += 1
+        if (tok.tag === 'br') preBuf.push('\n')
+        continue
+      }
+
+      if (tok.tag === 'pre' && !tok.selfClosing) {
+        preDepth = 1
+        preBuf = []
+        continue
+      }
+
+      if (tok.tag.length === 2 && tok.tag[0] === 'h' && tok.tag[1]! >= '1' && tok.tag[1]! <= '6' && !tok.selfClosing) {
+        if (headingLevel === 0) {
+          headingLevel = Number(tok.tag[1]!)
+          headingBuf = []
+        }
+        continue
+      }
+
+      if (tok.tag === 'code' && !tok.selfClosing) {
+        if (inlineCodeDepth === 0) inlineCodeBuf = []
+        inlineCodeDepth += 1
+        continue
+      }
+
+      if (tok.tag === 'a' && !tok.selfClosing && !linkActive) {
+        const hrefRaw = extractHtmlAttr(tok.attrs, 'href')
+        linkHref = hrefRaw !== null ? decodeHtmlEntities(hrefRaw.trim()) : null
+        linkActive = true
+        linkBuf = []
+        continue
+      }
+
+      if (tok.tag === 'li') {
+        textBuf.push('\n- ')
+      } else if (tok.tag === 'blockquote') {
+        textBuf.push('\n> ')
+      } else if (tok.tag === 'tr') {
+        textBuf.push('\n| ')
+      } else if (tok.tag === 'hr') {
+        textBuf.push('\n---\n')
+      } else if (tok.tag === 'br') {
+        emitInline('\n')
+      }
+      continue
+    }
+
+    if (tok.kind === 'close') {
+      if (SKIP_SUBTREE_TAGS.has(tok.tag)) {
+        if (skipDepth > 0) skipDepth -= 1
+        continue
+      }
+      if (stripBoilerplateChrome && BOILERPLATE_CHROME_TAGS.has(tok.tag)) {
+        if (chromeSkipDepth > 0) chromeSkipDepth -= 1
+        continue
+      }
+      if (skipDepth > 0 || chromeSkipDepth > 0) continue
+
+      if (preDepth > 0) {
+        if (tok.tag === 'pre') {
+          preDepth -= 1
+          if (preDepth === 0) {
+            if (codeBlockCount < MAX_CODE_BLOCKS) {
+              codeBlockCount += 1
+              const cleaned = decodeHtmlEntities(preBuf.join('')).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd()
+              flushTextBuf()
+              segments.push({ kind: 'code', content: `\n\`\`\`\n${cleaned}\n\`\`\`\n` })
+            }
+            preBuf = []
+          }
+        }
+        continue
+      }
+
+      if (tok.tag === 'code' && inlineCodeDepth > 0) {
+        inlineCodeDepth -= 1
+        if (inlineCodeDepth === 0) {
+          const codeText = decodeHtmlEntities(inlineCodeBuf.join('')).replace(/\s+/g, ' ').trim()
+          inlineCodeBuf = []
+          if (codeText) emitInline(`\`${codeText}\``)
+        }
+        continue
+      }
+
+      if (tok.tag === 'a' && linkActive) {
+        const label = decodeHtmlEntities(linkBuf.join('')).replace(/\s+/g, ' ').trim()
+        const href = linkHref ?? ''
+        linkActive = false
+        linkHref = null
+        linkBuf = []
+        if (label) {
+          if (/^(?:https?:\/\/|\/|#)/i.test(href)) {
+            emitInline(`[${label}](${href})`)
+          } else {
+            emitInline(label)
+          }
+        }
+        continue
+      }
+
+      if (headingLevel > 0 && tok.tag === `h${headingLevel}`) {
+        const hText = decodeHtmlEntities(headingBuf.join('')).replace(/\s+/g, ' ').trim()
+        const lvl = headingLevel
+        headingLevel = 0
+        headingBuf = []
+        if (hText) {
+          textBuf.push(`\n\n${'#'.repeat(lvl)} ${hText}\n\n`)
+        } else {
+          textBuf.push('\n')
+        }
+        continue
+      }
+
+      if (tok.tag === 'li') {
+        textBuf.push('\n')
+      } else if (tok.tag === 'blockquote') {
+        textBuf.push('\n\n')
+      } else if (tok.tag === 'td' || tok.tag === 'th') {
+        textBuf.push(' | ')
+      } else if (tok.tag === 'tr') {
+        textBuf.push('\n')
+      } else if (BLOCK_CLOSE_TAGS.has(tok.tag)) {
+        textBuf.push('\n\n')
+      }
+      continue
+    }
+
+    // Text token
+    if (skipDepth > 0 || chromeSkipDepth > 0) continue
+
+    if (preDepth > 0) {
+      preBuf.push(tok.text)
+    } else if (inlineCodeDepth > 0) {
+      inlineCodeBuf.push(tok.text)
+    } else if (headingLevel > 0) {
+      headingBuf.push(tok.text)
+    } else if (linkActive) {
+      linkBuf.push(tok.text)
+    } else {
+      textBuf.push(decodeHtmlEntities(tok.text))
+    }
+  }
+
+  // Flush any unclosed buffers gracefully
+  if (headingLevel > 0 && headingBuf.length > 0) {
+    const hText = decodeHtmlEntities(headingBuf.join('')).replace(/\s+/g, ' ').trim()
+    if (hText) textBuf.push(`\n\n${'#'.repeat(headingLevel)} ${hText}\n\n`)
+  }
+  if (linkActive && linkBuf.length > 0) {
+    const label = decodeHtmlEntities(linkBuf.join('')).replace(/\s+/g, ' ').trim()
+    if (label) textBuf.push(label)
+  }
+  if (preDepth > 0 && preBuf.length > 0 && codeBlockCount < MAX_CODE_BLOCKS) {
+    const cleaned = decodeHtmlEntities(preBuf.join('')).replace(/\r\n/g, '\n').replace(/\r/g, '\n').trimEnd()
+    flushTextBuf()
+    segments.push({ kind: 'code', content: `\n\`\`\`\n${cleaned}\n\`\`\`\n` })
+  }
+  flushTextBuf()
+
+  // Assemble final markdown: collapse whitespace ONLY in non-code segments;
+  // code segments are concatenated verbatim with zero string-replace escaping bugs!
+  const assembled: string[] = []
+  for (const seg of segments) {
+    if (seg.kind === 'code') {
+      assembled.push(seg.content)
+    } else {
+      assembled.push(collapseTextLineWhitespace(seg.content))
+    }
+  }
+
+  let text = assembled.join('').replace(/\n{3,}/g, '\n\n').trim()
   if (title && !text.startsWith('# ')) {
-    text = `# ${title}\n\n${text}`
+    text = text ? `# ${title}\n\n${text}` : `# ${title}`
   }
 
-  const lines = text ? text.split('\n') : []
+  const rawLines = text ? text.split('\n') : []
+  const lines = rawLines.length > MAX_MD_LINES ? rawLines.slice(0, MAX_MD_LINES) : rawLines
+  const finalMd = lines.length === rawLines.length ? text : lines.join('\n')
   const headings = extractMarkdownHeadings(lines)
-  return { title, markdown: text, lines, headings }
+  return { title, markdown: finalMd, lines, headings }
 }
 
 function extractMarkdownHeadings(lines: readonly string[]): WebHeadingEntry[] {
@@ -527,21 +1171,423 @@ function extractMarkdownHeadings(lines: readonly string[]): WebHeadingEntry[] {
         level: m[1]!.length,
         text: m[2]!.trim(),
       })
+      if (headings.length >= MAX_HEADINGS) break
     }
   }
   return headings
 }
 
-// ── Fetch + Dual-layer 1-hour Cache + Query Modes ───────────────────────────
+// ── Pinned Streaming HTTP/HTTPS Transport (B01) ─────────────────────────────
 
-export type FetchFn = (input: string | URL, init?: RequestInit) => Promise<Response>
+export interface PinnedTransportRequest {
+  readonly target: ValidatedFetchTarget
+  readonly headers: Record<string, string>
+  readonly maxBytes: number
+  readonly timeoutMs: number
+  readonly signal?: AbortSignal
+}
+
+export interface PinnedTransportResponse {
+  readonly status: number
+  readonly statusText: string
+  readonly headers: Record<string, string>
+  /** Bounded streaming body (either Node Readable or Web ReadableStream). */
+  readonly body: Readable | ReadableStream<Uint8Array> | null
+  readonly cancel?: () => void
+}
+
+export type PinnedTransportFn = (req: PinnedTransportRequest) => Promise<PinnedTransportResponse>
+
+function normalizeHeaderMap(rawHeaders: IncomingMessage['headers']): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    if (typeof v === 'string') {
+      out[k.toLowerCase()] = v
+    } else if (Array.isArray(v)) {
+      out[k.toLowerCase()] = v.join(', ')
+    }
+  }
+  return out
+}
+
+/**
+ * Default pinned HTTP/HTTPS transport using `node:http` / `node:https`.
+ *
+ * Supplies a custom `lookup` callback that returns ONLY `target.pinnedAddress`
+ * and `target.pinnedFamily`, completely preventing a second DNS lookup (no DNS
+ * rebinding TOCTOU window), while preserving original `Host` header, TLS SNI
+ * `servername`, and strict `rejectUnauthorized: true` certificate verification.
+ */
+export function defaultPinnedTransport(reqSpec: PinnedTransportRequest): Promise<PinnedTransportResponse> {
+  return new Promise<PinnedTransportResponse>((resolve, reject) => {
+    const { target, headers, timeoutMs, signal } = reqSpec
+    if (signal?.aborted) {
+      reject(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+      return
+    }
+
+    const isHttps = target.url.protocol === 'https:'
+    const rawHost = target.url.hostname.replace(/^\[|\]$/g, '')
+    const port = target.url.port ? Number(target.url.port) : isHttps ? 443 : 80
+    const path = `${target.url.pathname || '/'}${target.url.search}`
+
+    let settled = false
+    const finishError = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+
+    const pinnedLookup = (
+      _hostname: string,
+      opts: unknown,
+      cb?: (...args: unknown[]) => void,
+    ): void => {
+      const callback = typeof opts === 'function' ? opts : cb
+      if (typeof callback !== 'function') return
+      const wantAll =
+        typeof opts === 'object' && opts !== null && (opts as { readonly all?: boolean }).all === true
+      if (wantAll) {
+        callback(null, [{ address: target.pinnedAddress, family: target.pinnedFamily }])
+      } else {
+        callback(null, target.pinnedAddress, target.pinnedFamily)
+      }
+    }
+
+    const options: HttpsRequestOptions = {
+      protocol: target.url.protocol,
+      hostname: rawHost,
+      port,
+      path,
+      method: 'GET',
+      agent: false,
+      headers: {
+        ...headers,
+        host: target.url.host,
+      },
+      lookup: pinnedLookup as unknown as HttpsRequestOptions['lookup'],
+      ...(isHttps
+        ? {
+            servername: isIP(rawHost) === 0 ? rawHost : undefined,
+            rejectUnauthorized: true,
+          }
+        : {}),
+    }
+
+    const req = isHttps ? httpsRequest(options) : httpRequest(options)
+
+    const timer = setTimeout(() => {
+      req.destroy(new WebDigestError('FETCH_TIMEOUT', `Fetch timed out after ${timeoutMs}ms`))
+    }, timeoutMs)
+    timer.unref?.()
+
+    const onAbort = (): void => {
+      req.destroy(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    req.once('error', (err) => {
+      if (err instanceof WebDigestError) {
+        finishError(err)
+        return
+      }
+      if (signal?.aborted) {
+        finishError(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        return
+      }
+      finishError(
+        new WebDigestError('FETCH_FAILED', `HTTP fetch failed for ${target.url.toString()}: ${err.message}`),
+      )
+    })
+
+    req.once('response', (res: IncomingMessage) => {
+      if (settled) {
+        res.destroy()
+        return
+      }
+      settled = true
+
+      // Keep timer and abort listener alive until body finishes or is cancelled!
+      const stopBodyLifecycle = (): void => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onBodyAbort = (): void => {
+        res.destroy(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        req.destroy()
+      }
+      signal?.removeEventListener('abort', onAbort)
+      signal?.addEventListener('abort', onBodyAbort, { once: true })
+
+      res.once('end', stopBodyLifecycle)
+      res.once('close', stopBodyLifecycle)
+      res.once('error', stopBodyLifecycle)
+
+      resolve({
+        status: res.statusCode ?? 0,
+        statusText: res.statusMessage ?? '',
+        headers: normalizeHeaderMap(res.headers),
+        body: res,
+        cancel: () => {
+          stopBodyLifecycle()
+          res.destroy()
+          req.destroy()
+        },
+      })
+    })
+
+    req.end()
+  })
+}
+
+function isWebReadableStream(body: unknown): body is ReadableStream<Uint8Array> {
+  return typeof body === 'object' && body !== null && typeof (body as ReadableStream<Uint8Array>).getReader === 'function'
+}
+
+function isNodeReadable(body: unknown): body is Readable {
+  return typeof body === 'object' && body !== null && typeof (body as Readable).on === 'function'
+}
+
+/**
+ * Strictly stream response body with pre-allocation hard byte limit.
+ * Zero `arrayBuffer()` fallback; rejects if stream is unavailable or overflows (B01).
+ */
+async function readBoundedTransportBody(
+  resp: PinnedTransportResponse,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const body = resp.body
+  if (!body) {
+    throw new WebDigestError('FETCH_FAILED', 'Response stream unavailable')
+  }
+
+  if (isWebReadableStream(body)) {
+    const reader = body.getReader()
+    const chunks: Buffer[] = []
+    let total = 0
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          try { await reader.cancel() } catch { /* ignore */ }
+          throw new WebDigestError('CANCELLED', 'Web fetch cancelled')
+        }
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value) continue
+        total += value.byteLength
+        if (total > maxBytes) {
+          try { await reader.cancel() } catch { /* ignore */ }
+          resp.cancel?.()
+          throw new WebDigestError('RESPONSE_TOO_LARGE', `Response exceeds ${maxBytes} byte limit`)
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
+      }
+    } finally {
+      try { reader.releaseLock() } catch { /* ignore */ }
+    }
+    return Buffer.concat(chunks, total)
+  }
+
+  if (isNodeReadable(body)) {
+    return await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = []
+      let total = 0
+      let finished = false
+
+      const doneErr = (err: Error): void => {
+        if (finished) return
+        finished = true
+        cleanup()
+        resp.cancel?.()
+        reject(err)
+      }
+      const doneOk = (): void => {
+        if (finished) return
+        finished = true
+        cleanup()
+        resolve(Buffer.concat(chunks, total))
+      }
+
+      const onData = (chunk: Buffer | string): void => {
+        if (finished) return
+        if (signal?.aborted) {
+          doneErr(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+          return
+        }
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        total += buf.byteLength
+        if (total > maxBytes) {
+          doneErr(new WebDigestError('RESPONSE_TOO_LARGE', `Response exceeds ${maxBytes} byte limit`))
+          return
+        }
+        chunks.push(buf)
+      }
+      const onEnd = (): void => doneOk()
+      const onError = (err: Error): void => {
+        if (err instanceof WebDigestError) {
+          doneErr(err)
+        } else if (signal?.aborted) {
+          doneErr(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        } else {
+          doneErr(new WebDigestError('FETCH_FAILED', `Response stream error: ${err.message}`))
+        }
+      }
+      const onClose = (): void => {
+        if (!finished) {
+          if (signal?.aborted) {
+            doneErr(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+          } else {
+            doneErr(new WebDigestError('FETCH_FAILED', 'Response stream closed prematurely'))
+          }
+        }
+      }
+      const onAbort = (): void => {
+        doneErr(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+      }
+
+      const cleanup = (): void => {
+        body.off('data', onData)
+        body.off('end', onEnd)
+        body.off('error', onError)
+        body.off('close', onClose)
+        signal?.removeEventListener('abort', onAbort)
+      }
+
+      if (signal?.aborted) {
+        doneErr(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        return
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      body.on('data', onData)
+      body.once('end', onEnd)
+      body.once('error', onError)
+      body.once('close', onClose)
+    })
+  }
+
+  throw new WebDigestError('FETCH_FAILED', 'Response body is not a supported readable stream')
+}
+
+// ── Accurate Page Byte Cost & Disk Payload Validation (B06, I15) ────────────
+
+export function computeDigestedPageByteCost(page: {
+  readonly url: string
+  readonly finalUrl: string
+  readonly redirectChain: readonly string[]
+  readonly title: string
+  readonly contentType: string
+  readonly markdown: string
+  readonly lines: readonly string[]
+  readonly headings: readonly WebHeadingEntry[]
+}): number {
+  let bytes =
+    512 +
+    Buffer.byteLength(page.url, 'utf8') +
+    Buffer.byteLength(page.finalUrl, 'utf8') +
+    Buffer.byteLength(page.title, 'utf8') +
+    Buffer.byteLength(page.contentType, 'utf8') +
+    Buffer.byteLength(page.markdown, 'utf8')
+  for (const line of page.lines) {
+    bytes += Buffer.byteLength(line, 'utf8') + 16
+  }
+  for (const h of page.headings) {
+    bytes += Buffer.byteLength(h.text, 'utf8') + 48
+  }
+  for (const hop of page.redirectChain) {
+    bytes += Buffer.byteLength(hop, 'utf8') + 16
+  }
+  return bytes
+}
+
+function validateDiskCachedPage(raw: unknown, expectedUrl: string): DigestedWebPage | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.url !== 'string' || obj.url !== expectedUrl) return null
+  if (typeof obj.finalUrl !== 'string' || obj.finalUrl.length === 0) return null
+  if (typeof obj.title !== 'string') return null
+  if (typeof obj.contentType !== 'string') return null
+  if (typeof obj.fetchedAt !== 'number' || !Number.isFinite(obj.fetchedAt) || obj.fetchedAt <= 0) return null
+  if (typeof obj.markdown !== 'string' || Buffer.byteLength(obj.markdown, 'utf8') > MAX_WEB_FETCH_BYTES) return null
+
+  if (!Array.isArray(obj.lines) || obj.lines.length > MAX_MD_LINES) return null
+  for (const l of obj.lines) {
+    if (typeof l !== 'string') return null
+  }
+  const lines = obj.lines as string[]
+
+  if (!Array.isArray(obj.headings) || obj.headings.length > MAX_HEADINGS) return null
+  const headings: WebHeadingEntry[] = []
+  for (const h of obj.headings) {
+    if (!h || typeof h !== 'object' || Array.isArray(h)) return null
+    const ho = h as Record<string, unknown>
+    if (
+      typeof ho.line !== 'number' ||
+      !Number.isInteger(ho.line) ||
+      ho.line < 1 ||
+      ho.line > Math.max(1, lines.length) ||
+      typeof ho.level !== 'number' ||
+      !Number.isInteger(ho.level) ||
+      ho.level < 1 ||
+      ho.level > 6 ||
+      typeof ho.text !== 'string'
+    ) {
+      return null
+    }
+    headings.push({ line: ho.line, level: ho.level, text: ho.text })
+  }
+
+  if (!Array.isArray(obj.redirectChain) || obj.redirectChain.length === 0 || obj.redirectChain.length > MAX_WEB_REDIRECTS + 1) {
+    return null
+  }
+  for (const hop of obj.redirectChain) {
+    if (typeof hop !== 'string' || hop.length === 0) return null
+  }
+  const redirectChain = obj.redirectChain as string[]
+
+  const base = {
+    url: obj.url,
+    finalUrl: obj.finalUrl,
+    redirectChain,
+    title: obj.title,
+    contentType: obj.contentType,
+    fetchedAt: obj.fetchedAt,
+    markdown: obj.markdown,
+    lines,
+    headings,
+  }
+  return {
+    ...base,
+    byteLength: computeDigestedPageByteCost(base),
+  }
+}
+
+async function assertOwnedNonSymlinkDir(dirPath: string): Promise<void> {
+  const st = await lstat(dirPath)
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing symlink or non-directory cache path: ${dirPath}`)
+  }
+  if (process.platform !== 'win32' && typeof process.getuid === 'function') {
+    if (st.uid !== process.getuid()) {
+      throw new Error(`Refusing cache directory owned by unexpected uid ${st.uid}: ${dirPath}`)
+    }
+  }
+}
+
+// ── Fetch + Dual-layer Policy-Bound 1-hour Cache + Query Modes ──────────────
 
 export interface WebDigestServiceOptions {
   readonly cacheDir?: string
   readonly ttlMs?: number
   readonly maxEntries?: number
   readonly maxBytes?: number
-  readonly fetchImpl?: FetchFn
+  readonly transportImpl?: PinnedTransportFn
   readonly lookupImpl?: LookupAllFn
 }
 
@@ -568,50 +1614,142 @@ export interface WebFetchResult {
 }
 
 export class WebDigestService {
-  readonly cacheDir: string
   readonly ttlMs: number
   readonly maxEntries: number
   readonly maxBytes: number
-  private readonly fetchImpl: FetchFn
+  private readonly explicitCacheDir: string | null
+  private ownedCacheDir: string | null = null
+  private dirInitPromise: Promise<string> | null = null
+  private disposed = false
+  private lastDiskPruneAt = 0
+  private readonly transportImpl: PinnedTransportFn
   private readonly lookupImpl: LookupAllFn
   private readonly memCache = new Map<string, DigestedWebPage>()
   private memBytes = 0
 
   constructor(options: WebDigestServiceOptions = {}) {
-    this.cacheDir = options.cacheDir ?? join(tmpdir(), 'dsh-sora-turbo', 'web-cache')
+    this.explicitCacheDir =
+      typeof options.cacheDir === 'string' && options.cacheDir.trim().length > 0 ? options.cacheDir : null
     this.ttlMs = options.ttlMs ?? WEB_CACHE_TTL_MS
     this.maxEntries = options.maxEntries ?? WEB_CACHE_MAX_ENTRIES
     this.maxBytes = options.maxBytes ?? WEB_CACHE_MAX_BYTES
-    this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init))
+    this.transportImpl = options.transportImpl ?? defaultPinnedTransport
     this.lookupImpl = options.lookupImpl ?? defaultLookupAll
   }
 
-  private cacheKey(url: string): string {
-    return createHash('sha256').update(url).digest('hex')
+  /** Active private or configured disk cache directory (null until created or after dispose). */
+  get activeCacheDir(): string | null {
+    return this.explicitCacheDir ?? this.ownedCacheDir
   }
 
-  private getMemCached(url: string, now: number): DigestedWebPage | null {
-    const entry = this.memCache.get(url)
+  /** Current tracked in-memory byte usage (including lines/headings overhead, I15). */
+  get memoryBytes(): number {
+    return this.memBytes
+  }
+
+  /** Dispose in-memory cache and remove owned private `mkdtemp` cache directory (B06). */
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    this.memCache.clear()
+    this.memBytes = 0
+
+    let dirToRemove = this.ownedCacheDir
+    if (!dirToRemove && this.dirInitPromise) {
+      dirToRemove = await this.dirInitPromise.catch(() => null)
+    }
+    this.ownedCacheDir = null
+    this.dirInitPromise = null
+
+    if (dirToRemove) {
+      try {
+        await assertOwnedNonSymlinkDir(dirToRemove)
+        await rm(dirToRemove, { recursive: true, force: true })
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  }
+
+  private async resolveVerifiedCacheDir(createIfMissing: boolean): Promise<string | null> {
+    if (this.disposed) return null
+    if (this.explicitCacheDir) {
+      try {
+        if (createIfMissing) {
+          await mkdir(this.explicitCacheDir, { recursive: true, mode: 0o700 })
+        }
+        await assertOwnedNonSymlinkDir(this.explicitCacheDir)
+        return this.explicitCacheDir
+      } catch {
+        return null
+      }
+    }
+
+    if (this.ownedCacheDir) {
+      try {
+        await assertOwnedNonSymlinkDir(this.ownedCacheDir)
+        return this.ownedCacheDir
+      } catch {
+        return null
+      }
+    }
+
+    if (!createIfMissing) return null
+
+    if (!this.dirInitPromise) {
+      this.dirInitPromise = (async () => {
+        const created = await mkdtemp(join(tmpdir(), WEB_CACHE_DIR_PREFIX))
+        await assertOwnedNonSymlinkDir(created)
+        if (this.disposed) {
+          await rm(created, { recursive: true, force: true }).catch(() => {})
+          throw new Error('WebDigestService disposed')
+        }
+        this.ownedCacheDir = created
+        return created
+      })()
+    }
+    try {
+      return await this.dirInitPromise
+    } catch {
+      this.dirInitPromise = null
+      return null
+    }
+  }
+
+  private cacheKey(policyDigest: string, cleanUrl: string): string {
+    return createHash('sha256').update(`${policyDigest}\0${cleanUrl}`).digest('hex')
+  }
+
+  private getMemCached(key: string, now: number): DigestedWebPage | null {
+    const entry = this.memCache.get(key)
     if (!entry) return null
     if (now - entry.fetchedAt >= this.ttlMs) {
-      this.memCache.delete(url)
+      this.memCache.delete(key)
       this.memBytes = Math.max(0, this.memBytes - entry.byteLength)
       return null
     }
     // LRU touch
-    this.memCache.delete(url)
-    this.memCache.set(url, entry)
+    this.memCache.delete(key)
+    this.memCache.set(key, entry)
     return entry
   }
 
-  private putMemCached(entry: DigestedWebPage): void {
-    const existing = this.memCache.get(entry.url)
+  private deleteMemCached(key: string): void {
+    const existing = this.memCache.get(key)
+    if (!existing) return
+    this.memCache.delete(key)
+    this.memBytes = Math.max(0, this.memBytes - existing.byteLength)
+  }
+
+  private putMemCached(key: string, entry: DigestedWebPage): void {
+    if (this.disposed) return
+    const existing = this.memCache.get(key)
     if (existing) {
-      this.memCache.delete(entry.url)
+      this.memCache.delete(key)
       this.memBytes = Math.max(0, this.memBytes - existing.byteLength)
     }
     if (entry.byteLength > this.maxBytes) return
-    this.memCache.set(entry.url, entry)
+    this.memCache.set(key, entry)
     this.memBytes += entry.byteLength
     while (this.memCache.size > this.maxEntries || this.memBytes > this.maxBytes) {
       const oldestKey = this.memCache.keys().next().value as string | undefined
@@ -622,165 +1760,320 @@ export class WebDigestService {
     }
   }
 
-  private async getDiskCached(url: string, now: number): Promise<DigestedWebPage | null> {
-    const file = join(this.cacheDir, `${this.cacheKey(url)}.json`)
+  /**
+   * Read disk cache entry strictly via fd + `fstat` regular-file & 4 MiB hard
+   * size verification BEFORE reading, followed by complete schema validation (B06).
+   */
+  private async getDiskCached(key: string, expectedUrl: string, now: number): Promise<DigestedWebPage | null> {
+    const dir = await this.resolveVerifiedCacheDir(false)
+    if (!dir) return null
+    const fileName = `web-${key}.json`
+    if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return null
+    const filePath = join(dir, fileName)
+
+    const flags =
+      fsConstants.O_RDONLY |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0)
+
+    let fh: Awaited<ReturnType<typeof open>> | null = null
     try {
-      const st = await stat(file)
+      fh = await open(filePath, flags)
+      const st = await fh.stat()
+      if (!st.isFile()) {
+        return null
+      }
+      if (st.size <= 0 || st.size > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
+        await unlink(filePath).catch(() => {})
+        return null
+      }
       if (now - st.mtimeMs >= this.ttlMs) {
-        await unlink(file).catch(() => {})
+        await unlink(filePath).catch(() => {})
         return null
       }
-      const raw = await readFile(file, 'utf8')
-      const parsed = JSON.parse(raw) as DigestedWebPage
-      if (!parsed || typeof parsed.markdown !== 'string' || !Array.isArray(parsed.lines)) return null
-      if (now - parsed.fetchedAt >= this.ttlMs) {
-        await unlink(file).catch(() => {})
+
+      // Read bounded chunks from the already-opened fd
+      const chunks: Buffer[] = []
+      let total = 0
+      const buf = Buffer.allocUnsafe(64 * 1024)
+      while (true) {
+        const { bytesRead } = await fh.read(buf, 0, buf.length, null)
+        if (bytesRead <= 0) break
+        total += bytesRead
+        if (total > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
+          await unlink(filePath).catch(() => {})
+          return null
+        }
+        chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
+      }
+
+      const rawText = Buffer.concat(chunks, total).toString('utf8')
+      const parsedJson = JSON.parse(rawText) as unknown
+      const validated = validateDiskCachedPage(parsedJson, expectedUrl)
+      if (!validated) {
+        await unlink(filePath).catch(() => {})
         return null
       }
-      this.putMemCached(parsed)
-      return parsed
+      if (now - validated.fetchedAt >= this.ttlMs) {
+        await unlink(filePath).catch(() => {})
+        return null
+      }
+      return validated
     } catch {
       return null
+    } finally {
+      if (fh) await fh.close().catch(() => {})
     }
   }
 
-  private async putDiskCached(entry: DigestedWebPage): Promise<void> {
+  /**
+   * Atomically write disk cache entry via exclusive `O_CREAT|O_EXCL` temp file
+   * (`0600`) + `rename` inside verified private cache directory (B06).
+   */
+  private async putDiskCached(key: string, entry: DigestedWebPage): Promise<void> {
+    if (this.disposed) return
+    const dir = await this.resolveVerifiedCacheDir(true)
+    if (!dir) return
+
+    const fileName = `web-${key}.json`
+    if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
+    const serialized = JSON.stringify(entry)
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
+      return
+    }
+
+    const tmpName = `.tmp-web-${key}-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.json`
+    const tmpPath = join(dir, tmpName)
+    const finalPath = join(dir, fileName)
+    const flags =
+      fsConstants.O_CREAT |
+      fsConstants.O_EXCL |
+      fsConstants.O_WRONLY |
+      (fsConstants.O_NOFOLLOW ?? 0)
+
+    let fh: Awaited<ReturnType<typeof open>> | null = null
     try {
-      await mkdir(this.cacheDir, { recursive: true, mode: 0o700 })
-      const file = join(this.cacheDir, `${this.cacheKey(entry.url)}.json`)
-      await writeFile(file, JSON.stringify(entry), { encoding: 'utf8', mode: 0o600 })
-      void this.pruneDiskCache(Date.now())
+      fh = await open(tmpPath, flags, 0o600)
+      await fh.writeFile(serialized, 'utf8')
+      await fh.close()
+      fh = null
+      await rename(tmpPath, finalPath)
+      const now = Date.now()
+      if (now - this.lastDiskPruneAt >= DISK_PRUNE_THROTTLE_MS) {
+        this.lastDiskPruneAt = now
+        await this.pruneDiskCache(dir, now)
+      }
     } catch {
-      // Best-effort local disk cache; never fatal.
+      if (fh) await fh.close().catch(() => {})
+      await unlink(tmpPath).catch(() => {})
     }
   }
 
-  private async pruneDiskCache(now: number): Promise<void> {
+  private async removeDiskCached(key: string): Promise<void> {
+    const dir = await this.resolveVerifiedCacheDir(false)
+    if (!dir) return
+    const fileName = `web-${key}.json`
+    if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
+    await unlink(join(dir, fileName)).catch(() => {})
+  }
+
+  /**
+   * Prune expired and over-quota entries in the verified private cache dir,
+   * matching ONLY strict `web-<sha256>.json` regular non-symlink files (B06, I15).
+   */
+  private async pruneDiskCache(dir: string, now: number): Promise<void> {
     try {
-      const names = await readdir(this.cacheDir)
+      await assertOwnedNonSymlinkDir(dir)
+      const names = await readdir(dir)
+      const liveEntries: Array<{ readonly path: string; readonly mtimeMs: number; readonly size: number }> = []
+      let totalBytes = 0
+
       for (const name of names) {
-        if (!name.endsWith('.json')) continue
-        const full = join(this.cacheDir, name)
-        const st = await stat(full).catch(() => null)
-        if (st && now - st.mtimeMs >= this.ttlMs) {
+        const full = join(dir, name)
+        if (STRICT_WEB_TMP_FILE_RE.test(name)) {
+          const st = await lstat(full).catch(() => null)
+          if (st && !st.isSymbolicLink() && st.isFile() && now - st.mtimeMs >= STALE_TMP_TTL_MS) {
+            await unlink(full).catch(() => {})
+          }
+          continue
+        }
+        if (!STRICT_WEB_CACHE_FILE_RE.test(name)) continue
+        const st = await lstat(full).catch(() => null)
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue
+        if (now - st.mtimeMs >= this.ttlMs) {
           await unlink(full).catch(() => {})
+          continue
+        }
+        liveEntries.push({ path: full, mtimeMs: st.mtimeMs, size: st.size })
+        totalBytes += st.size
+      }
+
+      if (liveEntries.length > this.maxEntries || totalBytes > this.maxBytes) {
+        liveEntries.sort((a, b) => a.mtimeMs - b.mtimeMs)
+        let remaining = liveEntries.length
+        for (const ent of liveEntries) {
+          if (remaining <= this.maxEntries && totalBytes <= this.maxBytes) break
+          await unlink(ent.path).catch(() => {})
+          remaining -= 1
+          totalBytes = Math.max(0, totalBytes - ent.size)
         }
       }
     } catch {
-      // Ignore
+      // Best-effort pruning
     }
   }
 
-  private async fetchAndDigest(args: WebFetchArgs): Promise<DigestedWebPage> {
-    const timeoutMs = Math.max(1000, Math.min(60_000, args.timeoutMs ?? DEFAULT_WEB_FETCH_TIMEOUT_MS))
-    const allowedCidrs = args.allowedCidrs ?? ''
+  /**
+   * Re-verify `finalUrl` and every hop in `redirectChain` of a cached page
+   * against the current allowlist policy (I14).
+   */
+  private async revalidateCachedPageChain(
+    page: DigestedWebPage,
+    cleanUrl: string,
+    allowedCidrs: string,
+    rules: readonly AllowRule[],
+  ): Promise<boolean> {
+    const urlsToCheck = new Set<string>([page.finalUrl, ...page.redirectChain])
+    urlsToCheck.delete(cleanUrl) // already validated at entry of fetchOrQuery
+    for (const hopUrl of urlsToCheck) {
+      try {
+        await resolveValidatedFetchTarget(hopUrl, allowedCidrs, this.lookupImpl, rules)
+      } catch {
+        return false
+      }
+    }
+    return true
+  }
 
-    let currentUrl = await validateFetchTargetUrl(args.url, allowedCidrs, this.lookupImpl)
+  private async fetchAndDigest(
+    args: WebFetchArgs,
+    initialTarget: ValidatedFetchTarget,
+    allowedCidrs: string,
+    rules: readonly AllowRule[],
+  ): Promise<DigestedWebPage> {
+    const timeoutMs = Math.max(1000, Math.min(60_000, args.timeoutMs ?? DEFAULT_WEB_FETCH_TIMEOUT_MS))
+    let currentTarget = initialTarget
+    const redirectChain: string[] = [initialTarget.url.toString()]
     let redirects = 0
 
     while (true) {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(new Error(`Fetch timed out after ${timeoutMs}ms`)), timeoutMs)
-      timer.unref?.()
-      const onParentAbort = (): void => controller.abort(args.signal?.reason)
-      if (args.signal) {
-        if (args.signal.aborted) {
-          clearTimeout(timer)
-          throw new WebDigestError('CANCELLED', 'Web fetch cancelled')
-        }
-        args.signal.addEventListener('abort', onParentAbort, { once: true })
+      if (args.signal?.aborted) {
+        throw new WebDigestError('CANCELLED', 'Web fetch cancelled')
       }
 
-      let resp: Response
-      try {
-        resp = await this.fetchImpl(currentUrl.toString(), {
-          method: 'GET',
-          redirect: 'manual',
-          signal: controller.signal,
-          headers: {
-            accept: 'text/html, text/markdown, text/plain;q=0.9, application/json;q=0.8, */*;q=0.1',
-            'user-agent': 'DSH-Sora-TurboDigest/0.2',
-          },
-        })
-      } catch (err) {
-        clearTimeout(timer)
-        args.signal?.removeEventListener('abort', onParentAbort)
-        if (args.signal?.aborted) throw new WebDigestError('CANCELLED', 'Web fetch cancelled')
-        throw new WebDigestError('FETCH_FAILED', `HTTP fetch failed for ${currentUrl.toString()}: ${err instanceof Error ? err.message : String(err)}`)
+      const resp = await this.transportImpl({
+        target: currentTarget,
+        headers: {
+          accept: 'text/html, text/markdown, text/plain;q=0.9, application/json;q=0.8, */*;q=0.1',
+          'accept-encoding': 'identity',
+          'user-agent': 'DSH-Sora-TurboDigest/0.2',
+        },
+        maxBytes: MAX_WEB_FETCH_BYTES,
+        timeoutMs,
+        signal: args.signal,
+      })
+
+      // Handle HTTP 3xx redirects manually with strict per-hop SSRF validation + IP pinning!
+      if (resp.status >= 300 && resp.status < 400) {
+        resp.cancel?.()
+        const loc = resp.headers['location']
+        if (!loc) {
+          throw new WebDigestError('FETCH_FAILED', `Redirect ${resp.status} missing Location header`)
+        }
+        redirects += 1
+        if (redirects > MAX_WEB_REDIRECTS) {
+          throw new WebDigestError('TOO_MANY_REDIRECTS', `Exceeded maximum of ${MAX_WEB_REDIRECTS} HTTP redirects`)
+        }
+        const nextAbs = new URL(loc, currentTarget.url).toString()
+        currentTarget = await resolveValidatedFetchTarget(nextAbs, allowedCidrs, this.lookupImpl, rules)
+        redirectChain.push(currentTarget.url.toString())
+        continue
       }
 
-      try {
-        // Handle HTTP 3xx redirects manually with strict per-hop SSRF validation!
-        if (resp.status >= 300 && resp.status < 400) {
-          const loc = resp.headers.get('location')
-          if (!loc) {
-            throw new WebDigestError('FETCH_FAILED', `Redirect ${resp.status} missing Location header`)
-          }
-          redirects += 1
-          if (redirects > MAX_WEB_REDIRECTS) {
-            throw new WebDigestError('TOO_MANY_REDIRECTS', `Exceeded maximum of ${MAX_WEB_REDIRECTS} HTTP redirects`)
-          }
-          try { await resp.body?.cancel() } catch { /* ignore */ }
-          const nextAbs = new URL(loc, currentUrl).toString()
-          currentUrl = await validateFetchTargetUrl(nextAbs, allowedCidrs, this.lookupImpl)
-          continue
-        }
+      if (resp.status < 200 || resp.status >= 300) {
+        resp.cancel?.()
+        throw new WebDigestError('HTTP_ERROR', `HTTP ${resp.status} ${resp.statusText} for ${currentTarget.url.toString()}`)
+      }
 
-        if (!resp.ok) {
-          try { await resp.body?.cancel() } catch { /* ignore */ }
-          throw new WebDigestError('HTTP_ERROR', `HTTP ${resp.status} ${resp.statusText} for ${currentUrl.toString()}`)
+      const declaredLen = resp.headers['content-length']
+      if (declaredLen !== undefined) {
+        const n = Number(declaredLen)
+        if (Number.isFinite(n) && n > MAX_WEB_FETCH_BYTES) {
+          resp.cancel?.()
+          throw new WebDigestError('RESPONSE_TOO_LARGE', `Response exceeds ${MAX_WEB_FETCH_BYTES} byte limit`)
         }
+      }
 
-        const declaredLen = resp.headers.get('content-length')
-        if (declaredLen !== null) {
-          const n = Number(declaredLen)
-          if (Number.isFinite(n) && n > MAX_WEB_FETCH_BYTES) {
-            try { await resp.body?.cancel() } catch { /* ignore */ }
-            throw new WebDigestError('RESPONSE_TOO_LARGE', `Response exceeds ${MAX_WEB_FETCH_BYTES} byte limit`)
-          }
-        }
-
-        const buf = await readBoundedResponseBody(resp, MAX_WEB_FETCH_BYTES)
-        const contentType = resp.headers.get('content-type') ?? 'text/plain'
-        const rawText = buf.toString('utf8')
-        const parsed = htmlToStructuredMarkdown(rawText, contentType)
-        const page: DigestedWebPage = {
-          url: args.url.trim(),
-          finalUrl: currentUrl.toString(),
-          title: parsed.title,
-          contentType,
-          fetchedAt: Date.now(),
-          markdown: parsed.markdown,
-          lines: parsed.lines,
-          headings: parsed.headings,
-          byteLength: Buffer.byteLength(parsed.markdown, 'utf8'),
-        }
-        return page
-      } finally {
-        clearTimeout(timer)
-        args.signal?.removeEventListener('abort', onParentAbort)
+      const buf = await readBoundedTransportBody(resp, MAX_WEB_FETCH_BYTES, args.signal)
+      const contentType = resp.headers['content-type'] ?? 'text/plain'
+      const rawText = buf.toString('utf8')
+      const parsed = htmlToStructuredMarkdown(rawText, contentType)
+      const base = {
+        url: args.url.trim(),
+        finalUrl: currentTarget.url.toString(),
+        redirectChain,
+        title: parsed.title,
+        contentType,
+        fetchedAt: Date.now(),
+        markdown: parsed.markdown,
+        lines: parsed.lines,
+        headings: parsed.headings,
+      }
+      return {
+        ...base,
+        byteLength: computeDigestedPageByteCost(base),
       }
     }
   }
 
   async fetchOrQuery(args: WebFetchArgs): Promise<WebFetchResult> {
+    if (this.disposed) {
+      throw new WebDigestError('DISPOSED', 'WebDigestService has been disposed')
+    }
     const cleanUrl = args.url.trim()
-    // Always run URL validation even on cached entries so disallowed URLs can never slip through.
-    await validateFetchTargetUrl(cleanUrl, args.allowedCidrs ?? '', this.lookupImpl)
+    const allowedCidrs = args.allowedCidrs ?? ''
+    // Parse allowlist strictly upfront (rejects malformed CIDRs even before cache/network, I13).
+    const rules = parseAllowedCidrs(allowedCidrs)
+    const policyDigest = computePolicyDigest(rules)
+    const key = this.cacheKey(policyDigest, cleanUrl)
+
+    // Always resolve & validate initial URL ONCE (reused for pinned TCP connection on miss, B01).
+    const initialTarget = await resolveValidatedFetchTarget(cleanUrl, allowedCidrs, this.lookupImpl, rules)
 
     const now = Date.now()
     let page: DigestedWebPage | null = null
     let cacheHit = false
 
     if (!args.refresh) {
-      page = this.getMemCached(cleanUrl, now) ?? (await this.getDiskCached(cleanUrl, now))
-      if (page) cacheHit = true
+      const memHit = this.getMemCached(key, now)
+      if (memHit) {
+        const stillValid = await this.revalidateCachedPageChain(memHit, cleanUrl, allowedCidrs, rules)
+        if (stillValid) {
+          page = memHit
+          cacheHit = true
+        } else {
+          this.deleteMemCached(key)
+          await this.removeDiskCached(key)
+        }
+      } else {
+        const diskHit = await this.getDiskCached(key, cleanUrl, now)
+        if (diskHit) {
+          const stillValid = await this.revalidateCachedPageChain(diskHit, cleanUrl, allowedCidrs, rules)
+          if (stillValid) {
+            this.putMemCached(key, diskHit)
+            page = diskHit
+            cacheHit = true
+          } else {
+            await this.removeDiskCached(key)
+          }
+        }
+      }
     }
 
     if (!page) {
-      page = await this.fetchAndDigest(args)
-      this.putMemCached(page)
-      await this.putDiskCached(page)
+      page = await this.fetchAndDigest(args, initialTarget, allowedCidrs, rules)
+      this.putMemCached(key, page)
+      await this.putDiskCached(key, page)
     }
 
     if (typeof args.lines === 'string' && args.lines.trim()) {
@@ -835,36 +2128,6 @@ export class WebDigestService {
   }
 }
 
-async function readBoundedResponseBody(resp: Response, maxBytes: number): Promise<Buffer> {
-  if (!resp.body || typeof resp.body.getReader !== 'function') {
-    const arr = new Uint8Array(await resp.arrayBuffer())
-    if (arr.byteLength > maxBytes) {
-      throw new WebDigestError('RESPONSE_TOO_LARGE', `Response exceeds ${maxBytes} byte limit`)
-    }
-    return Buffer.from(arr)
-  }
-
-  const reader = resp.body.getReader()
-  const chunks: Buffer[] = []
-  let total = 0
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        try { await reader.cancel() } catch { /* ignore */ }
-        throw new WebDigestError('RESPONSE_TOO_LARGE', `Response exceeds ${maxBytes} byte limit`)
-      }
-      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength))
-    }
-  } finally {
-    try { reader.releaseLock() } catch { /* ignore */ }
-  }
-  return Buffer.concat(chunks, total)
-}
-
 function renderOutlineDigest(page: DigestedWebPage): string {
   const parts: string[] = [
     `Title: ${page.title || '(untitled)'}`,
@@ -883,7 +2146,9 @@ function renderOutlineDigest(page: DigestedWebPage): string {
     parts.push(`L${i + 1}: ${page.lines[i]}`)
   }
   if (page.lines.length > previewEnd) {
-    parts.push(`\n... (${page.lines.length - previewEnd} more lines cached; call sora_turbo_fetch with query, section, or lines="A-B" for instant slices)`)
+    parts.push(
+      `\n... (${page.lines.length - previewEnd} more lines cached; call sora_turbo_fetch with query, section, or lines="A-B" for instant slices)`,
+    )
   }
   return parts.join('\n')
 }

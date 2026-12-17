@@ -4,6 +4,7 @@
  *
  * Security invariants (strictly fail-closed):
  * - NEVER passes a `mode` override into `ctx.sandboxPolicy.resolve({ session })`.
+ * - NEVER mutates valid trailing whitespace in `workspaceRoot` (B05).
  * - Denies `exec` under `read-only`, `workspace-write`, `sandboxed-auto`,
  *   `custom`, `auto`, or any missing/unknown preset or sandbox policy.
  * - Allows direct `exec` ONLY when ALL four hold simultaneously:
@@ -11,7 +12,8 @@
  *     2. `liveConfig.allowDirectExec === true`
  *     3. `preset === 'danger-full-access'`
  *     4. `sandboxMode === 'danger-full-access'`
- * - Enforced twice: in `ctx.tools.guard` AND inside tool `execute()`.
+ * - Enforced in `ctx.tools.guard`, in `execute()`, AND re-evaluated live right
+ *   before each individual `exec` job dispatches in the DAG (B03).
  *
  * @module @dsh-sora/dsh-turbo-mode/permissions
  */
@@ -43,9 +45,18 @@ export interface SessionPermissionSnapshot {
   readonly directExecDenyReason: string | null
 }
 
+function preserveValidAbsolutePath(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  if (raw.trim().length === 0) return ''
+  if (raw.includes('\0')) return ''
+  if (!isAbsolute(raw)) return ''
+  return raw
+}
+
 /**
  * Resolve real-time permission preset, sandbox execution policy, approval
- * policy, and workspace root for a session without overriding `mode`.
+ * policy, and workspace root for a session without overriding `mode` and
+ * without stripping legitimate trailing whitespace from paths.
  */
 export function resolveSessionPermissions(
   ctx: TurboHostContext,
@@ -79,9 +90,7 @@ export function resolveSessionPermissions(
         if (typeof policy.mode === 'string' && policy.mode.trim()) {
           sandboxMode = policy.mode.trim()
         }
-        if (typeof policy.workspaceRoot === 'string' && policy.workspaceRoot.trim()) {
-          policyWorkspaceRoot = policy.workspaceRoot.trim()
-        }
+        policyWorkspaceRoot = preserveValidAbsolutePath(policy.workspaceRoot)
       }
     } catch {
       sandboxMode = 'unknown'
@@ -106,20 +115,14 @@ export function resolveSessionPermissions(
   let workdirRoot = ''
   if (session && typeof workdirSvc?.get === 'function') {
     try {
-      const wd = workdirSvc.get(session)
-      if (typeof wd === 'string' && wd.trim()) {
-        workdirRoot = wd.trim()
-      }
+      workdirRoot = preserveValidAbsolutePath(workdirSvc.get(session))
     } catch {
       workdirRoot = ''
     }
   }
 
-  const headerCwd = typeof session?.header?.cwd === 'string' ? session.header.cwd.trim() : ''
-  const candidateRoot = policyWorkspaceRoot || workdirRoot || headerCwd
-  const workspaceRoot = candidateRoot && isAbsolute(candidateRoot) && !candidateRoot.includes('\0')
-    ? candidateRoot
-    : ''
+  const headerCwd = preserveValidAbsolutePath(session?.header?.cwd)
+  const workspaceRoot = policyWorkspaceRoot || workdirRoot || headerCwd
 
   let directExecDenyReason: string | null = null
   if (!liveConfig.enabled) {

@@ -1,12 +1,18 @@
 /**
  * Concurrent DAG batch scheduler for `sora_turbo_batch`.
  *
- * - Supports 1..16 jobs per call with optional `after` (require success) and
- *   `afterAny` (wait for settlement) dependencies and upfront cycle detection.
- * - Enforces VDI-friendly concurrency slots (`1..8`).
- * - Routes jobs to the Phase-2 Go stdio helper when online and transparently
- *   degrades to the Phase-1 Node 24 concurrent engine when the helper is absent
- *   or suffers a transport error.
+ * Security & resource invariants (B02, B03, B04, B05, B07, I10, I11):
+ * - Pure side-effect-free `validateBatchArgsShape` reused by `isConcurrencySafe`.
+ * - Shared global integer worker token pool: sum of worker tokens across all
+ *   simultaneously running jobs NEVER exceeds `maxParallel`.
+ * - Real-time `authorizeExec(job)` re-evaluated immediately before dispatching
+ *   EVERY `exec` job (catches mid-batch permission revocation or workspace change).
+ * - `exec` STRICTLY requires Go Helper (zero Node `exec` fallback, B04 + I04)
+ *   and is NEVER replayed on `DISPATCHED_UNKNOWN` / `CANCELLED` / `CLOSED` (B02).
+ * - Read-only fallback honors `requireTurboHelper` (`DSH_SORA_REQUIRE_TURBO_HELPER=1`)
+ *   and never triggers after plugin disposal / cancellation.
+ * - Unified job outcome semantics: non-zero `exitCode`, timeout, cancel, or all
+ *   read slices failing all map directly to `status: 'error'` (I11).
  *
  * @module @dsh-sora/dsh-turbo-mode/engine/dag
  */
@@ -14,12 +20,10 @@
 import { TurboHelperClient, TurboHelperError } from './client.ts'
 import {
   NodeEngineError,
-  nodeExec,
   nodeOutline,
   nodeReadSlices,
   nodeScan,
   nodeSearch,
-  type NodeExecPayload,
   type NodeOutlinePayload,
   type NodeReadSlicesPayload,
   type NodeScanPayload,
@@ -94,13 +98,19 @@ export interface TurboBatchRunResult {
   readonly results: readonly TurboBatchJobOutcome[]
 }
 
+export type ExecAuthorizationDecision =
+  | { readonly ok: true; readonly workspaceRoot: string }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
+
 export interface BatchRuntimeOptions {
   readonly workspaceRoot: string
   readonly defaultMaxParallel: number
   readonly helperClient: TurboHelperClient | null
   readonly signal?: AbortSignal
-  /** Only true when permission gate explicitly authorized exec jobs. */
-  readonly allowExec: boolean
+  /** Real-time authorization callback invoked right before each `exec` job dispatches (B03). */
+  readonly authorizeExec?: (job: TurboBatchJobInput) => ExecAuthorizationDecision
+  /** When true (or DSH_SORA_REQUIRE_TURBO_HELPER=1), refuse Node read-only fallback (B05). */
+  readonly requireTurboHelper?: boolean
 }
 
 interface NormalizedJob {
@@ -124,6 +134,9 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
 
   const seenIds = new Set<string>()
   const normalized: NormalizedJob[] = jobs.map((raw, idx) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new NodeEngineError('INVALID_REQUEST', `Job at index ${idx} must be an object`)
+    }
     const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `job_${idx + 1}`
     if (seenIds.has(id)) {
       throw new NodeEngineError('INVALID_REQUEST', `Duplicate job id ${JSON.stringify(id)}`)
@@ -131,23 +144,37 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
     seenIds.add(id)
 
     const opCandidate = raw.op ?? raw.type
-    if (!opCandidate || !VALID_OPS.has(opCandidate)) {
+    if (typeof opCandidate !== 'string' || !VALID_OPS.has(opCandidate as TurboJobOp)) {
       throw new NodeEngineError(
         'INVALID_REQUEST',
         `Job ${JSON.stringify(id)} has invalid op ${JSON.stringify(opCandidate)} (expected scan|search|read|outline|exec)`,
       )
     }
 
-    const after = Array.isArray(raw.after)
-      ? raw.after.filter((d: unknown): d is string => typeof d === 'string' && d.trim().length > 0)
-      : []
-    const afterAny = Array.isArray(raw.afterAny)
-      ? raw.afterAny.filter((d: unknown): d is string => typeof d === 'string' && d.trim().length > 0)
-      : []
-    return { index: idx, id, op: opCandidate, after, afterAny, raw }
+    if (raw.after !== undefined && !Array.isArray(raw.after)) {
+      throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} "after" must be an array of job ids`)
+    }
+    if (raw.afterAny !== undefined && !Array.isArray(raw.afterAny)) {
+      throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} "afterAny" must be an array of job ids`)
+    }
+
+    const after: string[] = []
+    for (const d of raw.after ?? []) {
+      if (typeof d !== 'string' || d.trim().length === 0) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} has invalid dependency entry in "after"`)
+      }
+      after.push(d.trim())
+    }
+    const afterAny: string[] = []
+    for (const d of raw.afterAny ?? []) {
+      if (typeof d !== 'string' || d.trim().length === 0) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} has invalid dependency entry in "afterAny"`)
+      }
+      afterAny.push(d.trim())
+    }
+    return { index: idx, id, op: opCandidate as TurboJobOp, after, afterAny, raw }
   })
 
-  // Verify every dependency references a declared job and detect cycles via 3-color DFS.
   const byId = new Map<string, NormalizedJob>()
   for (const j of normalized) byId.set(j.id, j)
 
@@ -180,6 +207,21 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
   }
 
   return normalized
+}
+
+/**
+ * Pure, side-effect-free validator reused by `sora_turbo_batch.isConcurrencySafe`
+ * so malformed, empty, unknown-op, cyclic, or exec-bearing args always fail closed (I10).
+ */
+export function isBatchArgsStrictlyReadonlyAndValid(args: unknown): boolean {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return false
+  const jobs = (args as { jobs?: unknown }).jobs
+  try {
+    const normalized = normalizeAndValidateDag(jobs as readonly TurboBatchJobInput[])
+    return normalized.every((j) => j.op !== 'exec')
+  } catch {
+    return false
+  }
 }
 
 function buildGoOpAndPayload(
@@ -229,6 +271,7 @@ function buildGoOpAndPayload(
       return {
         goOp: 'read_slices',
         payload: {
+          ...(r.subpath ? { subpath: r.subpath } : {}),
           requests,
           ...(typeof r.maxLines === 'number' ? { maxLines: r.maxLines } : {}),
           ...(typeof r.timeoutMs === 'number' ? { timeoutMs: r.timeoutMs } : {}),
@@ -267,7 +310,7 @@ function buildGoOpAndPayload(
   }
 }
 
-async function runSingleJobViaNode(
+async function runSingleReadonlyJobViaNode(
   job: NormalizedJob,
   workspaceRoot: string,
   perJobParallel: number,
@@ -284,7 +327,81 @@ async function runSingleJobViaNode(
     case 'outline':
       return await nodeOutline(workspaceRoot, payload as unknown as NodeOutlinePayload, perJobParallel, signal)
     case 'exec':
-      return await nodeExec(workspaceRoot, payload as unknown as NodeExecPayload, signal)
+      throw new NodeEngineError('EXEC_REQUIRES_TURBO_HELPER', 'Direct exec requires the Go turbo helper and cannot degrade to Node')
+  }
+}
+
+/**
+ * Unify job outcome status semantics across exec, read, and standard ops (I11).
+ */
+function classifyDataOutcome(
+  job: NormalizedJob,
+  engine: 'go-helper' | 'node-fallback',
+  durationMs: number,
+  data: Record<string, unknown>,
+): TurboBatchJobOutcome {
+  if (job.op === 'exec') {
+    if (data.cancelled === true) {
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine,
+        durationMs,
+        data,
+        error: { code: 'CANCELLED', message: 'Command execution was cancelled' },
+      }
+    }
+    if (data.timedOut === true) {
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine,
+        durationMs,
+        data,
+        error: { code: 'TIMEOUT', message: 'Command execution timed out' },
+      }
+    }
+    if (typeof data.exitCode === 'number' && data.exitCode !== 0) {
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine,
+        durationMs,
+        data,
+        error: { code: 'EXEC_NONZERO_EXIT', message: `Command exited with code ${data.exitCode}` },
+      }
+    }
+  }
+
+  if (job.op === 'read' && Array.isArray(data.slices) && data.slices.length > 0) {
+    const slices = data.slices as Array<{ ok?: boolean; code?: string; error?: string }>
+    if (slices.every((s) => s && s.ok === false)) {
+      const first = slices[0]
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine,
+        durationMs,
+        data,
+        error: {
+          code: first?.code ?? 'READ_ALL_SLICES_FAILED',
+          message: first?.error ?? 'All requested file slices failed',
+        },
+      }
+    }
+  }
+
+  return {
+    id: job.id,
+    op: job.op,
+    status: 'ok',
+    engine,
+    durationMs,
+    data,
   }
 }
 
@@ -295,60 +412,181 @@ async function executeOneJob(
   signal: AbortSignal,
 ): Promise<TurboBatchJobOutcome> {
   const startedAt = Date.now()
-  if (job.op === 'exec' && !runtime.allowExec) {
+  if (signal.aborted) {
     return {
       id: job.id,
       op: job.op,
       status: 'error',
       engine: 'none',
       durationMs: 0,
-      error: { code: 'TURBO_EXEC_DENIED', message: 'Direct exec job is not permitted in this session.' },
+      error: { code: 'CANCELLED', message: 'Job cancelled before dispatch' },
     }
+  }
+
+  // Real-time re-authorization immediately before dispatching EVERY exec job (B03).
+  let effectiveWorkspaceRoot = runtime.workspaceRoot
+  if (job.op === 'exec') {
+    if (!runtime.authorizeExec) {
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine: 'none',
+        durationMs: 0,
+        error: { code: 'TURBO_EXEC_DENIED', message: 'Direct exec job is not authorized in this session.' },
+      }
+    }
+    const auth = runtime.authorizeExec(job.raw)
+    if (!auth.ok) {
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine: 'none',
+        durationMs: 0,
+        error: { code: auth.code, message: auth.reason },
+      }
+    }
+    effectiveWorkspaceRoot = auth.workspaceRoot
   }
 
   const { goOp, payload } = buildGoOpAndPayload(job, perJobParallel)
   const helper = runtime.helperClient
+  const requireHelper = runtime.requireTurboHelper ?? process.env.DSH_SORA_REQUIRE_TURBO_HELPER === '1'
 
-  if (helper && helper.isConfigured) {
-    try {
-      const data = await helper.call<Record<string, unknown>>(goOp, runtime.workspaceRoot, payload, {
-        timeoutMs: typeof job.raw.timeoutMs === 'number' ? Math.max(2000, job.raw.timeoutMs + 5000) : undefined,
-        signal,
-      })
+  // Exec strictly requires Go Helper (B04 + I04) and NEVER replays after dispatch (B02).
+  if (job.op === 'exec') {
+    if (!helper || !helper.isConfigured || helper.isClosed) {
       return {
         id: job.id,
         op: job.op,
-        status: 'ok',
+        status: 'error',
+        engine: 'none',
+        durationMs: Date.now() - startedAt,
+        error: {
+          code: helper?.isClosed ? 'TURBO_HELPER_CLOSED' : 'EXEC_REQUIRES_TURBO_HELPER',
+          message: helper?.isClosed
+            ? 'Turbo helper is closed; direct exec aborted.'
+            : 'Direct exec requires an active Go turbo helper (DSH_SORA_TURBO_HELPER); Node fallback for exec is disabled.',
+        },
+      }
+    }
+    // Validate env values are strings before marshaling (I01).
+    if (job.raw.env && typeof job.raw.env === 'object') {
+      for (const [k, v] of Object.entries(job.raw.env)) {
+        if (typeof v !== 'string') {
+          return {
+            id: job.id,
+            op: job.op,
+            status: 'error',
+            engine: 'none',
+            durationMs: Date.now() - startedAt,
+            error: { code: 'INVALID_REQUEST', message: `exec env value for ${JSON.stringify(k)} must be a string` },
+          }
+        }
+      }
+    }
+    try {
+      const data = await helper.call<Record<string, unknown>>(goOp, effectiveWorkspaceRoot, payload, {
+        timeoutMs: typeof job.raw.timeoutMs === 'number' ? Math.max(2000, job.raw.timeoutMs + 5000) : undefined,
+        signal,
+      })
+      return classifyDataOutcome(job, 'go-helper', Date.now() - startedAt, data ?? {})
+    } catch (err) {
+      let code = 'EXEC_FAILED'
+      let phaseNote = ''
+      if (err instanceof TurboHelperError) {
+        if (err.phase === 'DISPATCHED_UNKNOWN') {
+          code = 'DISPATCHED_UNKNOWN'
+          phaseNote = ' (command was already dispatched; refusing automatic replay)'
+        } else if (err.phase === 'NOT_DISPATCHED' && err.transportFailure) {
+          code = 'EXEC_REQUIRES_TURBO_HELPER'
+        } else {
+          code = err.code
+        }
+      }
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
         engine: 'go-helper',
         durationMs: Date.now() - startedAt,
-        data: data ?? {},
+        error: { code, message: `${err instanceof Error ? err.message : String(err)}${phaseNote}` },
       }
+    }
+  }
+
+  // Read-only operations: try Go Helper first when configured and open.
+  if (helper && helper.isConfigured) {
+    if (helper.isClosed) {
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine: 'none',
+        durationMs: Date.now() - startedAt,
+        error: { code: 'TURBO_HELPER_CLOSED', message: 'Turbo helper client is closed; refusing fallback after shutdown' },
+      }
+    }
+    try {
+      const data = await helper.call<Record<string, unknown>>(goOp, effectiveWorkspaceRoot, payload, {
+        timeoutMs: typeof job.raw.timeoutMs === 'number' ? Math.max(2000, job.raw.timeoutMs + 5000) : undefined,
+        signal,
+      })
+      return classifyDataOutcome(job, 'go-helper', Date.now() - startedAt, data ?? {})
     } catch (err) {
-      if (!(err instanceof TurboHelperError) || !err.transportFailure) {
-        const code = err instanceof TurboHelperError ? err.code : 'IO_ERROR'
+      if (err instanceof TurboHelperError) {
+        // NEVER fall back on CLOSED, CANCELLED, APPLICATION errors, or when helper is strictly required (B02 + B05).
+        if (err.phase === 'CLOSED' || err.phase === 'CANCELLED' || err.phase === 'APPLICATION' || requireHelper || signal.aborted) {
+          return {
+            id: job.id,
+            op: job.op,
+            status: 'error',
+            engine: 'go-helper',
+            durationMs: Date.now() - startedAt,
+            error: {
+              code: requireHelper && err.transportFailure ? 'TURBO_HELPER_REQUIRED' : err.code,
+              message: err.message,
+            },
+          }
+        }
+      } else {
         return {
           id: job.id,
           op: job.op,
           status: 'error',
           engine: 'go-helper',
           durationMs: Date.now() - startedAt,
-          error: { code, message: err instanceof Error ? err.message : String(err) },
+          error: { code: 'IO_ERROR', message: err instanceof Error ? err.message : String(err) },
         }
       }
-      // Transport failure (helper unavailable/crashed) -> seamlessly degrade to Phase-1 Node engine!
+      // Safe read-only fallback on transport failure when helper is not strictly required & not closed.
+    }
+  } else if (requireHelper) {
+    return {
+      id: job.id,
+      op: job.op,
+      status: 'error',
+      engine: 'none',
+      durationMs: Date.now() - startedAt,
+      error: { code: 'TURBO_HELPER_REQUIRED', message: 'DSH_SORA_REQUIRE_TURBO_HELPER=1 requires an available Go turbo helper' },
+    }
+  }
+
+  if (signal.aborted || helper?.isClosed) {
+    return {
+      id: job.id,
+      op: job.op,
+      status: 'error',
+      engine: 'none',
+      durationMs: Date.now() - startedAt,
+      error: { code: 'CANCELLED', message: 'Batch cancelled or closed before fallback execution' },
     }
   }
 
   try {
-    const data = await runSingleJobViaNode(job, runtime.workspaceRoot, perJobParallel, signal)
-    return {
-      id: job.id,
-      op: job.op,
-      status: 'ok',
-      engine: 'node-fallback',
-      durationMs: Date.now() - startedAt,
-      data,
-    }
+    const data = await runSingleReadonlyJobViaNode(job, effectiveWorkspaceRoot, perJobParallel, signal)
+    return classifyDataOutcome(job, 'node-fallback', Date.now() - startedAt, data)
   } catch (err) {
     const code = err instanceof NodeEngineError ? err.code : 'IO_ERROR'
     return {
@@ -363,8 +601,8 @@ async function executeOneJob(
 }
 
 /**
- * Run a DAG of workspace jobs respecting concurrency bounds, dependencies,
- * failFast, and AbortSignal cancellation.
+ * Run a DAG of workspace jobs respecting global worker token budget (sum <= maxParallel),
+ * dependencies, failFast, live exec authorization, and AbortSignal cancellation.
  */
 export async function runTurboBatch(
   input: TurboBatchInput,
@@ -395,15 +633,9 @@ export async function runTurboBatch(
   const started = new Set<string>()
   const enginesUsed = new Set<string>()
   let running = 0
+  // Global shared worker token budget (B07): total active tokens ALWAYS <= maxParallel.
+  let freeTokens = maxParallel
   let failedOnce = false
-
-  const isJobFailedOutcome = (outcome: TurboBatchJobOutcome): boolean => {
-    if (outcome.status !== 'ok') return true
-    if (outcome.op === 'exec' && outcome.data && typeof outcome.data.exitCode === 'number' && outcome.data.exitCode !== 0) {
-      return true
-    }
-    return false
-  }
 
   try {
     await new Promise<void>((resolveAll) => {
@@ -434,7 +666,7 @@ export async function runTurboBatch(
 
             const failedDep = job.after.find((d) => {
               const depOutcome = outcomes.get(d)
-              return !depOutcome || isJobFailedOutcome(depOutcome)
+              return !depOutcome || depOutcome.status !== 'ok'
             })
             if (failedDep) {
               outcomes.set(job.id, {
@@ -455,25 +687,39 @@ export async function runTurboBatch(
           return
         }
 
-        for (const job of jobs) {
-          if (running >= maxParallel) break
-          if (started.has(job.id) || outcomes.has(job.id)) continue
-          if (batchController.signal.aborted) break
+        if (batchController.signal.aborted || freeTokens <= 0) {
+          return
+        }
 
-          const ready =
-            job.after.every((d) => outcomes.has(d)) &&
-            job.afterAny.every((d) => outcomes.has(d))
-          if (!ready) continue
+        const readyQueue = jobs.filter(
+          (job) =>
+            !started.has(job.id)
+            && !outcomes.has(job.id)
+            && job.after.every((d) => outcomes.has(d))
+            && job.afterAny.every((d) => outcomes.has(d)),
+        )
+
+        let remainingReady = readyQueue.length
+        for (const job of readyQueue) {
+          if (freeTokens <= 0 || running >= maxParallel || batchController.signal.aborted) break
+
+          // Exact integer token split so sum(allocated) <= maxParallel always holds!
+          const shareCount = Math.min(remainingReady, freeTokens)
+          const tokens = job.op === 'exec'
+            ? 1
+            : Math.max(1, Math.floor(freeTokens / Math.max(1, shareCount)))
 
           started.add(job.id)
           running += 1
-          const perJobWorkers = Math.max(1, Math.min(maxParallel, Math.ceil(maxParallel / Math.min(jobs.length, maxParallel))))
+          freeTokens -= tokens
+          remainingReady -= 1
 
-          void executeOneJob(job, runtime, perJobWorkers, batchController.signal).then((outcome) => {
+          void executeOneJob(job, runtime, tokens, batchController.signal).then((outcome) => {
             running -= 1
+            freeTokens += tokens
             outcomes.set(job.id, outcome)
             if (outcome.engine !== 'none') enginesUsed.add(outcome.engine)
-            if (isJobFailedOutcome(outcome)) {
+            if (outcome.status !== 'ok') {
               failedOnce = true
               if (failFast && !batchController.signal.aborted) {
                 batchController.abort(new Error(`failFast triggered by job ${job.id}`))

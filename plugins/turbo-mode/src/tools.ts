@@ -3,10 +3,20 @@
  * `sora_turbo_status`) adhering strictly to `@deepseek-ai/dsh-tools`
  * `defineTool` & enforced JSON Schema subset contracts.
  *
+ * Hardening (B02, B03, B06, I08, I10, I11, I15, N03):
+ * - Fuses `exec.signal` with plugin lifecycle `AbortSignal` so disposal stops
+ *   all in-flight work immediately.
+ * - Live per-`exec` re-authorization callback before every `exec` job dispatches.
+ * - Serialized config sync (`helperClient.syncConfig`) before dispatching batches.
+ * - Strict fail-closed `isConcurrencySafe` on BOTH `sora_turbo_batch` and `sora_turbo_fetch`.
+ * - Independent structured JSON output byte budget (I15) so large results return
+ *   compact summaries + `spillPath` instead of bloating tool return payloads.
+ *
  * @module @dsh-sora/dsh-turbo-mode/tools
  */
 
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 import type { TurboModeConfigValues } from './config.ts'
 import type {
   ContentBlock,
@@ -19,14 +29,16 @@ import type {
 import type { TurboHelperClient } from './engine/client.ts'
 import {
   MAX_BATCH_JOBS,
+  isBatchArgsStrictlyReadonlyAndValid,
   runTurboBatch,
+  type ExecAuthorizationDecision,
   type TurboBatchInput,
   type TurboBatchJobInput,
+  type TurboBatchJobOutcome,
   type TurboBatchRunResult,
 } from './engine/dag.ts'
-import { finalizeBudgetedOutput } from './output.ts'
+import { finalizeBudgetedOutput, truncateUtf8Bytes, type PrivateSpillManager } from './output.ts'
 import {
-  batchContainsExecJob,
   checkTurboBatchPermission,
   checkTurboFetchPermission,
   resolveSessionPermissions,
@@ -55,7 +67,13 @@ interface DshToolsModuleLike {
 function loadDefineTool(): ((options: DefineToolInput) => ToolDefinitionLike) | null {
   try {
     const req = createRequire(import.meta.url)
-    const mod = req('@deepseek-ai/dsh-tools') as DshToolsModuleLike
+    let mod: DshToolsModuleLike | undefined
+    try {
+      const resolvedUrl = import.meta.resolve('@deepseek-ai/dsh-tools')
+      mod = req(fileURLToPath(resolvedUrl)) as DshToolsModuleLike
+    } catch {
+      mod = req('@deepseek-ai/dsh-tools') as DshToolsModuleLike
+    }
     if (mod && typeof mod.defineTool === 'function') {
       return mod.defineTool
     }
@@ -134,7 +152,7 @@ function createTool(options: DefineToolInput): ToolDefinitionLike {
   }
 }
 
-// ── Human + model-friendly batch formatting ─────────────────────────────────
+// ── Human + model-friendly batch formatting & structured budget (I15) ───────
 
 function formatBatchSummary(res: TurboBatchRunResult): string {
   const lines: string[] = [
@@ -144,9 +162,9 @@ function formatBatchSummary(res: TurboBatchRunResult): string {
     lines.push(`\n## [${item.id}] op=${item.op} status=${item.status} engine=${item.engine} (${item.durationMs}ms)`)
     if (item.status !== 'ok' && item.error) {
       lines.push(`ERROR [${item.error.code}]: ${item.error.message}`)
-      continue
     }
-    const d = item.data ?? {}
+    const d = item.data
+    if (!d) continue
     if (item.op === 'scan') {
       const entries = Array.isArray(d.entries) ? (d.entries as Array<{ path?: string; isDir?: boolean; size?: number }>) : []
       lines.push(`Found ${entries.length} entries (truncated=${Boolean(d.truncated)}, skippedSymlinks=${Number(d.skippedSymlinks ?? 0)}, skippedIgnored=${Number(d.skippedIgnored ?? 0)})`)
@@ -212,13 +230,106 @@ function formatBatchSummary(res: TurboBatchRunResult): string {
   return lines.join('\n')
 }
 
+function compactSingleOutcomeForBudget(item: TurboBatchJobOutcome): Record<string, JsonValue> {
+  const base: Record<string, JsonValue> = {
+    id: item.id,
+    op: item.op,
+    status: item.status,
+    engine: item.engine,
+    durationMs: Math.round(item.durationMs),
+    ...(item.error ? { error: { code: item.error.code, message: truncateUtf8Bytes(item.error.message, 300).text } } : {}),
+  }
+  const d = item.data
+  if (!d) return base
+
+  if (item.op === 'scan') {
+    const entries = Array.isArray(d.entries) ? d.entries : []
+    base.summary = {
+      totalFound: entries.length,
+      truncated: Boolean(d.truncated),
+      skippedSymlinks: Number(d.skippedSymlinks ?? 0),
+      skippedIgnored: Number(d.skippedIgnored ?? 0),
+    }
+  } else if (item.op === 'search') {
+    const matches = Array.isArray(d.matches) ? d.matches : []
+    base.summary = {
+      filesScanned: Number(d.filesScanned ?? 0),
+      filesMatched: Number(d.filesMatched ?? 0),
+      matchCount: matches.length,
+      truncated: Boolean(d.truncated),
+      cacheHits: Number(d.cacheHits ?? 0),
+    }
+  } else if (item.op === 'read') {
+    const slices = Array.isArray(d.slices) ? (d.slices as Array<{ ok?: boolean }>) : []
+    base.summary = {
+      sliceCount: slices.length,
+      succeededSlices: slices.filter((s) => s?.ok).length,
+      truncated: Boolean(d.truncated),
+    }
+  } else if (item.op === 'outline') {
+    const files = Array.isArray(d.files) ? (d.files as Array<{ symbols?: unknown[] }>) : []
+    const symbolCount = files.reduce((acc, f) => acc + (Array.isArray(f?.symbols) ? f.symbols.length : 0), 0)
+    base.summary = {
+      fileCount: files.length,
+      symbolCount,
+      truncated: Boolean(d.truncated),
+    }
+  } else if (item.op === 'exec') {
+    base.summary = {
+      exitCode: typeof d.exitCode === 'number' ? d.exitCode : -1,
+      timedOut: Boolean(d.timedOut),
+      cancelled: Boolean(d.cancelled),
+      orphanReaped: Boolean(d.orphanReaped),
+      stdoutBytes: Number(d.stdoutBytes ?? 0),
+      stderrBytes: Number(d.stderrBytes ?? 0),
+    }
+  }
+  return base
+}
+
+/**
+ * Enforce an independent byte budget on the structured `results` payload (I15).
+ * When full structured results fit within `budgetBytes`, returns them verbatim;
+ * when they exceed `budgetBytes`, replaces `results` with compact per-job summaries
+ * so the canonical tool return value stays tightly bounded.
+ */
+function budgetStructuredResults(
+  outcomes: readonly TurboBatchJobOutcome[],
+  budgetBytes: number,
+): { readonly results: JsonValue[]; readonly structuredTruncated: boolean } {
+  const fullJson = JSON.stringify(outcomes)
+  if (Buffer.byteLength(fullJson, 'utf8') <= budgetBytes) {
+    return { results: JSON.parse(fullJson) as JsonValue[], structuredTruncated: false }
+  }
+  return {
+    results: outcomes.map((o) => compactSingleOutcomeForBudget(o)),
+    structuredTruncated: true,
+  }
+}
+
+function fuseSignals(a: AbortSignal | undefined, b: AbortSignal): AbortSignal {
+  if (!a) return b
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([a, b])
+  }
+  if (a.aborted) return a
+  if (b.aborted) return b
+  const ctrl = new AbortController()
+  const onAbort = (): void => ctrl.abort()
+  a.addEventListener('abort', onAbort, { once: true })
+  b.addEventListener('abort', onAbort, { once: true })
+  return ctrl.signal
+}
+
 export interface RegisterTurboToolsDeps {
   readonly ctx: TurboHostContext
   readonly tools: ToolsServiceLike
   readonly readConfig: () => TurboModeConfigValues
   readonly helperClient: TurboHelperClient
   readonly webDigest: WebDigestService
-  readonly spillDir?: string
+  readonly spillManager: PrivateSpillManager
+  readonly lifecycleSignal: AbortSignal
+  readonly requireTurboHelper?: boolean
 }
 
 export interface RegisteredTurboTools {
@@ -233,14 +344,14 @@ export interface RegisteredTurboTools {
  * with step-time `when` predicates and strict enforced JSON Schema contracts.
  */
 export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurboTools {
-  const { ctx, tools, readConfig, helperClient, webDigest, spillDir } = deps
+  const { ctx, tools, readConfig, helperClient, webDigest, spillManager, lifecycleSignal, requireTurboHelper } = deps
 
   const batchTool = createTool({
     name: 'sora_turbo_batch',
     description:
       'Execute up to 16 workspace operations in a single concurrent DAG batch (scan, search, read, outline, and permission-gated direct exec). '
       + 'Prefer batching independent exploration calls instead of sequential single-file tool turns. '
-      + 'Direct exec jobs are strictly permitted ONLY when session permissions are danger-full-access AND allowDirectExec is enabled.',
+      + 'Direct exec jobs require an active Go turbo helper and are strictly permitted ONLY when session permissions are danger-full-access AND allowDirectExec is enabled.',
     timeoutMs: 120_000,
     parameters: {
       jobs: {
@@ -340,6 +451,7 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
           failedCount: { type: 'integer', required: true },
           skippedCount: { type: 'integer', required: true },
           truncated: { type: 'boolean', required: true },
+          structuredTruncated: { type: 'boolean', required: true },
           compacted: { type: 'boolean', required: true },
           spillPath: { type: 'string' },
           rendered: { type: 'string', required: true },
@@ -352,12 +464,17 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
       },
     },
     isConcurrencySafe(args) {
-      return !batchContainsExecJob(args)
+      return isBatchArgsStrictlyReadonlyAndValid(args)
     },
     async execute(rawArgs, exec) {
+      const fusedSignal = fuseSignals(exec.signal, lifecycleSignal)
+      if (fusedSignal.aborted) {
+        throw new Error('[CANCELLED] Turbo batch cancelled or plugin disposed')
+      }
+
       const cfg = readConfig()
-      const perms = resolveSessionPermissions(ctx, exec.agent?.session, cfg)
-      const denial = checkTurboBatchPermission(perms, rawArgs)
+      const initialPerms = resolveSessionPermissions(ctx, exec.agent?.session, cfg)
+      const denial = checkTurboBatchPermission(initialPerms, rawArgs)
       if (denial) {
         throw new Error(`[${denial.info?.code ?? 'TURBO_DENIED'}] ${denial.reason}`)
       }
@@ -367,7 +484,34 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         cfg.maxParallel,
         typeof args.maxParallel === 'number' && Number.isFinite(args.maxParallel) ? Math.max(1, Math.round(args.maxParallel)) : cfg.maxParallel,
       )
-      helperClient.updateDefaults(cfg.cacheMaxMb, cfg.maxParallel)
+
+      // Push any hot-updated cacheMaxMb/maxParallel into an already-running helper BEFORE dispatch (I08).
+      await helperClient.syncConfig(cfg.cacheMaxMb, cfg.maxParallel, fusedSignal).catch(() => {})
+
+      const initialWorkspaceRoot = initialPerms.workspaceRoot
+      // Live per-exec re-authorization callback evaluated immediately before each exec dispatches (B03).
+      const authorizeExec = (): ExecAuthorizationDecision => {
+        if (lifecycleSignal.aborted || fusedSignal.aborted) {
+          return { ok: false, code: 'CANCELLED', reason: 'Plugin disposed or request cancelled before exec dispatch.' }
+        }
+        const liveCfg = readConfig()
+        const livePerms = resolveSessionPermissions(ctx, exec.agent?.session, liveCfg)
+        if (!livePerms.directExecAllowed) {
+          return {
+            ok: false,
+            code: 'TURBO_EXEC_DENIED',
+            reason: livePerms.directExecDenyReason ?? 'Direct exec revoked before dispatch.',
+          }
+        }
+        if (!livePerms.workspaceRoot || livePerms.workspaceRoot !== initialWorkspaceRoot) {
+          return {
+            ok: false,
+            code: 'TURBO_EXEC_DENIED',
+            reason: 'Session workspaceRoot changed or became unavailable before exec dispatch.',
+          }
+        }
+        return { ok: true, workspaceRoot: livePerms.workspaceRoot }
+      }
 
       const runRes = await runTurboBatch(
         {
@@ -377,11 +521,12 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
           compact: args.compact,
         },
         {
-          workspaceRoot: perms.workspaceRoot,
+          workspaceRoot: initialWorkspaceRoot,
           defaultMaxParallel: effectiveMaxParallel,
           helperClient,
-          signal: exec.signal,
-          allowExec: perms.directExecAllowed,
+          signal: fusedSignal,
+          authorizeExec,
+          requireTurboHelper,
         },
       )
 
@@ -390,15 +535,17 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         maxOutputBytes: cfg.maxOutputBytes,
         compact: Boolean(args.compact),
         label: 'turbo-batch',
-        spillDir,
+        spillManager,
       })
 
       const succeededCount = runRes.results.filter((r) => r.status === 'ok').length
       const failedCount = runRes.results.filter((r) => r.status === 'error').length
       const skippedCount = runRes.results.filter((r) => r.status === 'skipped').length
 
-      // Ensure strictly lossless JSON output (no undefined values).
-      const cleanResults = JSON.parse(JSON.stringify(runRes.results)) as JsonValue[]
+      // Independent byte budget for structured JSON results (I15).
+      const structuredBudget = Math.max(cfg.maxOutputBytes, 8192)
+      const { results: boundedResults, structuredTruncated } = budgetStructuredResults(runRes.results, structuredBudget)
+
       return {
         ok: failedCount === 0 && !runRes.aborted,
         durationMs: Math.round(runRes.durationMs),
@@ -408,10 +555,11 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         failedCount,
         skippedCount,
         truncated: budgeted.truncated,
+        structuredTruncated,
         compacted: budgeted.compacted,
         ...(budgeted.spillPath ? { spillPath: budgeted.spillPath } : {}),
         rendered: budgeted.text,
-        results: cleanResults,
+        results: boundedResults,
       }
     },
   })
@@ -451,10 +599,14 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         return [{ type: 'text', text: typeof rec.content === 'string' ? rec.content : JSON.stringify(value) }]
       },
     },
-    isConcurrencySafe() {
-      return true
+    isConcurrencySafe(args) {
+      // Fail closed on missing/invalid url arguments (I10 / N03).
+      if (!args || typeof args !== 'object' || Array.isArray(args)) return false
+      const url = (args as { url?: unknown }).url
+      return typeof url === 'string' && url.trim().length > 0
     },
     async execute(rawArgs, exec) {
+      const fusedSignal = fuseSignals(exec.signal, lifecycleSignal)
       const cfg = readConfig()
       const perms = resolveSessionPermissions(ctx, exec.agent?.session, cfg)
       const denial = checkTurboFetchPermission(perms)
@@ -476,12 +628,12 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         lines: args.lines,
         refresh: args.refresh,
         allowedCidrs: cfg.webAllowedCidrs,
-        signal: exec.signal,
+        signal: fusedSignal,
       })
       const budgeted = await finalizeBudgetedOutput(res.content, {
         maxOutputBytes: cfg.maxOutputBytes,
         label: 'turbo-fetch',
-        spillDir,
+        spillManager,
       })
 
       return {
@@ -546,9 +698,14 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
       return true
     },
     async execute(_args, exec) {
+      const fusedSignal = fuseSignals(exec.signal, lifecycleSignal)
       const cfg = readConfig()
       const perms = resolveSessionPermissions(ctx, exec.agent?.session, cfg)
-      const helper = await helperClient.getStatus({ cacheMaxMb: cfg.cacheMaxMb, signal: exec.signal })
+      const helper = await helperClient.getStatus({
+        cacheMaxMb: cfg.cacheMaxMb,
+        maxParallel: cfg.maxParallel,
+        signal: fusedSignal,
+      })
       return {
         enabled: cfg.enabled,
         maxParallel: cfg.maxParallel,

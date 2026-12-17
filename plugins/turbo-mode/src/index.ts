@@ -1,13 +1,15 @@
 /**
  * Cordis Host plugin entrypoint for `@dsh-sora/dsh-turbo-mode`.
  *
- * Combines Phase-1 (Node 24 concurrent batching, output budgeting, SSRF-hardened
- * web digest, strict permission gate) and Phase-2 (persistent Go stdio helper
- * `dsh-sora --internal-turbo-helper` with `os.OpenRoot` pinning & orphan-pipe
- * process-tree cleanup).
- *
- * Exposes a single read-only, strictly fail-closed owner-authenticated HTTP
- * route `GET /api/dsh-sora/turbo-mode/status` for the Settings UI.
+ * Hardening (B02, B06, I08, I16):
+ * - Owns a shared plugin lifecycle `AbortController` aborted on `dispose` so
+ *   zero helper calls or Node fallbacks continue after teardown.
+ * - Owns per-instance `PrivateSpillManager` and `WebDigestService` private
+ *   `0700` tmpdirs cleaned up automatically on `dispose`.
+ * - Mounts `GET /api/dsh-sora/turbo-mode/status` via `ctx.inject(['webServer'], ...)`
+ *   ONLY (NOT requiring `connection` to stay mounted!) and resolves `connection`
+ *   live on every HTTP request, failing closed with `503` whenever `connection`
+ *   is missing, unloaded, or throws (I16).
  *
  * @module @dsh-sora/dsh-turbo-mode
  */
@@ -26,6 +28,7 @@ import {
   type WebServerLike,
 } from './dsh-types.ts'
 import { TurboHelperClient } from './engine/client.ts'
+import { PrivateSpillManager } from './output.ts'
 import {
   checkTurboBatchPermission,
   checkTurboFetchPermission,
@@ -138,7 +141,10 @@ export function createTurboStatusHandler(
         return
       }
 
-      const helper = await helperClient.getStatus({ cacheMaxMb: cfg.cacheMaxMb })
+      const helper = await helperClient.getStatus({
+        cacheMaxMb: cfg.cacheMaxMb,
+        maxParallel: cfg.maxParallel,
+      })
       sendJson(res, 200, {
         ok: true,
         config: {
@@ -164,6 +170,7 @@ export function createTurboStatusHandler(
 export interface TurboModePluginHandle {
   readonly helperClient: TurboHelperClient
   readonly webDigest: WebDigestService
+  readonly spillManager: PrivateSpillManager
   readonly tools?: RegisteredTurboTools
   readonly readConfig: () => TurboModeConfigValues
   readonly dispose: () => Promise<void>
@@ -176,24 +183,43 @@ export function apply(
   const readConfig = (): TurboModeConfigValues => readLiveConfig(config)
   const initial = readConfig()
 
+  const lifecycleController = new AbortController()
   const helperClient = new TurboHelperClient({
     helperBin: config.helperBin,
     cacheMaxMb: initial.cacheMaxMb,
     maxParallel: initial.maxParallel,
   })
+  const spillManager = new PrivateSpillManager(config.spillDir)
   const webDigest = new WebDigestService()
   const cleanups: Array<() => void> = []
+  let disposePromise: Promise<void> | null = null
 
-  const disposeHelper = (): Promise<void> => helperClient.close()
+  const runDispose = (): Promise<void> => {
+    if (disposePromise) return disposePromise
+    if (!lifecycleController.signal.aborted) {
+      lifecycleController.abort(new Error('dsh-sora-turbo-mode disposed'))
+    }
+    for (const fn of cleanups) {
+      try { fn() } catch { /* ignore */ }
+    }
+    cleanups.length = 0
+    disposePromise = Promise.allSettled([
+      helperClient.close(),
+      spillManager.dispose(),
+      webDigest.dispose(),
+    ]).then(() => undefined)
+    return disposePromise
+  }
+
   if (typeof ctx.on === 'function') {
     ctx.on('dispose', () => {
-      void disposeHelper()
+      void runDispose()
     })
   }
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => () => {
-      void disposeHelper()
-    }, 'dsh-sora-turbo-mode:helper-cleanup')
+      void runDispose()
+    }, 'dsh-sora-turbo-mode:lifecycle-cleanup')
   }
 
   // Suppress duplicate auto-generated settings form when custom Settings section is used.
@@ -219,7 +245,8 @@ export function apply(
       readConfig,
       helperClient,
       webDigest,
-      spillDir: config.spillDir,
+      spillManager,
+      lifecycleSignal: lifecycleController.signal,
     })
     cleanups.push(registeredTools.dispose)
 
@@ -238,7 +265,6 @@ export function apply(
         }
         if (execution.name === 'bash' || execution.name === 'pwsh') {
           if (!cfg.enabled || !cfg.guardReadonlyShell) return undefined
-          // Only guide when sora_turbo_batch is actually available in this step's scope.
           if (typeof toolsSvc.get === 'function') {
             const batchVisible = toolsSvc.get('sora_turbo_batch', execution.agent, execution.toolSet)
             if (!batchVisible) return undefined
@@ -302,7 +328,9 @@ export function apply(
     )
   }
 
-  // 3. Read-only owner-authenticated status HTTP endpoint (single-arg webServer.register!)
+  // 3. Read-only owner-authenticated status HTTP endpoint:
+  // Inject ONLY ['webServer'] and read `connection` live on every request so
+  // missing/unloaded `connection` ALWAYS stays mounted and returns HTTP 503 (I16).
   const mountWebServer = (wsCtx: TurboHostContext): void => {
     const webServer = resolveService<WebServerLike>(wsCtx, 'webServer')
     if (!webServer || typeof webServer.register !== 'function') return
@@ -326,7 +354,7 @@ export function apply(
   }
 
   if (typeof ctx.inject === 'function') {
-    ctx.inject(['webServer', 'connection'], (child) => {
+    ctx.inject(['webServer'], (child) => {
       mountWebServer(child)
     })
   } else {
@@ -336,13 +364,9 @@ export function apply(
   return {
     helperClient,
     webDigest,
+    spillManager,
     tools: registeredTools,
     readConfig,
-    dispose: async () => {
-      for (const fn of cleanups) {
-        try { fn() } catch { /* ignore */ }
-      }
-      await helperClient.close()
-    },
+    dispose: runDispose,
   }
 }

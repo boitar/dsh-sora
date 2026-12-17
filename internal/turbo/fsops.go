@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -48,6 +49,12 @@ var defaultOutlineExts = map[string]string{
 	".mdx": "markdown",
 }
 
+var windowsReservedNames = map[string]struct{}{
+	"CON": {}, "PRN": {}, "AUX": {}, "NUL": {},
+	"COM1": {}, "COM2": {}, "COM3": {}, "COM4": {}, "COM5": {}, "COM6": {}, "COM7": {}, "COM8": {}, "COM9": {},
+	"LPT1": {}, "LPT2": {}, "LPT3": {}, "LPT4": {}, "LPT5": {}, "LPT6": {}, "LPT7": {}, "LPT8": {}, "LPT9": {},
+}
+
 // DefaultWorkers returns the VDI-friendly default worker count: min(NumCPU, 4), clamped to 1..8.
 func DefaultWorkers() int {
 	n := runtime.NumCPU()
@@ -68,6 +75,66 @@ func clampWorkers(n int) int {
 		return MaxWorkers
 	}
 	return n
+}
+
+// workerGate bounds total concurrent disk/CPU workers globally across all
+// simultaneous requests handled by one Server instance.
+type workerGate struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	limit int
+	used  int
+}
+
+func newWorkerGate(limit int) *workerGate {
+	g := &workerGate{limit: clampWorkers(limit)}
+	g.cond = sync.NewCond(&g.mu)
+	return g
+}
+
+func (g *workerGate) SetLimit(n int) {
+	g.mu.Lock()
+	g.limit = clampWorkers(n)
+	g.cond.Broadcast()
+	g.mu.Unlock()
+}
+
+func (g *workerGate) Limit() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.limit
+}
+
+func (g *workerGate) Acquire(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	stopWake := context.AfterFunc(ctx, func() {
+		g.mu.Lock()
+		g.cond.Broadcast()
+		g.mu.Unlock()
+	})
+	defer stopWake()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for g.used >= g.limit && ctx.Err() == nil {
+		g.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	g.used++
+	return nil
+}
+
+func (g *workerGate) Release() {
+	g.mu.Lock()
+	if g.used > 0 {
+		g.used--
+	}
+	g.cond.Signal()
+	g.mu.Unlock()
 }
 
 func mapRootFSErr(err error) error {
@@ -95,27 +162,148 @@ func mapRootFSErr(err error) error {
 	return &ProtoError{Code: CodeIOError, Message: err.Error(), Err: err}
 }
 
-// openPinnedWorkspace opens workspaceRoot (+ optional relative subpath) using
-// rootfs.OpenPinnedSubRoot so no ancestor or subpath symlink can escape.
+func isWindowsReservedSegment(seg string) bool {
+	base := seg
+	if idx := strings.IndexByte(base, '.'); idx >= 0 {
+		base = base[:idx]
+	}
+	_, reserved := windowsReservedNames[strings.ToUpper(base)]
+	return reserved
+}
+
+func validateRelSegmentStrict(seg string) error {
+	if err := rootfs.ValidateSegment(seg); err != nil {
+		return mapRootFSErr(err)
+	}
+	if runtime.GOOS == "windows" {
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return protoErr(CodeInvalidPath, "Windows path segment must not end with dot or space: %q", seg)
+		}
+		if isWindowsReservedSegment(seg) {
+			return protoErr(CodeInvalidPath, "Windows reserved device name disallowed: %q", seg)
+		}
+	}
+	return nil
+}
+
+func parseTurboRelPath(raw string, allowEmpty bool) ([]string, error) {
+	segs, err := rootfs.ParseRelPath(raw, allowEmpty)
+	if err != nil {
+		return nil, mapRootFSErr(err)
+	}
+	for _, seg := range segs {
+		if err := validateRelSegmentStrict(seg); err != nil {
+			return nil, err
+		}
+	}
+	return segs, nil
+}
+
+// openPinnedWorkspace opens workspaceRoot (+ optional relative subpath) as a
+// kernel-pinned *os.Root without mutating valid trailing whitespace in root paths.
 func openPinnedWorkspace(workspaceRoot, subpath string) (*os.Root, error) {
 	if strings.TrimSpace(workspaceRoot) == "" {
 		return nil, protoErr(CodeInvalidPath, "workspaceRoot must not be empty")
 	}
-	if _, err := rootfs.ParseRelPath(subpath, true); err != nil {
-		return nil, mapRootFSErr(err)
+	for _, r := range workspaceRoot {
+		if r < 0x20 || r == 0x7f {
+			return nil, protoErr(CodeInvalidPath, "workspaceRoot contains control character")
+		}
 	}
-	r, err := rootfs.OpenPinnedSubRoot(workspaceRoot, subpath, false)
+	if strings.HasPrefix(workspaceRoot, `\\`) || strings.HasPrefix(workspaceRoot, "//") {
+		return nil, protoErr(CodeInvalidPath, "UNC or Windows device namespace root paths are not allowed")
+	}
+	subSegs, err := parseTurboRelPath(subpath, true)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fast path: delegate standard roots directly to internal/rootfs.OpenPinnedSubRoot.
+	if workspaceRoot == strings.TrimSpace(workspaceRoot) {
+		r, err := rootfs.OpenPinnedSubRoot(workspaceRoot, subpath, false)
+		if err != nil {
+			return nil, mapRootFSErr(err)
+		}
+		return r, nil
+	}
+
+	// Preserve legitimate leading/trailing whitespace in workspaceRoot by walking
+	// segment-by-segment with os.OpenRoot directly (matching rootfs security invariants).
+	absRoot, err := filepath.Abs(workspaceRoot)
+	if err != nil {
+		return nil, protoErr(CodeInvalidPath, "resolve absolute workspaceRoot: %v", err)
+	}
+	absRoot = filepath.Clean(absRoot)
+
+	var fsRoot, rest string
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(absRoot)
+		if vol == "" || strings.HasPrefix(vol, `\\`) {
+			return nil, protoErr(CodeInvalidPath, "unsupported Windows root volume: %q", absRoot)
+		}
+		fsRoot = vol + string(filepath.Separator)
+		rest = strings.TrimPrefix(absRoot, fsRoot)
+	} else {
+		fsRoot = "/"
+		rest = strings.TrimPrefix(absRoot, "/")
+	}
+
+	var allSegs []string
+	if rest != "" {
+		for _, seg := range strings.Split(rest, string(filepath.Separator)) {
+			if seg == "" || seg == "." {
+				continue
+			}
+			if seg == ".." {
+				return nil, protoErr(CodeInvalidPath, "workspaceRoot contains parent traversal")
+			}
+			allSegs = append(allSegs, seg)
+		}
+	}
+	allSegs = append(allSegs, subSegs...)
+
+	cur, err := os.OpenRoot(fsRoot)
 	if err != nil {
 		return nil, mapRootFSErr(err)
 	}
-	return r, nil
+	for i, seg := range allSegs {
+		if i == 0 && runtime.GOOS == "darwin" && (seg == "var" || seg == "tmp" || seg == "etc") {
+			if lst, lerr := cur.Lstat(seg); lerr == nil && lst.Mode()&os.ModeSymlink != 0 {
+				target, rerr := cur.Readlink(seg)
+				if rerr != nil || (target != "private/"+seg && target != "/private/"+seg) {
+					_ = cur.Close()
+					return nil, protoErr(CodeSymlinkRejected, "refusing unexpected top-level symlink %q", seg)
+				}
+				priv, perr := openChildDirPinned(cur, "private")
+				_ = cur.Close()
+				if perr != nil {
+					return nil, perr
+				}
+				cur = priv
+				next, nerr := openChildDirPinned(cur, seg)
+				_ = cur.Close()
+				if nerr != nil {
+					return nil, nerr
+				}
+				cur = next
+				continue
+			}
+		}
+		next, stepErr := openChildDirPinned(cur, seg)
+		_ = cur.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+		cur = next
+	}
+	return cur, nil
 }
 
 // openChildDirPinned steps one segment deeper inside an already-pinned *os.Root
 // without following symlinks or NTFS junctions, verifying directory identity.
 func openChildDirPinned(cur *os.Root, seg string) (*os.Root, error) {
-	if err := rootfs.ValidateSegment(seg); err != nil {
-		return nil, mapRootFSErr(err)
+	if err := validateRelSegmentStrict(seg); err != nil {
+		return nil, err
 	}
 	lst, err := cur.Lstat(seg)
 	if err != nil {
@@ -174,8 +362,10 @@ func isBinaryBytes(data []byte) bool {
 	return bytes.IndexByte(data[:limit], 0) >= 0
 }
 
-// readRegularFilePinned safely reads a regular non-symlink file inside base,
-// optionally using cache keyed by (workspaceRoot, cacheRelPath, size, modTimeNano).
+// readRegularFilePinned safely opens the regular non-symlink file using
+// O_NOFOLLOW|O_NONBLOCK (preventing FIFO blocking & symlink follows), validates
+// file identity via f.Stat() + os.SameFile, checks the identity-bound LRU cache
+// before reading bytes from disk, and caches misses safely.
 func readRegularFilePinned(
 	base *os.Root,
 	workspaceRoot string,
@@ -206,20 +396,16 @@ func readRegularFilePinned(
 		return nil, false, 0, false, mapRootFSErr(lerr)
 	}
 	if !lst.Mode().IsRegular() {
-		return nil, false, 0, false, protoErr(CodeSymlinkRejected, "refusing symlink or non-regular file %q", cacheRelPath)
+		return nil, false, 0, false, protoErr(CodeSymlinkRejected, "refusing symlink, FIFO, or non-regular file %q", cacheRelPath)
 	}
 	if lst.Size() > maxBytes {
 		return nil, false, lst.Size(), false, protoErr("FILE_TOO_LARGE", "file %q exceeds %d bytes", cacheRelPath, maxBytes)
 	}
 
-	key := CacheKey{WorkspaceRoot: workspaceRoot, RelPath: cacheRelPath}
-	if cache != nil {
-		if cached, bin, ok := cache.Get(key, lst.Size(), lst.ModTime().UnixNano()); ok {
-			return cached, bin, lst.Size(), true, nil
-		}
-	}
-
-	f, oerr := dirRoot.OpenFile(fileName, os.O_RDONLY|openNoFollowFlag(), 0)
+	// Always open with O_NOFOLLOW|O_NONBLOCK BEFORE consulting cache so we prove
+	// the file is still readable, regular (never a swapped FIFO/symlink), and
+	// verify os.SameFile(cachedStat, openedStat) for cache hits (I05 + I09).
+	f, oerr := dirRoot.OpenFile(fileName, os.O_RDONLY|openReadFlags(), 0)
 	if oerr != nil {
 		return nil, false, 0, false, mapRootFSErr(oerr)
 	}
@@ -233,10 +419,17 @@ func readRegularFilePinned(
 		return nil, false, 0, false, protoErr(CodeSymlinkRejected, "refusing non-regular file %q", cacheRelPath)
 	}
 	if !os.SameFile(lst, fst) {
-		return nil, false, 0, false, protoErr(CodeTOCTOUDetected, "file identity changed while reading %q", cacheRelPath)
+		return nil, false, 0, false, protoErr(CodeTOCTOUDetected, "file identity changed while opening %q", cacheRelPath)
 	}
 	if fst.Size() > maxBytes {
 		return nil, false, fst.Size(), false, protoErr("FILE_TOO_LARGE", "file %q exceeds %d bytes", cacheRelPath, maxBytes)
+	}
+
+	key := CacheKey{WorkspaceRoot: workspaceRoot, RelPath: cacheRelPath}
+	if cache != nil {
+		if cached, bin, ok := cache.Get(key, fst); ok {
+			return cached, bin, fst.Size(), true, nil
+		}
 	}
 
 	raw, rerr := io.ReadAll(io.LimitReader(f, maxBytes+1))
@@ -249,7 +442,7 @@ func readRegularFilePinned(
 
 	bin := isBinaryBytes(raw)
 	if cache != nil {
-		cache.Put(key, fst.Size(), fst.ModTime().UnixNano(), raw, bin)
+		cache.Put(key, fst, raw, bin)
 	}
 	return raw, bin, int64(len(raw)), false, nil
 }
@@ -257,9 +450,9 @@ func readRegularFilePinned(
 // ── Glob matching (supports *, ?, **, [abc], {a,b}) ──────────────────────────
 
 type globMatcher struct {
-	raw     string
-	re      *regexp.Regexp
-	baseRe  *regexp.Regexp
+	raw      string
+	re       *regexp.Regexp
+	baseRe   *regexp.Regexp
 	hasSlash bool
 }
 
@@ -267,6 +460,9 @@ func compileGlob(pattern string) (*globMatcher, error) {
 	p := strings.TrimSpace(pattern)
 	if p == "" {
 		return nil, nil
+	}
+	if len(p) > 512 {
+		return nil, protoErr(CodeInvalidRequest, "glob pattern exceeds 512 character limit")
 	}
 	p = strings.ReplaceAll(p, "\\", "/")
 	p = strings.TrimPrefix(p, "./")
@@ -453,6 +649,7 @@ func (s *Server) handleScan(ctx context.Context, workspaceRoot string, p ScanPay
 		p.IncludeIgnored,
 		p.IncludeDirs,
 		workers,
+		s.workers,
 	)
 	if err != nil {
 		return nil, err
@@ -476,6 +673,7 @@ func walkPinnedWorkspace(
 	includeIgnored bool,
 	includeDirs bool,
 	workers int,
+	gate *workerGate,
 ) (entries []ScanEntry, truncated bool, skippedSymlinks int, skippedIgnored int, err error) {
 	var (
 		mu             sync.Mutex
@@ -486,10 +684,8 @@ func walkPinnedWorkspace(
 		ignCount       atomic.Int64
 		results        = make([]ScanEntry, 0, 256)
 		cond           = sync.NewCond(&mu)
-		done           = false
 	)
 
-	// Wake waiting workers if context is cancelled.
 	stopWake := context.AfterFunc(ctx, func() {
 		mu.Lock()
 		cond.Broadcast()
@@ -508,7 +704,6 @@ func walkPinnedWorkspace(
 					cond.Wait()
 				}
 				if ctx.Err() != nil || stopCollecting.Load() || (len(queue) == 0 && active == 0) {
-					done = true
 					cond.Broadcast()
 					mu.Unlock()
 					return
@@ -518,11 +713,29 @@ func walkPinnedWorkspace(
 				active++
 				mu.Unlock()
 
-				subDirs, localEntries := scanSinglePinnedDir(
-					ctx, base, job, glob, maxDepth, includeIgnored, includeDirs, &symCount, &ignCount,
+				if gate != nil {
+					if gerr := gate.Acquire(ctx); gerr != nil {
+						mu.Lock()
+						active--
+						cond.Broadcast()
+						mu.Unlock()
+						return
+					}
+				}
+
+				subDirs, localEntries, dirTrunc := scanSinglePinnedDir(
+					ctx, base, job, glob, maxDepth, maxEntries, includeIgnored, includeDirs,
+					&stopCollecting, &symCount, &ignCount,
 				)
 
+				if gate != nil {
+					gate.Release()
+				}
+
 				mu.Lock()
+				if dirTrunc {
+					stopCollecting.Store(true)
+				}
 				for _, e := range localEntries {
 					if len(results) >= maxEntries {
 						stopCollecting.Store(true)
@@ -534,9 +747,6 @@ func walkPinnedWorkspace(
 					queue = append(queue, subDirs...)
 				}
 				active--
-				if len(queue) == 0 && active == 0 {
-					done = true
-				}
 				cond.Broadcast()
 				mu.Unlock()
 			}
@@ -544,7 +754,6 @@ func walkPinnedWorkspace(
 	}
 
 	wg.Wait()
-	_ = done
 
 	if ctx.Err() != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -560,19 +769,23 @@ func walkPinnedWorkspace(
 	return results, stopCollecting.Load(), int(symCount.Load()), int(ignCount.Load()), nil
 }
 
+// scanSinglePinnedDir reads directory entries in bounded batches of 128 so
+// huge directories stop immediately upon cancellation or hitting maxEntries.
 func scanSinglePinnedDir(
 	ctx context.Context,
 	base *os.Root,
 	job walkDirJob,
 	glob *globMatcher,
 	maxDepth int,
+	maxEntries int,
 	includeIgnored bool,
 	includeDirs bool,
+	stopCollecting *atomic.Bool,
 	symCount *atomic.Int64,
 	ignCount *atomic.Int64,
-) ([]walkDirJob, []ScanEntry) {
-	if ctx.Err() != nil {
-		return nil, nil
+) ([]walkDirJob, []ScanEntry, bool) {
+	if ctx.Err() != nil || stopCollecting.Load() {
+		return nil, nil, false
 	}
 	dirRoot, owned, err := openDescendantPinned(base, job.segs)
 	if err != nil {
@@ -580,7 +793,7 @@ func scanSinglePinnedDir(
 		if errors.As(err, &pe) && pe.Code == CodeSymlinkRejected {
 			symCount.Add(1)
 		}
-		return nil, nil
+		return nil, nil, false
 	}
 	if owned {
 		defer dirRoot.Close()
@@ -588,82 +801,95 @@ func scanSinglePinnedDir(
 
 	dirFile, err := dirRoot.Open(".")
 	if err != nil {
-		return nil, nil
+		return nil, nil, false
 	}
-	rawEntries, err := dirFile.ReadDir(-1)
-	_ = dirFile.Close()
-	if err != nil {
-		return nil, nil
-	}
+	defer dirFile.Close()
 
 	var subDirs []walkDirJob
 	var found []ScanEntry
+	truncated := false
 
-	for _, de := range rawEntries {
-		if ctx.Err() != nil {
+	for {
+		if ctx.Err() != nil || stopCollecting.Load() {
 			break
 		}
-		name := de.Name()
-		if rootfs.ValidateSegment(name) != nil {
-			continue
-		}
-		// Always Lstat inside pinned dirRoot to catch symlinks and NTFS junctions accurately.
-		lst, lerr := dirRoot.Lstat(name)
-		if lerr != nil {
-			continue
-		}
-		modeType := lst.Mode().Type()
-		if modeType&os.ModeSymlink != 0 || modeType&os.ModeIrregular != 0 {
-			symCount.Add(1)
-			continue
-		}
-
-		rel := name
-		if job.rel != "" {
-			rel = job.rel + "/" + name
-		}
-
-		if modeType == os.ModeDir {
-			if !includeIgnored {
-				if _, skip := defaultIgnoredDirs[name]; skip {
-					ignCount.Add(1)
-					continue
-				}
+		batch, rerr := dirFile.ReadDir(128)
+		for _, de := range batch {
+			if ctx.Err() != nil || stopCollecting.Load() {
+				break
 			}
-			if includeDirs && glob.Match(rel) {
+			name := de.Name()
+			if validateRelSegmentStrict(name) != nil {
+				continue
+			}
+			lst, lerr := dirRoot.Lstat(name)
+			if lerr != nil {
+				continue
+			}
+			modeType := lst.Mode().Type()
+			if modeType&os.ModeSymlink != 0 || modeType&os.ModeIrregular != 0 {
+				symCount.Add(1)
+				continue
+			}
+
+			rel := name
+			if job.rel != "" {
+				rel = job.rel + "/" + name
+			}
+
+			if modeType == os.ModeDir {
+				if !includeIgnored {
+					if _, skip := defaultIgnoredDirs[name]; skip {
+						ignCount.Add(1)
+						continue
+					}
+				}
+				if includeDirs && glob.Match(rel) {
+					if len(found) >= maxEntries {
+						truncated = true
+						break
+					}
+					found = append(found, ScanEntry{
+						Path:        rel,
+						IsDir:       true,
+						Size:        0,
+						ModTimeNano: lst.ModTime().UnixNano(),
+					})
+				}
+				if job.depth+1 <= maxDepth {
+					childSegs := make([]string, len(job.segs)+1)
+					copy(childSegs, job.segs)
+					childSegs[len(job.segs)] = name
+					subDirs = append(subDirs, walkDirJob{
+						segs:  childSegs,
+						rel:   rel,
+						depth: job.depth + 1,
+					})
+				}
+				continue
+			}
+
+			if !lst.Mode().IsRegular() {
+				continue
+			}
+			if glob.Match(rel) {
+				if len(found) >= maxEntries {
+					truncated = true
+					break
+				}
 				found = append(found, ScanEntry{
 					Path:        rel,
-					IsDir:       true,
-					Size:        0,
+					IsDir:       false,
+					Size:        lst.Size(),
 					ModTimeNano: lst.ModTime().UnixNano(),
 				})
 			}
-			if job.depth+1 <= maxDepth {
-				childSegs := make([]string, len(job.segs)+1)
-				copy(childSegs, job.segs)
-				childSegs[len(job.segs)] = name
-				subDirs = append(subDirs, walkDirJob{
-					segs:  childSegs,
-					rel:   rel,
-					depth: job.depth + 1,
-				})
-			}
-			continue
 		}
-
-		if !lst.Mode().IsRegular() {
-			continue
-		}
-		if glob.Match(rel) {
-			found = append(found, ScanEntry{
-				Path:        rel,
-				IsDir:       false,
-				Size:        lst.Size(),
-				ModTimeNano: lst.ModTime().UnixNano(),
-			})
+		if truncated || errors.Is(rerr, io.EOF) || rerr != nil {
+			break
 		}
 	}
-	return subDirs, found
+	return subDirs, found, truncated
 }
 
 // ── Operation 2: search ─────────────────────────────────────────────────────
@@ -679,6 +905,7 @@ type SearchPayload struct {
 	ContextLines   int      `json:"contextLines,omitempty"`
 	MaxMatches     int      `json:"maxMatches,omitempty"`
 	MaxPerFile     int      `json:"maxPerFile,omitempty"`
+	MaxFiles       int      `json:"maxFiles,omitempty"`
 	IncludeIgnored bool     `json:"includeIgnored,omitempty"`
 	MaxParallel    int      `json:"maxParallel,omitempty"`
 	TimeoutMs      int      `json:"timeoutMs,omitempty"`
@@ -738,10 +965,16 @@ func (s *Server) handleSearch(ctx context.Context, workspaceRoot string, p Searc
 	rawPatterns := make([]string, 0, len(p.Patterns)+1)
 	for _, pat := range p.Patterns {
 		if pat != "" {
+			if len(pat) > 512 {
+				return nil, protoErr(CodeInvalidRequest, "search pattern exceeds 512 character limit")
+			}
 			rawPatterns = append(rawPatterns, pat)
 		}
 	}
 	if len(rawPatterns) == 0 && p.Pattern != "" {
+		if len(p.Pattern) > 512 {
+			return nil, protoErr(CodeInvalidRequest, "search pattern exceeds 512 character limit")
+		}
 		rawPatterns = append(rawPatterns, p.Pattern)
 	}
 	if len(rawPatterns) == 0 {
@@ -810,8 +1043,12 @@ func (s *Server) handleSearch(ctx context.Context, workspaceRoot string, p Searc
 	}
 	defer base.Close()
 
-	files, _, skippedSym, _, err := walkPinnedWorkspace(
-		opCtx, base, includeGlob, 25_000, 32, p.IncludeIgnored, false, workers,
+	maxFiles := p.MaxFiles
+	if maxFiles <= 0 || maxFiles > 25_000 {
+		maxFiles = 25_000
+	}
+	files, scanTrunc, skippedSym, _, err := walkPinnedWorkspace(
+		opCtx, base, includeGlob, maxFiles, 32, p.IncludeIgnored, false, workers, s.workers,
 	)
 	if err != nil {
 		return nil, err
@@ -831,6 +1068,9 @@ func (s *Server) handleSearch(ctx context.Context, workspaceRoot string, p Searc
 		mu            sync.Mutex
 		allMatches    []SearchMatch
 	)
+	if scanTrunc {
+		truncated.Store(true)
+	}
 
 	cachePrefix := p.Subpath
 	var wg sync.WaitGroup
@@ -858,9 +1098,12 @@ func (s *Server) handleSearch(ctx context.Context, workspaceRoot string, p Searc
 					skippedLarge.Add(1)
 					continue
 				}
-				segs, serr := rootfs.ParseRelPath(ent.Path, false)
+				segs, serr := parseTurboRelPath(ent.Path, false)
 				if serr != nil {
 					continue
+				}
+				if gerr := s.workers.Acquire(opCtx); gerr != nil {
+					return
 				}
 				cachePath := ent.Path
 				if cachePrefix != "" {
@@ -869,6 +1112,7 @@ func (s *Server) handleSearch(ctx context.Context, workspaceRoot string, p Searc
 				data, bin, _, hit, rerr := readRegularFilePinned(
 					base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
 				)
+				s.workers.Release()
 				if rerr != nil {
 					var pe *ProtoError
 					if errors.As(rerr, &pe) {
@@ -958,18 +1202,6 @@ func splitLinesClean(data []byte) []string {
 	return raw
 }
 
-func truncateLine(line string, maxLen int) string {
-	if len(line) <= maxLen {
-		return line
-	}
-	// Trim cleanly at UTF-8 rune boundary.
-	n := maxLen
-	for n > 0 && (line[n]&0xC0) == 0x80 {
-		n--
-	}
-	return line[:n] + "…"
-}
-
 func searchLines(relPath string, data []byte, patterns []compiledPattern, contextLines, maxPerFile int) []SearchMatch {
 	lines := splitLinesClean(data)
 	if len(lines) == 0 {
@@ -977,8 +1209,12 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 	}
 	var out []SearchMatch
 	for idx, line := range lines {
+		scanLine := line
+		if len(scanLine) > MaxSliceLineBytes {
+			scanLine, _ = truncateUTF8Bytes(scanLine, MaxSliceLineBytes)
+		}
 		for pi, pat := range patterns {
-			col := pat.findIndex(line)
+			col := pat.findIndex(scanLine)
 			if col < 0 {
 				continue
 			}
@@ -1008,7 +1244,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 				Column:       col + 1,
 				PatternIndex: pi,
 				Pattern:      pat.raw,
-				Text:         truncateLine(line, 500),
+				Text:         truncateLine(scanLine, 500),
 				Before:       before,
 				After:        after,
 			})
@@ -1031,10 +1267,12 @@ type ReadSliceSpec struct {
 
 // ReadSlicesPayload specifies a batch of file slice reads.
 type ReadSlicesPayload struct {
-	Requests    []ReadSliceSpec `json:"requests"`
-	MaxLines    int             `json:"maxLines,omitempty"`
-	MaxParallel int             `json:"maxParallel,omitempty"`
-	TimeoutMs   int             `json:"timeoutMs,omitempty"`
+	Subpath       string          `json:"subpath,omitempty"`
+	Requests      []ReadSliceSpec `json:"requests"`
+	MaxLines      int             `json:"maxLines,omitempty"`
+	MaxTotalBytes int             `json:"maxTotalBytes,omitempty"`
+	MaxParallel   int             `json:"maxParallel,omitempty"`
+	TimeoutMs     int             `json:"timeoutMs,omitempty"`
 }
 
 // ReadSliceItem holds the outcome of one slice read.
@@ -1054,6 +1292,7 @@ type ReadSliceItem struct {
 // ReadSlicesResult is returned by `read_slices`.
 type ReadSlicesResult struct {
 	Slices      []ReadSliceItem `json:"slices"`
+	Truncated   bool            `json:"truncated"`
 	WorkersUsed int             `json:"workersUsed"`
 }
 
@@ -1075,19 +1314,29 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 	if maxLines > 2000 {
 		maxLines = 2000
 	}
+	totalBudget := p.MaxTotalBytes
+	if totalBudget <= 0 || totalBudget > MaxReadSlicesResponseBytes {
+		totalBudget = MaxReadSlicesResponseBytes
+	}
 	workers := s.resolveWorkers(p.MaxParallel)
 	if workers > len(p.Requests) {
 		workers = len(p.Requests)
 	}
 
-	base, err := openPinnedWorkspace(workspaceRoot, "")
+	base, err := openPinnedWorkspace(workspaceRoot, p.Subpath)
 	if err != nil {
 		return nil, err
 	}
 	defer base.Close()
 
+	// Pre-budget per slice while also enforcing cumulative ceiling across all slices
+	// before json.Marshal so worst-case memory is strictly bounded (B07).
 	results := make([]ReadSliceItem, len(p.Requests))
-	var idxCounter atomic.Int64
+	var (
+		idxCounter      atomic.Int64
+		usedBytes       atomic.Int64
+		budgetTruncated atomic.Bool
+	)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -1101,8 +1350,28 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 				if i >= len(p.Requests) {
 					return
 				}
+				if gerr := s.workers.Acquire(opCtx); gerr != nil {
+					return
+				}
 				spec := p.Requests[i]
-				results[i] = s.readOneSlice(base, workspaceRoot, spec, maxLines)
+				remain := int64(totalBudget) - usedBytes.Load()
+				if remain <= 0 {
+					s.workers.Release()
+					budgetTruncated.Store(true)
+					results[i] = ReadSliceItem{
+						Path:      spec.Path,
+						OK:        true,
+						Truncated: true,
+					}
+					continue
+				}
+				item := s.readOneSlice(base, workspaceRoot, p.Subpath, spec, maxLines, int(remain))
+				s.workers.Release()
+				usedBytes.Add(int64(len(item.Content)))
+				if item.Truncated && usedBytes.Load() >= int64(totalBudget) {
+					budgetTruncated.Store(true)
+				}
+				results[i] = item
 			}
 		}()
 	}
@@ -1115,20 +1384,49 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 		return nil, protoErr(CodeCancelled, "read_slices cancelled")
 	}
 
+	// Enforce exact cumulative byte ceiling deterministically in order.
+	cum := 0
+	anyTrunc := budgetTruncated.Load()
+	for i := range results {
+		if !results[i].OK || results[i].Binary {
+			continue
+		}
+		if cum >= totalBudget {
+			if len(results[i].Content) > 0 {
+				results[i].Content = ""
+				results[i].Truncated = true
+				anyTrunc = true
+			}
+			continue
+		}
+		if cum+len(results[i].Content) > totalBudget {
+			trimmed, _ := truncateUTF8Bytes(results[i].Content, totalBudget-cum)
+			results[i].Content = trimmed
+			results[i].Truncated = true
+			anyTrunc = true
+		}
+		cum += len(results[i].Content)
+	}
+
 	return &ReadSlicesResult{
 		Slices:      results,
+		Truncated:   anyTrunc,
 		WorkersUsed: workers,
 	}, nil
 }
 
-func (s *Server) readOneSlice(base *os.Root, workspaceRoot string, spec ReadSliceSpec, maxLines int) ReadSliceItem {
-	segs, err := rootfs.ParseRelPath(spec.Path, false)
+func (s *Server) readOneSlice(base *os.Root, workspaceRoot, subpath string, spec ReadSliceSpec, maxLines int, byteBudget int) ReadSliceItem {
+	segs, err := parseTurboRelPath(spec.Path, false)
 	if err != nil {
 		pe := mapRootFSErr(err).(*ProtoError)
 		return ReadSliceItem{Path: spec.Path, OK: false, Code: pe.Code, Error: pe.Message}
 	}
+	cachePath := spec.Path
+	if subpath != "" {
+		cachePath = subpath + "/" + spec.Path
+	}
 	data, bin, _, _, err := readRegularFilePinned(
-		base, workspaceRoot, spec.Path, segs, MaxFileInspectBytes, s.cache,
+		base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
 	)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -1186,14 +1484,38 @@ func (s *Server) readOneSlice(base *os.Root, workspaceRoot string, spec ReadSlic
 	}
 
 	var b strings.Builder
+	actualEnd := start - 1
 	for ln := start; ln <= end; ln++ {
-		if ln > start {
+		lineText := lines[ln-1]
+		if len(lineText) > MaxSliceLineBytes {
+			lineText = truncateLine(lineText, MaxSliceLineBytes)
+			truncated = true
+		}
+		formatted := fmt.Sprintf("%d: %s", ln, lineText)
+		need := len(formatted)
+		if b.Len() > 0 {
+			need++
+		}
+		if b.Len()+need > byteBudget {
+			if b.Len() == 0 && byteBudget > 0 {
+				trimmed, _ := truncateUTF8Bytes(formatted, byteBudget)
+				b.WriteString(trimmed)
+				actualEnd = ln
+			}
+			truncated = true
+			break
+		}
+		if b.Len() > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "%d: %s", ln, lines[ln-1])
+		b.WriteString(formatted)
+		actualEnd = ln
 	}
-	if end < total {
+	if actualEnd < total {
 		truncated = true
+	}
+	if actualEnd < start {
+		actualEnd = start
 	}
 
 	return ReadSliceItem{
@@ -1201,7 +1523,7 @@ func (s *Server) readOneSlice(base *os.Root, workspaceRoot string, spec ReadSlic
 		OK:         true,
 		TotalLines: total,
 		StartLine:  start,
-		EndLine:    end,
+		EndLine:    actualEnd,
 		Binary:     false,
 		Truncated:  truncated,
 		Content:    b.String(),
@@ -1263,6 +1585,9 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 
 	var matchRe *regexp.Regexp
 	if strings.TrimSpace(p.Match) != "" {
+		if len(p.Match) > 512 {
+			return nil, protoErr(CodeInvalidRequest, "outline match regex exceeds 512 character limit")
+		}
 		re, err := regexp.Compile("(?i)" + p.Match)
 		if err != nil {
 			return nil, protoErr(CodeInvalidRequest, "invalid outline match regex %q: %v", p.Match, err)
@@ -1306,7 +1631,7 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 			return nil, gerr
 		}
 		scanned, scanTrunc, _, _, werr := walkPinnedWorkspace(
-			opCtx, base, includeGlob, maxFiles*4, 32, p.IncludeIgnored, false, workers,
+			opCtx, base, includeGlob, maxFiles*4, 32, p.IncludeIgnored, false, workers, s.workers,
 		)
 		if werr != nil {
 			return nil, werr
@@ -1338,7 +1663,12 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 	}
 
 	outFiles := make([]OutlineFile, len(targetPaths))
-	var idxCounter atomic.Int64
+	var (
+		idxCounter      atomic.Int64
+		symBudgetUsed   atomic.Int64
+		byteBudgetUsed  atomic.Int64
+		budgetTruncated atomic.Bool
+	)
 	var wg sync.WaitGroup
 	cachePrefix := p.Subpath
 	explicitPaths := len(p.Paths) > 0
@@ -1351,16 +1681,23 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 				if opCtx.Err() != nil {
 					return
 				}
+				if int(symBudgetUsed.Load()) >= maxSymbols || int(byteBudgetUsed.Load()) >= MaxOutlineResponseBytes {
+					budgetTruncated.Store(true)
+					return
+				}
 				i := int(idxCounter.Add(1) - 1)
 				if i >= len(targetPaths) {
 					return
 				}
 				rel := targetPaths[i]
-				segs, serr := rootfs.ParseRelPath(rel, false)
+				segs, serr := parseTurboRelPath(rel, false)
 				if serr != nil {
 					pe := mapRootFSErr(serr).(*ProtoError)
 					outFiles[i] = OutlineFile{Path: rel, Code: pe.Code, Error: pe.Message}
 					continue
+				}
+				if gerr := s.workers.Acquire(opCtx); gerr != nil {
+					return
 				}
 				cachePath := rel
 				if cachePrefix != "" {
@@ -1369,6 +1706,7 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 				data, bin, _, _, rerr := readRegularFilePinned(
 					base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
 				)
+				s.workers.Release()
 				if rerr != nil {
 					if explicitPaths {
 						pe := mapRootFSErr(rerr).(*ProtoError)
@@ -1381,7 +1719,23 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 				}
 				lang := detectOutlineLang(rel)
 				lines := splitLinesClean(data)
-				syms := extractOutlineSymbols(lang, lines, matchRe)
+				remainSyms := maxSymbols - int(symBudgetUsed.Load())
+				if remainSyms <= 0 {
+					budgetTruncated.Store(true)
+					return
+				}
+				syms, hitCap := extractOutlineSymbols(lang, lines, matchRe, remainSyms)
+				if hitCap {
+					budgetTruncated.Store(true)
+				}
+				if len(syms) > 0 {
+					symBudgetUsed.Add(int64(len(syms)))
+					var bytesAdded int64
+					for _, sym := range syms {
+						bytesAdded += int64(len(sym.Text)) + 32
+					}
+					byteBudgetUsed.Add(bytesAdded)
+				}
 				outFiles[i] = OutlineFile{
 					Path:       rel,
 					Language:   lang,
@@ -1400,8 +1754,13 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 		return nil, protoErr(CodeCancelled, "outline cancelled")
 	}
 
+	if budgetTruncated.Load() {
+		truncated = true
+	}
+
 	filtered := make([]OutlineFile, 0, len(outFiles))
 	totalSyms := 0
+	totalBytes := 0
 	for _, f := range outFiles {
 		if f.Path == "" {
 			continue
@@ -1413,14 +1772,28 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 		if !explicitPaths && len(f.Symbols) == 0 {
 			continue
 		}
-		if totalSyms+len(f.Symbols) > maxSymbols {
-			remain := maxSymbols - totalSyms
-			if remain > 0 {
-				f.Symbols = f.Symbols[:remain]
-				filtered = append(filtered, f)
-			}
+		if totalSyms >= maxSymbols || totalBytes >= MaxOutlineResponseBytes {
 			truncated = true
 			break
+		}
+		if totalSyms+len(f.Symbols) > maxSymbols {
+			remain := maxSymbols - totalSyms
+			f.Symbols = f.Symbols[:remain]
+			truncated = true
+		}
+		kept := make([]OutlineSymbol, 0, len(f.Symbols))
+		for _, sym := range f.Symbols {
+			cost := len(sym.Text) + 32
+			if totalBytes+cost > MaxOutlineResponseBytes {
+				truncated = true
+				break
+			}
+			totalBytes += cost
+			kept = append(kept, sym)
+		}
+		f.Symbols = kept
+		if !explicitPaths && len(f.Symbols) == 0 {
+			continue
 		}
 		totalSyms += len(f.Symbols)
 		filtered = append(filtered, f)
@@ -1440,39 +1813,46 @@ func detectOutlineLang(relPath string) string {
 	return "generic"
 }
 
-func extractOutlineSymbols(lang string, lines []string, matchRe *regexp.Regexp) []OutlineSymbol {
+func extractOutlineSymbols(lang string, lines []string, matchRe *regexp.Regexp, maxCount int) ([]OutlineSymbol, bool) {
 	var out []OutlineSymbol
 	inCodeFence := false
 	for idx, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
+		if maxCount > 0 && len(out) >= maxCount {
+			return out, true
+		}
+		scanRaw := raw
+		if len(scanRaw) > MaxSliceLineBytes {
+			scanRaw, _ = truncateUTF8Bytes(scanRaw, MaxSliceLineBytes)
+		}
+		trimmed := strings.TrimSpace(scanRaw)
 		if trimmed == "" {
 			continue
 		}
 		var kind string
 		switch lang {
 		case "go":
-			if reGoDecl.MatchString(raw) {
+			if reGoDecl.MatchString(scanRaw) {
 				kind = classifyPrefix(trimmed)
 			}
 		case "ts", "js":
-			if reTSDecl.MatchString(raw) {
+			if reTSDecl.MatchString(scanRaw) {
 				kind = classifyPrefix(trimmed)
-			} else if m := reTSMethod.FindStringSubmatch(raw); len(m) == 2 {
+			} else if m := reTSMethod.FindStringSubmatch(scanRaw); len(m) == 2 {
 				name := m[1]
 				if name != "if" && name != "for" && name != "while" && name != "switch" && name != "catch" && name != "return" {
 					kind = "method"
 				}
 			}
 		case "python":
-			if rePyDecl.MatchString(raw) {
+			if rePyDecl.MatchString(scanRaw) {
 				kind = classifyPrefix(trimmed)
 			}
 		case "rust":
-			if reRustDecl.MatchString(raw) {
+			if reRustDecl.MatchString(scanRaw) {
 				kind = classifyPrefix(trimmed)
 			}
 		case "java":
-			if !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "*") && reJavaDecl.MatchString(raw) {
+			if !strings.HasPrefix(trimmed, "//") && !strings.HasPrefix(trimmed, "*") && reJavaDecl.MatchString(scanRaw) {
 				kind = classifyPrefix(trimmed)
 			}
 		case "markdown":
@@ -1484,7 +1864,7 @@ func extractOutlineSymbols(lang string, lines []string, matchRe *regexp.Regexp) 
 				kind = "heading"
 			}
 		default:
-			if reTSDecl.MatchString(raw) || rePyDecl.MatchString(raw) || reGoDecl.MatchString(raw) || reMarkdownHead.MatchString(trimmed) {
+			if reTSDecl.MatchString(scanRaw) || rePyDecl.MatchString(scanRaw) || reGoDecl.MatchString(scanRaw) || reMarkdownHead.MatchString(trimmed) {
 				kind = classifyPrefix(trimmed)
 			}
 		}
@@ -1501,7 +1881,7 @@ func extractOutlineSymbols(lang string, lines []string, matchRe *regexp.Regexp) 
 			Text: text,
 		})
 	}
-	return out
+	return out, false
 }
 
 func classifyPrefix(trimmed string) string {

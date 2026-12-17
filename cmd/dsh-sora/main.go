@@ -226,6 +226,9 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "--internal-turbo-helper" {
 		os.Exit(turbo.RunHelper(os.Args[2:], os.Stdin, os.Stdout))
 	}
+	if len(os.Args) >= 2 && os.Args[1] == turbo.ExecTrampolineFlag {
+		os.Exit(turbo.RunExecTrampoline(os.Args[2:]))
+	}
 
 	log.SetPrefix("[dsh-sora] ")
 	log.SetFlags(log.LstdFlags)
