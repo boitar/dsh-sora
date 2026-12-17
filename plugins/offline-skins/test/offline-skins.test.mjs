@@ -11,7 +11,10 @@ import {
   API_BACKGROUND_PATH,
   API_CATALOG_PATH,
   API_STATE_PATH,
+  BG_LEGACY_OPACITY_MAX,
+  BG_OPACITY_MAX,
   BUILTIN_THEMES,
+  CUSTOM_BACKGROUND_CSS,
   CUSTOM_THEME_ID,
   MAX_LOCAL_JSON_SKIN_BYTES,
   MAX_LOCAL_SKIN_CANDIDATES,
@@ -41,6 +44,8 @@ import {
   resolveMigratedThemeId,
   resolveQuickAccent,
   scanLocalJsonThemes,
+  validateAppearanceStateUpdate,
+  validatePaletteContrast,
   wcagGrade,
 } from '../src/index.ts'
 import {
@@ -48,6 +53,7 @@ import {
   CONTEXT_METER_SETTING_ID,
   CONTEXT_METER_SETTING_ORDER,
   CONTEXT_METER_STORAGE_KEY,
+  CUSTOM_BG_STYLE_ELEMENT_ID,
   LEGACY_STORAGE_KEY_V1,
   MOTION_EVENT_NAME,
   MOTION_SETTING_ID,
@@ -55,19 +61,26 @@ import {
   MOTION_STORAGE_KEY,
   OFFLINE_SKINS_MESSAGES,
   SETTINGS_SECTION_ID,
+  SHELL_STYLE_ELEMENT_ID,
   STORAGE_KEY_V2,
+  THEME_STYLE_ELEMENT_ID,
   UI_CSS,
+  __resetOfflineSkinsSyncStateForTest,
   apply as applyClient,
   applyBuiltinTheme,
   applyCustomBackgroundToDocument,
   applyCustomPalette,
   applyMotionPreferenceToDocument,
+  findMatchingBuiltinTheme,
   normalizeContextMeterMode,
   normalizeMotionPreference,
   readActiveBrandName,
   readContextMeterMode,
   readMotionPreference,
   readStoredAppearance,
+  resolveActiveCorePalette,
+  resolveRenderablePaletteTokens,
+  sameCorePalette,
   subscribeContextMeterMode,
   subscribeMotionPreference,
   writeContextMeterMode,
@@ -120,7 +133,9 @@ function createMockDocument() {
       },
     },
     head: {
+      _children: [],
       appendChild(node) {
+        this._children.push(node)
         if (node.id) elementsById.set(node.id, node)
         if (node.tag === 'meta' && node.attrs.get('name') === 'theme-color') {
           themeMeta = node
@@ -1267,10 +1282,18 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   assert.equal(doc.documentElement.getAttribute('data-dsh-bg-blur'), null)
   assert.equal(doc.documentElement.style.getPropertyValue('--dsh-custom-bg-image'), '')
 
-  // Guardrail CSS invariants: never put z-index on #root or clip [data-composer-card]
+  // Guardrail CSS invariants: never put z-index on #root or clip [data-composer-card];
+  // custom background override CSS mounts AFTER theme variables and preserves reduced-transparency guardrail.
   const strippedShellCss = MINIMAL_SHELL_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+  const strippedBgCss = CUSTOM_BACKGROUND_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
   assert.ok(!strippedShellCss.includes('#root'))
-  assert.ok(strippedShellCss.includes('prefers-reduced-transparency: reduce'))
+  assert.ok(!strippedBgCss.includes('#root'))
+  assert.ok(strippedBgCss.includes('prefers-reduced-transparency: reduce'))
+  const headIds = [...doc.head._children].map((n) => n.id).filter(Boolean)
+  assert.ok(
+    headIds.indexOf(THEME_STYLE_ELEMENT_ID) < headIds.indexOf(CUSTOM_BG_STYLE_ELEMENT_ID),
+    'custom background override stylesheet must be appended after theme variables stylesheet',
+  )
 
   // #12 OKLab palette editor slider & derived chip overflow protection
   assert.match(UI_CSS, /\.dsh-os-color-row\s*\{[^}]*min-width:\s*0;[^}]*overflow:\s*hidden;/s)
@@ -2234,17 +2257,19 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
       assert.equal(offBtn.props['data-motion-option'], 'off')
       assert.equal(offBtn.props['aria-checked'], 'true')
 
-      // Switch to standard
+      // Switch to standard (queued incrementally to Host)
       stdBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 10))
       assert.equal(liveStorageMap.get(MOTION_STORAGE_KEY), 'standard')
       assert.equal(liveDoc.documentElement.getAttribute('data-motion'), null)
-      assert.equal(putCalls.at(-1)?.body?.motion, 'standard')
+      assert.deepEqual(putCalls.at(-1)?.body, { motion: 'standard' })
 
       // Switch back to off
       offBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 10))
       assert.equal(liveStorageMap.get(MOTION_STORAGE_KEY), 'off')
       assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')
-      assert.equal(putCalls.at(-1)?.body?.motion, 'off')
+      assert.deepEqual(putCalls.at(-1)?.body, { motion: 'off' })
 
       for (const c of cleanups) c()
     } finally {
@@ -2326,24 +2351,35 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
 
   it('renders refactored Appearance UI: 2 flagship 120px cards, collapsible classic 8, 5 quick accents, invalid-hex red border & 5 WCAG rows', () => {
     const prevReact = globalThis.__DSH_TEST_REACT__
-    const states = []
-    let cursor = 0
-    const refs = []
-    let refCursor = 0
+    const instanceHooks = new Map()
+    let activeKey = ''
+    let stateIdx = 0
+    let refIdx = 0
+
+    const getBucket = (key) => {
+      if (!instanceHooks.has(key)) {
+        instanceHooks.set(key, { states: [], refs: [] })
+      }
+      return instanceHooks.get(key)
+    }
 
     globalThis.__DSH_TEST_REACT__ = {
       createElement(type, props, ...children) {
         return { type, props: props ?? {}, children: children.flat() }
       },
+      memo(comp) {
+        return comp
+      },
       useState(init) {
-        const idx = cursor++
-        if (idx >= states.length) {
-          states.push(typeof init === 'function' ? init() : init)
+        const b = getBucket(activeKey)
+        const idx = stateIdx++
+        if (idx >= b.states.length) {
+          b.states.push(typeof init === 'function' ? init() : init)
         }
         return [
-          states[idx],
+          b.states[idx],
           (next) => {
-            states[idx] = typeof next === 'function' ? next(states[idx]) : next
+            b.states[idx] = typeof next === 'function' ? next(b.states[idx]) : next
           },
         ]
       },
@@ -2355,10 +2391,29 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
         return fn
       },
       useRef(init) {
-        const idx = refCursor++
-        if (idx >= refs.length) refs.push({ current: init })
-        return refs[idx]
+        const b = getBucket(activeKey)
+        const idx = refIdx++
+        if (idx >= b.refs.length) b.refs.push({ current: init })
+        return b.refs[idx]
       },
+    }
+
+    const expandTree = (node, path = 'root') => {
+      if (!node || typeof node !== 'object') return node
+      if (typeof node.type === 'function') {
+        activeKey = `${path}:${node.type.name || 'fn'}`
+        stateIdx = 0
+        refIdx = 0
+        const rendered = node.type(node.props)
+        return expandTree(rendered, activeKey)
+      }
+      if (Array.isArray(node.children)) {
+        return {
+          ...node,
+          children: node.children.map((ch, idx) => expandTree(ch, `${path}.${idx}`)),
+        }
+      }
+      return node
     }
 
     const findNodes = (node, pred, acc = []) => {
@@ -2389,11 +2444,7 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
       const appearance = registered.find((r) => r.spec.id === SETTINGS_SECTION_ID && r.spec.name === 'settings.section')
       assert.ok(appearance)
 
-      const renderOnce = () => {
-        cursor = 0
-        refCursor = 0
-        return appearance.comp()
-      }
+      const renderOnce = () => expandTree({ type: appearance.comp, props: {}, children: [] }, 'appearance')
 
       const tree1 = renderOnce()
       // 2 flagship cards with 120px mini previews
@@ -2401,6 +2452,11 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
       assert.equal(flagshipCards.length, 2)
       assert.deepEqual(flagshipCards.map((n) => n.props['data-flagship-card']), ['light-default', 'dark-default'])
       assert.match(UI_CSS, /\.dsh-os-mini-preview\s*\{[^}]*height:\s*120px;/s)
+
+      // Save button starts disabled when flagship theme has no edits (I1)
+      const saveBtn1 = findNodes(tree1, (n) => n.props?.['data-save-palette'] === 'true')[0]
+      assert.ok(saveBtn1)
+      assert.equal(saveBtn1.props.disabled, true, 'Save button must be disabled when flagship theme is unmodified')
 
       // Classic 8 starts collapsed with 8 color dots
       const classicToggle = findNodes(tree1, (n) => n.props?.['data-classic-toggle'] === 'true')[0]
@@ -2423,19 +2479,453 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
       const wcagRows = findNodes(tree2, (n) => Boolean(n.props?.['data-wcag-row']))
       assert.equal(wcagRows.length, 5)
 
-      // Invalid hex shows red-border data-invalid="true" without mutating draftPalette
+      // Invalid hex shows red-border data-invalid="true", disables Save, and does not mutate draftPalette (I4)
       const bgHexInput = findNodes(tree2, (n) => n.props?.['data-hex-input'] === 'bg')[0]
       const bgPickerBefore = findNodes(tree2, (n) => n.props?.['data-color-picker'] === 'bg')[0].props.value
       bgHexInput.props.onChange({ target: { value: '#zzzzzz' } })
       const tree3 = renderOnce()
       const bgHexAfter = findNodes(tree3, (n) => n.props?.['data-hex-input'] === 'bg')[0]
       const bgPickerAfter = findNodes(tree3, (n) => n.props?.['data-color-picker'] === 'bg')[0]
+      const saveBtn3 = findNodes(tree3, (n) => n.props?.['data-save-palette'] === 'true')[0]
       assert.equal(bgHexAfter.props['data-invalid'], 'true')
       assert.equal(bgHexAfter.props['aria-invalid'], 'true')
       assert.equal(bgPickerAfter.props.value, bgPickerBefore, 'Invalid hex must not overwrite applied palette')
+      assert.equal(saveBtn3.props.disabled, true, 'Invalid hex must disable Save button')
     } finally {
       if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
       else globalThis.__DSH_TEST_REACT__ = prevReact
     }
+  })
+})
+
+describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () => {
+  it('B1: rejects unreadable custom palettes on client & Host, skips unreadable local JSON, keeps legacy disk file readable via fallback, and guarantees quick accents across boundary backgrounds', async () => {
+    // 1. Three classic unreadable counterexamples (white-on-white + #777, black-on-black + #777, mid-gray accent)
+    const counterexamples = [
+      { appearance: 'light', bg: '#ffffff', bgElevated: '#f5f5f5', fg: '#ffffff', accent: '#777777' },
+      { appearance: 'dark', bg: '#000000', bgElevated: '#111111', fg: '#000000', accent: '#777777' },
+      { appearance: 'dark', bg: '#161618', bgElevated: '#111113', fg: '#ececee', accent: '#777777' },
+    ]
+    for (const bad of counterexamples) {
+      const check = validatePaletteContrast(derivePaletteTokens(bad))
+      assert.equal(check.ok, false, `expected contrast failure for ${JSON.stringify(bad)}`)
+      const stateCheck = validateAppearanceStateUpdate({
+        activeThemeId: CUSTOM_THEME_ID,
+        customPalette: bad,
+      })
+      assert.equal(stateCheck.ok, false, `Host validation must reject unreadable ${JSON.stringify(bad)}`)
+    }
+
+    // 2. Quick accent boundary luminance sweep (including #999999 dark base + ink-blue regression)
+    const boundaryBgs = ['#000000', '#161618', '#555555', '#777777', '#888888', '#999999', '#cccccc', '#fbfbf9', '#ffffff']
+    for (const bg of boundaryBgs) {
+      for (const appearance of ['dark', 'light']) {
+        for (const preset of QUICK_ACCENT_PRESETS) {
+          const hex = resolveQuickAccent(preset.lightHex, appearance, bg)
+          const rBg = contrastRatio(hex, bg)
+          const rFg = contrastRatio(pickAccentFg(hex), hex)
+          assert.ok(
+            rBg >= 3.0 && rFg >= 4.5,
+            `quick accent ${preset.id} on ${appearance}/${bg} -> ${hex} failed (accent/bg=${rBg.toFixed(3)}, fg/accent=${rFg.toFixed(3)})`,
+          )
+        }
+      }
+    }
+
+    // 3. Host HTTP rejects unreadable custom PUT with 400, skin-loader skips unreadable local JSON,
+    // and legacy unreadable persisted file is read back without deletion + rendered with safe fallback.
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-skins-b1-'))
+    let server = null
+    try {
+      const skinsDir = join(dir, 'skins')
+      await mkdir(skinsDir, { recursive: true })
+      await writeFile(
+        join(skinsDir, 'unreadable.json'),
+        JSON.stringify({
+          name: 'Unreadable White',
+          appearance: 'light',
+          bg: '#ffffff',
+          bgElevated: '#f5f5f5',
+          fg: '#ffffff',
+          accent: '#777777',
+        }),
+      )
+      const scanned = await scanLocalJsonThemes(skinsDir)
+      assert.equal(scanned.themes.length, 0)
+      assert.equal(scanned.skippedFiles.length, 1)
+      assert.match(scanned.skippedFiles[0].reason, /WCAG contrast/i)
+
+      // Seed a legacy unreadable custom palette directly on disk
+      const legacyPayload = {
+        version: 2,
+        activeThemeId: CUSTOM_THEME_ID,
+        customPalette: counterexamples[0],
+        background: null,
+        motion: 'standard',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      }
+      await writeFile(join(dir, STATE_FILENAME), JSON.stringify(legacyPayload))
+
+      const routes = new Map()
+      const { store } = applyHost(
+        {
+          webServer: {
+            register(route) {
+              routes.set(route.path, route.handler)
+              return () => {}
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        { dshHome: dir },
+      )
+
+      // Legacy file is still readable without deleting/corrupting disk file
+      const loadedLegacy = await store.getState()
+      assert.equal(loadedLegacy.activeThemeId, CUSTOM_THEME_ID)
+      assert.equal(loadedLegacy.customPalette?.bg, '#ffffff')
+
+      // Client render fallback safely uses flagship light-default tokens instead of white-on-white
+      const fallbackRes = resolveRenderablePaletteTokens(counterexamples[0], { enforceReadableFallback: true })
+      assert.equal(fallbackRes.fellBack, true)
+      assert.equal(fallbackRes.tokens.bg, '#fbfbf9')
+      assert.equal(fallbackRes.tokens.fg, '#1c1b19')
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const base = `http://127.0.0.1:${server.address().port}`
+
+      for (const bad of counterexamples) {
+        const res = await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ activeThemeId: CUSTOM_THEME_ID, customPalette: bad }),
+        })
+        assert.equal(res.status, 400, `Host PUT /state must return 400 for unreadable palette ${JSON.stringify(bad)}`)
+      }
+    } finally {
+      if (server) await new Promise((r) => server.close(r))
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('B2 + I9: incremental motion update preserves Host local-my & legacy 0.45 background opacity, and delayed startup GET never reverts rapid motion toggles', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-skins-b2-i9-'))
+    let server = null
+    const prevDoc = globalThis.document
+    const prevStorage = globalThis.localStorage
+    const prevWindow = globalThis.window
+    const prevReact = globalThis.__DSH_TEST_REACT__
+    const prevFetch = globalThis.fetch
+
+    try {
+      // Seed Host disk state with activeThemeId='local-my' + legacy opacity=0.45 + motion='standard'
+      await writeFile(
+        join(dir, STATE_FILENAME),
+        JSON.stringify({
+          version: 2,
+          activeThemeId: 'local-my',
+          customPalette: null,
+          background: {
+            fileName: 'custom-bg-1122334455667788.png',
+            mimeType: 'image/png',
+            revision: '1122334455667788',
+            opacity: 0.45,
+            blurPx: 0,
+            surfaceOpacity: 0.88,
+          },
+          motion: 'standard',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }),
+      )
+
+      const routes = new Map()
+      const { store } = applyHost(
+        {
+          webServer: {
+            register(route) {
+              routes.set(route.path, route.handler)
+              return () => {}
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        { dshHome: dir },
+      )
+      // Reading legacy disk state preserves 0.45 verbatim
+      const initialDisk = await store.getState()
+      assert.equal(initialDisk.activeThemeId, 'local-my')
+      assert.equal(initialDisk.background?.opacity, 0.45)
+      assert.equal(BG_LEGACY_OPACITY_MAX, 0.45)
+      assert.equal(BG_OPACITY_MAX, 0.4)
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const base = `http://127.0.0.1:${server.address().port}`
+      const realFetch = globalThis.fetch
+
+      // Controlled delayed startup GET mock backed by the real Host server!
+      let releaseDelayedStartupGet = null
+      let startupGetCaptured = false
+      const putPayloads = []
+
+      __resetOfflineSkinsSyncStateForTest()
+      const emptyStorageMap = new Map()
+      const liveDoc = createMockDocument()
+      const liveListeners = new Map()
+      globalThis.document = liveDoc
+      globalThis.localStorage = {
+        getItem: (k) => emptyStorageMap.get(k) ?? null,
+        setItem: (k, v) => emptyStorageMap.set(k, String(v)),
+        removeItem: (k) => emptyStorageMap.delete(k),
+      }
+      globalThis.window = {
+        addEventListener(type, fn) {
+          if (!liveListeners.has(type)) liveListeners.set(type, new Set())
+          liveListeners.get(type).add(fn)
+        },
+        removeEventListener(type, fn) {
+          liveListeners.get(type)?.delete(fn)
+        },
+        dispatchEvent(ev) {
+          for (const fn of liveListeners.get(ev.type) ?? []) fn(ev)
+          return true
+        },
+      }
+      globalThis.fetch = async (url, init) => {
+        const u = String(url)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (u.endsWith('/state') && method === 'GET' && !startupGetCaptured) {
+          startupGetCaptured = true
+          // Read stale snapshot BEFORE user clicks toggle, then hold response until after toggles finish
+          const staleResp = await realFetch(`${base}${API_STATE_PATH}`)
+          const staleText = await staleResp.text()
+          await new Promise((resolve) => {
+            releaseDelayedStartupGet = resolve
+          })
+          return new Response(staleText, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        if (u.endsWith('/state') && (method === 'PUT' || method === 'PATCH')) {
+          putPayloads.push(JSON.parse(String(init.body)))
+          return realFetch(`${base}${API_STATE_PATH}`, {
+            method,
+            headers: { 'content-type': 'application/json' },
+            body: init.body,
+          })
+        }
+        if (u.includes('/background/current')) {
+          return new Response(null, { status: 200 })
+        }
+        if (u.endsWith('/catalog')) {
+          return realFetch(`${base}${API_CATALOG_PATH}`)
+        }
+        return new Response('{}', { status: 404 })
+      }
+
+      let motionState = null
+      let hasState = false
+      const cleanups = []
+      globalThis.__DSH_TEST_REACT__ = {
+        createElement(type, props, ...children) {
+          return { type, props: props ?? {}, children }
+        },
+        useState(init) {
+          if (!hasState) {
+            motionState = typeof init === 'function' ? init() : init
+            hasState = true
+          }
+          return [
+            motionState,
+            (next) => {
+              motionState = typeof next === 'function' ? next(motionState) : next
+            },
+          ]
+        },
+        useEffect(fn) {
+          const c = fn()
+          if (typeof c === 'function') cleanups.push(c)
+        },
+        useCallback(fn) {
+          return fn
+        },
+      }
+
+      const registered = []
+      applyClient({
+        slots: {
+          inject(_name, fn) {
+            fn()
+          },
+          register(spec, comp) {
+            registered.push({ spec, comp })
+          },
+        },
+        locale: {
+          getSnapshot: () => ({ active: 'zh' }),
+          register() {},
+        },
+      })
+
+      // Wait until startup GET is parked in flight
+      await new Promise((r) => setTimeout(r, 20))
+      assert.equal(startupGetCaptured, true)
+
+      const motionRow = registered.find((r) => r.spec.id === MOTION_SETTING_ID)
+      const tree = motionRow.comp()
+      const [stdBtn, offBtn] = tree.children[1].children
+
+      // Rapid consecutive toggles while startup GET is still in flight: off -> standard -> off
+      offBtn.props.onClick()
+      stdBtn.props.onClick()
+      offBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 40))
+
+      // Every motion PUT must be incremental `{ motion }` only — never sending `activeThemeId: 'dark-default'`
+      assert.deepEqual(putPayloads, [{ motion: 'off' }, { motion: 'standard' }, { motion: 'off' }])
+
+      // Host MUST still have activeThemeId='local-my', legacy opacity=0.45, and final motion='off'
+      const afterToggleHost = await store.getState()
+      assert.equal(afterToggleHost.activeThemeId, 'local-my')
+      assert.equal(afterToggleHost.background?.opacity, 0.45, 'toggling motion must never truncate legacy 0.45 opacity')
+      assert.equal(afterToggleHost.motion, 'off')
+      assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')
+      assert.equal(emptyStorageMap.get(MOTION_STORAGE_KEY), 'off')
+
+      // Now release the stale delayed startup GET (which carried motion='standard')
+      releaseDelayedStartupGet()
+      await new Promise((r) => setTimeout(r, 30))
+
+      // Stale GET MUST NOT revert data-motion or localStorage back to 'standard'
+      assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')
+      assert.equal(emptyStorageMap.get(MOTION_STORAGE_KEY), 'off')
+
+      // Rendering legacy 0.45 opacity preserves 0.45 in CSS variable
+      applyCustomBackgroundToDocument(liveDoc, afterToggleHost.background)
+      assert.equal(liveDoc.documentElement.style.getPropertyValue('--dsh-custom-bg-opacity'), '0.45')
+
+      // Updating blurPx alone preserves legacy 0.45; explicitly updating opacity clamps to 0.40
+      const blurOnlyRes = await realFetch(`${base}${API_STATE_PATH}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ background: { blurPx: 6 } }),
+      })
+      assert.equal(blurOnlyRes.status, 200)
+      assert.equal((await blurOnlyRes.json()).background.opacity, 0.45)
+
+      const activeSliderRes = await realFetch(`${base}${API_STATE_PATH}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ background: { opacity: 0.55 } }),
+      })
+      assert.equal(activeSliderRes.status, 200)
+      assert.equal((await activeSliderRes.json()).background.opacity, 0.4)
+
+      for (const c of cleanups) c()
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document
+      else globalThis.document = prevDoc
+      if (prevStorage === undefined) delete globalThis.localStorage
+      else globalThis.localStorage = prevStorage
+      if (prevWindow === undefined) delete globalThis.window
+      else globalThis.window = prevWindow
+      if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+      else globalThis.__DSH_TEST_REACT__ = prevReact
+      if (prevFetch === undefined) delete globalThis.fetch
+      else globalThis.fetch = prevFetch
+      if (server) await new Promise((r) => server.close(r))
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('B3.3 + I7 + I8 + I9: verifies motion-off peek selector, attachment spinner/drop-mask guardrails, nested step-process exclusion, and custom-bg CSS cascade specificity', () => {
+    // B3.3: peek transition is gated on html:not([data-motion="off"])
+    assert.match(MINIMAL_SHELL_CSS, /html:not\(\[data-motion="off"\]\)\[data-dsh-peek-shell="true"\]/)
+    assert.ok(
+      !/html\[data-dsh-peek-shell="true"\][^{]*\{[^}]*transition:\s*opacity/s.test(MINIMAL_SHELL_CSS),
+      'unconditional peek rule must not set transition: opacity !important when data-motion="off"',
+    )
+
+    // I7: VDI default guardrails cover upstream attachment spinners & drop-overlay fade-in without hardcoding CSS hashes
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] [class*="_spinner"]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] [role="status"][class*="_mask"]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] [data-dsh-boot-spinner]'))
+
+    // I8: 760px padding selector excludes nested [data-step-process-body] & [data-step-process-content]
+    assert.ok(
+      MINIMAL_SHELL_CSS.includes(
+        ':not([data-step-process-body]):not([class*="embeddedBody"]):has(> [data-chat-flow]:not([data-step-process-content]))',
+      ),
+    )
+
+    // I9: CUSTOM_BACKGROUND_CSS includes darwin+dark high-specificity selectors and trails builtin themes in renderAllBuiltinThemesCss()
+    assert.ok(
+      CUSTOM_BACKGROUND_CSS.includes(
+        'html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body[data-ds-dark-theme]',
+      ),
+    )
+    const allCss = renderAllBuiltinThemesCss()
+    assert.ok(
+      allCss.lastIndexOf('data-dsh-bg="custom"') > allCss.lastIndexOf('data-dsh-theme="dark-default"'),
+      'CUSTOM_BACKGROUND_CSS must appear after builtin theme rules so color-mix() wins the cascade',
+    )
+  })
+
+  it('I1 + I2: resolves active palette across builtin/custom/local JSON and preserves flagship hand-tuned tokens via sameCorePalette', () => {
+    const paper = getBuiltinThemeById('light-default')
+    assert.ok(paper)
+    const matched = findMatchingBuiltinTheme({
+      appearance: paper.appearance,
+      bg: paper.bg.toUpperCase(),
+      bgElevated: paper.bgElevated,
+      fg: paper.fg,
+      accent: paper.accent,
+    })
+    assert.equal(matched?.id, 'light-default')
+    assert.equal(sameCorePalette(paper, matched), true)
+
+    const localThemes = [
+      {
+        id: 'local-my',
+        name: 'My Local',
+        fileName: 'my.json',
+        appearance: 'dark',
+        bg: '#141a1e',
+        bgElevated: '#0f1418',
+        fg: '#e4eef5',
+        accent: '#56b6c2',
+      },
+    ]
+    const resolved = resolveActiveCorePalette(
+      { activeThemeId: 'local-my', customPalette: null },
+      localThemes,
+    )
+    assert.deepEqual(resolved, {
+      appearance: 'dark',
+      bg: '#141a1e',
+      bgElevated: '#0f1418',
+      fg: '#e4eef5',
+      accent: '#56b6c2',
+    })
   })
 })

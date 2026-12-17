@@ -386,10 +386,65 @@ function applyRgbFloor(candidateHex: string, floorHex: string): string {
   })
 }
 
+export interface PaletteContrastFailure {
+  readonly id: 'fgBg' | 'fg2Bg' | 'accentFg' | 'accentBg'
+  readonly ratio: number
+  readonly minRatio: 3 | 4.5
+}
+
+export type PaletteContrastValidationResult =
+  | { readonly ok: true; readonly failures: readonly [] }
+  | {
+      readonly ok: false
+      readonly failures: readonly PaletteContrastFailure[]
+      readonly error: string
+    }
+
+/**
+ * Validate the 4 hard WCAG readability gates on final quantized hex tokens:
+ * - Primary text (`fg` / `bg`) >= 4.5:1
+ * - Secondary text (`fg2` / `bg`) >= 4.5:1
+ * - Accent button label (`accentFg` / `accent`) >= 4.5:1
+ * - Accent interactive control (`accent` / `bg`) >= 3.0:1
+ */
+export function validatePaletteContrast(tokens: DerivedPaletteTokens): PaletteContrastValidationResult {
+  const checks: ReadonlyArray<readonly [PaletteContrastFailure['id'], number, 3 | 4.5, string]> = [
+    ['fgBg', contrastRatio(tokens.fg, tokens.bg), 4.5, 'Primary text contrast (fg/bg) must be >= 4.5:1'],
+    ['fg2Bg', contrastRatio(tokens.fg2, tokens.bg), 4.5, 'Secondary text contrast (fg2/bg) must be >= 4.5:1'],
+    ['accentFg', contrastRatio(tokens.accentFg, tokens.accent), 4.5, 'Accent label contrast (accentFg/accent) must be >= 4.5:1'],
+    ['accentBg', contrastRatio(tokens.accent, tokens.bg), 3, 'Accent visibility contrast (accent/bg) must be >= 3.0:1'],
+  ]
+  const failures: PaletteContrastFailure[] = []
+  const reasons: string[] = []
+  for (const [id, ratio, minRatio, label] of checks) {
+    if (ratio < minRatio) {
+      failures.push({ id, ratio, minRatio })
+      reasons.push(`${label} (got ${ratio.toFixed(2)}:1)`)
+    }
+  }
+  if (failures.length === 0) {
+    return { ok: true, failures: [] }
+  }
+  return {
+    ok: false,
+    failures,
+    error: `Palette fails WCAG contrast baseline: ${reasons.join('; ')}`,
+  }
+}
+
+export function isPaletteReadable(palette: CorePalette): boolean {
+  return validatePaletteContrast(derivePaletteTokens(palette)).ok
+}
+
 /**
  * Resolve one of the 5 quick accents for a given theme polarity & background:
- * on dark bases, automatically lifts lightness to OKLCH `L = 0.76` while
- * verifying both `accent / bg >= 3.0` and `accentFg / accent >= 4.5`.
+ * - On dark bases, starts at OKLCH `L = 0.76` and searches upward first, then
+ *   searches downward across the safe lightness range if the upper bound cannot
+ *   satisfy both `accent / bg >= 3.0` and `accentFg / accent >= 4.5` (e.g. bright
+ *   mid-gray custom bases like `#999999`).
+ * - On light bases, keeps the hand-picked accent when valid, otherwise searches
+ *   downward then upward.
+ * - Guarantees the returned hex strictly passes both contrast thresholds.
  */
 export function resolveQuickAccent(
   baseLightHex: string,
@@ -397,30 +452,56 @@ export function resolveQuickAccent(
   bgHex?: string,
 ): string {
   const norm = normalizeHex(baseLightHex) ?? '#2f5bd8'
-  const bg = bgHex ? (normalizeHex(bgHex) ?? (appearance === 'dark' ? '#161618' : '#fbfbf9')) : (appearance === 'dark' ? '#161618' : '#fbfbf9')
-  if (appearance === 'light') {
-    const baseFg = pickAccentFg(norm)
-    if (contrastRatio(norm, bg) >= 3.0 && contrastRatio(baseFg, norm) >= 4.5) {
-      return norm
-    }
-    const lch = hexToOklch(norm)
-    let L = lch.L
-    let candidate = norm
-    while ((contrastRatio(candidate, bg) < 3.0 || contrastRatio(pickAccentFg(candidate), candidate) < 4.5) && L > 0.25) {
-      L = Math.max(0.25, Number((L - 0.02).toFixed(4)))
-      candidate = oklchToHex({ L, C: lch.C, H: lch.H })
-    }
-    return candidate
-  }
+  const bg = bgHex
+    ? (normalizeHex(bgHex) ?? (appearance === 'dark' ? '#161618' : '#fbfbf9'))
+    : (appearance === 'dark' ? '#161618' : '#fbfbf9')
+  const passes = (hex: string): boolean =>
+    contrastRatio(hex, bg) >= 3.0 && contrastRatio(pickAccentFg(hex), hex) >= 4.5
 
   const lch = hexToOklch(norm)
-  let L = 0.76
-  let candidate = oklchToHex({ L, C: lch.C, H: lch.H })
-  while ((contrastRatio(candidate, bg) < 3.0 || contrastRatio(pickAccentFg(candidate), candidate) < 4.5) && L < 0.92) {
-    L = Math.min(0.92, Number((L + 0.02).toFixed(4)))
-    candidate = oklchToHex({ L, C: lch.C, H: lch.H })
+
+  const searchRange = (startL: number, endL: number, step: number, chroma: number): string | null => {
+    const dir = endL >= startL ? 1 : -1
+    const absStep = Math.abs(step)
+    const maxSteps = Math.ceil(Math.abs(endL - startL) / absStep) + 1
+    for (let i = 0; i <= maxSteps; i += 1) {
+      const rawL = startL + dir * i * absStep
+      const L = dir > 0 ? Math.min(endL, rawL) : Math.max(endL, rawL)
+      const candidate = oklchToHex({ L, C: chroma, H: lch.H })
+      if (passes(candidate)) {
+        return candidate
+      }
+      if ((dir > 0 && L >= endL) || (dir < 0 && L <= endL)) break
+    }
+    return null
   }
-  return candidate
+
+  if (appearance === 'light') {
+    if (passes(norm)) return norm
+    for (const scale of [1, 0.75, 0.5, 0.25, 0]) {
+      const c = lch.C * scale
+      const hitDown = searchRange(Math.min(lch.L, 0.7), 0.08, 0.01, c)
+      if (hitDown) return hitDown
+      const hitUp = searchRange(Math.max(lch.L, 0.72), 0.98, 0.01, c)
+      if (hitUp) return hitUp
+    }
+  } else {
+    for (const scale of [1, 0.75, 0.5, 0.25, 0]) {
+      const c = lch.C * scale
+      const hitUp = searchRange(0.76, 0.98, 0.01, c)
+      if (hitUp) return hitUp
+      const hitDown = searchRange(0.74, 0.08, 0.01, c)
+      if (hitDown) return hitDown
+    }
+  }
+
+  // Mathematical fallback: either #ffffff or #111111 always achieves >= 4.58:1 against any bg
+  // and >= 18.88:1 against its opposite accentFg.
+  const whiteRatio = contrastRatio('#ffffff', bg)
+  const darkRatio = contrastRatio('#111111', bg)
+  const fallback = whiteRatio >= darkRatio ? '#ffffff' : '#111111'
+  if (passes(fallback)) return fallback
+  return whiteRatio >= darkRatio ? '#ffffff' : '#000000'
 }
 
 /**

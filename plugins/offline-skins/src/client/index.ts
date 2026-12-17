@@ -28,6 +28,7 @@ import {
   normalizeHex,
   resolveQuickAccent,
   validateCorePalette,
+  validatePaletteContrast,
   wcagGrade,
   type CorePalette,
   type DerivedPaletteTokens,
@@ -108,6 +109,36 @@ interface ReactLike {
   useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
   useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]): T
   useRef<T>(init: T): { current: T }
+  memo?<T>(component: T): T
+}
+
+function memoizeComponent<T>(React: ReactLike, component: T): T {
+  return typeof React.memo === 'function' ? React.memo(component) : component
+}
+
+// Shared monotonic mutation generations across boot reconciliation, settings mount GET,
+// theme/background saves, and incremental motion toggles so delayed GET responses never
+// overwrite newer user actions and rapid motion toggles serialize cleanly to Host.
+let sharedThemeMutationGen = 0
+let sharedMotionMutationGen = 0
+let sharedMotionRequestSeq = 0
+let sharedMotionSyncQueue: Promise<void> = Promise.resolve()
+
+export function __resetOfflineSkinsSyncStateForTest(): void {
+  sharedThemeMutationGen = 0
+  sharedMotionMutationGen = 0
+  sharedMotionRequestSeq = 0
+  sharedMotionSyncQueue = Promise.resolve()
+}
+
+export function getOfflineSkinsSyncGenerations(): {
+  readonly themeGen: number
+  readonly motionGen: number
+} {
+  return {
+    themeGen: sharedThemeMutationGen,
+    motionGen: sharedMotionMutationGen,
+  }
 }
 
 function getReact(): ReactLike {
@@ -319,6 +350,22 @@ export function writeStoredAppearance(
   }
 }
 
+function patchStoredMotionIfPresent(
+  mode: MotionPreference,
+  storage: StorageLike | null = getLocalStorage(),
+): void {
+  if (!storage) return
+  try {
+    const rawV2 = storage.getItem(STORAGE_KEY_V2)
+    if (!rawV2) return
+    const parsed = JSON.parse(rawV2) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    storage.setItem(STORAGE_KEY_V2, JSON.stringify({ ...parsed, motion: mode }))
+  } catch {
+    // Ignore storage errors
+  }
+}
+
 function applyStoredToDocument(
   doc: DocumentLike | undefined,
   state: StoredClientAppearance,
@@ -326,11 +373,11 @@ function applyStoredToDocument(
 ): void {
   if (!doc) return
   if (state.activeThemeId === CUSTOM_THEME_ID && state.customPalette) {
-    applyCustomPalette(doc, state.customPalette)
+    applyCustomPalette(doc, state.customPalette, { enforceReadableFallback: true })
   } else if (state.activeThemeId.startsWith('local-')) {
     const found = localThemes.find((lt) => lt.id === state.activeThemeId)
     if (found) {
-      applyPaletteTheme(doc, found.id, found)
+      applyPaletteTheme(doc, found.id, found, { enforceReadableFallback: true })
     } else {
       applyBuiltinTheme(doc, state.activeThemeId)
     }
@@ -369,7 +416,7 @@ function showFloatingToast(doc: Document | undefined, message: string): void {
   }, 3200)
 }
 
-function sameCorePalette(a: CorePalette, b: CorePalette): boolean {
+export function sameCorePalette(a: CorePalette, b: CorePalette): boolean {
   return (
     a.appearance === b.appearance &&
     a.bg.toLowerCase() === b.bg.toLowerCase() &&
@@ -377,6 +424,46 @@ function sameCorePalette(a: CorePalette, b: CorePalette): boolean {
     a.fg.toLowerCase() === b.fg.toLowerCase() &&
     a.accent.toLowerCase() === b.accent.toLowerCase()
   )
+}
+
+export function findMatchingBuiltinTheme(palette: CorePalette): BuiltinThemeDefinition | null {
+  return BUILTIN_THEMES.find((bt) => sameCorePalette(bt, palette)) ?? null
+}
+
+export function resolveActiveCorePalette(
+  state: Pick<StoredClientAppearance, 'activeThemeId' | 'customPalette'>,
+  localThemes: readonly LocalJsonThemeView[] = [],
+): CorePalette {
+  if (state.activeThemeId === CUSTOM_THEME_ID && state.customPalette) {
+    return state.customPalette
+  }
+  if (state.activeThemeId.startsWith('local-')) {
+    const foundLocal = localThemes.find((lt) => lt.id === state.activeThemeId)
+    if (foundLocal) {
+      return {
+        appearance: foundLocal.appearance,
+        bg: foundLocal.bg,
+        bgElevated: foundLocal.bgElevated,
+        fg: foundLocal.fg,
+        accent: foundLocal.accent,
+      }
+    }
+  }
+  const activeBuiltin =
+    getBuiltinThemeById(state.activeThemeId) ?? getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
+  return {
+    appearance: activeBuiltin.appearance,
+    bg: activeBuiltin.bg,
+    bgElevated: activeBuiltin.bgElevated,
+    fg: activeBuiltin.fg,
+    accent: activeBuiltin.accent,
+  }
+}
+
+function resolveTokensForPalette(palette: CorePalette): DerivedPaletteTokens {
+  const matched = findMatchingBuiltinTheme(palette)
+  if (matched) return matched.tokens
+  return derivePaletteTokens(palette)
 }
 
 export const UI_CSS = `
@@ -983,14 +1070,31 @@ export const UI_CSS = `
 .dsh-os-btn:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
 }
+.dsh-os-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
 .dsh-os-btn-primary {
   background: var(--dsh-accent, #2f5bd8);
   color: var(--dsh-accent-fg, #ffffff);
   border-color: transparent;
 }
-.dsh-os-btn-primary:hover {
+.dsh-os-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
   background: var(--dsh-accent, #2f5bd8);
+}
+.dsh-os-save-status {
+  font-size: 11.5px;
+  margin-right: auto;
+}
+.dsh-os-save-status[data-kind="error"] {
+  color: var(--dsh-danger, #c0392f);
+}
+.dsh-os-save-status[data-kind="local-only"] {
+  color: var(--dsh-warn, #9a5b07);
+}
+.dsh-os-save-status[data-kind="saved"] {
+  color: var(--dsh-ok, #2f7d4f);
 }
 .dsh-os-seg {
   display: inline-flex;
@@ -1103,43 +1207,1154 @@ function PaletteSectionIcon(props: { readonly size?: number; readonly active?: b
   )
 }
 
+type SaveStatusState =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'saved' }
+  | { readonly kind: 'local-only'; readonly message: string }
+  | { readonly kind: 'error'; readonly message: string }
+
+interface FlagshipCardsProps {
+  readonly locale: SupportedLocale
+  readonly themes: readonly BuiltinThemeDefinition[]
+  readonly activeThemeId: string
+  readonly dirty: boolean
+  readonly onSelect: (id: string, palette: CorePalette) => void
+}
+
+interface ClassicPresetsProps {
+  readonly locale: SupportedLocale
+  readonly classicThemes: readonly BuiltinThemeDefinition[]
+  readonly classicLightPresets: readonly BuiltinThemeDefinition[]
+  readonly classicDarkPresets: readonly BuiltinThemeDefinition[]
+  readonly activeThemeId: string
+  readonly dirty: boolean
+  readonly onSelect: (id: string, palette: CorePalette) => void
+}
+
+interface QuickAccentBarProps {
+  readonly locale: SupportedLocale
+  readonly baseAppearance: ThemeAppearance
+  readonly baseBg: string
+  readonly activeAccent: string
+  readonly onSelectQuickAccent: (baseLightHex: string) => void
+  readonly onResetDefault: () => void
+}
+
+interface BackgroundImageCardProps {
+  readonly locale: SupportedLocale
+  readonly bgDraft: ClientCustomBackground | null
+  readonly bgUploading: boolean
+  readonly bgError: string | null
+  readonly onFileSelected: (file: File | null | undefined) => void
+  readonly onClear: () => void
+  readonly onSliderChange: (patch: Partial<Pick<ClientCustomBackground, 'opacity' | 'blurPx' | 'surfaceOpacity'>>) => void
+  readonly onSliderCommit: () => void
+  readonly onMissingFallback: () => void
+}
+
+interface LocalThemesSectionProps {
+  readonly locale: SupportedLocale
+  readonly localThemes: readonly LocalJsonThemeView[]
+  readonly skippedFiles: readonly SkippedSkinFileView[]
+  readonly localTruncated: boolean
+  readonly activeThemeId: string
+  readonly dirty: boolean
+  readonly onSelect: (id: string, palette: CorePalette) => void
+}
+
+interface PaletteEditorProps {
+  readonly locale: SupportedLocale
+  readonly baselinePalette: CorePalette
+  readonly syncToken: number
+  readonly saving: boolean
+  readonly saveStatus: SaveStatusState
+  readonly liveDraftRef: { current: CorePalette }
+  readonly onDirtyChange: (dirty: boolean) => void
+  readonly onPreviewPalette: (palette: CorePalette) => void
+  readonly onSavePalette: (palette: CorePalette) => void
+  readonly onResetDefault: () => void
+  readonly onClearSaveStatus: () => void
+}
+
+interface SectionSubcomponents {
+  readonly React: ReactLike
+  readonly FlagshipCards: (props: FlagshipCardsProps) => unknown
+  readonly ClassicPresetsCollapsible: (props: ClassicPresetsProps) => unknown
+  readonly QuickAccentBar: (props: QuickAccentBarProps) => unknown
+  readonly BackgroundImageCard: (props: BackgroundImageCardProps) => unknown
+  readonly LocalThemesSection: (props: LocalThemesSectionProps) => unknown
+  readonly PaletteEditor: (props: PaletteEditorProps) => unknown
+}
+
+const COLOR_FIELD_DEFS: ReadonlyArray<readonly ['bg' | 'bgElevated' | 'fg' | 'accent', OfflineSkinsLocaleKey]> = [
+  ['bg', 'editor.colorBg'],
+  ['bgElevated', 'editor.colorBgElevated'],
+  ['fg', 'editor.colorFg'],
+  ['accent', 'editor.colorAccent'],
+]
+
+function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
+  const FlagshipCards = memoizeComponent(React, function FlagshipCards(props: FlagshipCardsProps): unknown {
+    const { locale, themes, activeThemeId, dirty, onSelect } = props
+    return React.createElement(
+      'div',
+      null,
+      React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.flagshipGroup')),
+      React.createElement(
+        'div',
+        { className: 'dsh-os-flagship-grid' },
+        ...themes.map((theme) => {
+          const active = !dirty && activeThemeId === theme.id
+          const tk = theme.tokens
+          const bubbleBg = theme.appearance === 'light' ? tk.sunken : tk.raised
+          return React.createElement(
+            'button',
+            {
+              key: theme.id,
+              type: 'button',
+              className: 'dsh-os-flagship-card',
+              'data-flagship-card': theme.id,
+              'data-active': active ? 'true' : undefined,
+              onClick: () =>
+                onSelect(theme.id, {
+                  appearance: theme.appearance,
+                  bg: theme.bg,
+                  bgElevated: theme.bgElevated,
+                  fg: theme.fg,
+                  accent: theme.accent,
+                }),
+            },
+            React.createElement(
+              'div',
+              {
+                className: 'dsh-os-mini-preview',
+                style: { background: tk.bg, borderBottomColor: tk.line },
+              },
+              React.createElement(
+                'div',
+                {
+                  className: 'dsh-os-mini-side',
+                  style: { background: tk.side, borderRight: `1px solid ${tk.line}` },
+                },
+                React.createElement(
+                  'div',
+                  { className: 'dsh-os-mini-brand' },
+                  React.createElement('span', { className: 'dsh-os-mini-logo', style: { background: tk.fg } }),
+                  React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '52%', background: tk.fg2 } }),
+                ),
+                React.createElement('span', {
+                  className: 'dsh-os-mini-bar',
+                  style: { width: '84%', height: '14px', borderRadius: '4px', background: tk.active },
+                }),
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '70%', background: tk.line2 } }),
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '60%', background: tk.line } }),
+              ),
+              React.createElement(
+                'div',
+                { className: 'dsh-os-mini-main', style: { background: tk.bg } },
+                React.createElement(
+                  'div',
+                  { className: 'dsh-os-mini-flow' },
+                  React.createElement(
+                    'div',
+                    {
+                      className: 'dsh-os-mini-bubble',
+                      style: { background: bubbleBg, border: `1px solid ${tk.line}` },
+                    },
+                    React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '78%', background: tk.fg2 } }),
+                  ),
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-os-mini-reply' },
+                    React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '88%', background: tk.fg } }),
+                    React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '66%', background: tk.fg2 } }),
+                  ),
+                  React.createElement(
+                    'div',
+                    {
+                      className: 'dsh-os-mini-code',
+                      style: { background: tk.sunken, border: `1px solid ${tk.line}` },
+                    },
+                    React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '16%', background: tk.fg3 } }),
+                    React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '48%', background: tk.accentText } }),
+                  ),
+                ),
+                React.createElement(
+                  'div',
+                  {
+                    className: 'dsh-os-mini-composer',
+                    style: { background: tk.raised, border: `1px solid ${tk.line2}` },
+                  },
+                  React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '42%', background: tk.fg3 } }),
+                  React.createElement('span', { className: 'dsh-os-mini-send', style: { background: tk.accent } }),
+                ),
+              ),
+            ),
+            React.createElement(
+              'div',
+              { className: 'dsh-os-flagship-foot' },
+              React.createElement(
+                'div',
+                { className: 'dsh-os-card-head' },
+                React.createElement('span', null, locale === 'zh' ? theme.nameZh : theme.name),
+                active
+                  ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
+                  : null,
+              ),
+              React.createElement(
+                'div',
+                { className: 'dsh-os-flagship-desc' },
+                locale === 'zh' ? theme.descriptionZh : theme.description,
+              ),
+            ),
+          )
+        }),
+      ),
+    )
+  })
+
+  const ClassicPresetsCollapsible = memoizeComponent(
+    React,
+    function ClassicPresetsCollapsible(props: ClassicPresetsProps): unknown {
+      const { locale, classicThemes, classicLightPresets, classicDarkPresets, activeThemeId, dirty, onSelect } = props
+      const [classicOpen, setClassicOpen] = React.useState(false)
+      const activeClassicTheme = !dirty
+        ? classicThemes.find((x) => x.id === activeThemeId) ?? null
+        : null
+
+      const renderPresetCard = (theme: BuiltinThemeDefinition) => {
+        const active = !dirty && activeThemeId === theme.id
+        return React.createElement(
+          'button',
+          {
+            key: theme.id,
+            type: 'button',
+            className: 'dsh-os-card',
+            'data-classic-card': theme.id,
+            'data-active': active ? 'true' : undefined,
+            onClick: () =>
+              onSelect(theme.id, {
+                appearance: theme.appearance,
+                bg: theme.bg,
+                bgElevated: theme.bgElevated,
+                fg: theme.fg,
+                accent: theme.accent,
+              }),
+          },
+          React.createElement(
+            'div',
+            { className: 'dsh-os-swatches' },
+            React.createElement('span', { style: { background: theme.bg } }),
+            React.createElement('span', { style: { background: theme.bgElevated } }),
+            React.createElement('span', { style: { background: theme.fg } }),
+            React.createElement('span', { style: { background: theme.accent } }),
+          ),
+          React.createElement(
+            'div',
+            { className: 'dsh-os-card-head' },
+            React.createElement('span', null, locale === 'zh' ? theme.nameZh : theme.name),
+            active
+              ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
+              : null,
+          ),
+        )
+      }
+
+      return React.createElement(
+        'div',
+        { className: 'dsh-os-classic-box', 'data-classic-presets': 'true' },
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-os-classic-toggle',
+            'data-classic-toggle': 'true',
+            'aria-expanded': classicOpen ? 'true' : 'false',
+            onClick: () => setClassicOpen((v) => !v),
+          },
+          React.createElement('span', null, t(locale, 'panel.classicSummary')),
+          React.createElement(
+            'span',
+            { className: 'dsh-os-classic-right' },
+            activeClassicTheme
+              ? React.createElement(
+                  'span',
+                  { className: 'dsh-os-badge' },
+                  locale === 'zh' ? activeClassicTheme.nameZh : activeClassicTheme.name,
+                )
+              : null,
+            !classicOpen
+              ? React.createElement(
+                  'span',
+                  { className: 'dsh-os-dot-strip', 'aria-hidden': 'true' },
+                  ...classicThemes.map((ct) =>
+                    React.createElement('span', {
+                      key: ct.id,
+                      className: 'dsh-os-dot',
+                      style: {
+                        background: `linear-gradient(135deg, ${ct.bg} 55%, ${ct.accent} 55%)`,
+                      },
+                    }),
+                  ),
+                )
+              : null,
+            React.createElement('span', { 'aria-hidden': 'true' }, classicOpen ? '▾' : '▸'),
+          ),
+        ),
+        classicOpen
+          ? React.createElement(
+              'div',
+              { className: 'dsh-os-classic-body' },
+              React.createElement(
+                'div',
+                null,
+                React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.classicLightGroup')),
+                React.createElement('div', { className: 'dsh-os-classic-grid' }, ...classicLightPresets.map(renderPresetCard)),
+              ),
+              React.createElement(
+                'div',
+                null,
+                React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.classicDarkGroup')),
+                React.createElement('div', { className: 'dsh-os-classic-grid' }, ...classicDarkPresets.map(renderPresetCard)),
+              ),
+            )
+          : null,
+      )
+    },
+  )
+
+  const QuickAccentBar = memoizeComponent(React, function QuickAccentBar(props: QuickAccentBarProps): unknown {
+    const { locale, baseAppearance, baseBg, activeAccent, onSelectQuickAccent, onResetDefault } = props
+    return React.createElement(
+      'div',
+      { className: 'dsh-os-accent-bar', 'data-quick-accents': 'true' },
+      React.createElement(
+        'div',
+        { className: 'dsh-os-accent-group' },
+        React.createElement('span', { className: 'dsh-os-accent-label' }, t(locale, 'panel.accentLabel')),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-accent-pills', role: 'group', 'aria-label': t(locale, 'panel.accentLabel') },
+          ...QUICK_ACCENT_PRESETS.map((preset) => {
+            const displayHex = resolveQuickAccent(preset.lightHex, baseAppearance, baseBg)
+            const active = activeAccent.toLowerCase() === displayHex.toLowerCase()
+            const labelKey = `accent.${preset.id}` as OfflineSkinsLocaleKey
+            const label = t(locale, labelKey)
+            return React.createElement('button', {
+              key: preset.id,
+              type: 'button',
+              className: 'dsh-os-accent-dot',
+              'data-quick-accent': preset.id,
+              'data-active': active ? 'true' : undefined,
+              'aria-label': label,
+              'aria-pressed': active ? 'true' : 'false',
+              title: `${label} (${displayHex})`,
+              style: { background: displayHex },
+              onClick: () => onSelectQuickAccent(preset.lightHex),
+            })
+          }),
+        ),
+      ),
+      React.createElement(
+        'button',
+        {
+          type: 'button',
+          className: 'dsh-os-btn',
+          'data-reset-default': 'true',
+          onClick: onResetDefault,
+        },
+        t(locale, 'panel.resetDefault'),
+      ),
+    )
+  })
+
+  const BackgroundImageCard = memoizeComponent(
+    React,
+    function BackgroundImageCard(props: BackgroundImageCardProps): unknown {
+      const {
+        locale,
+        bgDraft,
+        bgUploading,
+        bgError,
+        onFileSelected,
+        onClear,
+        onSliderChange,
+        onSliderCommit,
+        onMissingFallback,
+      } = props
+      const fileInputRef = React.useRef<HTMLInputElement | null>(null)
+      const opacityPct = bgDraft ? Math.round(bgDraft.opacity * 100) : 18
+      const sliderOpacityVal = Math.min(40, Math.max(4, opacityPct))
+
+      return React.createElement(
+        'div',
+        { className: 'dsh-os-bg-card', 'data-offline-bg-card': 'true' },
+        React.createElement('input', {
+          ref: fileInputRef,
+          type: 'file',
+          accept: 'image/png,image/jpeg,image/webp,image/gif',
+          style: { display: 'none' },
+          onChange: (e: Event) => {
+            const input = e.target as HTMLInputElement
+            const file = input.files?.[0]
+            input.value = ''
+            onFileSelected(file)
+          },
+        }),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-bg-head' },
+          React.createElement('strong', { style: { fontSize: '13px' } }, t(locale, 'bg.title')),
+          bgDraft
+            ? React.createElement(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-os-btn',
+                    disabled: bgUploading,
+                    onClick: () => fileInputRef.current?.click(),
+                  },
+                  bgUploading ? t(locale, 'bg.uploading') : t(locale, 'bg.change'),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-os-btn',
+                    disabled: bgUploading,
+                    onClick: onClear,
+                  },
+                  t(locale, 'bg.clear'),
+                ),
+              )
+            : null,
+        ),
+        !bgDraft
+          ? React.createElement(
+              'div',
+              { className: 'dsh-os-bg-empty' },
+              React.createElement('p', { className: 'dsh-os-bg-hint' }, t(locale, 'bg.formatsHint')),
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-os-btn',
+                  disabled: bgUploading,
+                  onClick: () => fileInputRef.current?.click(),
+                },
+                bgUploading ? t(locale, 'bg.uploading') : t(locale, 'bg.choose'),
+              ),
+            )
+          : React.createElement(
+              'div',
+              { className: 'dsh-os-bg-active' },
+              React.createElement('img', {
+                className: 'dsh-os-bg-thumb',
+                src: buildBackgroundImageUrl(bgDraft.revision),
+                alt: t(locale, 'bg.title'),
+                onError: onMissingFallback,
+              }),
+              React.createElement(
+                'div',
+                { className: 'dsh-os-bg-controls' },
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-bg-slider-row' },
+                  React.createElement('span', null, t(locale, 'bg.opacity')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 4,
+                    max: 40,
+                    step: 1,
+                    value: sliderOpacityVal,
+                    onChange: (e: Event) => {
+                      const pct = Number((e.target as HTMLInputElement).value)
+                      onSliderChange({ opacity: Math.round(pct) / 100 })
+                    },
+                    onPointerUp: onSliderCommit,
+                  }),
+                  React.createElement('span', { className: 'dsh-os-bg-val' }, `${opacityPct}%`),
+                ),
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-bg-slider-row' },
+                  React.createElement('span', null, t(locale, 'bg.blur')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 0,
+                    max: 24,
+                    step: 1,
+                    value: Math.round(bgDraft.blurPx),
+                    onChange: (e: Event) => {
+                      const px = Number((e.target as HTMLInputElement).value)
+                      onSliderChange({ blurPx: Math.round(px) })
+                    },
+                    onPointerUp: onSliderCommit,
+                  }),
+                  React.createElement('span', { className: 'dsh-os-bg-val' }, `${Math.round(bgDraft.blurPx)}px`),
+                ),
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-bg-slider-row' },
+                  React.createElement('span', null, t(locale, 'bg.surfaceOpacity')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 78,
+                    max: 98,
+                    step: 1,
+                    value: Math.round(bgDraft.surfaceOpacity * 100),
+                    onChange: (e: Event) => {
+                      const pct = Number((e.target as HTMLInputElement).value)
+                      onSliderChange({ surfaceOpacity: Math.round(pct) / 100 })
+                    },
+                    onPointerUp: onSliderCommit,
+                  }),
+                  React.createElement(
+                    'span',
+                    { className: 'dsh-os-bg-val' },
+                    `${Math.round(bgDraft.surfaceOpacity * 100)}%`,
+                  ),
+                ),
+              ),
+            ),
+        bgError
+          ? React.createElement('p', { className: 'dsh-os-bg-error', role: 'alert' }, bgError)
+          : null,
+      )
+    },
+  )
+
+  const LocalThemesSection = memoizeComponent(
+    React,
+    function LocalThemesSection(props: LocalThemesSectionProps): unknown {
+      const { locale, localThemes, skippedFiles, localTruncated, activeThemeId, dirty, onSelect } = props
+      return React.createElement(
+        'details',
+        { className: 'dsh-os-details' },
+        React.createElement(
+          'summary',
+          null,
+          `${t(locale, 'local.summary')} · ${t(locale, 'local.loadedCount', { count: localThemes.length })}` +
+            (skippedFiles.length > 0
+              ? ` · ${t(locale, 'local.skippedCount', { count: skippedFiles.length })}`
+              : '') +
+            (localTruncated ? ` · ${t(locale, 'local.truncatedBadge')}` : ''),
+        ),
+        localTruncated
+          ? React.createElement(
+              'p',
+              {
+                role: 'status',
+                'data-local-skins-truncated': 'true',
+                style: { margin: '8px 0 0 0', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary)' },
+              },
+              t(locale, 'local.truncatedNotice', { maxCandidates: 64, maxSkipped: 32 }),
+            )
+          : null,
+        localThemes.length === 0 && skippedFiles.length === 0
+          ? React.createElement(
+              'p',
+              { style: { margin: '8px 0 0 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
+              t(locale, 'local.empty'),
+            )
+          : null,
+        localThemes.length > 0
+          ? React.createElement(
+              'div',
+              { className: 'dsh-os-grid', style: { marginTop: '10px' } },
+              ...localThemes.map((lt) => {
+                const active = !dirty && activeThemeId === lt.id
+                return React.createElement(
+                  'button',
+                  {
+                    key: lt.id,
+                    type: 'button',
+                    className: 'dsh-os-card',
+                    'data-active': active ? 'true' : undefined,
+                    onClick: () =>
+                      onSelect(lt.id, {
+                        appearance: lt.appearance,
+                        bg: lt.bg,
+                        bgElevated: lt.bgElevated,
+                        fg: lt.fg,
+                        accent: lt.accent,
+                      }),
+                  },
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-os-swatches' },
+                    React.createElement('span', { style: { background: lt.bg } }),
+                    React.createElement('span', { style: { background: lt.bgElevated } }),
+                    React.createElement('span', { style: { background: lt.fg } }),
+                    React.createElement('span', { style: { background: lt.accent } }),
+                  ),
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-os-card-head' },
+                    React.createElement('span', { title: lt.fileName }, lt.name),
+                    active
+                      ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
+                      : null,
+                  ),
+                )
+              }),
+            )
+          : null,
+        skippedFiles.length > 0
+          ? React.createElement(
+              'div',
+              { style: { marginTop: '10px' } },
+              React.createElement('div', { style: { fontSize: '12px', fontWeight: 550 } }, t(locale, 'local.skippedTitle')),
+              React.createElement(
+                'ul',
+                { className: 'dsh-os-skipped-list' },
+                ...skippedFiles.map((sf) =>
+                  React.createElement('li', { key: sf.fileName }, `${sf.fileName} — ${sf.reason}`),
+                ),
+              ),
+            )
+          : null,
+      )
+    },
+  )
+
+  // High-frequency 4-color live draft state is isolated inside PaletteEditor so
+  // continuous picker / slider dragging never re-renders sibling cards or parent section.
+  const PaletteEditor = memoizeComponent(React, function PaletteEditor(props: PaletteEditorProps): unknown {
+    const {
+      locale,
+      baselinePalette,
+      syncToken,
+      saving,
+      saveStatus,
+      liveDraftRef,
+      onDirtyChange,
+      onPreviewPalette,
+      onSavePalette,
+      onResetDefault,
+      onClearSaveStatus,
+    } = props
+
+    const [draftPalette, setDraftPalette] = React.useState<CorePalette>(baselinePalette)
+    const [hexInputs, setHexInputs] = React.useState<Record<'bg' | 'bgElevated' | 'fg' | 'accent', string>>({
+      bg: baselinePalette.bg,
+      bgElevated: baselinePalette.bgElevated,
+      fg: baselinePalette.fg,
+      accent: baselinePalette.accent,
+    })
+    const [dirtyLocal, setDirtyLocal] = React.useState(false)
+
+    const draftRef = React.useRef<CorePalette>(draftPalette)
+    draftRef.current = draftPalette
+    const hexInputsRef = React.useRef(hexInputs)
+    hexInputsRef.current = hexInputs
+    const dirtyLocalRef = React.useRef(dirtyLocal)
+    dirtyLocalRef.current = dirtyLocal
+    const baselineRef = React.useRef(baselinePalette)
+    baselineRef.current = baselinePalette
+    const lastSyncTokenRef = React.useRef(syncToken)
+
+    React.useEffect(() => {
+      if (lastSyncTokenRef.current === syncToken) return
+      lastSyncTokenRef.current = syncToken
+      draftRef.current = baselinePalette
+      liveDraftRef.current = baselinePalette
+      const nextHex = {
+        bg: baselinePalette.bg,
+        bgElevated: baselinePalette.bgElevated,
+        fg: baselinePalette.fg,
+        accent: baselinePalette.accent,
+      }
+      hexInputsRef.current = nextHex
+      dirtyLocalRef.current = false
+      setDraftPalette(baselinePalette)
+      setHexInputs(nextHex)
+      setDirtyLocal(false)
+    }, [syncToken, baselinePalette, liveDraftRef])
+
+    const updateDirtyState = React.useCallback(
+      (nextDirty: boolean) => {
+        if (dirtyLocalRef.current !== nextDirty) {
+          dirtyLocalRef.current = nextDirty
+          setDirtyLocal(nextDirty)
+          onDirtyChange(nextDirty)
+        }
+      },
+      [onDirtyChange],
+    )
+
+    const updateDraftColor = React.useCallback(
+      (key: 'bg' | 'bgElevated' | 'fg' | 'accent', hex: string) => {
+        onClearSaveStatus()
+        const nextHexInputs = { ...hexInputsRef.current, [key]: hex }
+        hexInputsRef.current = nextHexInputs
+        setHexInputs(nextHexInputs)
+        const norm = normalizeHex(hex)
+        if (!norm) {
+          updateDirtyState(true)
+          return
+        }
+        const nextPalette: CorePalette = { ...draftRef.current, [key]: norm }
+        draftRef.current = nextPalette
+        liveDraftRef.current = nextPalette
+        setDraftPalette(nextPalette)
+        const anyInvalid = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(nextHexInputs[k]) === null)
+        const nextDirty = anyInvalid || !sameCorePalette(nextPalette, baselineRef.current)
+        updateDirtyState(nextDirty)
+        onPreviewPalette(nextPalette)
+      },
+      [liveDraftRef, onClearSaveStatus, onPreviewPalette, updateDirtyState],
+    )
+
+    const updateDraftPolarity = React.useCallback(
+      (appearance: ThemeAppearance) => {
+        onClearSaveStatus()
+        const nextPalette: CorePalette = { ...draftRef.current, appearance }
+        draftRef.current = nextPalette
+        liveDraftRef.current = nextPalette
+        setDraftPalette(nextPalette)
+        const anyInvalid = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputsRef.current[k]) === null)
+        const nextDirty = anyInvalid || !sameCorePalette(nextPalette, baselineRef.current)
+        updateDirtyState(nextDirty)
+        onPreviewPalette(nextPalette)
+      },
+      [liveDraftRef, onClearSaveStatus, onPreviewPalette, updateDirtyState],
+    )
+
+    const importPresetIntoDraft = React.useCallback(
+      (presetId: string) => {
+        const preset = getBuiltinThemeById(presetId)
+        if (!preset) return
+        onClearSaveStatus()
+        const next: CorePalette = {
+          appearance: preset.appearance,
+          bg: preset.bg,
+          bgElevated: preset.bgElevated,
+          fg: preset.fg,
+          accent: preset.accent,
+        }
+        const nextHex = {
+          bg: next.bg,
+          bgElevated: next.bgElevated,
+          fg: next.fg,
+          accent: next.accent,
+        }
+        draftRef.current = next
+        liveDraftRef.current = next
+        hexInputsRef.current = nextHex
+        setDraftPalette(next)
+        setHexInputs(nextHex)
+        const nextDirty = !sameCorePalette(next, baselineRef.current)
+        updateDirtyState(nextDirty)
+        onPreviewPalette(next)
+      },
+      [liveDraftRef, onClearSaveStatus, onPreviewPalette, updateDirtyState],
+    )
+
+    const derived: DerivedPaletteTokens = React.useMemo(
+      () => resolveTokensForPalette(draftPalette),
+      [draftPalette],
+    )
+
+    const contrastValidation = React.useMemo(
+      () => validatePaletteContrast(derived),
+      [derived],
+    )
+
+    const hasInvalidHex = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputs[k]) === null)
+    const canSave = !saving && dirtyLocal && !hasInvalidHex && contrastValidation.ok
+
+    const wcagChecks = React.useMemo(
+      (): ReadonlyArray<readonly [OfflineSkinsLocaleKey, number, 3 | 4.5]> => [
+        ['editor.contrastFgBg', contrastRatio(derived.fg, derived.bg), 4.5],
+        ['editor.contrastMutedBg', contrastRatio(derived.fg2, derived.bg), 4.5],
+        ['editor.contrastFg3Bg', contrastRatio(derived.fg3, derived.bg), 3],
+        ['editor.contrastAccent', contrastRatio(derived.accentFg, derived.accent), 4.5],
+        ['editor.contrastAccentBg', contrastRatio(derived.accent, derived.bg), 3],
+      ],
+      [derived],
+    )
+    const allPassWcag = wcagChecks.every(([, ratio, minAa]) => ratio >= minAa)
+
+    const handleSaveClick = React.useCallback(() => {
+      const invalidNow = COLOR_FIELD_DEFS.some(([k]) => normalizeHex(hexInputsRef.current[k]) === null)
+      if (invalidNow || !dirtyLocalRef.current) return
+      const tokensNow = resolveTokensForPalette(draftRef.current)
+      if (!validatePaletteContrast(tokensNow).ok) return
+      onSavePalette(draftRef.current)
+    }, [onSavePalette])
+
+    const derivedChips: ReadonlyArray<readonly [string, string]> = [
+      ['raised', derived.raised],
+      ['sunken', derived.sunken],
+      ['line', derived.line],
+      ['fg2', derived.fg2],
+      ['accentSoft', derived.accentSoft],
+    ]
+
+    const blockedReason = hasInvalidHex
+      ? t(locale, 'editor.saveBlockedInvalidHex')
+      : !contrastValidation.ok
+        ? t(locale, 'editor.saveBlockedContrast')
+        : null
+
+    return React.createElement(
+      'div',
+      { className: 'dsh-os-editor', 'data-palette-editor': 'true' },
+      React.createElement(
+        'div',
+        { className: 'dsh-os-editor-top' },
+        React.createElement('strong', { style: { fontSize: '13px' } }, t(locale, 'editor.title')),
+        React.createElement(
+          'div',
+          { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+          React.createElement(
+            'div',
+            { className: 'dsh-os-seg', role: 'radiogroup', 'aria-label': t(locale, 'editor.basePolarity') },
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                'data-active': draftPalette.appearance === 'light' ? 'true' : undefined,
+                onClick: () => updateDraftPolarity('light'),
+              },
+              t(locale, 'editor.light'),
+            ),
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                'data-active': draftPalette.appearance === 'dark' ? 'true' : undefined,
+                onClick: () => updateDraftPolarity('dark'),
+              },
+              t(locale, 'editor.dark'),
+            ),
+          ),
+          React.createElement(
+            'select',
+            {
+              className: 'dsh-os-select',
+              value: '',
+              onChange: (e: Event) => {
+                const val = (e.target as HTMLSelectElement).value
+                if (val) importPresetIntoDraft(val)
+              },
+            },
+            React.createElement('option', { value: '' }, t(locale, 'editor.importPreset')),
+            ...BUILTIN_THEMES.map((theme) =>
+              React.createElement(
+                'option',
+                { key: theme.id, value: theme.id },
+                locale === 'zh' ? theme.nameZh : theme.name,
+              ),
+            ),
+          ),
+        ),
+      ),
+
+      React.createElement(
+        'div',
+        { className: 'dsh-os-editor-body' },
+        React.createElement(
+          'div',
+          { className: 'dsh-os-color-rows' },
+          ...COLOR_FIELD_DEFS.map(([key, labelKey]) => {
+            const hsl = hexToHsl(draftPalette[key])
+            const invalidHex = normalizeHex(hexInputs[key]) === null
+            return React.createElement(
+              'div',
+              { key, className: 'dsh-os-color-row' },
+              React.createElement(
+                'div',
+                { className: 'dsh-os-color-row-head' },
+                React.createElement('span', { style: { fontSize: '12px', fontWeight: 500 } }, t(locale, labelKey)),
+                React.createElement(
+                  'div',
+                  { className: 'dsh-os-color-inputs' },
+                  React.createElement('input', {
+                    type: 'color',
+                    className: 'dsh-os-color-picker',
+                    'data-color-picker': key,
+                    value: draftPalette[key],
+                    onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
+                  }),
+                  React.createElement('input', {
+                    type: 'text',
+                    className: 'dsh-os-hex-input',
+                    'data-hex-input': key,
+                    'data-invalid': invalidHex ? 'true' : undefined,
+                    'aria-invalid': invalidHex ? 'true' : undefined,
+                    value: hexInputs[key],
+                    maxLength: 7,
+                    onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
+                  }),
+                ),
+              ),
+              invalidHex
+                ? React.createElement('div', { className: 'dsh-os-hex-err', role: 'alert' }, t(locale, 'editor.invalidHex'))
+                : null,
+              React.createElement(
+                'div',
+                { className: 'dsh-os-sliders' },
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-slider-field' },
+                  React.createElement('span', null, t(locale, 'editor.hue')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 0,
+                    max: 359,
+                    value: hsl.h,
+                    onChange: (e: Event) => {
+                      const nextH = Number((e.target as HTMLInputElement).value)
+                      updateDraftColor(key, hslToHex({ h: nextH, s: Math.max(hsl.s, 12), l: hsl.l }))
+                    },
+                  }),
+                ),
+                React.createElement(
+                  'label',
+                  { className: 'dsh-os-slider-field' },
+                  React.createElement('span', null, t(locale, 'editor.lightness')),
+                  React.createElement('input', {
+                    type: 'range',
+                    min: 0,
+                    max: 100,
+                    value: hsl.l,
+                    onChange: (e: Event) => {
+                      const nextL = Number((e.target as HTMLInputElement).value)
+                      updateDraftColor(key, hslToHex({ h: hsl.h, s: hsl.s, l: nextL }))
+                    },
+                  }),
+                ),
+              ),
+            )
+          }),
+        ),
+
+        React.createElement(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 } },
+          React.createElement(
+            'div',
+            {
+              className: 'dsh-os-preview-card',
+              style: {
+                background: derived.bg,
+                color: derived.fg,
+                borderColor: derived.line,
+              },
+            },
+            React.createElement(
+              'div',
+              { style: { fontSize: '11px', color: derived.fg2, fontWeight: 500 } },
+              t(locale, 'editor.previewTitle'),
+            ),
+            React.createElement(
+              'div',
+              {
+                style: {
+                  alignSelf: 'flex-end',
+                  background: derived.appearance === 'light' ? derived.sunken : derived.raised,
+                  border: `1px solid ${derived.line}`,
+                  padding: '6px 9px',
+                  borderRadius: '10px 10px 3px 10px',
+                  fontSize: '11.5px',
+                },
+              },
+              t(locale, 'editor.previewUserMsg'),
+            ),
+            React.createElement(
+              'div',
+              { style: { fontSize: '11.5px', lineHeight: 1.4 } },
+              t(locale, 'editor.previewBotMsg'),
+            ),
+            React.createElement(
+              'pre',
+              {
+                style: {
+                  margin: 0,
+                  padding: '6px 8px',
+                  borderRadius: '7px',
+                  background: derived.sunken,
+                  border: `1px solid ${derived.line}`,
+                  fontSize: '11px',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                  overflowX: 'auto',
+                  maxWidth: '100%',
+                  boxSizing: 'border-box',
+                },
+              },
+              t(locale, 'editor.previewCode'),
+            ),
+            React.createElement(
+              'div',
+              { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' } },
+              React.createElement('span', { style: { fontSize: '10.5px', color: derived.fg2 } }, readActiveBrandName()),
+              React.createElement(
+                'span',
+                {
+                  style: {
+                    background: derived.accent,
+                    color: derived.accentFg,
+                    padding: '3px 9px',
+                    borderRadius: '6px',
+                    fontSize: '11px',
+                    fontWeight: 600,
+                  },
+                },
+                t(locale, 'editor.previewAction'),
+              ),
+            ),
+          ),
+
+          React.createElement(
+            'div',
+            { style: { minWidth: 0 } },
+            React.createElement(
+              'div',
+              { style: { fontSize: '11px', fontWeight: 550, marginBottom: '5px', color: 'var(--dsw-alias-label-secondary)' } },
+              t(locale, 'editor.derivedTitle'),
+            ),
+            React.createElement(
+              'div',
+              { className: 'dsh-os-derived-grid' },
+              ...derivedChips.map(([label, hex]) =>
+                React.createElement(
+                  'div',
+                  { key: label, className: 'dsh-os-derived-chip', title: `${label}: ${hex}` },
+                  React.createElement('span', { className: 'dsh-os-derived-swatch', style: { background: hex } }),
+                  React.createElement('span', { className: 'dsh-os-derived-label' }, label),
+                ),
+              ),
+            ),
+          ),
+
+          React.createElement(
+            'div',
+            { className: 'dsh-os-wcag-list', 'data-wcag-panel': 'true' },
+            React.createElement(
+              'div',
+              { style: { fontSize: '11px', fontWeight: 550, marginBottom: '2px', color: 'var(--dsw-alias-label-secondary)' } },
+              t(locale, 'editor.contrastTitle'),
+            ),
+            ...wcagChecks.map(([labelKey, ratio, minAa]) => {
+              const grade = wcagGrade(ratio, minAa)
+              return React.createElement(
+                'div',
+                { key: labelKey, className: 'dsh-os-wcag-row', 'data-wcag-row': labelKey },
+                React.createElement('span', null, t(locale, labelKey)),
+                React.createElement(
+                  'span',
+                  { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+                  React.createElement('span', null, `${ratio.toFixed(2)}:1`),
+                  React.createElement('span', { className: 'dsh-os-grade', 'data-grade': grade }, grade),
+                ),
+              )
+            }),
+            React.createElement(
+              'div',
+              {
+                style: {
+                  fontSize: '11px',
+                  marginTop: '2px',
+                  color: allPassWcag && contrastValidation.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsh-danger, #c0392f)',
+                },
+              },
+              blockedReason ?? t(locale, allPassWcag ? 'editor.contrastOk' : 'editor.contrastWarning'),
+            ),
+          ),
+        ),
+      ),
+
+      React.createElement(
+        'div',
+        { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px', flexWrap: 'wrap' } },
+        saveStatus.kind === 'error'
+          ? React.createElement(
+              'span',
+              { className: 'dsh-os-save-status', 'data-save-status': 'error', 'data-kind': 'error', role: 'alert' },
+              saveStatus.message,
+            )
+          : saveStatus.kind === 'local-only'
+            ? React.createElement(
+                'span',
+                { className: 'dsh-os-save-status', 'data-save-status': 'local-only', 'data-kind': 'local-only', role: 'status' },
+                saveStatus.message,
+              )
+            : saveStatus.kind === 'saved'
+              ? React.createElement(
+                  'span',
+                  { className: 'dsh-os-save-status', 'data-save-status': 'saved', 'data-kind': 'saved', role: 'status' },
+                  t(locale, 'panel.saved'),
+                )
+              : null,
+        React.createElement(
+          'button',
+          { type: 'button', className: 'dsh-os-btn', onClick: onResetDefault },
+          t(locale, 'panel.resetDefault'),
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-os-btn dsh-os-btn-primary',
+            'data-save-palette': 'true',
+            disabled: !canSave,
+            title: blockedReason ?? undefined,
+            onClick: handleSaveClick,
+          },
+          saveStatus.kind === 'saved' ? t(locale, 'panel.saved') : t(locale, 'panel.save'),
+        ),
+      ),
+    )
+  })
+
+  return {
+    React,
+    FlagshipCards,
+    ClassicPresetsCollapsible,
+    QuickAccentBar,
+    BackgroundImageCard,
+    LocalThemesSection,
+    PaletteEditor,
+  }
+}
+
 function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
+  let cachedSubs: SectionSubcomponents | null = null
+  const getSubs = (React: ReactLike): SectionSubcomponents => {
+    if (!cachedSubs || cachedSubs.React !== React) {
+      cachedSubs = buildSectionSubcomponents(React)
+    }
+    return cachedSubs
+  }
+
   return function AppearanceSettingsSection(): unknown {
     const React = getReact()
+    const subs = getSubs(React)
     const locale = detectActiveLocale(ctx.locale)
 
     const [savedState, setSavedState] = React.useState<StoredClientAppearance>(() =>
       readStoredAppearance(),
     )
-    const initialDraftPalette = React.useMemo((): CorePalette => {
-      if (savedState.customPalette) return savedState.customPalette
-      const activePreset = getBuiltinThemeById(savedState.activeThemeId) ?? getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
-      return {
-        appearance: activePreset.appearance,
-        bg: activePreset.bg,
-        bgElevated: activePreset.bgElevated,
-        fg: activePreset.fg,
-        accent: activePreset.accent,
-      }
-    }, [])
-
-    const [draftPalette, setDraftPalette] = React.useState<CorePalette>(initialDraftPalette)
-    const [hexInputs, setHexInputs] = React.useState<Record<'bg' | 'bgElevated' | 'fg' | 'accent', string>>({
-      bg: initialDraftPalette.bg,
-      bgElevated: initialDraftPalette.bgElevated,
-      fg: initialDraftPalette.fg,
-      accent: initialDraftPalette.accent,
-    })
-    const [classicOpen, setClassicOpen] = React.useState(false)
-    const [dirty, setDirty] = React.useState(false)
-    const [saving, setSaving] = React.useState(false)
-    const [savedFlash, setSavedFlash] = React.useState(false)
-    const [bgUploading, setBgUploading] = React.useState(false)
-    const [bgError, setBgError] = React.useState<string | null>(null)
-    const [bgDraft, setBgDraft] = React.useState<ClientCustomBackground | null>(() => savedState.background ?? null)
     const [localThemes, setLocalThemes] = React.useState<readonly LocalJsonThemeView[]>([])
     const [skippedFiles, setSkippedFiles] = React.useState<readonly SkippedSkinFileView[]>([])
     const [localTruncated, setLocalTruncated] = React.useState(false)
+    const [dirty, setDirty] = React.useState(false)
+    const [saving, setSaving] = React.useState(false)
+    const [saveStatus, setSaveStatus] = React.useState<SaveStatusState>({ kind: 'idle' })
+    const [editorSyncToken, setEditorSyncToken] = React.useState(0)
+    const [bgUploading, setBgUploading] = React.useState(false)
+    const [bgError, setBgError] = React.useState<string | null>(null)
+    const [bgDraft, setBgDraft] = React.useState<ClientCustomBackground | null>(() => savedState.background ?? null)
+
+    const baselinePalette = React.useMemo(
+      () => resolveActiveCorePalette(savedState, localThemes),
+      [savedState, localThemes],
+    )
 
     const dirtyRef = React.useRef(dirty)
     dirtyRef.current = dirty
@@ -1147,27 +2362,65 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     savedStateRef.current = savedState
     const localThemesRef = React.useRef(localThemes)
     localThemesRef.current = localThemes
+    const liveDraftRef = React.useRef<CorePalette>(baselinePalette)
+    if (!dirty) {
+      liveDraftRef.current = baselinePalette
+    }
+
     const rafRef = React.useRef<number | null>(null)
+    const previewSeqRef = React.useRef(0)
     const bgRafRef = React.useRef<number | null>(null)
     const bgDebounceRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+    const pendingBgPatchRef = React.useRef<Partial<Pick<ClientCustomBackground, 'opacity' | 'blurPx' | 'surfaceOpacity'>>>({})
     const bgDraftRef = React.useRef<ClientCustomBackground | null>(bgDraft)
     bgDraftRef.current = bgDraft
-    const fileInputRef = React.useRef<HTMLInputElement | null>(null)
+    const savedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+    const peekCleanupRef = React.useRef<(() => void) | null>(null)
+
+    const cancelPendingPreview = React.useCallback(() => {
+      previewSeqRef.current += 1
+      if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafRef.current)
+      }
+      rafRef.current = null
+    }, [])
+
+    const clearSaveStatus = React.useCallback(() => {
+      if (savedTimerRef.current !== null) {
+        clearTimeout(savedTimerRef.current)
+        savedTimerRef.current = null
+      }
+      setSaveStatus((prev) => (prev.kind === 'idle' ? prev : { kind: 'idle' }))
+    }, [])
+
+    const stopPeek = React.useCallback(() => {
+      const cleanup = peekCleanupRef.current
+      if (cleanup) {
+        peekCleanupRef.current = null
+        cleanup()
+      } else if (typeof document !== 'undefined') {
+        setPeekShellMode(document as unknown as DocumentLike, false)
+      }
+    }, [])
 
     React.useEffect(() => {
       ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
     }, [])
 
     // Load catalog (local JSON themes + skipped files) & reconcile with Host persisted state
+    // using shared monotonic mutation generations so stale GET responses never overwrite user edits.
     React.useEffect(() => {
       if (typeof fetch !== 'function') return
       let cancelled = false
+      const capturedThemeGen = sharedThemeMutationGen
+      const capturedMotionGen = sharedMotionMutationGen
       ;(async () => {
         try {
           const [catRes, stateRes] = await Promise.all([
             fetch(API_CATALOG_URL, { credentials: 'same-origin' }),
             fetch(API_STATE_URL, { credentials: 'same-origin' }),
           ])
+          if (cancelled) return
           let loadedLocals: readonly LocalJsonThemeView[] = []
           if (catRes.ok) {
             const cat = (await catRes.json()) as {
@@ -1175,12 +2428,12 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               skippedFiles?: SkippedSkinFileView[]
               truncated?: boolean
             }
+            if (cancelled) return
             loadedLocals = Array.isArray(cat.localThemes) ? cat.localThemes : []
-            if (!cancelled) {
-              setLocalThemes(loadedLocals)
-              setSkippedFiles(Array.isArray(cat.skippedFiles) ? cat.skippedFiles : [])
-              setLocalTruncated(Boolean(cat.truncated))
-            }
+            setLocalThemes(loadedLocals)
+            localThemesRef.current = loadedLocals
+            setSkippedFiles(Array.isArray(cat.skippedFiles) ? cat.skippedFiles : [])
+            setLocalTruncated(Boolean(cat.truncated))
           }
           if (stateRes.ok && !cancelled) {
             const hostState = (await stateRes.json()) as {
@@ -1189,6 +2442,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               background?: unknown
               motion?: unknown
             }
+            if (cancelled) return
             if (hostState && typeof hostState.activeThemeId === 'string') {
               let nextBg = parseClientBackground(hostState.background)
               if (nextBg) {
@@ -1205,26 +2459,58 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 }
               }
               if (cancelled) return
-              const nextMotion: MotionPreference =
-                hostState.motion === 'off' || hostState.motion === 'standard'
+              const themeFresh = capturedThemeGen === sharedThemeMutationGen
+              const motionFresh = capturedMotionGen === sharedMotionMutationGen
+              if (!themeFresh && !motionFresh) return
+
+              const nextMotion: MotionPreference = motionFresh
+                ? hostState.motion === 'off' || hostState.motion === 'standard'
                   ? hostState.motion
                   : (savedStateRef.current.motion ?? readMotionPreference())
-              const merged: StoredClientAppearance = {
-                version: 2,
-                activeThemeId: hostState.activeThemeId,
-                customPalette: hostState.customPalette ?? null,
-                background: nextBg,
-                motion: nextMotion,
-                migrationNotice: savedStateRef.current.migrationNotice ?? null,
+                : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+
+              if (motionFresh) {
+                writeMotionPreference(nextMotion)
+                if (typeof document !== 'undefined') {
+                  applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
+                }
               }
+
+              const merged: StoredClientAppearance = themeFresh
+                ? {
+                    version: 2,
+                    activeThemeId: hostState.activeThemeId,
+                    customPalette: hostState.customPalette ?? null,
+                    background: nextBg,
+                    motion: nextMotion,
+                    migrationNotice: savedStateRef.current.migrationNotice ?? null,
+                  }
+                : {
+                    ...savedStateRef.current,
+                    motion: nextMotion,
+                  }
+
               setSavedState(merged)
-              setBgDraft(nextBg)
-              bgDraftRef.current = nextBg
+              savedStateRef.current = merged
+              if (themeFresh) {
+                setBgDraft(nextBg)
+                bgDraftRef.current = nextBg
+              }
               writeStoredAppearance(merged)
-              if (!dirtyRef.current && typeof document !== 'undefined') {
-                applyStoredToDocument(document as unknown as DocumentLike, merged, loadedLocals)
+
+              if (!dirtyRef.current && themeFresh) {
+                const resolvedCore = resolveActiveCorePalette(merged, loadedLocals)
+                liveDraftRef.current = resolvedCore
+                setEditorSyncToken((v) => v + 1)
+                if (typeof document !== 'undefined') {
+                  applyStoredToDocument(document as unknown as DocumentLike, merged, loadedLocals)
+                }
               }
             }
+          } else if (!dirtyRef.current && loadedLocals.length > 0 && savedStateRef.current.activeThemeId.startsWith('local-')) {
+            const resolvedCore = resolveActiveCorePalette(savedStateRef.current, loadedLocals)
+            liveDraftRef.current = resolvedCore
+            setEditorSyncToken((v) => v + 1)
           }
         } catch {
           // Offline / test fallback
@@ -1235,38 +2521,47 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
     }, [])
 
-    // Revert unsaved draft & release peek mode automatically on unmount / modal close
+    // Revert unsaved draft & release peek mode/listeners automatically on unmount / modal close
     React.useEffect(() => {
       return () => {
-        if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
-          cancelAnimationFrame(rafRef.current)
-        }
+        cancelPendingPreview()
+        stopPeek()
         if (bgRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
           cancelAnimationFrame(bgRafRef.current)
+          bgRafRef.current = null
         }
         if (bgDebounceRef.current !== null) {
           clearTimeout(bgDebounceRef.current)
+          bgDebounceRef.current = null
         }
-        if (typeof document !== 'undefined') {
-          setPeekShellMode(document as unknown as DocumentLike, false)
-          if (dirtyRef.current) {
-            applyStoredToDocument(
-              document as unknown as DocumentLike,
-              savedStateRef.current,
-              localThemesRef.current,
-            )
-            showFloatingToast(document, t(locale, 'panel.draftRevertedToast'))
-          }
+        if (savedTimerRef.current !== null) {
+          clearTimeout(savedTimerRef.current)
+          savedTimerRef.current = null
+        }
+        if (typeof document !== 'undefined' && dirtyRef.current) {
+          applyStoredToDocument(
+            document as unknown as DocumentLike,
+            savedStateRef.current,
+            localThemesRef.current,
+          )
+          showFloatingToast(document, t(locale, 'panel.draftRevertedToast'))
         }
       }
-    }, [locale])
+    }, [cancelPendingPreview, locale, stopPeek])
 
-    // Live rAF-throttled in-place CSS variable update (never unmounts pickers or loses focus)
+    // Live rAF-throttled in-place CSS variable update (cancelled on preset/save/reset/unmount)
     const scheduleLivePreview = React.useCallback((nextPalette: CorePalette) => {
       if (typeof document === 'undefined') return
+      const seq = ++previewSeqRef.current
       const run = () => {
         rafRef.current = null
-        applyCustomPalette(document as unknown as DocumentLike, nextPalette)
+        if (seq !== previewSeqRef.current) return
+        const matched = findMatchingBuiltinTheme(nextPalette)
+        if (matched) {
+          applyBuiltinTheme(document as unknown as DocumentLike, matched.id)
+        } else {
+          applyCustomPalette(document as unknown as DocumentLike, nextPalette)
+        }
       }
       if (typeof requestAnimationFrame === 'function') {
         if (rafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -1278,44 +2573,91 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
     }, [])
 
-    const persistState = React.useCallback(async (next: StoredClientAppearance) => {
-      const motion = normalizeMotionPreference(next.motion ?? readMotionPreference())
-      const withMotion: StoredClientAppearance = { ...next, motion }
-      setSavedState(withMotion)
-      savedStateRef.current = withMotion
-      writeStoredAppearance(withMotion)
-      if (typeof document !== 'undefined') {
-        applyStoredToDocument(document as unknown as DocumentLike, withMotion, localThemesRef.current)
-      }
-      if (typeof fetch !== 'function') return
-      setSaving(true)
-      try {
-        const resp = await fetch(API_STATE_URL, {
-          method: 'PUT',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            activeThemeId: withMotion.activeThemeId,
-            customPalette: withMotion.customPalette,
-            motion,
-            ...(withMotion.background
-              ? {
-                  background: {
-                    opacity: withMotion.background.opacity,
-                    blurPx: withMotion.background.blurPx,
-                    surfaceOpacity: withMotion.background.surfaceOpacity,
-                  },
-                }
-              : {}),
-          }),
-        })
-        if (resp.ok) {
-          const confirmed = (await resp.json()) as { background?: unknown; motion?: unknown }
+    const persistState = React.useCallback(
+      async (
+        next: StoredClientAppearance,
+        options?: { readonly preserveDraftOnFailure?: boolean },
+      ): Promise<boolean> => {
+        cancelPendingPreview()
+        clearSaveStatus()
+        sharedThemeMutationGen += 1
+        const motion = normalizeMotionPreference(next.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2))
+        const withMotion: StoredClientAppearance = { ...next, motion }
+
+        if (typeof fetch !== 'function') {
+          setSavedState(withMotion)
+          savedStateRef.current = withMotion
+          setDirty(false)
+          dirtyRef.current = false
+          setEditorSyncToken((v) => v + 1)
+          writeStoredAppearance(withMotion)
+          if (typeof document !== 'undefined') {
+            applyStoredToDocument(document as unknown as DocumentLike, withMotion, localThemesRef.current)
+          }
+          setSaveStatus({ kind: 'saved' })
+          savedTimerRef.current = setTimeout(() => setSaveStatus({ kind: 'idle' }), 1600)
+          return true
+        }
+
+        setSaving(true)
+        try {
+          // Omit `background` on theme/palette writes so Host preserves existing background
+          // state verbatim (including legacy opacity values like 0.45).
+          const resp = await fetch(API_STATE_URL, {
+            method: 'PUT',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              activeThemeId: withMotion.activeThemeId,
+              customPalette: withMotion.customPalette,
+              motion,
+            }),
+          })
+          if (!resp.ok) {
+            const msg =
+              resp.status === 401 || resp.status === 403
+                ? t(locale, 'panel.saveForbidden')
+                : resp.status === 400
+                  ? t(locale, 'panel.saveRejected')
+                  : t(locale, 'panel.saveFailed')
+            setSaveStatus({ kind: 'error', message: msg })
+            if (!options?.preserveDraftOnFailure && typeof document !== 'undefined') {
+              applyStoredToDocument(document as unknown as DocumentLike, savedStateRef.current, localThemesRef.current)
+            }
+            return false
+          }
+
+          let confirmed: {
+            activeThemeId?: unknown
+            customPalette?: CorePalette | null
+            background?: unknown
+            motion?: unknown
+          }
+          try {
+            confirmed = (await resp.json()) as {
+              activeThemeId?: unknown
+              customPalette?: CorePalette | null
+              background?: unknown
+              motion?: unknown
+            }
+          } catch {
+            setSaveStatus({ kind: 'error', message: t(locale, 'panel.saveFailed') })
+            return false
+          }
+
+          if (!confirmed || typeof confirmed.activeThemeId !== 'string') {
+            setSaveStatus({ kind: 'error', message: t(locale, 'panel.saveFailed') })
+            return false
+          }
+
           const confirmedBg = parseClientBackground(confirmed.background)
           const confirmedMotion =
             confirmed.motion === 'off' || confirmed.motion === 'standard' ? confirmed.motion : motion
           const reconciled: StoredClientAppearance = {
             ...withMotion,
+            activeThemeId: confirmed.activeThemeId,
+            customPalette:
+              confirmed.customPalette !== undefined ? confirmed.customPalette : withMotion.customPalette,
             background: confirmedBg,
             motion: confirmedMotion,
           }
@@ -1323,163 +2665,154 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           savedStateRef.current = reconciled
           setBgDraft(confirmedBg)
           bgDraftRef.current = confirmedBg
+          setDirty(false)
+          dirtyRef.current = false
+          const resolvedCore = resolveActiveCorePalette(reconciled, localThemesRef.current)
+          liveDraftRef.current = resolvedCore
+          setEditorSyncToken((v) => v + 1)
           writeStoredAppearance(reconciled)
+          if (typeof document !== 'undefined') {
+            applyStoredToDocument(document as unknown as DocumentLike, reconciled, localThemesRef.current)
+          }
+          setSaveStatus({ kind: 'saved' })
+          savedTimerRef.current = setTimeout(() => setSaveStatus({ kind: 'idle' }), 1600)
+          return true
+        } catch {
+          // Network/offline failure: stage locally for immediate visual continuity without
+          // falsely claiming Host sync succeeded, and preserve retryable draft when requested.
+          writeStoredAppearance(withMotion)
+          if (typeof document !== 'undefined') {
+            applyStoredToDocument(document as unknown as DocumentLike, withMotion, localThemesRef.current)
+          }
+          if (!options?.preserveDraftOnFailure) {
+            setSavedState(withMotion)
+            savedStateRef.current = withMotion
+            setDirty(false)
+            dirtyRef.current = false
+            setEditorSyncToken((v) => v + 1)
+          }
+          setSaveStatus({ kind: 'local-only', message: t(locale, 'panel.saveLocalOnly') })
+          return false
+        } finally {
+          setSaving(false)
         }
-        setSavedFlash(true)
-        setTimeout(() => setSavedFlash(false), 1600)
-      } catch {
-        // localStorage already updated
-      } finally {
-        setSaving(false)
-      }
-    }, [])
+      },
+      [cancelPendingPreview, clearSaveStatus, locale],
+    )
 
     const selectPresetOrLocal = React.useCallback(
       (id: string, palette: CorePalette) => {
-        setDirty(false)
-        dirtyRef.current = false
-        setDraftPalette(palette)
-        setHexInputs({
-          bg: palette.bg,
-          bgElevated: palette.bgElevated,
-          fg: palette.fg,
-          accent: palette.accent,
-        })
+        cancelPendingPreview()
+        liveDraftRef.current = palette
+        if (typeof document !== 'undefined') {
+          if (id.startsWith('local-')) {
+            applyPaletteTheme(document as unknown as DocumentLike, id, palette, { enforceReadableFallback: true })
+          } else {
+            applyBuiltinTheme(document as unknown as DocumentLike, id)
+          }
+        }
+        const curCustom = savedStateRef.current.customPalette
+        const safeCustom =
+          curCustom && validatePaletteContrast(derivePaletteTokens(curCustom)).ok ? curCustom : null
         void persistState({
           version: 2,
           activeThemeId: id,
-          customPalette: savedStateRef.current.customPalette,
+          customPalette: safeCustom,
           background: savedStateRef.current.background ?? null,
-          motion: savedStateRef.current.motion ?? readMotionPreference(),
+          motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
           migrationNotice: null,
         })
       },
-      [persistState],
+      [cancelPendingPreview, persistState],
     )
 
     const selectQuickAccent = React.useCallback(
       (baseLightHex: string) => {
-        const activeBuiltin = getBuiltinThemeById(savedStateRef.current.activeThemeId)
+        cancelPendingPreview()
         const basePalette: CorePalette = dirtyRef.current
-          ? draftPalette
-          : savedStateRef.current.activeThemeId === CUSTOM_THEME_ID && savedStateRef.current.customPalette
-            ? savedStateRef.current.customPalette
-            : activeBuiltin
-              ? {
-                  appearance: activeBuiltin.appearance,
-                  bg: activeBuiltin.bg,
-                  bgElevated: activeBuiltin.bgElevated,
-                  fg: activeBuiltin.fg,
-                  accent: activeBuiltin.accent,
-                }
-              : draftPalette
+          ? liveDraftRef.current
+          : resolveActiveCorePalette(savedStateRef.current, localThemesRef.current)
 
         const resolvedAccent = resolveQuickAccent(baseLightHex, basePalette.appearance, basePalette.bg)
         const nextPalette: CorePalette = { ...basePalette, accent: resolvedAccent }
+        liveDraftRef.current = nextPalette
 
-        setDirty(false)
-        dirtyRef.current = false
-        setDraftPalette(nextPalette)
-        setHexInputs({
-          bg: nextPalette.bg,
-          bgElevated: nextPalette.bgElevated,
-          fg: nextPalette.fg,
-          accent: nextPalette.accent,
-        })
-
-        // If the resulting 4-color palette matches a builtin preset (e.g. flagship ink-blue),
-        // activate that builtin directly so hand-tuned tokens remain active.
-        const matchingBuiltin = BUILTIN_THEMES.find((bt) => sameCorePalette(bt, nextPalette))
+        const matchingBuiltin = findMatchingBuiltinTheme(nextPalette)
         if (matchingBuiltin) {
+          if (typeof document !== 'undefined') {
+            applyBuiltinTheme(document as unknown as DocumentLike, matchingBuiltin.id)
+          }
+          const curCustom = savedStateRef.current.customPalette
+          const safeCustom =
+            curCustom && validatePaletteContrast(derivePaletteTokens(curCustom)).ok ? curCustom : null
           void persistState({
             version: 2,
             activeThemeId: matchingBuiltin.id,
-            customPalette: savedStateRef.current.customPalette,
+            customPalette: safeCustom,
             background: savedStateRef.current.background ?? null,
-            motion: savedStateRef.current.motion ?? readMotionPreference(),
+            motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             migrationNotice: null,
           })
           return
         }
 
+        if (typeof document !== 'undefined') {
+          applyCustomPalette(document as unknown as DocumentLike, nextPalette)
+        }
         void persistState({
           version: 2,
           activeThemeId: CUSTOM_THEME_ID,
           customPalette: nextPalette,
           background: savedStateRef.current.background ?? null,
-          motion: savedStateRef.current.motion ?? readMotionPreference(),
+          motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
           migrationNotice: null,
         })
       },
-      [draftPalette, persistState],
+      [cancelPendingPreview, persistState],
     )
 
-    const updateDraftColor = React.useCallback(
-      (key: 'bg' | 'bgElevated' | 'fg' | 'accent', hex: string) => {
-        const norm = normalizeHex(hex)
-        setHexInputs((prev) => ({ ...prev, [key]: hex }))
-        if (!norm) return
-        setDraftPalette((prev) => {
-          const next: CorePalette = { ...prev, [key]: norm }
-          setDirty(true)
-          dirtyRef.current = true
-          scheduleLivePreview(next)
-          return next
-        })
-      },
-      [scheduleLivePreview],
-    )
-
-    const updateDraftPolarity = React.useCallback(
-      (appearance: ThemeAppearance) => {
-        setDraftPalette((prev) => {
-          const next: CorePalette = { ...prev, appearance }
-          setDirty(true)
-          dirtyRef.current = true
-          scheduleLivePreview(next)
-          return next
-        })
-      },
-      [scheduleLivePreview],
-    )
-
-    const importPresetIntoDraft = React.useCallback(
-      (presetId: string) => {
-        const preset = getBuiltinThemeById(presetId)
-        if (!preset) return
-        const next: CorePalette = {
-          appearance: preset.appearance,
-          bg: preset.bg,
-          bgElevated: preset.bgElevated,
-          fg: preset.fg,
-          accent: preset.accent,
+    const handleSavePalette = React.useCallback(
+      (palette: CorePalette) => {
+        cancelPendingPreview()
+        const tokens = resolveTokensForPalette(palette)
+        if (!validatePaletteContrast(tokens).ok) {
+          setSaveStatus({ kind: 'error', message: t(locale, 'editor.saveBlockedContrast') })
+          return
         }
-        setDraftPalette(next)
-        setHexInputs({
-          bg: next.bg,
-          bgElevated: next.bgElevated,
-          fg: next.fg,
-          accent: next.accent,
-        })
-        setDirty(true)
-        dirtyRef.current = true
-        scheduleLivePreview(next)
-      },
-      [scheduleLivePreview],
-    )
 
-    const handleSaveCustom = React.useCallback(() => {
-      setDirty(false)
-      dirtyRef.current = false
-      void persistState({
-        version: 2,
-        activeThemeId: CUSTOM_THEME_ID,
-        customPalette: draftPalette,
-        background: savedStateRef.current.background ?? null,
-        motion: savedStateRef.current.motion ?? readMotionPreference(),
-        migrationNotice: null,
-      })
-    }, [draftPalette, persistState])
+        const matchingBuiltin = findMatchingBuiltinTheme(palette)
+        if (matchingBuiltin) {
+          const curCustom = savedStateRef.current.customPalette
+          const safeCustom =
+            curCustom && validatePaletteContrast(derivePaletteTokens(curCustom)).ok ? curCustom : null
+          void persistState(
+            {
+              version: 2,
+              activeThemeId: matchingBuiltin.id,
+              customPalette: safeCustom,
+              background: savedStateRef.current.background ?? null,
+              motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+              migrationNotice: null,
+            },
+            { preserveDraftOnFailure: true },
+          )
+          return
+        }
+
+        void persistState(
+          {
+            version: 2,
+            activeThemeId: CUSTOM_THEME_ID,
+            customPalette: palette,
+            background: savedStateRef.current.background ?? null,
+            motion: savedStateRef.current.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+            migrationNotice: null,
+          },
+          { preserveDraftOnFailure: true },
+        )
+      },
+      [cancelPendingPreview, locale, persistState],
+    )
 
     const scheduleBgPreview = React.useCallback((nextBg: ClientCustomBackground | null) => {
       if (typeof document === 'undefined') return
@@ -1497,48 +2830,44 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
     }, [])
 
-    const flushBgSettingsSave = React.useCallback(
-      (targetBg: ClientCustomBackground | null) => {
-        if (bgDebounceRef.current !== null) {
-          clearTimeout(bgDebounceRef.current)
-          bgDebounceRef.current = null
-        }
-        if (!targetBg) return
-        const cur = savedStateRef.current
-        const next: StoredClientAppearance = {
-          ...cur,
-          background: targetBg,
-        }
-        setSavedState(next)
-        savedStateRef.current = next
-        writeStoredAppearance(next)
-        if (typeof fetch !== 'function') return
-        void fetch(API_STATE_URL, {
-          method: 'PUT',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            activeThemeId: next.activeThemeId,
-            customPalette: next.customPalette,
-            motion: next.motion ?? readMotionPreference(),
-            background: {
-              opacity: targetBg.opacity,
-              blurPx: targetBg.blurPx,
-              surfaceOpacity: targetBg.surfaceOpacity,
-            },
-          }),
-        }).catch(() => {
-          // ignore offline error
-        })
-      },
-      [],
-    )
+    const flushBgSettingsSave = React.useCallback(() => {
+      if (bgDebounceRef.current !== null) {
+        clearTimeout(bgDebounceRef.current)
+        bgDebounceRef.current = null
+      }
+      const targetBg = bgDraftRef.current
+      const patch = pendingBgPatchRef.current
+      if (!targetBg || Object.keys(patch).length === 0) return
+      pendingBgPatchRef.current = {}
+
+      sharedThemeMutationGen += 1
+      const cur = savedStateRef.current
+      const next: StoredClientAppearance = {
+        ...cur,
+        background: targetBg,
+      }
+      setSavedState(next)
+      savedStateRef.current = next
+      writeStoredAppearance(next)
+      if (typeof fetch !== 'function') return
+      void fetch(API_STATE_URL, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          background: patch,
+        }),
+      }).catch(() => {
+        // ignore offline error
+      })
+    }, [])
 
     const updateBgSlider = React.useCallback(
       (patch: Partial<Pick<ClientCustomBackground, 'opacity' | 'blurPx' | 'surfaceOpacity'>>) => {
         const cur = bgDraftRef.current
         if (!cur) return
         const nextBg: ClientCustomBackground = { ...cur, ...patch }
+        pendingBgPatchRef.current = { ...pendingBgPatchRef.current, ...patch }
         setBgDraft(nextBg)
         bgDraftRef.current = nextBg
         scheduleBgPreview(nextBg)
@@ -1547,7 +2876,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         }
         bgDebounceRef.current = setTimeout(() => {
           bgDebounceRef.current = null
-          flushBgSettingsSave(bgDraftRef.current)
+          flushBgSettingsSave()
         }, 250)
       },
       [flushBgSettingsSave, scheduleBgPreview],
@@ -1561,6 +2890,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           setBgError(t(locale, 'bg.errorTooLarge'))
           return
         }
+        sharedThemeMutationGen += 1
         setBgUploading(true)
         try {
           const resp = await fetch(API_BACKGROUND_URL, {
@@ -1624,6 +2954,8 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
 
     const handleClearBackground = React.useCallback(async () => {
       setBgError(null)
+      sharedThemeMutationGen += 1
+      pendingBgPatchRef.current = {}
       if (bgDebounceRef.current !== null) {
         clearTimeout(bgDebounceRef.current)
         bgDebounceRef.current = null
@@ -1651,6 +2983,17 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
     }, [])
 
+    const onBgFileSelected = React.useCallback(
+      (file: File | null | undefined) => {
+        void handleBackgroundFileSelected(file)
+      },
+      [handleBackgroundFileSelected],
+    )
+
+    const onBgClear = React.useCallback(() => {
+      void handleClearBackground()
+    }, [handleClearBackground])
+
     const handleMissingBackgroundFallback = React.useCallback(() => {
       const cleared: StoredClientAppearance = {
         ...savedStateRef.current,
@@ -1667,8 +3010,10 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     }, [])
 
     const handleResetDefault = React.useCallback(() => {
+      cancelPendingPreview()
+      const targetAppearance = liveDraftRef.current.appearance
       const targetId =
-        draftPalette.appearance === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID
+        targetAppearance === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID
       const def = getBuiltinThemeById(targetId) ?? getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
       selectPresetOrLocal(def.id, {
         appearance: def.appearance,
@@ -1677,214 +3022,115 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         fg: def.fg,
         accent: def.accent,
       })
-    }, [draftPalette.appearance, selectPresetOrLocal])
+    }, [cancelPendingPreview, selectPresetOrLocal])
 
-    // Hold to peek entire UI (sets html[data-dsh-peek-shell="true"] while pointer held)
-    const startPeek = React.useCallback(() => {
-      if (typeof document !== 'undefined') {
-        setPeekShellMode(document as unknown as DocumentLike, true)
-      }
-      if (typeof window !== 'undefined') {
-        const stop = () => {
+    // Hold to peek entire UI with Pointer Capture + unified cleanup across unmount, Escape,
+    // blur, visibilitychange, pointerup, pointercancel, and lostpointercapture (zero leaked listeners).
+    const startPeek = React.useCallback(
+      (ev?: unknown) => {
+        stopPeek()
+        if (typeof document !== 'undefined') {
+          setPeekShellMode(document as unknown as DocumentLike, true)
+        }
+        const pointerEv =
+          ev && typeof ev === 'object'
+            ? (ev as {
+                pointerId?: number
+                currentTarget?: {
+                  setPointerCapture?: (id: number) => void
+                  releasePointerCapture?: (id: number) => void
+                  addEventListener?: (type: string, listener: EventListener) => void
+                  removeEventListener?: (type: string, listener: EventListener) => void
+                } | null
+              })
+            : null
+        const pointerId = typeof pointerEv?.pointerId === 'number' ? pointerEv.pointerId : null
+        const target = pointerEv?.currentTarget ?? null
+        if (pointerId !== null && target && typeof target.setPointerCapture === 'function') {
+          try {
+            target.setPointerCapture(pointerId)
+          } catch {
+            // Synthetic or unsupported pointerId
+          }
+        }
+
+        let active = true
+        const cleanup = () => {
+          if (!active) return
+          active = false
+          if (peekCleanupRef.current === cleanup) {
+            peekCleanupRef.current = null
+          }
           if (typeof document !== 'undefined') {
             setPeekShellMode(document as unknown as DocumentLike, false)
+            if (typeof document.removeEventListener === 'function') {
+              document.removeEventListener('visibilitychange', onVisibilityChange)
+            }
           }
-          window.removeEventListener('pointerup', stop)
-          window.removeEventListener('pointercancel', stop)
-          window.removeEventListener('blur', stop)
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('pointerup', onPointerDone)
+            window.removeEventListener('pointercancel', onPointerDone)
+            window.removeEventListener('blur', onBlur)
+            window.removeEventListener('keydown', onKeyDown)
+          }
+          if (target && typeof target.removeEventListener === 'function') {
+            target.removeEventListener('lostpointercapture', onLostCapture)
+          }
+          if (pointerId !== null && target && typeof target.releasePointerCapture === 'function') {
+            try {
+              target.releasePointerCapture(pointerId)
+            } catch {
+              // Capture already released
+            }
+          }
         }
-        window.addEventListener('pointerup', stop)
-        window.addEventListener('pointercancel', stop)
-        window.addEventListener('blur', stop)
-      }
-    }, [])
 
-    const derived: DerivedPaletteTokens = React.useMemo(
-      () => derivePaletteTokens(draftPalette),
-      [draftPalette],
+        const onPointerDone = (e: Event) => {
+          const pe = e as PointerEvent
+          if (pointerId !== null && typeof pe.pointerId === 'number' && pe.pointerId !== pointerId) {
+            return
+          }
+          cleanup()
+        }
+        const onBlur = () => cleanup()
+        const onVisibilityChange = () => cleanup()
+        const onLostCapture = () => cleanup()
+        const onKeyDown = (e: Event) => {
+          if ((e as KeyboardEvent).key === 'Escape') {
+            cleanup()
+          }
+        }
+
+        peekCleanupRef.current = cleanup
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('pointerup', onPointerDone)
+          window.addEventListener('pointercancel', onPointerDone)
+          window.addEventListener('blur', onBlur)
+          window.addEventListener('keydown', onKeyDown)
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisibilityChange)
+        }
+        if (target && typeof target.addEventListener === 'function') {
+          target.addEventListener('lostpointercapture', onLostCapture)
+        }
+      },
+      [stopPeek],
     )
 
-    const wcagChecks = React.useMemo(
-      (): ReadonlyArray<readonly [OfflineSkinsLocaleKey, number, 3 | 4.5]> => [
-        ['editor.contrastFgBg', contrastRatio(derived.fg, derived.bg), 4.5],
-        ['editor.contrastMutedBg', contrastRatio(derived.fg2, derived.bg), 4.5],
-        ['editor.contrastFg3Bg', contrastRatio(derived.fg3, derived.bg), 3],
-        ['editor.contrastAccent', contrastRatio(derived.accentFg, derived.accent), 4.5],
-        ['editor.contrastAccentBg', contrastRatio(derived.accent, derived.bg), 3],
-      ],
-      [derived],
+    const flagshipThemes = React.useMemo(
+      () => FLAGSHIP_THEME_IDS.map((id) => getBuiltinThemeById(id)!).filter(Boolean),
+      [],
     )
-    const allPassWcag = wcagChecks.every(([, ratio, minAa]) => ratio >= minAa)
-
-    const flagshipThemes = FLAGSHIP_THEME_IDS.map((id) => getBuiltinThemeById(id)!).filter(Boolean)
-    const classicThemes = BUILTIN_THEMES.filter((x) => !x.flagship)
-    const classicLightPresets = classicThemes.filter((x) => x.appearance === 'light')
-    const classicDarkPresets = classicThemes.filter((x) => x.appearance === 'dark')
-    const activeClassicTheme = !dirty
-      ? classicThemes.find((x) => x.id === savedState.activeThemeId) ?? null
-      : null
-
-    const renderFlagshipCard = (theme: BuiltinThemeDefinition) => {
-      const active = !dirty && savedState.activeThemeId === theme.id
-      const tk = theme.tokens
-      const bubbleBg = theme.appearance === 'light' ? tk.sunken : tk.raised
-      return React.createElement(
-        'button',
-        {
-          key: theme.id,
-          type: 'button',
-          className: 'dsh-os-flagship-card',
-          'data-flagship-card': theme.id,
-          'data-active': active ? 'true' : undefined,
-          onClick: () =>
-            selectPresetOrLocal(theme.id, {
-              appearance: theme.appearance,
-              bg: theme.bg,
-              bgElevated: theme.bgElevated,
-              fg: theme.fg,
-              accent: theme.accent,
-            }),
-        },
-        React.createElement(
-          'div',
-          {
-            className: 'dsh-os-mini-preview',
-            style: { background: tk.bg, borderBottomColor: tk.line },
-          },
-          // Mini sidebar
-          React.createElement(
-            'div',
-            {
-              className: 'dsh-os-mini-side',
-              style: { background: tk.side, borderRight: `1px solid ${tk.line}` },
-            },
-            React.createElement(
-              'div',
-              { className: 'dsh-os-mini-brand' },
-              React.createElement('span', { className: 'dsh-os-mini-logo', style: { background: tk.fg } }),
-              React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '52%', background: tk.fg2 } }),
-            ),
-            React.createElement('span', {
-              className: 'dsh-os-mini-bar',
-              style: { width: '84%', height: '14px', borderRadius: '4px', background: tk.active },
-            }),
-            React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '70%', background: tk.line2 } }),
-            React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '60%', background: tk.line } }),
-          ),
-          // Mini main conversation pane
-          React.createElement(
-            'div',
-            { className: 'dsh-os-mini-main', style: { background: tk.bg } },
-            React.createElement(
-              'div',
-              { className: 'dsh-os-mini-flow' },
-              React.createElement(
-                'div',
-                {
-                  className: 'dsh-os-mini-bubble',
-                  style: { background: bubbleBg, border: `1px solid ${tk.line}` },
-                },
-                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '78%', background: tk.fg2 } }),
-              ),
-              React.createElement(
-                'div',
-                { className: 'dsh-os-mini-reply' },
-                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '88%', background: tk.fg } }),
-                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '66%', background: tk.fg2 } }),
-              ),
-              React.createElement(
-                'div',
-                {
-                  className: 'dsh-os-mini-code',
-                  style: { background: tk.sunken, border: `1px solid ${tk.line}` },
-                },
-                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '16%', background: tk.fg3 } }),
-                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '48%', background: tk.accentText } }),
-              ),
-            ),
-            React.createElement(
-              'div',
-              {
-                className: 'dsh-os-mini-composer',
-                style: { background: tk.raised, border: `1px solid ${tk.line2}` },
-              },
-              React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '42%', background: tk.fg3 } }),
-              React.createElement('span', { className: 'dsh-os-mini-send', style: { background: tk.accent } }),
-            ),
-          ),
-        ),
-        React.createElement(
-          'div',
-          { className: 'dsh-os-flagship-foot' },
-          React.createElement(
-            'div',
-            { className: 'dsh-os-card-head' },
-            React.createElement('span', null, locale === 'zh' ? theme.nameZh : theme.name),
-            active
-              ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
-              : null,
-          ),
-          React.createElement(
-            'div',
-            { className: 'dsh-os-flagship-desc' },
-            locale === 'zh' ? theme.descriptionZh : theme.description,
-          ),
-        ),
-      )
-    }
-
-    const renderPresetCard = (theme: BuiltinThemeDefinition) => {
-      const active = !dirty && savedState.activeThemeId === theme.id
-      return React.createElement(
-        'button',
-        {
-          key: theme.id,
-          type: 'button',
-          className: 'dsh-os-card',
-          'data-classic-card': theme.id,
-          'data-active': active ? 'true' : undefined,
-          onClick: () =>
-            selectPresetOrLocal(theme.id, {
-              appearance: theme.appearance,
-              bg: theme.bg,
-              bgElevated: theme.bgElevated,
-              fg: theme.fg,
-              accent: theme.accent,
-            }),
-        },
-        React.createElement(
-          'div',
-          { className: 'dsh-os-swatches' },
-          React.createElement('span', { style: { background: theme.bg } }),
-          React.createElement('span', { style: { background: theme.bgElevated } }),
-          React.createElement('span', { style: { background: theme.fg } }),
-          React.createElement('span', { style: { background: theme.accent } }),
-        ),
-        React.createElement(
-          'div',
-          { className: 'dsh-os-card-head' },
-          React.createElement('span', null, locale === 'zh' ? theme.nameZh : theme.name),
-          active
-            ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
-            : null,
-        ),
-      )
-    }
-
-    const colorFields: ReadonlyArray<readonly ['bg' | 'bgElevated' | 'fg' | 'accent', OfflineSkinsLocaleKey]> = [
-      ['bg', 'editor.colorBg'],
-      ['bgElevated', 'editor.colorBgElevated'],
-      ['fg', 'editor.colorFg'],
-      ['accent', 'editor.colorAccent'],
-    ]
-
-    const derivedChips: ReadonlyArray<readonly [string, string]> = [
-      ['raised', derived.raised],
-      ['sunken', derived.sunken],
-      ['line', derived.line],
-      ['fg2', derived.fg2],
-      ['accentSoft', derived.accentSoft],
-    ]
+    const classicThemes = React.useMemo(() => BUILTIN_THEMES.filter((x) => !x.flagship), [])
+    const classicLightPresets = React.useMemo(
+      () => classicThemes.filter((x) => x.appearance === 'light'),
+      [classicThemes],
+    )
+    const classicDarkPresets = React.useMemo(
+      () => classicThemes.filter((x) => x.appearance === 'dark'),
+      [classicThemes],
+    )
 
     return React.createElement(
       'div',
@@ -1931,6 +3177,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 onClick: () => {
                   const next = { ...savedState, migrationNotice: null }
                   setSavedState(next)
+                  savedStateRef.current = next
                   writeStoredAppearance(next)
                 },
               },
@@ -1939,642 +3186,74 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           )
         : null,
 
-      // Flagship Dual Cards (120px mini previews)
-      React.createElement(
-        'div',
-        null,
-        React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.flagshipGroup')),
-        React.createElement('div', { className: 'dsh-os-flagship-grid' }, ...flagshipThemes.map(renderFlagshipCard)),
-      ),
+      // Flagship Dual Cards (memoized)
+      React.createElement(subs.FlagshipCards, {
+        locale,
+        themes: flagshipThemes,
+        activeThemeId: savedState.activeThemeId,
+        dirty,
+        onSelect: selectPresetOrLocal,
+      }),
 
-      // Classic 8 Presets Collapsible Row
-      React.createElement(
-        'div',
-        { className: 'dsh-os-classic-box', 'data-classic-presets': 'true' },
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-os-classic-toggle',
-            'data-classic-toggle': 'true',
-            'aria-expanded': classicOpen ? 'true' : 'false',
-            onClick: () => setClassicOpen((v) => !v),
-          },
-          React.createElement('span', null, t(locale, 'panel.classicSummary')),
-          React.createElement(
-            'span',
-            { className: 'dsh-os-classic-right' },
-            activeClassicTheme
-              ? React.createElement(
-                  'span',
-                  { className: 'dsh-os-badge' },
-                  locale === 'zh' ? activeClassicTheme.nameZh : activeClassicTheme.name,
-                )
-              : null,
-            !classicOpen
-              ? React.createElement(
-                  'span',
-                  { className: 'dsh-os-dot-strip', 'aria-hidden': 'true' },
-                  ...classicThemes.map((ct) =>
-                    React.createElement('span', {
-                      key: ct.id,
-                      className: 'dsh-os-dot',
-                      style: {
-                        background: `linear-gradient(135deg, ${ct.bg} 55%, ${ct.accent} 55%)`,
-                      },
-                    }),
-                  ),
-                )
-              : null,
-            React.createElement('span', { 'aria-hidden': 'true' }, classicOpen ? '▾' : '▸'),
-          ),
-        ),
-        classicOpen
-          ? React.createElement(
-              'div',
-              { className: 'dsh-os-classic-body' },
-              React.createElement(
-                'div',
-                null,
-                React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.classicLightGroup')),
-                React.createElement('div', { className: 'dsh-os-classic-grid' }, ...classicLightPresets.map(renderPresetCard)),
-              ),
-              React.createElement(
-                'div',
-                null,
-                React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.classicDarkGroup')),
-                React.createElement('div', { className: 'dsh-os-classic-grid' }, ...classicDarkPresets.map(renderPresetCard)),
-              ),
-            )
-          : null,
-      ),
+      // Classic 8 Presets Collapsible Row (memoized)
+      React.createElement(subs.ClassicPresetsCollapsible, {
+        locale,
+        classicThemes,
+        classicLightPresets,
+        classicDarkPresets,
+        activeThemeId: savedState.activeThemeId,
+        dirty,
+        onSelect: selectPresetOrLocal,
+      }),
 
-      // 5 Quick Accents & Reset Default
-      React.createElement(
-        'div',
-        { className: 'dsh-os-accent-bar', 'data-quick-accents': 'true' },
-        React.createElement(
-          'div',
-          { className: 'dsh-os-accent-group' },
-          React.createElement('span', { className: 'dsh-os-accent-label' }, t(locale, 'panel.accentLabel')),
-          React.createElement(
-            'div',
-            { className: 'dsh-os-accent-pills', role: 'group', 'aria-label': t(locale, 'panel.accentLabel') },
-            ...QUICK_ACCENT_PRESETS.map((preset) => {
-              const displayHex = resolveQuickAccent(preset.lightHex, draftPalette.appearance, draftPalette.bg)
-              const active = draftPalette.accent.toLowerCase() === displayHex.toLowerCase()
-              const labelKey = `accent.${preset.id}` as OfflineSkinsLocaleKey
-              const label = t(locale, labelKey)
-              return React.createElement('button', {
-                key: preset.id,
-                type: 'button',
-                className: 'dsh-os-accent-dot',
-                'data-quick-accent': preset.id,
-                'data-active': active ? 'true' : undefined,
-                'aria-label': label,
-                'aria-pressed': active ? 'true' : 'false',
-                title: `${label} (${displayHex})`,
-                style: { background: displayHex },
-                onClick: () => selectQuickAccent(preset.lightHex),
-              })
-            }),
-          ),
-        ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            className: 'dsh-os-btn',
-            'data-reset-default': 'true',
-            onClick: handleResetDefault,
-          },
-          t(locale, 'panel.resetDefault'),
-        ),
-      ),
+      // 5 Quick Accents & Reset Default (memoized)
+      React.createElement(subs.QuickAccentBar, {
+        locale,
+        baseAppearance: baselinePalette.appearance,
+        baseBg: baselinePalette.bg,
+        activeAccent: baselinePalette.accent,
+        onSelectQuickAccent: selectQuickAccent,
+        onResetDefault: handleResetDefault,
+      }),
 
-      // Compact offline Custom Background Image card (4%–40% opacity)
-      React.createElement(
-        'div',
-        { className: 'dsh-os-bg-card', 'data-offline-bg-card': 'true' },
-        React.createElement('input', {
-          ref: fileInputRef,
-          type: 'file',
-          accept: 'image/png,image/jpeg,image/webp,image/gif',
-          style: { display: 'none' },
-          onChange: (e: Event) => {
-            const input = e.target as HTMLInputElement
-            const file = input.files?.[0]
-            input.value = ''
-            void handleBackgroundFileSelected(file)
-          },
-        }),
-        React.createElement(
-          'div',
-          { className: 'dsh-os-bg-head' },
-          React.createElement('strong', { style: { fontSize: '13px' } }, t(locale, 'bg.title')),
-          bgDraft
-            ? React.createElement(
-                'div',
-                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
-                React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-os-btn',
-                    disabled: bgUploading,
-                    onClick: () => fileInputRef.current?.click(),
-                  },
-                  bgUploading ? t(locale, 'bg.uploading') : t(locale, 'bg.change'),
-                ),
-                React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-os-btn',
-                    disabled: bgUploading,
-                    onClick: () => void handleClearBackground(),
-                  },
-                  t(locale, 'bg.clear'),
-                ),
-              )
-            : null,
-        ),
-        !bgDraft
-          ? React.createElement(
-              'div',
-              { className: 'dsh-os-bg-empty' },
-              React.createElement('p', { className: 'dsh-os-bg-hint' }, t(locale, 'bg.formatsHint')),
-              React.createElement(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dsh-os-btn',
-                  disabled: bgUploading,
-                  onClick: () => fileInputRef.current?.click(),
-                },
-                bgUploading ? t(locale, 'bg.uploading') : t(locale, 'bg.choose'),
-              ),
-            )
-          : React.createElement(
-              'div',
-              { className: 'dsh-os-bg-active' },
-              React.createElement('img', {
-                className: 'dsh-os-bg-thumb',
-                src: buildBackgroundImageUrl(bgDraft.revision),
-                alt: t(locale, 'bg.title'),
-                onError: handleMissingBackgroundFallback,
-              }),
-              React.createElement(
-                'div',
-                { className: 'dsh-os-bg-controls' },
-                React.createElement(
-                  'label',
-                  { className: 'dsh-os-bg-slider-row' },
-                  React.createElement('span', null, t(locale, 'bg.opacity')),
-                  React.createElement('input', {
-                    type: 'range',
-                    min: 4,
-                    max: 40,
-                    step: 1,
-                    value: Math.round(bgDraft.opacity * 100),
-                    onChange: (e: Event) => {
-                      const pct = Number((e.target as HTMLInputElement).value)
-                      updateBgSlider({ opacity: Math.round(pct) / 100 })
-                    },
-                    onPointerUp: () => flushBgSettingsSave(bgDraftRef.current),
-                  }),
-                  React.createElement('span', { className: 'dsh-os-bg-val' }, `${Math.round(bgDraft.opacity * 100)}%`),
-                ),
-                React.createElement(
-                  'label',
-                  { className: 'dsh-os-bg-slider-row' },
-                  React.createElement('span', null, t(locale, 'bg.blur')),
-                  React.createElement('input', {
-                    type: 'range',
-                    min: 0,
-                    max: 24,
-                    step: 1,
-                    value: Math.round(bgDraft.blurPx),
-                    onChange: (e: Event) => {
-                      const px = Number((e.target as HTMLInputElement).value)
-                      updateBgSlider({ blurPx: Math.round(px) })
-                    },
-                    onPointerUp: () => flushBgSettingsSave(bgDraftRef.current),
-                  }),
-                  React.createElement('span', { className: 'dsh-os-bg-val' }, `${Math.round(bgDraft.blurPx)}px`),
-                ),
-                React.createElement(
-                  'label',
-                  { className: 'dsh-os-bg-slider-row' },
-                  React.createElement('span', null, t(locale, 'bg.surfaceOpacity')),
-                  React.createElement('input', {
-                    type: 'range',
-                    min: 78,
-                    max: 98,
-                    step: 1,
-                    value: Math.round(bgDraft.surfaceOpacity * 100),
-                    onChange: (e: Event) => {
-                      const pct = Number((e.target as HTMLInputElement).value)
-                      updateBgSlider({ surfaceOpacity: Math.round(pct) / 100 })
-                    },
-                    onPointerUp: () => flushBgSettingsSave(bgDraftRef.current),
-                  }),
-                  React.createElement(
-                    'span',
-                    { className: 'dsh-os-bg-val' },
-                    `${Math.round(bgDraft.surfaceOpacity * 100)}%`,
-                  ),
-                ),
-              ),
-            ),
-        bgError
-          ? React.createElement('p', { className: 'dsh-os-bg-error', role: 'alert' }, bgError)
-          : null,
-      ),
+      // Compact offline Custom Background Image card (memoized)
+      React.createElement(subs.BackgroundImageCard, {
+        locale,
+        bgDraft,
+        bgUploading,
+        bgError,
+        onFileSelected: onBgFileSelected,
+        onClear: onBgClear,
+        onSliderChange: updateBgSlider,
+        onSliderCommit: flushBgSettingsSave,
+        onMissingFallback: handleMissingBackgroundFallback,
+      }),
 
-      // 4-Color OKLab Live Palette Editor (stable keys & in-place style updates prevent picker focus loss)
-      React.createElement(
-        'div',
-        { className: 'dsh-os-editor', 'data-palette-editor': 'true' },
-        React.createElement(
-          'div',
-          { className: 'dsh-os-editor-top' },
-          React.createElement('strong', { style: { fontSize: '13px' } }, t(locale, 'editor.title')),
-          React.createElement(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-            React.createElement(
-              'div',
-              { className: 'dsh-os-seg', role: 'radiogroup', 'aria-label': t(locale, 'editor.basePolarity') },
-              React.createElement(
-                'button',
-                {
-                  type: 'button',
-                  'data-active': draftPalette.appearance === 'light' ? 'true' : undefined,
-                  onClick: () => updateDraftPolarity('light'),
-                },
-                t(locale, 'editor.light'),
-              ),
-              React.createElement(
-                'button',
-                {
-                  type: 'button',
-                  'data-active': draftPalette.appearance === 'dark' ? 'true' : undefined,
-                  onClick: () => updateDraftPolarity('dark'),
-                },
-                t(locale, 'editor.dark'),
-              ),
-            ),
-            React.createElement(
-              'select',
-              {
-                className: 'dsh-os-select',
-                value: '',
-                onChange: (e: Event) => {
-                  const val = (e.target as HTMLSelectElement).value
-                  if (val) importPresetIntoDraft(val)
-                },
-              },
-              React.createElement('option', { value: '' }, t(locale, 'editor.importPreset')),
-              ...BUILTIN_THEMES.map((theme) =>
-                React.createElement(
-                  'option',
-                  { key: theme.id, value: theme.id },
-                  locale === 'zh' ? theme.nameZh : theme.name,
-                ),
-              ),
-            ),
-          ),
-        ),
+      // 4-Color OKLab Live Palette Editor (memoized, isolates high-frequency draft updates)
+      React.createElement(subs.PaletteEditor, {
+        locale,
+        baselinePalette,
+        syncToken: editorSyncToken,
+        saving,
+        saveStatus,
+        liveDraftRef,
+        onDirtyChange: setDirty,
+        onPreviewPalette: scheduleLivePreview,
+        onSavePalette: handleSavePalette,
+        onResetDefault: handleResetDefault,
+        onClearSaveStatus: clearSaveStatus,
+      }),
 
-        React.createElement(
-          'div',
-          { className: 'dsh-os-editor-body' },
-          // Left: 4 core color rows with color picker + validated hex input + Hue/Lightness sliders
-          React.createElement(
-            'div',
-            { className: 'dsh-os-color-rows' },
-            ...colorFields.map(([key, labelKey]) => {
-              const hsl = hexToHsl(draftPalette[key])
-              const invalidHex = normalizeHex(hexInputs[key]) === null
-              return React.createElement(
-                'div',
-                { key, className: 'dsh-os-color-row' },
-                React.createElement(
-                  'div',
-                  { className: 'dsh-os-color-row-head' },
-                  React.createElement('span', { style: { fontSize: '12px', fontWeight: 500 } }, t(locale, labelKey)),
-                  React.createElement(
-                    'div',
-                    { className: 'dsh-os-color-inputs' },
-                    React.createElement('input', {
-                      type: 'color',
-                      className: 'dsh-os-color-picker',
-                      'data-color-picker': key,
-                      value: draftPalette[key],
-                      onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
-                    }),
-                    React.createElement('input', {
-                      type: 'text',
-                      className: 'dsh-os-hex-input',
-                      'data-hex-input': key,
-                      'data-invalid': invalidHex ? 'true' : undefined,
-                      'aria-invalid': invalidHex ? 'true' : undefined,
-                      value: hexInputs[key],
-                      maxLength: 7,
-                      onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
-                    }),
-                  ),
-                ),
-                invalidHex
-                  ? React.createElement('div', { className: 'dsh-os-hex-err', role: 'alert' }, t(locale, 'editor.invalidHex'))
-                  : null,
-                React.createElement(
-                  'div',
-                  { className: 'dsh-os-sliders' },
-                  React.createElement(
-                    'label',
-                    { className: 'dsh-os-slider-field' },
-                    React.createElement('span', null, t(locale, 'editor.hue')),
-                    React.createElement('input', {
-                      type: 'range',
-                      min: 0,
-                      max: 359,
-                      value: hsl.h,
-                      onChange: (e: Event) => {
-                        const nextH = Number((e.target as HTMLInputElement).value)
-                        updateDraftColor(key, hslToHex({ h: nextH, s: Math.max(hsl.s, 12), l: hsl.l }))
-                      },
-                    }),
-                  ),
-                  React.createElement(
-                    'label',
-                    { className: 'dsh-os-slider-field' },
-                    React.createElement('span', null, t(locale, 'editor.lightness')),
-                    React.createElement('input', {
-                      type: 'range',
-                      min: 0,
-                      max: 100,
-                      value: hsl.l,
-                      onChange: (e: Event) => {
-                        const nextL = Number((e.target as HTMLInputElement).value)
-                        updateDraftColor(key, hslToHex({ h: hsl.h, s: hsl.s, l: nextL }))
-                      },
-                    }),
-                  ),
-                ),
-              )
-            }),
-          ),
-
-          // Right: Live mini preview + 5 derived OKLab swatches + 5-pair WCAG contrast readout
-          React.createElement(
-            'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 } },
-            React.createElement(
-              'div',
-              {
-                className: 'dsh-os-preview-card',
-                style: {
-                  background: derived.bg,
-                  color: derived.fg,
-                  borderColor: derived.line,
-                },
-              },
-              React.createElement(
-                'div',
-                { style: { fontSize: '11px', color: derived.fg2, fontWeight: 500 } },
-                t(locale, 'editor.previewTitle'),
-              ),
-              React.createElement(
-                'div',
-                {
-                  style: {
-                    alignSelf: 'flex-end',
-                    background: derived.appearance === 'light' ? derived.sunken : derived.raised,
-                    border: `1px solid ${derived.line}`,
-                    padding: '6px 9px',
-                    borderRadius: '10px 10px 3px 10px',
-                    fontSize: '11.5px',
-                  },
-                },
-                t(locale, 'editor.previewUserMsg'),
-              ),
-              React.createElement(
-                'div',
-                { style: { fontSize: '11.5px', lineHeight: 1.4 } },
-                t(locale, 'editor.previewBotMsg'),
-              ),
-              React.createElement(
-                'pre',
-                {
-                  style: {
-                    margin: 0,
-                    padding: '6px 8px',
-                    borderRadius: '7px',
-                    background: derived.sunken,
-                    border: `1px solid ${derived.line}`,
-                    fontSize: '11px',
-                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                    overflowX: 'auto',
-                    maxWidth: '100%',
-                    boxSizing: 'border-box',
-                  },
-                },
-                t(locale, 'editor.previewCode'),
-              ),
-              React.createElement(
-                'div',
-                { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' } },
-                React.createElement('span', { style: { fontSize: '10.5px', color: derived.fg2 } }, readActiveBrandName()),
-                React.createElement(
-                  'span',
-                  {
-                    style: {
-                      background: derived.accent,
-                      color: derived.accentFg,
-                      padding: '3px 9px',
-                      borderRadius: '6px',
-                      fontSize: '11px',
-                      fontWeight: 600,
-                    },
-                  },
-                  t(locale, 'editor.previewAction'),
-                ),
-              ),
-            ),
-
-            // 5 derived OKLab swatches
-            React.createElement(
-              'div',
-              { style: { minWidth: 0 } },
-              React.createElement(
-                'div',
-                { style: { fontSize: '11px', fontWeight: 550, marginBottom: '5px', color: 'var(--dsw-alias-label-secondary)' } },
-                t(locale, 'editor.derivedTitle'),
-              ),
-              React.createElement(
-                'div',
-                { className: 'dsh-os-derived-grid' },
-                ...derivedChips.map(([label, hex]) =>
-                  React.createElement(
-                    'div',
-                    { key: label, className: 'dsh-os-derived-chip', title: `${label}: ${hex}` },
-                    React.createElement('span', { className: 'dsh-os-derived-swatch', style: { background: hex } }),
-                    React.createElement('span', { className: 'dsh-os-derived-label' }, label),
-                  ),
-                ),
-              ),
-            ),
-
-            // 5-pair WCAG contrast checks
-            React.createElement(
-              'div',
-              { className: 'dsh-os-wcag-list', 'data-wcag-panel': 'true' },
-              React.createElement(
-                'div',
-                { style: { fontSize: '11px', fontWeight: 550, marginBottom: '2px', color: 'var(--dsw-alias-label-secondary)' } },
-                t(locale, 'editor.contrastTitle'),
-              ),
-              ...wcagChecks.map(([labelKey, ratio, minAa]) => {
-                const grade = wcagGrade(ratio, minAa)
-                return React.createElement(
-                  'div',
-                  { key: labelKey, className: 'dsh-os-wcag-row', 'data-wcag-row': labelKey },
-                  React.createElement('span', null, t(locale, labelKey)),
-                  React.createElement(
-                    'span',
-                    { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
-                    React.createElement('span', null, `${ratio.toFixed(2)}:1`),
-                    React.createElement('span', { className: 'dsh-os-grade', 'data-grade': grade }, grade),
-                  ),
-                )
-              }),
-              React.createElement(
-                'div',
-                {
-                  style: {
-                    fontSize: '11px',
-                    marginTop: '2px',
-                    color: allPassWcag ? 'var(--dsw-alias-label-secondary)' : 'var(--dsh-danger, #c0392f)',
-                  },
-                },
-                t(locale, allPassWcag ? 'editor.contrastOk' : 'editor.contrastWarning'),
-              ),
-            ),
-          ),
-        ),
-
-        // Footer actions: Save / Reset
-        React.createElement(
-          'div',
-          { style: { display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: '8px' } },
-          React.createElement(
-            'button',
-            { type: 'button', className: 'dsh-os-btn', onClick: handleResetDefault },
-            t(locale, 'panel.resetDefault'),
-          ),
-          React.createElement(
-            'button',
-            {
-              type: 'button',
-              className: 'dsh-os-btn dsh-os-btn-primary',
-              disabled: saving,
-              onClick: handleSaveCustom,
-            },
-            savedFlash ? t(locale, 'panel.saved') : t(locale, 'panel.save'),
-          ),
-        ),
-      ),
-
-      // Collapsible local JSON extensions & skipped invalid files disclosure
-      React.createElement(
-        'details',
-        { className: 'dsh-os-details' },
-        React.createElement(
-          'summary',
-          null,
-          `${t(locale, 'local.summary')} · ${t(locale, 'local.loadedCount', { count: localThemes.length })}` +
-            (skippedFiles.length > 0
-              ? ` · ${t(locale, 'local.skippedCount', { count: skippedFiles.length })}`
-              : '') +
-            (localTruncated ? ` · ${t(locale, 'local.truncatedBadge')}` : ''),
-        ),
-        localTruncated
-          ? React.createElement(
-              'p',
-              {
-                role: 'status',
-                'data-local-skins-truncated': 'true',
-                style: { margin: '8px 0 0 0', fontSize: '11.5px', color: 'var(--dsw-alias-label-secondary)' },
-              },
-              t(locale, 'local.truncatedNotice', { maxCandidates: 64, maxSkipped: 32 }),
-            )
-          : null,
-        localThemes.length === 0 && skippedFiles.length === 0
-          ? React.createElement(
-              'p',
-              { style: { margin: '8px 0 0 0', fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' } },
-              t(locale, 'local.empty'),
-            )
-          : null,
-        localThemes.length > 0
-          ? React.createElement(
-              'div',
-              { className: 'dsh-os-grid', style: { marginTop: '10px' } },
-              ...localThemes.map((lt) => {
-                const active = !dirty && savedState.activeThemeId === lt.id
-                return React.createElement(
-                  'button',
-                  {
-                    key: lt.id,
-                    type: 'button',
-                    className: 'dsh-os-card',
-                    'data-active': active ? 'true' : undefined,
-                    onClick: () =>
-                      selectPresetOrLocal(lt.id, {
-                        appearance: lt.appearance,
-                        bg: lt.bg,
-                        bgElevated: lt.bgElevated,
-                        fg: lt.fg,
-                        accent: lt.accent,
-                      }),
-                  },
-                  React.createElement(
-                    'div',
-                    { className: 'dsh-os-swatches' },
-                    React.createElement('span', { style: { background: lt.bg } }),
-                    React.createElement('span', { style: { background: lt.bgElevated } }),
-                    React.createElement('span', { style: { background: lt.fg } }),
-                    React.createElement('span', { style: { background: lt.accent } }),
-                  ),
-                  React.createElement(
-                    'div',
-                    { className: 'dsh-os-card-head' },
-                    React.createElement('span', { title: lt.fileName }, lt.name),
-                    active
-                      ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
-                      : null,
-                  ),
-                )
-              }),
-            )
-          : null,
-        skippedFiles.length > 0
-          ? React.createElement(
-              'div',
-              { style: { marginTop: '10px' } },
-              React.createElement('div', { style: { fontSize: '12px', fontWeight: 550 } }, t(locale, 'local.skippedTitle')),
-              React.createElement(
-                'ul',
-                { className: 'dsh-os-skipped-list' },
-                ...skippedFiles.map((sf) =>
-                  React.createElement('li', { key: sf.fileName }, `${sf.fileName} — ${sf.reason}`),
-                ),
-              ),
-            )
-          : null,
-      ),
+      // Collapsible local JSON extensions & skipped invalid files disclosure (memoized)
+      React.createElement(subs.LocalThemesSection, {
+        locale,
+        localThemes,
+        skippedFiles,
+        localTruncated,
+        activeThemeId: savedState.activeThemeId,
+        dirty,
+        onSelect: selectPresetOrLocal,
+      }),
     )
   }
 }
@@ -2665,36 +3344,57 @@ function createMotionPreferenceRow(ctx: OfflineSkinsClientContext) {
     }, [])
 
     const selectMode = React.useCallback((nextMode: MotionPreference) => {
+      sharedMotionMutationGen += 1
+      const reqSeq = ++sharedMotionRequestSeq
+      const capturedThemeGen = sharedThemeMutationGen
       const committed = writeMotionPreference(nextMode)
       setMode(committed)
       if (typeof document !== 'undefined') {
         applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, committed)
       }
-      const cur = readStoredAppearance()
-      const nextStored: StoredClientAppearance = { ...cur, motion: committed }
-      writeStoredAppearance(nextStored)
+      // Patch existing v2 state entry if present; never fabricate a default dark-default
+      // entry into empty localStorage before Host reconciliation completes.
+      patchStoredMotionIfPresent(committed)
+
       if (typeof fetch === 'function') {
-        void fetch(API_STATE_URL, {
-          method: 'PUT',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            activeThemeId: nextStored.activeThemeId,
-            customPalette: nextStored.customPalette,
-            motion: committed,
-            ...(nextStored.background
-              ? {
-                  background: {
-                    opacity: nextStored.background.opacity,
-                    blurPx: nextStored.background.blurPx,
-                    surfaceOpacity: nextStored.background.surfaceOpacity,
-                  },
+        sharedMotionSyncQueue = sharedMotionSyncQueue
+          .then(async () => {
+            try {
+              const resp = await fetch(API_STATE_URL, {
+                method: 'PUT',
+                credentials: 'same-origin',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ motion: committed }),
+              })
+              if (!resp.ok) return
+              const confirmed = (await resp.json()) as {
+                activeThemeId?: string
+                customPalette?: CorePalette | null
+                background?: unknown
+                motion?: unknown
+              }
+              if (reqSeq !== sharedMotionRequestSeq) return
+              if (
+                capturedThemeGen === sharedThemeMutationGen &&
+                confirmed &&
+                typeof confirmed.activeThemeId === 'string'
+              ) {
+                const prev = readStoredAppearance()
+                const merged: StoredClientAppearance = {
+                  version: 2,
+                  activeThemeId: confirmed.activeThemeId,
+                  customPalette: confirmed.customPalette ?? null,
+                  background: parseClientBackground(confirmed.background),
+                  motion: committed,
+                  migrationNotice: prev.migrationNotice ?? null,
                 }
-              : {}),
-          }),
-        }).catch(() => {
-          // localStorage already persisted
-        })
+                writeStoredAppearance(merged)
+              }
+            } catch {
+              // localStorage already persisted
+            }
+          })
+          .catch(() => {})
       }
     }, [])
 
@@ -2756,8 +3456,11 @@ export function apply(ctx: OfflineSkinsClientContext): void {
     applyStoredToDocument(document as unknown as DocumentLike, { ...initial, motion: initialMotion })
   }
 
-  // Reconcile asynchronously with Host persisted state (if available)
+  // Reconcile asynchronously with Host persisted state (if available), guarded by shared
+  // monotonic mutation generations so delayed GET responses never overwrite newer user changes.
   if (typeof document !== 'undefined' && typeof fetch === 'function') {
+    const capturedThemeGen = sharedThemeMutationGen
+    const capturedMotionGen = sharedMotionMutationGen
     void (async () => {
       try {
         const resp = await fetch(API_STATE_URL, { credentials: 'same-origin' })
@@ -2783,13 +3486,26 @@ export function apply(ctx: OfflineSkinsClientContext): void {
               // Keep cached state on transient fetch error
             }
           }
+          const themeFresh = capturedThemeGen === sharedThemeMutationGen
+          const motionFresh = capturedMotionGen === sharedMotionMutationGen
+          if (!themeFresh && !motionFresh) return
+
           const prev = readStoredAppearance()
-          const nextMotion: MotionPreference =
-            hostState.motion === 'off' || hostState.motion === 'standard'
+          const nextMotion: MotionPreference = motionFresh
+            ? hostState.motion === 'off' || hostState.motion === 'standard'
               ? hostState.motion
               : normalizeMotionPreference(prev.motion)
-          writeMotionPreference(nextMotion)
-          applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
+            : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
+
+          if (motionFresh) {
+            writeMotionPreference(nextMotion)
+            applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
+          }
+
+          if (!themeFresh) {
+            patchStoredMotionIfPresent(nextMotion)
+            return
+          }
 
           const next: StoredClientAppearance = {
             version: 2,
@@ -2803,9 +3519,14 @@ export function apply(ctx: OfflineSkinsClientContext): void {
           if (hostState.activeThemeId.startsWith('local-')) {
             const catRes = await fetch(API_CATALOG_URL, { credentials: 'same-origin' })
             const cat = catRes.ok ? ((await catRes.json()) as { localThemes?: LocalJsonThemeView[] }) : {}
+            if (capturedThemeGen !== sharedThemeMutationGen) return
+            const liveMotion =
+              capturedMotionGen === sharedMotionMutationGen
+                ? nextMotion
+                : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
             applyStoredToDocument(
               document as unknown as DocumentLike,
-              next,
+              { ...next, motion: liveMotion },
               Array.isArray(cat.localThemes) ? cat.localThemes : [],
             )
           } else {

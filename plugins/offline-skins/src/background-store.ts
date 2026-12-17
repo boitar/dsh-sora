@@ -39,6 +39,8 @@ export const ALLOWED_BG_FILENAMES = [
 
 export const BG_OPACITY_MIN = 0.04
 export const BG_OPACITY_MAX = 0.4
+export const BG_LEGACY_OPACITY_MIN = 0.04
+export const BG_LEGACY_OPACITY_MAX = 0.45
 export const BG_OPACITY_DEFAULT = 0.18
 
 export const BG_BLUR_MIN = 0
@@ -157,6 +159,7 @@ export function detectImageMagic(buf: Buffer): DetectedImageType | null {
 export function validateBackgroundSettingsUpdate(
   raw: unknown,
   fallback: CustomBackgroundSettings,
+  options?: { readonly allowLegacyOpacityRange?: boolean },
 ): { readonly ok: true; readonly settings: CustomBackgroundSettings } | { readonly ok: false; readonly error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'background must be an object or null' }
@@ -178,7 +181,9 @@ export function validateBackgroundSettingsUpdate(
     return { ok: true, value: key === 'blurPx' ? Math.round(clamped) : Math.round(clamped * 1000) / 1000 }
   }
 
-  const opacityRes = readField('opacity', BG_OPACITY_MIN, BG_OPACITY_MAX, fallback.opacity)
+  const opacityMin = options?.allowLegacyOpacityRange ? BG_LEGACY_OPACITY_MIN : BG_OPACITY_MIN
+  const opacityMax = options?.allowLegacyOpacityRange ? BG_LEGACY_OPACITY_MAX : BG_OPACITY_MAX
+  const opacityRes = readField('opacity', opacityMin, opacityMax, fallback.opacity)
   if (!opacityRes.ok) return opacityRes
   const blurRes = readField('blurPx', BG_BLUR_MIN, BG_BLUR_MAX, fallback.blurPx)
   if (!blurRes.ok) return blurRes
@@ -197,6 +202,8 @@ export function validateBackgroundSettingsUpdate(
 
 /**
  * Validate a persisted `CustomBackgroundState` loaded from disk.
+ * Preserves historical opacity values up to `BG_LEGACY_OPACITY_MAX` (0.45)
+ * so legacy configs are never silently truncated on read or unrelated writes.
  */
 export function validatePersistedBackgroundState(raw: unknown): CustomBackgroundState | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -217,7 +224,9 @@ export function validatePersistedBackgroundState(raw: unknown): CustomBackground
   if (typeof obj.revision !== 'string' || !/^[a-zA-Z0-9_-]{4,64}$/.test(obj.revision)) {
     return null
   }
-  const checked = validateBackgroundSettingsUpdate(obj, DEFAULT_BACKGROUND_SETTINGS)
+  const checked = validateBackgroundSettingsUpdate(obj, DEFAULT_BACKGROUND_SETTINGS, {
+    allowLegacyOpacityRange: true,
+  })
   if (!checked.ok) return null
 
   let fileIdentity: BackgroundFileIdentity | undefined

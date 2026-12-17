@@ -535,6 +535,7 @@ html[data-dsh-theme] [role="dialog"] *,
 html[data-dsh-theme] [role="alertdialog"],
 html[data-dsh-theme] [role="presentation"] > div[aria-hidden="true"],
 html[data-dsh-theme] [role="presentation"] > div[aria-hidden="true"]::after,
+html[data-dsh-theme] [role="status"][class*="_mask"],
 html[data-dsh-theme] [data-shortcut-modal="settings"],
 html[data-dsh-theme] [data-menu-phase],
 html[data-dsh-theme] [data-menu-phase] > *,
@@ -545,9 +546,11 @@ html[data-dsh-theme] [role="tooltip"] {
 }
 
 /* Eliminate continuous spin frame animations on VDI software renderer */
+html[data-dsh-theme] [class*="_spinner"],
 html[data-dsh-theme] [class*="spinnerMotion"],
 html[data-dsh-theme] [class*="spinnerArc"],
 html[data-dsh-theme] [class*="sendingSpinner"],
+html[data-dsh-theme] [data-dsh-boot-spinner],
 html[data-dsh-theme] [data-sending] svg,
 html[data-dsh-theme] [class*="hero-fish"],
 html[data-dsh-theme] [data-slot="conversation.hero.brand.mark"] svg {
@@ -599,8 +602,9 @@ html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"
   margin-right: 0;
 }
 
-/* Align chat flow horizontal padding to the exact 28px side clearance */
-html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll] :has(> [data-chat-flow]) {
+/* Align primary chat flow horizontal padding to the exact 28px side clearance,
+   strictly excluding nested step-process groups ([data-step-process-content]) and embedded bodies */
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll] :not([data-step-process-body]):not([class*="embeddedBody"]):has(> [data-chat-flow]:not([data-step-process-content])) {
   padding-left: var(--dsh-composer-side-clearance, 28px);
   padding-right: var(--dsh-composer-side-clearance, 28px);
 }
@@ -864,11 +868,16 @@ html[data-dsh-theme] ::-webkit-scrollbar-thumb:hover {
   background: var(--dsh-fg-3, rgba(128, 128, 128, 0.45));
 }
 
-/* "Hold to peek entire UI" — strictly scoped to Settings modal & its backdrop only */
+/* "Hold to peek entire UI" — strictly scoped to Settings modal & its backdrop only.
+   Transition is disabled whenever html[data-motion="off"] is active. */
 html[data-dsh-peek-shell="true"] body > div[role="presentation"]:has(> [data-shortcut-modal="settings"]) > div[aria-hidden="true"],
 html[data-dsh-peek-shell="true"] [data-shortcut-modal="settings"] {
   opacity: 0.06 !important;
   backdrop-filter: none !important;
+}
+
+html:not([data-motion="off"])[data-dsh-peek-shell="true"] body > div[role="presentation"]:has(> [data-shortcut-modal="settings"]) > div[aria-hidden="true"],
+html:not([data-motion="off"])[data-dsh-peek-shell="true"] [data-shortcut-modal="settings"] {
   transition: opacity 90ms ease !important;
 }
 
@@ -881,9 +890,18 @@ html[data-dsh-peek-shell="true"] [data-shortcut-modal="settings"] {
     transition-duration: 0.001ms !important;
   }
 }
+`
 
-/* Custom offline background image layer & dual-mode readability guardrails.
-   Never sets z-index on #root and never touches [data-composer-card] transform/contain/overflow. */
+/**
+ * Custom offline background image layer & dual-mode readability guardrails.
+ * Injected AFTER theme variable rules (`dsh-sora-offline-theme-css`) and with
+ * higher specificity (`html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body[data-ds-dark-theme]`)
+ * so `color-mix()` surface translucency strictly wins over solid theme variables
+ * across light, dark, and macOS Darwin modes.
+ * Never sets z-index on #root and never touches [data-composer-card] transform/contain/overflow.
+ */
+export const CUSTOM_BACKGROUND_CSS = `
+/* dsh-sora-custom-bg-override.css — injected after theme tokens so surface translucency wins */
 html[data-dsh-bg="custom"] {
   background: var(--dsh-bg, var(--dsw-alias-bg-base));
 }
@@ -913,8 +931,11 @@ html[data-dsh-bg="custom"][data-dsh-bg-blur="on"] body::before {
   filter: blur(var(--dsh-custom-bg-blur, 0px));
 }
 
-html[data-dsh-bg="custom"] body,
-html[data-dsh-bg="custom"] body[data-ds-dark-theme] {
+html[data-dsh-theme][data-dsh-bg="custom"],
+html[data-dsh-theme][data-dsh-bg="custom"] body,
+html[data-dsh-theme][data-dsh-bg="custom"] body[data-ds-dark-theme],
+html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body,
+html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body[data-ds-dark-theme] {
   --dsw-alias-bg-base: color-mix(in srgb, var(--dsh-bg) calc(var(--dsh-bg-surface-alpha, 0.88) * 100%), transparent);
   --dsw-specific-sidebar-fill: color-mix(in srgb, var(--dsh-bg-elevated) calc(min(0.96, var(--dsh-bg-surface-alpha, 0.88) + 0.04) * 100%), transparent);
   --dsw-specific-sidebar-tint: color-mix(in srgb, var(--dsh-bg-elevated) calc(min(0.96, var(--dsh-bg-surface-alpha, 0.88) + 0.04) * 100%), transparent);
@@ -930,23 +951,23 @@ html[data-dsh-bg="custom"] body[data-ds-dark-theme] {
   --dsw-alias-settings-card-fill: var(--dsh-raised);
 }
 
-html[data-dsh-bg="custom"] header[data-window-drag] {
+html[data-dsh-theme][data-dsh-bg="custom"] header[data-window-drag] {
   background: color-mix(in srgb, var(--dsh-bg) calc(var(--dsh-bg-surface-alpha, 0.88) * 100%), transparent);
 }
 
-html[data-dsh-bg="custom"] .md-code-block {
+html[data-dsh-theme][data-dsh-bg="custom"] .md-code-block {
   background: color-mix(in srgb, var(--dsh-code-bg) calc(max(0.92, var(--dsh-bg-surface-alpha, 0.88)) * 100%), transparent);
 }
 
-html[data-dsh-bg="custom"] [data-chat-flow-kind="user"] [data-message-bubble] {
+html[data-dsh-theme][data-dsh-bg="custom"] [data-chat-flow-kind="user"] [data-message-bubble] {
   background: color-mix(in srgb, var(--dsw-specific-bubble) calc(max(0.92, var(--dsh-bg-surface-alpha, 0.88)) * 100%), transparent);
 }
 
-html[data-dsh-bg="custom"] [data-shortcut-modal="settings"],
-html[data-dsh-bg="custom"] [role="dialog"],
-html[data-dsh-bg="custom"] [role="menu"],
-html[data-dsh-bg="custom"] [role="listbox"],
-html[data-dsh-bg="custom"] [role="tooltip"] {
+html[data-dsh-theme][data-dsh-bg="custom"] [data-shortcut-modal="settings"],
+html[data-dsh-theme][data-dsh-bg="custom"] [role="dialog"],
+html[data-dsh-theme][data-dsh-bg="custom"] [role="menu"],
+html[data-dsh-theme][data-dsh-bg="custom"] [role="listbox"],
+html[data-dsh-theme][data-dsh-bg="custom"] [role="tooltip"] {
   --dsw-alias-bg-base: var(--dsh-bg);
   --dsw-alias-bg-layer-1: var(--dsh-side);
   --dsw-alias-bg-layer-2: var(--dsh-raised);
@@ -957,8 +978,11 @@ html[data-dsh-bg="custom"] [role="tooltip"] {
     opacity: 0 !important;
     filter: none !important;
   }
-  html[data-dsh-bg="custom"] body,
-  html[data-dsh-bg="custom"] body[data-ds-dark-theme] {
+  html[data-dsh-theme][data-dsh-bg="custom"],
+  html[data-dsh-theme][data-dsh-bg="custom"] body,
+  html[data-dsh-theme][data-dsh-bg="custom"] body[data-ds-dark-theme],
+  html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body,
+  html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body[data-ds-dark-theme] {
     --dsw-alias-bg-base: var(--dsh-bg);
     --dsw-specific-sidebar-fill: var(--dsh-side);
     --dsw-specific-sidebar-tint: var(--dsh-side);
@@ -975,5 +999,5 @@ export function renderBuiltinThemeCss(theme: BuiltinThemeDefinition): string {
 }
 
 export function renderAllBuiltinThemesCss(): string {
-  return `${MINIMAL_SHELL_CSS}\n${BUILTIN_THEMES.map(renderBuiltinThemeCss).join('\n')}`
+  return `${MINIMAL_SHELL_CSS}\n${BUILTIN_THEMES.map(renderBuiltinThemeCss).join('\n')}\n${CUSTOM_BACKGROUND_CSS}`
 }

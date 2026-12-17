@@ -46,7 +46,9 @@ import {
   type VerifiedBackgroundFileMeta,
 } from './background-store.ts'
 import {
+  derivePaletteTokens,
   validateCorePalette,
+  validatePaletteContrast,
   type CorePalette,
   type MotionPreference,
 } from './color-engine.ts'
@@ -524,35 +526,87 @@ export async function readBoundedJsonBody(
   })
 }
 
+export interface ValidateAppearanceStateOptions {
+  /** Existing persisted state used when applying partial incremental patches (e.g. `{ motion }` or `{ background }`). */
+  readonly existingState?: PersistedAppearanceState | null
+  /** Allow reading historical persisted files whose custom palette predates strict contrast gates. */
+  readonly allowLegacyUnreadable?: boolean
+}
+
+function sameOptionalCorePalette(a: CorePalette | null | undefined, b: CorePalette | null | undefined): boolean {
+  if (!a || !b) return a === b
+  return (
+    a.appearance === b.appearance &&
+    a.bg.toLowerCase() === b.bg.toLowerCase() &&
+    a.bgElevated.toLowerCase() === b.bgElevated.toLowerCase() &&
+    a.fg.toLowerCase() === b.fg.toLowerCase() &&
+    a.accent.toLowerCase() === b.accent.toLowerCase()
+  )
+}
+
 export function validateAppearanceStateUpdate(
   raw: unknown,
   serverBackground: CustomBackgroundState | null = null,
   fallbackMotion: MotionPreference = 'standard',
+  options?: ValidateAppearanceStateOptions,
 ): { ok: true; state: PersistedAppearanceState } | { ok: false; error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'State payload must be a JSON object' }
   }
   const obj = raw as Record<string, unknown>
-  if (typeof obj.activeThemeId !== 'string' || !obj.activeThemeId.trim() || obj.activeThemeId.length > 80) {
-    return { ok: false, error: 'activeThemeId must be a non-empty string' }
-  }
-  const activeThemeId = obj.activeThemeId.trim()
-  let customPalette: CorePalette | null = null
-  if (obj.customPalette !== undefined && obj.customPalette !== null) {
-    const validated = validateCorePalette(obj.customPalette)
-    if (!validated.ok) return { ok: false, error: validated.error }
-    customPalette = validated.palette
-  }
-  if (activeThemeId === CUSTOM_THEME_ID && !customPalette) {
-    return { ok: false, error: 'customPalette is required when activeThemeId is "custom"' }
-  }
-  const isKnownBuiltin = Boolean(getBuiltinThemeById(activeThemeId))
-  const isLocalJson = activeThemeId.startsWith('local-') && /^local-[a-z0-9._-]{1,64}$/i.test(activeThemeId)
-  if (!isKnownBuiltin && activeThemeId !== CUSTOM_THEME_ID && !isLocalJson) {
-    return { ok: false, error: `Unsupported activeThemeId: ${activeThemeId}` }
+  const existing = options?.existingState ?? null
+  const allowLegacyUnreadable = Boolean(options?.allowLegacyUnreadable)
+
+  const hasActiveThemeId = obj.activeThemeId !== undefined
+  const hasCustomPalette = obj.customPalette !== undefined
+  const hasMotion = obj.motion !== undefined
+  const hasBackground = obj.background !== undefined
+
+  // Support true partial incremental updates (e.g. `{ motion: "off" }` or `{ background: { ... } }`)
+  // without overwriting existing persisted `activeThemeId`, `customPalette`, or legacy background opacity.
+  const isPartialPatch =
+    !hasActiveThemeId && !hasCustomPalette && existing !== null && (hasMotion || hasBackground)
+
+  let activeThemeId: string
+  let customPalette: CorePalette | null
+  if (isPartialPatch) {
+    activeThemeId = existing.activeThemeId
+    customPalette = existing.customPalette
+  } else {
+    if (typeof obj.activeThemeId !== 'string' || !obj.activeThemeId.trim() || obj.activeThemeId.length > 80) {
+      return { ok: false, error: 'activeThemeId must be a non-empty string' }
+    }
+    activeThemeId = obj.activeThemeId.trim()
+    customPalette = null
+    if (obj.customPalette !== undefined && obj.customPalette !== null) {
+      const validated = validateCorePalette(obj.customPalette)
+      if (!validated.ok) return { ok: false, error: validated.error }
+      customPalette = validated.palette
+    }
+    if (activeThemeId === CUSTOM_THEME_ID && !customPalette) {
+      return { ok: false, error: 'customPalette is required when activeThemeId is "custom"' }
+    }
+    const isKnownBuiltin = Boolean(getBuiltinThemeById(activeThemeId))
+    const isLocalJson = activeThemeId.startsWith('local-') && /^local-[a-z0-9._-]{1,64}$/i.test(activeThemeId)
+    if (!isKnownBuiltin && activeThemeId !== CUSTOM_THEME_ID && !isLocalJson) {
+      return { ok: false, error: `Unsupported activeThemeId: ${activeThemeId}` }
+    }
+
+    if (!allowLegacyUnreadable && customPalette !== null) {
+      const preservingLegacyOnOtherTheme =
+        activeThemeId !== CUSTOM_THEME_ID &&
+        existing !== null &&
+        sameOptionalCorePalette(customPalette, existing.customPalette)
+      if (!preservingLegacyOnOtherTheme) {
+        const contrastCheck = validatePaletteContrast(derivePaletteTokens(customPalette))
+        if (!contrastCheck.ok) {
+          return { ok: false, error: contrastCheck.error }
+        }
+      }
+    }
   }
 
-  let motion: MotionPreference = fallbackMotion
+  let motion: MotionPreference = existing?.motion ?? fallbackMotion
   if (obj.motion !== undefined && obj.motion !== null) {
     if (obj.motion !== 'standard' && obj.motion !== 'off') {
       return { ok: false, error: 'motion must be "standard" or "off"' }
@@ -562,11 +616,13 @@ export function validateAppearanceStateUpdate(
 
   // Always treat server-side background identity (`fileName`, `mimeType`, `revision`)
   // as authoritative and completely ignore any client-supplied metadata.
+  // When `obj.background` is omitted, preserve `serverBackground` intact (including legacy opacity up to 0.45).
   let nextBackground: CustomBackgroundState | null = serverBackground
   if (obj.background !== undefined && obj.background !== null) {
     const checkedBg = validateBackgroundSettingsUpdate(
       obj.background,
       serverBackground ?? DEFAULT_BACKGROUND_SETTINGS,
+      { allowLegacyOpacityRange: allowLegacyUnreadable },
     )
     if (!checkedBg.ok) {
       return { ok: false, error: checkedBg.error }
@@ -637,7 +693,9 @@ export class OfflineSkinsStateStore {
         parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? validatePersistedBackgroundState((parsed as Record<string, unknown>).background)
           : null
-      const checked = validateAppearanceStateUpdate(parsed, bg)
+      const checked = validateAppearanceStateUpdate(parsed, bg, 'standard', {
+        allowLegacyUnreadable: true,
+      })
       if (checked.ok) {
         const updatedAt =
           typeof (parsed as { updatedAt?: unknown }).updatedAt === 'string'
@@ -759,7 +817,7 @@ export function apply(
           sendJson(res, 200, state)
           return
         }
-        if (method === 'PUT') {
+        if (method === 'PUT' || method === 'PATCH') {
           const parsed = await readBoundedJsonBody(req, MAX_STATE_BODY_BYTES, bodyReadTimeoutMs)
           if (!parsed.ok) {
             if (parsed.closeConnection) {
@@ -775,6 +833,7 @@ export function apply(
               parsed.value,
               existing.background,
               existing.motion ?? 'standard',
+              { existingState: existing },
             )
             if (!validated.ok) {
               return { ok: false as const, error: validated.error }
@@ -792,7 +851,7 @@ export function apply(
           sendJson(res, 200, outcome.state)
           return
         }
-        sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD, PUT' })
+        sendJson(res, 405, { error: `Method ${method} not allowed` }, { allow: 'GET, HEAD, PUT, PATCH' })
       } catch (err) {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) })
       }

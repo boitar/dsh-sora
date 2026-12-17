@@ -1232,7 +1232,7 @@ async function run() {
             r1 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r1, {"clientJsPatched": True})
             patched = client_js.read_text(encoding="utf-8")
-            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v2 */", patched)
+            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v3 */", patched)
             self.assertIn("dsh-sora.sidebar-panels.v1", patched)
             self.assertIn("dsh-sora-whisper-btn", patched)
             self.assertIn("html[data-motion=off]", patched)
@@ -1247,7 +1247,7 @@ async function run() {
             r2 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r2, {"clientJsPatched": False})
 
-            # 3. Node 24 syntax + behavioral verification (corrupt JSON fallback, plugins unpin, sort, storage sync, dispose)
+            # 3. Node 24 syntax + behavioral verification (corrupt JSON fallback, plugins unpin, sort, storage sync, dispose, live rAF cancel)
             node = find_host_node24()
             self.assertIsNotNone(node)
             subprocess.run([str(node), "--check", str(client_js)], check=True)
@@ -1256,8 +1256,12 @@ async function run() {
                 f"import {{ apply, sortSidebarPanels, WhisperChevronDivider, react }} from {json.dumps(client_js.as_uri())};"
                 "const storeMap = new Map([['dsh-sora.sidebar-panels.v1', '{broken']]);"
                 "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
-                "const listeners = [];"
-                "globalThis.window = { addEventListener: (_e, fn) => listeners.push(fn), removeEventListener: (_e, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); }, matchMedia: () => ({ matches: false }) };"
+                "const listenersByType = new Map();"
+                "globalThis.window = {"
+                "  addEventListener: (e, fn) => { if (!listenersByType.has(e)) listenersByType.set(e, new Set()); listenersByType.get(e).add(fn); },"
+                "  removeEventListener: (e, fn) => { listenersByType.get(e)?.delete(fn); },"
+                "  matchMedia: () => ({ matches: false }),"
+                "};"
                 "const cleanups = []; let provided = null;"
                 "const ctx = { get: () => ({}), effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); }, provide: (n, s) => { provided = { n, s }; return () => { provided = null; }; }, layout: { toggleSidebar(){}, selectPanel(){} }, shortcuts: { catalog: {} }, slots: { entriesOfSlot: () => [], subscribe: () => () => {} } };"
                 "apply(ctx);"
@@ -1272,16 +1276,16 @@ async function run() {
                 "const sorted = sortSidebarPanels([{id:'plugins'},{id:'artifacts'},{id:'memory'}], saved.order).map(p => p.id);"
                 "if (JSON.stringify(sorted) !== JSON.stringify(['memory', 'plugins', 'artifacts'])) process.exit(34);"
                 "storeMap.set('dsh-sora.sidebar-panels.v1', JSON.stringify({ unpinned: ['artifacts'], order: [], navCollapsed: false }));"
-                "for (const fn of [...listeners]) fn({ key: 'dsh-sora.sidebar-panels.v1' });"
+                "for (const fn of [...(listenersByType.get('storage') ?? [])]) fn({ key: 'dsh-sora.sidebar-panels.v1' });"
                 "if (svc.getSnapshot().unpinned[0] !== 'artifacts' || svc.getSnapshot().navCollapsed !== false) process.exit(35);"
                 "svc.reset();"
                 "if (svc.getSnapshot().unpinned.length !== 0) process.exit(36);"
                 "for (const c of cleanups) c();"
-                "if (listeners.length !== 0 || globalThis.__DSH_SORA_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
+                "if ((listenersByType.get('storage')?.size ?? 0) !== 0 || globalThis.__DSH_SORA_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
                 # Verify WhisperChevronDivider skips rAF animation immediately when document.documentElement.dataset.motion === 'off'
-                "let rafCalls = 0; let lastPathD = null;"
-                "globalThis.requestAnimationFrame = () => { rafCalls += 1; return rafCalls; };"
-                "globalThis.cancelAnimationFrame = () => {};"
+                "let rafCalls = 0; let cancelCalls = 0; let lastPathD = null; const pendingRafs = new Map();"
+                "globalThis.requestAnimationFrame = fn => { rafCalls += 1; pendingRafs.set(rafCalls, fn); return rafCalls; };"
+                "globalThis.cancelAnimationFrame = id => { cancelCalls += 1; pendingRafs.delete(id); };"
                 "globalThis.document = { documentElement: { dataset: { motion: 'off' } } };"
                 "const mockPath = { setAttribute: (k, v) => { if (k === 'd') lastPathD = v; } };"
                 "const refVals = [{ current: mockPath }, { current: 3.75 }, { current: 0 }];"
@@ -1292,21 +1296,47 @@ async function run() {
                 "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
                 "capturedEffect();"
                 "if (rafCalls !== 0 || lastPathD !== 'M 0 7 L 8 10.25 L 16 7') process.exit(38);"
-                # Verify normal motion mode schedules rAF animation
+                # Verify in-flight rAF animation immediately cancels and snaps to targetY when switching to motion=off
                 "globalThis.document.documentElement.dataset.motion = 'standard';"
-                "refIdx = 0; refVals[1].current = 3.75; capturedEffect = null;"
+                "refIdx = 0; refVals[1].current = 3.75; refVals[2].current = 0; lastPathD = null; capturedEffect = null;"
                 "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
-                "capturedEffect();"
-                "if (rafCalls !== 1) process.exit(39);"
+                "const effectCleanup = capturedEffect();"
+                "if (rafCalls !== 1 || pendingRafs.size !== 1) process.exit(39);"
+                "globalThis.document.documentElement.dataset.motion = 'off';"
+                "for (const fn of [...(listenersByType.get('dsh-sora:motion-pref') ?? [])]) fn({ detail: 'off' });"
+                "if (cancelCalls !== 1 || pendingRafs.size !== 0 || lastPathD !== 'M 0 7 L 8 10.25 L 16 7') process.exit(40);"
+                "if ((listenersByType.get('dsh-sora:motion-pref')?.size ?? 0) !== 0) process.exit(41);"
+                "if (typeof effectCleanup === 'function') effectCleanup();"
+                # Verify in-flight rAF also snaps cleanly inside step() if dataset.motion flips without CustomEvent
+                "globalThis.document.documentElement.dataset.motion = 'standard';"
+                "refIdx = 0; refVals[1].current = 3.75; refVals[2].current = 0; lastPathD = null; capturedEffect = null;"
+                "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
+                "const effectCleanup2 = capturedEffect();"
+                "const queuedStep = [...pendingRafs.values()][0];"
+                "globalThis.document.documentElement.dataset.motion = 'off';"
+                "queuedStep(performance.now() + 20);"
+                "if (lastPathD !== 'M 0 7 L 8 10.25 L 16 7' || pendingRafs.size !== 0) process.exit(42);"
+                "if (typeof effectCleanup2 === 'function') effectCleanup2();"
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 
-            # 4. Missing anchor fails hard
+            # 4. N2: Stale pre-patched v1 or v2 runtime produces clear actionable error
+            for legacy_marker in ("/* dsh-sora-sidebar-panel-prefs */", "/* dsh-sora-sidebar-panel-prefs-v2 */"):
+                client_js.write_text(f"{legacy_marker}\nexport const stale = true;\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "Stale pre-patched.*rebuild or reinstall"):
+                    patch_sidebar_panel_prefs(pkg)
+
+            # 5. N1: Duplicate anchor match fails loud
+            client_js.write_text(client_src + "\n" + _SIDEBAR_CSS_ANCHOR + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 .* found 2"):
+                patch_sidebar_panel_prefs(pkg)
+
+            # 6. Missing anchor fails hard
             client_js.write_text("export const broken = true;\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 patch_sidebar_panel_prefs(pkg)
 
-            # 5. Missing file raises FileNotFoundError
+            # 7. Missing file raises FileNotFoundError
             client_js.unlink()
             with self.assertRaises(FileNotFoundError):
                 patch_sidebar_panel_prefs(pkg)
@@ -1842,6 +1872,26 @@ async function run() {
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 
+            # N1: Duplicate anchor match fails loud
+            dup_src = (
+                "const DIFF_FENCE_LANGUAGES = new Set(['diff', 'patch']);\n"
+                + _PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR + "\n"
+                + _PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR + "\n"
+                + _PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR + "\n"
+            )
+            index_js.write_text(dup_src, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 FenceCodeBlock anchor match, found 2"):
+                patch_primitives_fence_line_numbers(pkg)
+
+            dup_width_src = (
+                _PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR + "\n"
+                + _PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR + "\n"
+                + _PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR + "\n"
+            )
+            index_js.write_text(dup_width_src, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 CodeBlock line-number width anchor match, found 2"):
+                patch_primitives_fence_line_numbers(pkg)
+
             # Missing anchor fails loud
             index_js.write_text("export const broken = true;\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
@@ -1902,6 +1952,26 @@ async function run() {
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 
+            # N1: Multiple matching index-*.js candidate bundles must fail loud
+            dup_bundle = assets / "index-SecondHash.js"
+            dup_bundle.write_text("const exported={FenceCodeBlock:Up};\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 matching index-\\*\\.js candidate, found 2"):
+                patch_web_frontend_fence_line_numbers(pkg)
+            dup_bundle.unlink()
+
+            # N1: Duplicate FenceCodeBlock anchor inside single bundle fails loud
+            orig_unpatched = (
+                "const m={jsx:(type,props)=>({type,props})};\n"
+                "function Zb(p){const b=p.lineNumbers?p.code.trimEnd().split('\\n'):void 0;"
+                "return{props:p,style:b===void 0?void 0:{\"--dsl-code-block-line-number-width\":`${Math.max(2,String(b.length).length)}ch`}};}\n"
+                "function Up({lang:e,code:t,streaming:r,labels:i,diff:n}){return m.jsx(Zb,{code:`${t}\n`,lang:e,streaming:r,diff:n,copyLabel:i.copyLabel,copiedLabel:i.copiedLabel,toolbarLabels:i.toolbarLabels})}\n"
+                "function Up2({lang:e,code:t,streaming:r,labels:i,diff:n}){return m.jsx(Zb,{code:`${t}\n`,lang:e,streaming:r,diff:n,copyLabel:i.copyLabel,copiedLabel:i.copiedLabel,toolbarLabels:i.toolbarLabels})}\n"
+                "const exported={CodeBlock:Zb,FenceCodeBlock:Up};\n"
+            )
+            bundle.write_text(orig_unpatched, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 FenceCodeBlock match, found 2"):
+                patch_web_frontend_fence_line_numbers(pkg)
+
             # Missing anchor fails loud
             bundle.write_text("export const FenceCodeBlock = 1;\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
@@ -1911,6 +1981,171 @@ async function run() {
             bundle.unlink()
             with self.assertRaises(FileNotFoundError):
                 patch_web_frontend_fence_line_numbers(pkg)
+
+    def test_patch_web_frontend_boot_motion_first_frame_and_uniqueness(self) -> None:
+        import re
+        import subprocess
+        from build_common import (
+            _BOOT_MOTION_MARKER,
+            find_host_node24,
+            patch_web_frontend_boot_motion,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-web-frontend"
+            dist = pkg / "dist"
+            dist.mkdir(parents=True)
+            index_html = dist / "index.html"
+            index_html.write_text(
+                "<!doctype html>\n<html lang=\"en\">\n  <head>\n"
+                "    <meta charset=\"utf-8\" />\n"
+                "    <script type=\"module\" crossorigin src=\"./assets/index-Test.js\"></script>\n"
+                "    <link rel=\"stylesheet\" crossorigin href=\"./assets/index-Test.css\">\n"
+                "  </head>\n  <body><div id=\"root\"></div></body>\n</html>\n",
+                encoding="utf-8",
+            )
+
+            r1 = patch_web_frontend_boot_motion(pkg)
+            self.assertEqual(r1, {"indexHtmlPatched": True})
+            html = index_html.read_text(encoding="utf-8")
+            self.assertIn(_BOOT_MOTION_MARKER, html)
+            self.assertIn('html[data-motion="off"] *', html)
+            self.assertLess(html.index(_BOOT_MOTION_MARKER), html.index("</head>"))
+
+            # Idempotent second call
+            r2 = patch_web_frontend_boot_motion(pkg)
+            self.assertEqual(r2, {"indexHtmlPatched": False})
+
+            # Execute injected synchronous boot <script> under Node 24 for both storage keys
+            m = re.search(r"<script>(\(function\(\)\{.*?\}\)\(\);)</script>", html)
+            self.assertIsNotNone(m)
+            boot_script = m.group(1)
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            verify_js = (
+                f"const fn = new Function('localStorage', 'document', {json.dumps(boot_script)});"
+                # 1. Direct motion-pref key = 'off' sets dataset.motion synchronously before boot DOM
+                "const d1 = { documentElement: { dataset: {} } };"
+                "fn({ getItem: k => k === 'dsh-sora:motion-pref:v1' ? 'off' : null }, d1);"
+                "if (d1.documentElement.dataset.motion !== 'off') process.exit(61);"
+                # 2. Fallback v2 state key with motion: 'off' also sets dataset.motion
+                "const d2 = { documentElement: { dataset: {} } };"
+                "fn({ getItem: k => k === 'dsh-sora:offline-skins:state:v2' ? JSON.stringify({ motion: 'off' }) : null }, d2);"
+                "if (d2.documentElement.dataset.motion !== 'off') process.exit(62);"
+                # 3. 'standard' leaves dataset.motion unset
+                "const d3 = { documentElement: { dataset: {} } };"
+                "fn({ getItem: k => k === 'dsh-sora:motion-pref:v1' ? 'standard' : null }, d3);"
+                "if (d3.documentElement.dataset.motion !== undefined) process.exit(63);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # N1: Duplicate </head> fails loud
+            index_html.write_text("<html><head></head></head><body></body></html>", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 </head> anchor match, found 2"):
+                patch_web_frontend_boot_motion(pkg)
+
+            # Missing </head> fails loud
+            index_html.write_text("<html><body></body></html>", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_web_frontend_boot_motion(pkg)
+
+            index_html.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_web_frontend_boot_motion(pkg)
+
+    def test_patch_animated_rows_motion_waapi_and_uniqueness(self) -> None:
+        import subprocess
+        from build_common import (
+            _ANIMATED_ROWS_MOTION_MARKER,
+            _PRIMITIVES_ANIMATED_ROWS_ANCHOR,
+            find_host_node24,
+            patch_primitives_animated_rows_motion,
+            patch_web_frontend_animated_rows_motion,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. @deepseek-ai/dsh-client-ui-primitives
+            prim_pkg = Path(tmp) / "dsh-client-ui-primitives"
+            (prim_pkg / "lib").mkdir(parents=True)
+            prim_js = prim_pkg / "lib" / "index.js"
+            prim_src = (
+                "export class AnimatedRows {\n"
+                "  constructor(list) { this.armed = true; this.list = { current: list }; this.props = { rowKeys: ['b', 'a'], resetKey: 1, ready: true }; }\n"
+                "  getSnapshotBeforeUpdate(previous) {\n"
+                "    const list = this.list.current;\n"
+                "    if (!this.armed || previous.resetKey !== this.props.resetKey || !previous.ready || !this.props.ready || list === null || "
+                + _PRIMITIVES_ANIMATED_ROWS_ANCHOR
+                + "\n    list.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 100 });\n"
+                "    return { animated: true };\n"
+                "  }\n"
+                "}\n"
+            )
+            prim_js.write_text(prim_src, encoding="utf-8")
+
+            self.assertEqual(patch_primitives_animated_rows_motion(prim_pkg), {"indexJsPatched": True})
+            self.assertIn(_ANIMATED_ROWS_MOTION_MARKER, prim_js.read_text(encoding="utf-8"))
+            self.assertEqual(patch_primitives_animated_rows_motion(prim_pkg), {"indexJsPatched": False})
+
+            # 2. @deepseek-ai/dsh-web-frontend
+            wf_pkg = Path(tmp) / "dsh-web-frontend"
+            assets = wf_pkg / "dist" / "assets"
+            assets.mkdir(parents=True)
+            wf_bundle = assets / "index-AnimHash.js"
+            wf_src = (
+                'export class pH{constructor(l){this.armed=!0;this.list={current:l};this.props={rowKeys:["b"],resetKey:1,ready:!0}}'
+                'getSnapshotBeforeUpdate(e){const t=this.list.current;'
+                'if(!this.armed||e.resetKey!==this.props.resetKey||!e.ready||!this.props.ready||t===null||'
+                'typeof t.animate!="function"||window.matchMedia("(prefers-reduced-motion: reduce)").matches)return null;'
+                't.animate([{opacity:0},{opacity:1}],{duration:100});return{animated:!0}}}\n'
+                'export const exported={AnimatedRows:pH};\n'
+            )
+            wf_bundle.write_text(wf_src, encoding="utf-8")
+
+            self.assertEqual(patch_web_frontend_animated_rows_motion(wf_pkg), {"webFrontendPatched": True})
+            self.assertIn(_ANIMATED_ROWS_MOTION_MARKER, wf_bundle.read_text(encoding="utf-8"))
+            self.assertEqual(patch_web_frontend_animated_rows_motion(wf_pkg), {"webFrontendPatched": False})
+
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(prim_js)], check=True)
+            subprocess.run([str(node), "--check", str(wf_bundle)], check=True)
+
+            # Behavioral verification: 0 animate() calls when dataset.motion === 'off'
+            verify_js = (
+                f"import {{ AnimatedRows as PrimAR }} from {json.dumps(prim_js.as_uri())};"
+                f"import {{ exported as wfExp }} from {json.dumps(wf_bundle.as_uri())};"
+                "globalThis.window = { matchMedia: () => ({ matches: false }) };"
+                "globalThis.document = { documentElement: { dataset: { motion: 'off' } } };"
+                "let animateCalls = 0;"
+                "const fakeList = { animate: () => { animateCalls += 1; return {}; } };"
+                "const prev = { rowKeys: ['a', 'b'], resetKey: 1, ready: true };"
+                "if (new PrimAR(fakeList).getSnapshotBeforeUpdate(prev) !== null) process.exit(71);"
+                "if (new wfExp.AnimatedRows(fakeList).getSnapshotBeforeUpdate(prev) !== null) process.exit(72);"
+                "if (animateCalls !== 0) process.exit(73);"
+                # Standard motion still allows animation
+                "globalThis.document.documentElement.dataset.motion = 'standard';"
+                "if (!new PrimAR(fakeList).getSnapshotBeforeUpdate(prev)?.animated) process.exit(74);"
+                "if (!new wfExp.AnimatedRows(fakeList).getSnapshotBeforeUpdate(prev)?.animated) process.exit(75);"
+                "if (animateCalls !== 2) process.exit(76);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # N1: Duplicate anchor in primitives fails loud
+            prim_js.write_text(_PRIMITIVES_ANIMATED_ROWS_ANCHOR + "\n" + _PRIMITIVES_ANIMATED_ROWS_ANCHOR, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 AnimatedRows WAAPI anchor match, found 2"):
+                patch_primitives_animated_rows_motion(prim_pkg)
+
+            # N1: Duplicate candidate bundle in web-frontend fails loud
+            dup_wf = assets / "index-AnimDup.js"
+            dup_wf.write_text("const e={AnimatedRows:1};\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 matching index-\\*\\.js candidate, found 2"):
+                patch_web_frontend_animated_rows_motion(wf_pkg)
+            dup_wf.unlink()
+
+            # N1: Duplicate WAAPI anchor inside web-frontend bundle fails loud
+            wf_bundle.write_text(wf_src + "\n" + wf_src, encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "expected 1 AnimatedRows WAAPI anchor match, found 2"):
+                patch_web_frontend_animated_rows_motion(wf_pkg)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ from build_common import (
     patch_entry_customization_visible_pin,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
+    patch_primitives_animated_rows_motion,
     patch_primitives_fence_line_numbers,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
@@ -68,6 +69,8 @@ from build_common import (
     patch_settings_models_default_reasoning,
     patch_sidebar_panel_prefs,
     patch_ui_plugin_manager_offline,
+    patch_web_frontend_animated_rows_motion,
+    patch_web_frontend_boot_motion,
     patch_web_frontend_fence_line_numbers,
     sha256_file,
 )
@@ -309,7 +312,15 @@ if (!captured || captured.id !== pkgName || typeof captured.factory !== 'functio
 }
 const exported = captured.factory((spec) => {
   if (spec === 'react') {
-    return { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {} };
+    return {
+      createElement: () => null,
+      useState: (v) => [typeof v === 'function' ? v() : v, () => {}],
+      useEffect: () => {},
+      useMemo: (fn) => fn(),
+      useCallback: (fn) => fn,
+      useRef: (v) => ({ current: v }),
+      memo: (c) => c,
+    };
   }
   return {};
 });
@@ -1373,6 +1384,7 @@ def build_runtime(
     if not ui_primitives_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-primitives/lib/index.js")
     primitives_line_numbers_results = [patch_primitives_fence_line_numbers(p) for p in ui_primitives_dirs]
+    primitives_animated_rows_results = [patch_primitives_animated_rows_motion(p) for p in ui_primitives_dirs]
     subprocess.run([str(host_node), "--check", str(ui_primitives_dirs[0] / "lib" / "index.js")], check=True)
 
     web_frontend_dirs = [
@@ -1380,7 +1392,9 @@ def build_runtime(
     ]
     if not web_frontend_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-web-frontend/dist/assets")
+    web_frontend_boot_motion_results = [patch_web_frontend_boot_motion(p) for p in web_frontend_dirs]
     web_frontend_line_numbers_results = [patch_web_frontend_fence_line_numbers(p) for p in web_frontend_dirs]
+    web_frontend_animated_rows_results = [patch_web_frontend_animated_rows_motion(p) for p in web_frontend_dirs]
     for wf_dir in web_frontend_dirs:
         for wf_js in sorted((wf_dir / "dist" / "assets").glob("index-*.js")):
             subprocess.run([str(host_node), "--check", str(wf_js)], check=True)
@@ -1541,7 +1555,10 @@ def build_runtime(
         "sidebarPanelPrefs": sidebar_prefs_patch_results,
         "entryCustomizationVisiblePin": entry_custom_patch_results,
         "primitivesFenceLineNumbers": primitives_line_numbers_results,
+        "primitivesAnimatedRowsMotion": primitives_animated_rows_results,
+        "webFrontendBootMotion": web_frontend_boot_motion_results,
         "webFrontendFenceLineNumbers": web_frontend_line_numbers_results,
+        "webFrontendAnimatedRowsMotion": web_frontend_animated_rows_results,
         "dshAnnotationFailClosed": annotation_patch_results,
         "dshArtifactEnhanced": artifact_patch_results,
         "dshMnemeMemoryDir": mneme_patch_results,

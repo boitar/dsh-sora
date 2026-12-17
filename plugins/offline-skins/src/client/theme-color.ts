@@ -13,12 +13,16 @@
 
 import {
   derivePaletteTokens,
+  validatePaletteContrast,
   type CorePalette,
   type DerivedPaletteTokens,
   type ThemeAppearance,
 } from '../color-engine.ts'
 import {
+  CUSTOM_BACKGROUND_CSS,
   CUSTOM_THEME_ID,
+  DEFAULT_DARK_THEME_ID,
+  DEFAULT_LIGHT_THEME_ID,
   MINIMAL_SHELL_CSS,
   getBuiltinThemeById,
   renderPaletteVariablesCss,
@@ -27,6 +31,7 @@ import {
 
 export const THEME_STYLE_ELEMENT_ID = 'dsh-sora-offline-theme-css'
 export const SHELL_STYLE_ELEMENT_ID = 'dsh-sora-minimal-shell-css'
+export const CUSTOM_BG_STYLE_ELEMENT_ID = 'dsh-sora-custom-bg-override-css'
 export const API_BACKGROUND_CURRENT_URL = './api/dsh-sora/offline-skins/background/current'
 
 export interface ClientCustomBackground {
@@ -143,7 +148,7 @@ export function applyCustomBackgroundToDocument(
     return
   }
 
-  const opacity = clampVal(bg.opacity, 0.04, 0.4, 0.18)
+  const opacity = clampVal(bg.opacity, 0.04, 0.45, 0.18)
   const blurPx = Math.round(clampVal(bg.blurPx, 0, 24, 0))
   const surfaceAlpha = clampVal(bg.surfaceOpacity, 0.78, 0.98, 0.88)
   const imgUrl = buildBackgroundImageUrl(bg.revision)
@@ -164,6 +169,7 @@ export function applyCustomBackgroundToDocument(
 /**
  * Apply pre-resolved (hand-tuned or derived) semantic tokens to the document
  * in-place with zero flash and native titlebar `<meta name="theme-color">` sync.
+ * Ensures `CUSTOM_BACKGROUND_CSS` is always mounted AFTER theme variables.
  */
 export function applyDerivedTokensToDocument(
   doc: DocumentLike,
@@ -172,12 +178,31 @@ export function applyDerivedTokensToDocument(
 ): DerivedPaletteTokens {
   ensureStyleTag(doc, SHELL_STYLE_ELEMENT_ID, MINIMAL_SHELL_CSS)
   ensureStyleTag(doc, THEME_STYLE_ELEMENT_ID, renderPaletteVariablesCss(themeId, tokens))
+  ensureStyleTag(doc, CUSTOM_BG_STYLE_ELEMENT_ID, CUSTOM_BACKGROUND_CSS)
   doc.documentElement.removeAttribute('data-dsh-skin')
   doc.documentElement.setAttribute('data-dsh-theme', themeId)
   syncDshAppearance(doc, tokens.appearance)
   // Sync Go desktop shell native titlebar color with elevated chrome tone
   syncThemeColorMeta(doc, tokens.bgElevated)
   return tokens
+}
+
+/**
+ * Resolve tokens for a 4-color core palette, optionally falling back safely to
+ * the matching-polarity flagship palette when a legacy persisted custom theme
+ * fails hard WCAG contrast gates.
+ */
+export function resolveRenderablePaletteTokens(
+  palette: CorePalette,
+  options?: { readonly enforceReadableFallback?: boolean },
+): { readonly tokens: DerivedPaletteTokens; readonly fellBack: boolean } {
+  const derived = derivePaletteTokens(palette)
+  if (options?.enforceReadableFallback && !validatePaletteContrast(derived).ok) {
+    const fallbackId = palette.appearance === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID
+    const fallbackTheme = getBuiltinThemeById(fallbackId)!
+    return { tokens: fallbackTheme.tokens, fellBack: true }
+  }
+  return { tokens: derived, fellBack: false }
 }
 
 /**
@@ -188,8 +213,9 @@ export function applyPaletteTheme(
   doc: DocumentLike,
   themeId: string,
   palette: CorePalette,
+  options?: { readonly enforceReadableFallback?: boolean },
 ): DerivedPaletteTokens {
-  const tokens = derivePaletteTokens(palette)
+  const { tokens } = resolveRenderablePaletteTokens(palette, options)
   return applyDerivedTokensToDocument(doc, themeId, tokens)
 }
 
@@ -207,8 +233,9 @@ export function applyBuiltinTheme(
 export function applyCustomPalette(
   doc: DocumentLike,
   palette: CorePalette,
+  options?: { readonly enforceReadableFallback?: boolean },
 ): DerivedPaletteTokens {
-  return applyPaletteTheme(doc, CUSTOM_THEME_ID, palette)
+  return applyPaletteTheme(doc, CUSTOM_THEME_ID, palette, options)
 }
 
 export function setPeekShellMode(doc: DocumentLike | undefined, active: boolean): void {
