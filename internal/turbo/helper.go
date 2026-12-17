@@ -67,6 +67,7 @@ type Server struct {
 	inflightMu  sync.Mutex
 	inflight    map[string]context.CancelFunc
 	inflightSem chan struct{}
+	cancelSem   chan struct{}
 }
 
 // NewServer constructs a turbo Server with VDI-safe defaults and global caps.
@@ -82,15 +83,34 @@ func NewServer(opts ServerOptions) *Server {
 		cache:          NewFileCache(cacheMB),
 		inflight:       make(map[string]context.CancelFunc),
 		inflightSem:    make(chan struct{}, MaxInflightRequests),
+		cancelSem:      make(chan struct{}, MaxInflightCancels),
 	}
 }
 
-func (s *Server) applyLiveConfig(p ConfigurePayload) int64 {
+func (s *Server) applyLiveConfig(p ConfigurePayload) (int64, error) {
 	s.configMu.Lock()
 	defer s.configMu.Unlock()
+
+	mutates := p.CacheMaxMB != nil || p.MaxParallel != nil
+	if !mutates {
+		return s.configGen, nil
+	}
+
+	// Reject un-generationed mutations once monotonic generations are active (R2-I08).
+	if s.configGen > 0 && p.Generation <= 0 {
+		return s.configGen, protoErr(
+			CodeInvalidRequest,
+			"configuration mutation requires generation >= %d (got %d)",
+			s.configGen,
+			p.Generation,
+		)
+	}
+	if p.Generation < 0 {
+		return s.configGen, protoErr(CodeInvalidRequest, "configuration generation must be non-negative")
+	}
 	if p.Generation > 0 && p.Generation < s.configGen {
-		// Reject stale out-of-order configuration updates (I08).
-		return s.configGen
+		// Ignore stale out-of-order generation updates (I08).
+		return s.configGen, nil
 	}
 	if p.Generation > s.configGen {
 		s.configGen = p.Generation
@@ -103,7 +123,7 @@ func (s *Server) applyLiveConfig(p ConfigurePayload) int64 {
 		s.defaultWorkers = clamped
 		s.workers.SetLimit(clamped)
 	}
-	return s.configGen
+	return s.configGen, nil
 }
 
 func (s *Server) resolveWorkers(requested int) int {
@@ -186,7 +206,9 @@ func (s *Server) Handle(ctx context.Context, req Request) Response {
 			if err := json.Unmarshal(req.Payload, &opts); err != nil {
 				return errorResponse(req.ID, protoErr(CodeInvalidRequest, "decode %s payload: %v", req.Op, err))
 			}
-			s.applyLiveConfig(opts)
+			if _, err := s.applyLiveConfig(opts); err != nil {
+				return errorResponse(req.ID, err)
+			}
 		}
 		dw, gen := s.snapshotConfig()
 		return Response{
@@ -314,8 +336,9 @@ func errorResponse(id string, err error) Response {
 
 // ServeLoop runs the multiplexed stdio JSON-lines dispatch loop.
 // Multiple requests may run concurrently up to MaxInflightRequests; cancel
-// requests preempt immediately on a high-priority lane; stdin EOF immediately
-// cancels every in-flight task and waits for clean teardown.
+// requests preempt immediately on a bounded high-priority lane; stdin EOF
+// immediately cancels every in-flight task and aborts stalled writes to guarantee
+// deadlock-free teardown (R2-I09).
 func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 	rootCtx, cancelRoot := context.WithCancel(context.Background())
 	defer cancelRoot()
@@ -337,18 +360,20 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 			writeErr = err
 		}
 		writeMu.Unlock()
+		writer.Abort(err)
 		cancelRoot()
 	}
 
 	var loopErr error
+readLoop:
 	for {
 		line, err := readLineBounded(reader, MaxFrameBytes)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				break
+				break readLoop
 			}
 			if errors.Is(err, errFrameTooLarge) {
-				if werr := writer.WritePriority(Response{
+				if werr := writer.WritePriorityContext(rootCtx, Response{
 					OK: false,
 					Error: &ErrorPayload{
 						Code:    CodeFrameTooLarge,
@@ -356,12 +381,12 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 					},
 				}); werr != nil {
 					recordWriteErr(werr)
-					break
+					break readLoop
 				}
 				continue
 			}
 			loopErr = err
-			break
+			break readLoop
 		}
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
@@ -369,7 +394,7 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
-			if werr := writer.WritePriority(Response{
+			if werr := writer.WritePriorityContext(rootCtx, Response{
 				OK: false,
 				Error: &ErrorPayload{
 					Code:    CodeInvalidRequest,
@@ -377,49 +402,64 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 				},
 			}); werr != nil {
 				recordWriteErr(werr)
-				break
+				break readLoop
 			}
 			continue
 		}
 
 		// Validate non-empty bounded request ID for every frame (I12).
 		if req.ID == "" || len(req.ID) > MaxRequestIDLen {
-			if werr := writer.WritePriority(errorResponse(
+			if werr := writer.WritePriorityContext(rootCtx, errorResponse(
 				req.ID,
 				protoErr(CodeInvalidRequest, "request id must be 1..%d bytes", MaxRequestIDLen),
 			)); werr != nil {
 				recordWriteErr(werr)
-				break
+				break readLoop
 			}
 			continue
 		}
 
-		// Handle cancel immediately without consuming inflight slots or waiting behind normal writes (I12).
+		// Handle cancel immediately without consuming regular inflight slots,
+		// while bounding concurrent cancel reply goroutines (R2-I09).
 		if req.Op == "cancel" {
 			resp := s.Handle(rootCtx, req)
-			wg.Add(1)
-			go func(r Response) {
-				defer wg.Done()
-				if rootCtx.Err() != nil {
-					return
-				}
-				if werr := writer.WritePriority(r); werr != nil {
+			select {
+			case s.cancelSem <- struct{}{}:
+				wg.Add(1)
+				go func(r Response) {
+					defer wg.Done()
+					defer func() { <-s.cancelSem }()
+					if rootCtx.Err() != nil {
+						return
+					}
+					if werr := writer.WritePriorityContext(rootCtx, r); werr != nil && rootCtx.Err() == nil {
+						recordWriteErr(werr)
+					}
+				}(resp)
+			default:
+				// Cancel itself was already triggered synchronously above; if >32 cancel
+				// replies are already backed up, return busy synchronously on priority lane.
+				if werr := writer.WritePriorityContext(rootCtx, errorResponse(
+					req.ID,
+					protoErr(CodeBusy, "cancel reply queue saturated (%d pending)", MaxInflightCancels),
+				)); werr != nil {
 					recordWriteErr(werr)
+					break readLoop
 				}
-			}(resp)
+			}
 			continue
 		}
 
-		// Enforce global in-flight cap non-blockingly so helper stays responsive to cancel (B07).
+		// Enforce global in-flight cap non-blockingly so helper stays responsive to cancel (B07/R2-I09).
 		select {
 		case s.inflightSem <- struct{}{}:
 		default:
-			if werr := writer.WritePriority(errorResponse(
+			if werr := writer.WritePriorityContext(rootCtx, errorResponse(
 				req.ID,
 				protoErr(CodeBusy, "helper reached maximum of %d concurrent in-flight requests", MaxInflightRequests),
 			)); werr != nil {
 				recordWriteErr(werr)
-				break
+				break readLoop
 			}
 			continue
 		}
@@ -428,9 +468,9 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 		if regErr := s.registerInflightAtomically(req.ID, reqCancel); regErr != nil {
 			reqCancel()
 			<-s.inflightSem
-			if werr := writer.WritePriority(errorResponse(req.ID, regErr)); werr != nil {
+			if werr := writer.WritePriorityContext(rootCtx, errorResponse(req.ID, regErr)); werr != nil {
 				recordWriteErr(werr)
-				break
+				break readLoop
 			}
 			continue
 		}
@@ -446,16 +486,17 @@ func (s *Server) ServeLoop(stdin io.Reader, stdout io.Writer) error {
 			if rootCtx.Err() != nil {
 				return
 			}
-			if werr := writer.Write(resp); werr != nil {
+			if werr := writer.WriteContext(rootCtx, resp); werr != nil && rootCtx.Err() == nil {
 				recordWriteErr(werr)
 			}
 		}(req, reqCtx, reqCancel)
 	}
 
-	// Stdin reached EOF or failed: cancel all in-flight tasks immediately and wait
-	// for every goroutine and child process tree to clean up before closing writer.
+	// Stdin reached EOF or failed: cancel all in-flight tasks and abort any
+	// stalled stdout writes BEFORE waiting so teardown never deadlocks (R2-I09).
 	cancelRoot()
 	s.cancelAllInflight()
+	writer.Abort(io.ErrClosedPipe)
 	wg.Wait()
 	writer.Close()
 

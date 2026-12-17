@@ -1,8 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { createServer } from 'node:http'
-import { access, chmod, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { createServer as createNetServer } from 'node:net'
+import { existsSync } from 'node:fs'
+import { access, chmod, mkdtemp, mkdir, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -10,17 +13,25 @@ import { fileURLToPath } from 'node:url'
 import {
   API_STATUS_PATH,
   Config,
+  GlobalConcurrencyPool,
   PrivateSpillManager,
   TurboHelperClient,
   WebDigestService,
   apply,
+  budgetStructuredResults,
   cleanupExpiredSpills,
   compactOutputText,
+  compileLinearRegex,
   finalizeBudgetedOutput,
   htmlToStructuredMarkdown,
+  nodeOutline,
+  nodeReadSlices,
+  nodeScan,
+  nodeSearch,
   parseAllowedCidrs,
   readLiveConfig,
   resolveSessionPermissions,
+  runTurboBatch,
   scrubParentEnv,
   stripAnsiAndOsc,
   truncateUtf8Bytes,
@@ -252,7 +263,28 @@ test('Config fallback descriptor, Volatile hot-read, strict fail-closed isConcur
   // In bare repo without node_modules, Config is the fallback descriptor object;
   // real Schemastery function behavior is verified separately against upstream deps (N01).
   assert.ok(Config && (typeof Config === 'object' || typeof Config === 'function'))
-  if (typeof Config === 'object' && Config !== null && 'fields' in Config) {
+  if (typeof Config === 'function') {
+    const resolved = Config({})
+    assert.equal(Object.keys(resolved).length, 8)
+    for (const key of [
+      'enabled',
+      'maxParallel',
+      'cacheMaxMb',
+      'maxOutputBytes',
+      'allowDirectExec',
+      'allowWebDigest',
+      'webAllowedCidrs',
+      'guardReadonlyShell',
+    ]) {
+      assert.equal(typeof resolved[key]?.get, 'function', `expected volatile box for ${key}`)
+      assert.equal(Config.dict?.[key]?.meta?.volatile, true, `expected meta.volatile=true for ${key}`)
+    }
+    assert.ok(Config.toJSON(), 'Config.toJSON() must return schema metadata')
+    if (Config['~standard']?.validate) {
+      const validated = await Config['~standard'].validate({})
+      assert.equal('issues' in validated && Boolean(validated.issues), false)
+    }
+  } else if (typeof Config === 'object' && Config !== null && 'fields' in Config) {
     assert.equal(Object.keys(Config.fields).length, 8)
     for (const field of Object.values(Config.fields)) {
       assert.equal(field.volatile, true)
@@ -308,11 +340,19 @@ test('Config fallback descriptor, Volatile hot-read, strict fail-closed isConcur
         batchDef.isConcurrencySafe({ jobs: Array.from({ length: 17 }, (_, i) => ({ id: `j${i}`, op: 'scan' })) }),
         false,
       )
+      // R2-I10 & R2-I12: Required per-op fields, conflicting op/type, oversized job.id -> false
+      assert.equal(batchDef.isConcurrencySafe({ jobs: [{ op: 'search' }] }), false)
+      assert.equal(batchDef.isConcurrencySafe({ jobs: [{ op: 'read' }] }), false)
+      assert.equal(batchDef.isConcurrencySafe({ jobs: [{ op: 'scan', type: 'exec', program: 'echo' }] }), false)
+      assert.equal(batchDef.isConcurrencySafe({ jobs: [{ id: 'x'.repeat(65), op: 'scan' }] }), false)
+      assert.equal(batchDef.isConcurrencySafe({ jobs: [{ op: 'read', path: 'a.txt' }] }), true)
 
-      // Strict fail-closed isConcurrencySafe on sora_turbo_fetch (N03)
+      // Strict fail-closed isConcurrencySafe on sora_turbo_fetch (N03 / R2-I10)
       const fetchDef = host.registeredTools.get('sora_turbo_fetch').def
       assert.equal(fetchDef.isConcurrencySafe({}), false)
       assert.equal(fetchDef.isConcurrencySafe({ url: '   ' }), false)
+      assert.equal(fetchDef.isConcurrencySafe({ url: 'not-a-valid-url' }), false)
+      assert.equal(fetchDef.isConcurrencySafe({ url: 'file:///etc/passwd' }), false)
       assert.equal(fetchDef.isConcurrencySafe({ url: 'https://example.org/docs' }), true)
       assert.equal(host.registeredTools.get('sora_turbo_status').def.isConcurrencySafe({}), true)
     } finally {
@@ -382,20 +422,18 @@ test('Permission matrix (incl. auto preset) + live mid-DAG exec re-authorization
     }
 
     // B03: Live mid-DAG revocation! Permission is active at batch start & step 1,
-    // then revoked BEFORE step 2 dispatches -> step 2 MUST be hard-denied!
+    // then revoked AFTER step 1 runs and BEFORE step 2 dispatches -> step 2 MUST be hard-denied!
     const allowDirectExec = makeVolatile(true)
+    const step1DoneFile = join(ws, 'step1-done.txt')
     const sideEffectFile = join(ws, 'revoked-exec-ran.txt')
-    let permReads = 0
     const revHost = createMockHost({
       preset: 'danger-full-access',
       sandboxMode: 'danger-full-access',
       approvalPolicy: 'never',
       workspaceRoot: ws,
       onPermissionRead: () => {
-        permReads += 1
-        // 1st read: batch entry check; 2nd read: step1 live authorizeExec;
-        // on 3rd read (step2 live authorizeExec): revoke permission!
-        if (permReads >= 3) {
+        // As soon as step 1 has executed on disk, revoke permission before step 2 dispatches!
+        if (existsSync(step1DoneFile)) {
           revHost.setPreset('workspace-write')
           allowDirectExec.set(false)
         }
@@ -411,7 +449,12 @@ test('Permission matrix (incl. auto preset) + live mid-DAG exec re-authorization
       const res = await batchDef.execute(
         {
           jobs: [
-            { id: 'step1', op: 'exec', program: process.execPath, args: ['-e', 'console.log("STEP1_OK")'] },
+            {
+              id: 'step1',
+              op: 'exec',
+              program: process.execPath,
+              args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(step1DoneFile)}, 'OK'); console.log("STEP1_OK")`],
+            },
             {
               id: 'step2',
               op: 'exec',
@@ -646,7 +689,7 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const req = JSON.parse(line);
   if (req.op === 'ping' || req.op === 'configure') {
-    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, cache: { enabled: false, maxBytes: 0, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: req.payload?.generation ?? 0, cache: { enabled: false, maxBytes: 0, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
     return;
   }
   if (req.op === 'exec') {
@@ -705,7 +748,7 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const req = JSON.parse(line);
   if (req.op === 'ping' || req.op === 'configure') {
-    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, cache: { enabled: false, maxBytes: 0, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: req.payload?.generation ?? 0, cache: { enabled: false, maxBytes: 0, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
     return;
   }
   if (req.op === 'scan') {
@@ -726,16 +769,19 @@ rl.on('line', (line) => {
         { jobs: [{ id: 'inflight-scan', op: 'scan' }] },
         { name: 'sora_turbo_batch', arguments: {}, agent: { session }, signal: new AbortController().signal },
       )
-      // Wait deterministically for slow helper to receive the scan frame
+      // Wait deterministically for slow helper to receive the scan frame (fail hard on timeout, N03!)
+      let readySeen = false
       const deadline = Date.now() + 2000
       while (Date.now() < deadline) {
         try {
           await access(slowReady)
+          readySeen = true
           break
         } catch {
           await new Promise((r) => setTimeout(r, 10))
         }
       }
+      assert.equal(readySeen, true, 'slow helper must deterministically write slowReady marker before dispose()')
       await handle2.dispose()
       const midRes = await inflightPromise
       assert.equal(midRes.ok, false)
@@ -1551,5 +1597,618 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
     globalThis.fetch = prevFetch
     if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
     else globalThis.__DSH_TEST_REACT__ = prevReact
+  }
+})
+
+function createBackpressureMockSpawn() {
+  const writtenFrames = []
+  let latestChild = null
+  let blockAfterFirstWrite = true
+
+  const spawnImpl = () => {
+    const child = new EventEmitter()
+    child.pid = 999_001
+    child.killed = false
+    child.exitCode = null
+    child.signalCode = null
+
+    const stdin = new EventEmitter()
+    stdin.destroyed = false
+    stdin.writable = true
+    stdin.write = (chunk) => {
+      const text = typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8')
+      for (const line of text.split('\n')) {
+        if (line.trim()) writtenFrames.push(JSON.parse(line))
+      }
+      if (blockAfterFirstWrite) {
+        return false
+      }
+      return true
+    }
+    stdin.end = () => {
+      stdin.writable = false
+      if (child.exitCode === null && child.signalCode === null) {
+        child.exitCode = 0
+        queueMicrotask(() => child.emit('close', 0, null))
+      }
+    }
+
+    const stdout = new EventEmitter()
+    const stderr = new EventEmitter()
+    stderr.setEncoding = () => {}
+
+    child.stdin = stdin
+    child.stdout = stdout
+    child.stderr = stderr
+    child.kill = () => {
+      child.killed = true
+      stdin.destroyed = true
+      stdin.writable = false
+      queueMicrotask(() => child.emit('close', 0, 'SIGKILL'))
+      return true
+    }
+
+    latestChild = child
+    queueMicrotask(() => child.emit('spawn'))
+    return child
+  }
+
+  return {
+    spawnImpl,
+    writtenFrames,
+    get child() {
+      return latestChild
+    },
+    releaseDrain() {
+      blockAfterFirstWrite = false
+      latestChild?.stdin.emit('drain')
+    },
+    reply(obj) {
+      latestChild?.stdout.emit('data', Buffer.from(`${JSON.stringify(obj)}\n`, 'utf8'))
+    },
+  }
+}
+
+test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revoked exec BEFORE stdin.write and enforces queue caps', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-bp-'))
+  try {
+    // 1. R2-B01 + R2-I09: Cancelled & timed-out queued execs NEVER reach stdin, NEVER emit cancel, and cap queue size!
+    const mock1 = createBackpressureMockSpawn()
+    const client1 = new TurboHelperClient({
+      helperBin: 'mock-helper',
+      spawnImpl: mock1.spawnImpl,
+      maxWriteQueueEntries: 2,
+    })
+    try {
+      // Frame #1 writes immediately and returns false -> triggers backpressure (stdinNeedsDrain = true)
+      const pPing = client1.call('ping', ws, {}, { timeoutMs: 5000 })
+      pPing.catch(() => {})
+      assert.equal(mock1.writtenFrames.length, 1)
+      assert.equal(mock1.writtenFrames[0].op, 'ping')
+
+      // Frame #2 (queued): will be aborted before drain
+      const ac = new AbortController()
+      const pAbort = client1.call('exec', ws, { program: '/bin/echo', args: ['abort-me'] }, { timeoutMs: 5000, signal: ac.signal })
+      pAbort.catch(() => {})
+
+      // Frame #3 (queued): will time out before drain
+      const pTimeout = client1.call('exec', ws, { program: '/bin/echo', args: ['timeout-me'] }, { timeoutMs: 60 })
+      pTimeout.catch(() => {})
+
+      // Frame #4 (exceeds maxWriteQueueEntries=2): immediately rejected with WRITE_QUEUE_FULL!
+      await assert.rejects(
+        () => client1.call('ping', ws, {}, { timeoutMs: 5000 }),
+        (err) => err && err.code === 'WRITE_QUEUE_FULL',
+      )
+
+      // Cancel #2 and wait for #3 timeout BEFORE releasing drain!
+      ac.abort(new Error('abort before write'))
+      await assert.rejects(
+        () => pAbort,
+        (err) => err && err.code === 'CANCELLED' && err.phase === 'CANCELLED',
+      )
+      await assert.rejects(
+        () => pTimeout,
+        (err) => err && err.code === 'TIMEOUT' && err.phase === 'NOT_DISPATCHED',
+      )
+
+      // Now release drain -> NEITHER cancelled/timed-out exec NOR any cancel frame may be written!
+      mock1.releaseDrain()
+      await new Promise((r) => setImmediate(r))
+      assert.equal(mock1.writtenFrames.length, 1, `expected ONLY ping written, got: ${JSON.stringify(mock1.writtenFrames)}`)
+      assert.equal(mock1.writtenFrames.some((f) => f.op === 'exec'), false)
+      assert.equal(mock1.writtenFrames.some((f) => f.op === 'cancel'), false)
+
+      // Complete ping cleanly
+      mock1.reply({ id: mock1.writtenFrames[0].id, ok: true, data: { pong: true } })
+      const pingOut = await pPing
+      assert.equal(pingOut.pong, true)
+    } finally {
+      await client1.close()
+    }
+
+    // 2. R2-B02: Permission revoked OR workspaceRoot changed while exec waits in backpressure queue -> PERMISSION_REVOKED, NEVER written!
+    for (const mode of ['revoke-perm', 'switch-workspace']) {
+      const mock2 = createBackpressureMockSpawn()
+      const client2 = new TurboHelperClient({
+        helperBin: 'mock-helper',
+        spawnImpl: mock2.spawnImpl,
+      })
+      try {
+        // Fill pipe with initial ping so next frame enters normalWriteQueue
+        const pPing = client2.call('ping', ws, {}, { timeoutMs: 5000 })
+        pPing.catch(() => {})
+        assert.equal(mock2.writtenFrames.length, 1)
+
+        let allowed = true
+        let liveRoot = ws
+        let authCalls = 0
+        const batchPromise = runTurboBatch(
+          { jobs: [{ id: 'queued-exec', op: 'exec', program: '/bin/echo', args: ['should-not-write'] }] },
+          {
+            workspaceRoot: ws,
+            defaultMaxParallel: 2,
+            helperClient: client2,
+            authorizeExec: () => {
+              authCalls += 1
+              return allowed
+                ? { ok: true, workspaceRoot: liveRoot }
+                : { ok: false, code: 'PERMISSION_REVOKED', reason: 'Permission revoked mid-queue' }
+            },
+          },
+        )
+
+        // Yield microtasks so runTurboBatch queues the exec frame in normalWriteQueue (still blocked behind ping)
+        await new Promise((r) => setTimeout(r, 20))
+        assert.equal(authCalls, 1, `[${mode}] initial pre-enqueue authorizeExec must have passed once`)
+        assert.equal(mock2.writtenFrames.length, 1, 'exec must still be buffered before drain')
+
+        if (mode === 'revoke-perm') {
+          allowed = false
+        } else {
+          liveRoot = join(ws, 'other-workspace')
+        }
+
+        // Release drain -> beforeWriteAuthorize MUST block stdin.write()!
+        mock2.releaseDrain()
+        const batchRes = await batchPromise
+        assert.equal(authCalls, 2, `[${mode}] beforeWriteAuthorize MUST re-check right before stdin.write()`)
+        assert.equal(batchRes.results[0].status, 'error')
+        assert.equal(batchRes.results[0].error.code, 'PERMISSION_REVOKED', `[${mode}] expected PERMISSION_REVOKED`)
+        assert.equal(mock2.writtenFrames.length, 1, `[${mode}] revoked exec must NEVER be written to stdin!`)
+
+        mock2.reply({ id: mock2.writtenFrames[0].id, ok: true, data: { pong: true } })
+        await pPing
+      } finally {
+        await client2.close()
+      }
+    }
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('R2-B04 & R2-I04: main.go unconditionally sets DSH_SORA_REQUIRE_TURBO_HELPER=1, Unix backslash dir works, env case-collision rejected', async () => {
+  // 1. Static contract check on cmd/dsh-sora/main.go (R2-B04)
+  const mainGo = await readFile(join(REPO_ROOT, 'cmd', 'dsh-sora', 'main.go'), 'utf8')
+  const startIdx = mainGo.indexOf('DSH_SORA_REQUIRE_TURBO_HELPER=1')
+  assert.ok(startIdx > 0, 'cmd/dsh-sora/main.go must unconditionally inject DSH_SORA_REQUIRE_TURBO_HELPER=1')
+  // Confirm DSH_SORA_REQUIRE_TURBO_HELPER=1 is placed BEFORE `if exeErr == nil` (unconditional!)
+  const exeBranchIdx = mainGo.indexOf('DSH_SORA_TURBO_HELPER=')
+  assert.ok(exeBranchIdx > startIdx, 'DSH_SORA_REQUIRE_TURBO_HELPER=1 must be unconditional even if os.Executable() fails')
+
+  // 2. R2-I04: Case-colliding explicit env keys rejected fail-closed
+  assert.throws(
+    () => scrubParentEnv({ PATH: '/usr/bin' }, { Foo: '1', foo: '2' }),
+    (err) => err && err.code === 'INVALID_REQUEST',
+  )
+
+  // 3. R2-B04: On Unix, literal backslash in workspace dir path must NOT be mis-split!
+  if (process.platform !== 'win32') {
+    const baseTmp = await mkdtemp(join(tmpdir(), 'turbo-bslash-'))
+    const ws = join(baseTmp, 'ws\\literal-slash')
+    try {
+      await mkdir(ws, { recursive: true })
+      await writeFile(join(ws, 'ok.txt'), 'BACKSLASH_DIR_OK\n', 'utf8')
+      const scanRes = await nodeScan(ws, {})
+      assert.equal(scanRes.entries.some((e) => e.path === 'ok.txt'), true)
+      const readRes = await nodeReadSlices(ws, { requests: [{ path: 'ok.txt', startLine: 1, endLine: 1 }] })
+      assert.equal(readRes.slices[0].ok, true)
+      assert.ok(readRes.slices[0].content.includes('BACKSLASH_DIR_OK'))
+    } finally {
+      await rm(baseTmp, { recursive: true, force: true })
+    }
+  }
+})
+
+test('R2-B05 & R2-I13: Cross-batch GlobalConcurrencyPool cap, exact 64 KiB prefix cap, 4 MiB shared read cap, and live nodeOutline cap', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-b05-'))
+  try {
+    // 1. Cross-batch GlobalConcurrencyPool strictly enforces maxParallel=2 across concurrent callers!
+    const pool = new GlobalConcurrencyPool(2)
+    let active = 0
+    let peak = 0
+    const tasks = Array.from({ length: 8 }, async () => {
+      const granted = await pool.acquire(2, 2)
+      active += granted
+      if (active > peak) peak = active
+      assert.ok(pool.activeTokens <= 2, `pool oversubscribed: ${pool.activeTokens}`)
+      await new Promise((r) => setTimeout(r, 15))
+      active -= granted
+      pool.release(granted)
+    })
+    await Promise.all(tasks)
+    assert.ok(peak >= 1 && peak <= 2, `expected peak concurrency <= 2 across batches, got ${peak}`)
+    assert.equal(pool.activeTokens, 0)
+
+    // 2. Exact 64 KiB single-line ceiling INCLUDING "1: " prefix + top-level truncated=true (R2-B05/R2-I13)
+    const bigEmojiLine = '🚀'.repeat(20_000) // 80,000 UTF-8 bytes
+    await writeFile(join(ws, 'longline.txt'), `${bigEmojiLine}\n`, 'utf8')
+    const oneSliceRes = await nodeReadSlices(ws, { requests: [{ path: 'longline.txt', startLine: 1, endLine: 1 }] })
+    assert.equal(oneSliceRes.slices[0].ok, true)
+    assert.equal(oneSliceRes.slices[0].truncated, true)
+    assert.equal(oneSliceRes.truncated, true, 'single-line truncation MUST propagate to top-level truncated')
+    const contentBytes = Buffer.byteLength(oneSliceRes.slices[0].content, 'utf8')
+    assert.ok(contentBytes <= 65_536, `single line including prefix exceeded 65536 bytes: ${contentBytes}`)
+    assert.equal(oneSliceRes.slices[0].content.includes('\uFFFD'), false)
+
+    // 3. Shared 4 MiB cross-slice response ceiling across 4 concurrent 1.5 MiB files (R2-B05)
+    const bigChunk = `${'A'.repeat(1000)}\n`.repeat(1500) // ~1.5 MiB each
+    for (let i = 0; i < 4; i++) {
+      await writeFile(join(ws, `big-${i}.txt`), bigChunk, 'utf8')
+    }
+    const multiRes = await nodeReadSlices(
+      ws,
+      {
+        requests: [
+          { path: 'big-0.txt', startLine: 1, endLine: 1500 },
+          { path: 'big-1.txt', startLine: 1, endLine: 1500 },
+          { path: 'big-2.txt', startLine: 1, endLine: 1500 },
+          { path: 'big-3.txt', startLine: 1, endLine: 1500 },
+        ],
+        maxLines: 1500,
+        workers: 4,
+      },
+    )
+    const totalReturnedBytes = multiRes.slices.reduce(
+      (sum, s) => sum + Buffer.byteLength(s.content ?? '', 'utf8'),
+      0,
+    )
+    assert.ok(totalReturnedBytes <= 4 * 1024 * 1024, `total slice bytes exceeded 4 MiB: ${totalReturnedBytes}`)
+    assert.equal(multiRes.truncated, true, 'global 4 MiB budget hit must propagate to top-level truncated')
+
+    // 4. Live shared maxSymbols cap in nodeOutline + top-level truncated=true (R2-B05/R2-I13)
+    const tsFile = Array.from({ length: 10 }, (_, i) => `export function fn${i}() { return ${i} }`).join('\n')
+    for (let i = 0; i < 4; i++) {
+      await writeFile(join(ws, `mod-${i}.ts`), tsFile, 'utf8')
+    }
+    const outlineRes = await nodeOutline(ws, { maxSymbols: 3, workers: 4 })
+    const totalSymbols = outlineRes.files.reduce((sum, f) => sum + f.symbols.length, 0)
+    assert.ok(totalSymbols <= 3, `expected live maxSymbols<=3, got ${totalSymbols}`)
+    assert.equal(outlineRes.truncated, true, 'outline symbol budget hit must set top-level truncated=true')
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('R2-I06: Linear Thompson NFA regex engine prevents ReDoS and rejects non-regular backreferences/lookarounds fail-closed', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-regex-'))
+  try {
+    // 1. Classic catastrophic backtracking pattern `(a+)+$` completes in linear time!
+    const evilInput = `${'a'.repeat(40_000)}!`
+    const re = compileLinearRegex('(a+)+$', true)
+    const t0 = Date.now()
+    assert.equal(re.findIndex(evilInput), -1)
+    assert.ok(Date.now() - t0 < 200, `Thompson NFA took too long on evil ReDoS input: ${Date.now() - t0}ms`)
+
+    // Positive match with character classes, alternation, anchors, case-insensitive
+    const re2 = compileLinearRegex('^(foo|bar)\\s+[0-9]+$', false)
+    assert.equal(re2.findIndex('BAR   42'), 0)
+    assert.equal(re2.findIndex('baz 42'), -1)
+
+    // 2. Non-regular features (backreference, lookahead, lookbehind) fail closed with REGEX_REQUIRES_TURBO_HELPER!
+    for (const bad of ['(a)\\1', 'foo(?=bar)', 'foo(?!bar)', '(?<=a)b', '(?<!a)b']) {
+      assert.throws(
+        () => compileLinearRegex(bad, true),
+        (err) => err && err.code === 'REGEX_REQUIRES_TURBO_HELPER',
+        `expected REGEX_REQUIRES_TURBO_HELPER for ${bad}`,
+      )
+    }
+
+    // 3. End-to-end via nodeSearch: evil ReDoS pattern runs cleanly and fast without hanging!
+    await writeFile(join(ws, 'evil.txt'), `${'a'.repeat(20_000)}!\nmatch_here\n`, 'utf8')
+    const t1 = Date.now()
+    const sr = await nodeSearch(ws, { patterns: ['(a+)+$', 'match_here'] })
+    assert.ok(Date.now() - t1 < 300, `nodeSearch took too long on ReDoS input: ${Date.now() - t1}ms`)
+    assert.equal(sr.matches.length, 1)
+    assert.equal(sr.matches[0].text, 'match_here')
+  } finally {
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero abort listener leak, HTML edge cases, IPv6 zone CIDR, Web title & immediate cache quota', async () => {
+  const cacheDir = await mkdtemp(join(tmpdir(), 'turbo-r2-web-'))
+
+  // Raw TCP server that sends HTTP 101 Switching Protocols (R2-I01)
+  const upgradeServer = createNetServer((socket) => {
+    socket.once('data', () => {
+      socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n')
+    })
+  })
+  await new Promise((r) => upgradeServer.listen(0, '127.0.0.1', r))
+  const upgradePort = upgradeServer.address().port
+
+  // Regular HTTP server for title budget, abort listener leak, and immediate cache quota tests
+  const httpServer = createServer((req, res) => {
+    if (req.url === '/long-title') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<html><head><title>${'T'.repeat(5000)}</title></head><body><h1>Head</h1><p>Body text</p></body></html>`)
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(`<html><head><title>Page ${req.url}</title></head><body><h1>${req.url}</h1><p>Content for ${req.url}</p></body></html>`)
+  })
+  await new Promise((r) => httpServer.listen(0, '127.0.0.1', r))
+  const httpPort = httpServer.address().port
+
+  try {
+    // 1. I13 residual: IPv6 zone suffix `%` MUST be rejected in parseAllowedCidrs!
+    for (const zoned of ['::1%eth0/128', 'fe80::1%en0', 'fe80::/64%lo0']) {
+      assert.throws(
+        () => parseAllowedCidrs(zoned),
+        (err) => err && err.code === 'INVALID_CIDR',
+        `expected INVALID_CIDR for IPv6 zone entry ${zoned}`,
+      )
+    }
+
+    // 2. R2-I01: HTTP 101 Upgrade immediately rejected without hanging!
+    const digest = new WebDigestService({ cacheDir, maxEntries: 2 })
+    try {
+      const t0 = Date.now()
+      await assert.rejects(
+        () =>
+          digest.fetchOrQuery({
+            url: `http://127.0.0.1:${upgradePort}/ws`,
+            allowedCidrs: '127.0.0.1/32',
+            timeoutMs: 2000,
+          }),
+        (err) => err && err.code === 'HTTP_ERROR',
+      )
+      assert.ok(Date.now() - t0 < 1000, 'HTTP 101 rejection must not hang')
+
+      // 3. R2-I01: Hanging DNS lookup aborts promptly with FETCH_TIMEOUT!
+      const hangingDigest = new WebDigestService({
+        lookupImpl: () => new Promise(() => {}),
+      })
+      try {
+        const tDns = Date.now()
+        await assert.rejects(
+          () =>
+            hangingDigest.fetchOrQuery({
+              url: 'http://hang.example.org/docs',
+              allowedCidrs: '',
+              timeoutMs: 120,
+            }),
+          (err) => err && err.code === 'FETCH_TIMEOUT',
+        )
+        assert.ok(Date.now() - tDns < 800, `hanging DNS took too long: ${Date.now() - tDns}ms`)
+      } finally {
+        await hangingDigest.dispose()
+      }
+
+      // 4. R2-I01: Zero AbortSignal listener leak across 15 sequential fetches sharing one signal!
+      const sharedAc = new AbortController()
+      for (let i = 0; i < 15; i++) {
+        await digest.fetchOrQuery({
+          url: `http://127.0.0.1:${httpPort}/p-${i}`,
+          allowedCidrs: '127.0.0.1/32',
+          signal: sharedAc.signal,
+        })
+      }
+      assert.equal(
+        getEventListeners(sharedAc.signal, 'abort').length,
+        0,
+        'AbortSignal must have ZERO lingering abort listeners after fetches complete!',
+      )
+
+      // 5. R2-I12: Immediate disk cache quota pruning (maxEntries=2 -> <=2 web-*.json files immediately, no 30s blind spot!)
+      const diskFiles = (await readdir(cacheDir)).filter((f) => /^web-[0-9a-f]{64}\.json$/.test(f))
+      assert.ok(diskFiles.length <= 2, `expected immediate disk cache pruning to <=2 files, found ${diskFiles.length}`)
+    } finally {
+      await digest.dispose()
+    }
+
+    // 6. R2-I07: HTML converter fixes (raw-text </scriptx> boundary, code blank lines, surrogate/prototype entities, 10k mismatched tags)
+    const rawBound = htmlToStructuredMarkdown('<script>const x = "</scriptx>LEAKED";</script><p>SAFE_TEXT</p>', 'text/html')
+    assert.ok(rawBound.markdown.includes('SAFE_TEXT'))
+    assert.equal(rawBound.markdown.includes('LEAKED'), false, '</scriptx> must NOT prematurely terminate <script>')
+
+    const codeBlank = htmlToStructuredMarkdown('<pre><code>lineA\n\n\n\nlineB</code></pre>', 'text/html')
+    assert.ok(codeBlank.markdown.includes('lineA\n\n\n\nlineB'), 'blank lines inside <pre><code> must be preserved verbatim')
+
+    const entitySafe = htmlToStructuredMarkdown('<p>&#xD800;&#55296;&#xDFFF;&toString;&constructor;</p>', 'text/html')
+    for (let i = 0; i < entitySafe.markdown.length; i++) {
+      const code = entitySafe.markdown.charCodeAt(i)
+      assert.ok(code < 0xd800 || code > 0xdfff, `surrogate code unit leaked in entity decode: 0x${code.toString(16)}`)
+    }
+    assert.equal(entitySafe.markdown.includes('function toString'), false)
+    assert.equal(entitySafe.markdown.includes('function Object'), false)
+
+    const mismatchHtml = `<main><p>ok</p>${'</main></article>'.repeat(5000)}</main>`
+    const tHtml = Date.now()
+    const mm = htmlToStructuredMarkdown(mismatchHtml, 'text/html')
+    assert.ok(Date.now() - tHtml < 200, `10k mismatched closing tags took too long: ${Date.now() - tHtml}ms`)
+    assert.ok(mm.markdown.includes('ok'))
+
+    // 7. R2-I12: sora_turbo_fetch budgets oversized 5 KiB <title> within maxOutputBytes & truncates title!
+    const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-title-'))
+    const host = createMockHost({ workspaceRoot: ws })
+    const handle = apply(host.ctx, {
+      enabled: true,
+      allowWebDigest: true,
+      webAllowedCidrs: '127.0.0.1/32',
+      maxOutputBytes: 4096,
+      helperBin: '',
+    })
+    try {
+      const fetchDef = host.registeredTools.get('sora_turbo_fetch').def
+      const out = await fetchDef.execute(
+        { url: `http://127.0.0.1:${httpPort}/long-title` },
+        { name: 'sora_turbo_fetch', arguments: {}, agent: { session: { id: 's', header: { cwd: ws } } }, signal: new AbortController().signal },
+      )
+      assert.ok(Buffer.byteLength(out.title, 'utf8') <= 256, `expected oversized title truncated <=256B, got ${Buffer.byteLength(out.title, 'utf8')}`)
+      assert.equal(out.truncated, true)
+    } finally {
+      await handle.dispose()
+      await rm(ws, { recursive: true, force: true })
+    }
+  } finally {
+    upgradeServer.close()
+    httpServer.close()
+    await rm(cacheDir, { recursive: true, force: true })
+  }
+})
+
+test('R2-I05: Concurrent writeSpill + dispose() race leaves zero orphan dir and refuses world-writable spill dir', async () => {
+  // 1. Concurrent writeSpill + immediate dispose() race
+  const mgr = new PrivateSpillManager()
+  const writePromise = mgr.writeSpill('race', 'payload-content-for-race')
+  await mgr.dispose()
+  const maybePath = await writePromise
+  assert.equal(mgr.activeDir, null)
+  if (maybePath) {
+    await assert.rejects(() => access(maybePath), 'disposed spill dir must not survive concurrent writeSpill!')
+  }
+
+  // 2. Non-Windows rejects 0777 world-writable explicit spillDir
+  if (process.platform !== 'win32') {
+    const looseDir = await mkdtemp(join(tmpdir(), 'turbo-loose-spill-'))
+    try {
+      await chmod(looseDir, 0o777)
+      const looseMgr = new PrivateSpillManager(looseDir)
+      const path = await looseMgr.writeSpill('bad', 'data')
+      assert.equal(path, null, 'must refuse world-writable 0777 spill directory!')
+    } finally {
+      await chmod(looseDir, 0o700).catch(() => {})
+      await rm(looseDir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('R2-I08: Failed or stale configure sync refuses batch dispatch with CONFIG_SYNC_FAILED and terminates stale helper', async () => {
+  if (process.platform === 'win32') return
+  const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-i08-'))
+  const badCfgHelper = join(ws, 'bad-cfg-helper.sh')
+  await writeFile(join(ws, 'x.txt'), 'hello\n', 'utf8')
+  await writeFile(
+    badCfgHelper,
+    `#!${process.execPath}
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'ping') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 0, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    return;
+  }
+  if (req.op === 'configure') {
+    // Reject live config sync to verify host does NOT silently continue with stale helper!
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { code: 'INVALID_REQUEST', message: 'simulated configure failure' } }) + '\\n');
+    return;
+  }
+  process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { entries: [], truncated: false } }) + '\\n');
+});
+`,
+    'utf8',
+  )
+  await chmod(badCfgHelper, 0o700)
+
+  const cacheMaxMb = makeVolatile(16)
+  const host = createMockHost({ workspaceRoot: ws })
+  const handle = apply(host.ctx, { enabled: true, cacheMaxMb, helperBin: badCfgHelper })
+  const session = { id: 'sess-i08', header: { cwd: ws } }
+
+  try {
+    // Warm up the helper so child process is running
+    await handle.helperClient.ping()
+    const stalePid = handle.helperClient.lastSpawnedPid
+    assert.ok(stalePid && stalePid > 0)
+
+    // Mutate config so syncConfig() MUST succeed before dispatching next batch!
+    cacheMaxMb.set(0)
+    const batchDef = host.registeredTools.get('sora_turbo_batch').def
+    await assert.rejects(
+      () =>
+        batchDef.execute(
+          { jobs: [{ id: 's1', op: 'scan' }] },
+          { name: 'sora_turbo_batch', arguments: {}, agent: { session }, signal: new AbortController().signal },
+        ),
+      /CONFIG_SYNC_FAILED/i,
+    )
+
+    // Stale helper process must have been terminated on configure failure!
+    await new Promise((r) => setTimeout(r, 80))
+    let alive = false
+    try {
+      process.kill(stalePid, 0)
+      alive = true
+    } catch {
+      alive = false
+    }
+    assert.equal(alive, false, `stale helper pid ${stalePid} must be killed after configure failure`)
+  } finally {
+    await handle.dispose()
+    await rm(ws, { recursive: true, force: true })
+  }
+})
+
+test('R2-I11 & R2-I12: Explicit missing outline targets fail job & block after on Go+Node, and budgetStructuredResults caps serialized JSON bytes', async () => {
+  const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-i11-'))
+  try {
+    await writeFile(join(ws, 'ok.txt'), 'ok\n', 'utf8')
+    const session = { id: 'sess-i11', header: { cwd: ws } }
+
+    for (const [label, helperBin] of [
+      ['go-helper', compiledHelperBin],
+      ['node-fallback', join(ws, 'missing-helper')],
+    ]) {
+      const host = createMockHost({ workspaceRoot: ws })
+      const handle = apply(host.ctx, { enabled: true, helperBin })
+      try {
+        const batchDef = host.registeredTools.get('sora_turbo_batch').def
+        const res = await batchDef.execute(
+          {
+            jobs: [
+              { id: 'o-miss', op: 'outline', paths: ['does-not-exist.ts'] },
+              { id: 'after-miss', op: 'scan', after: ['o-miss'] },
+            ],
+          },
+          { name: 'sora_turbo_batch', arguments: {}, agent: { session }, signal: new AbortController().signal },
+        )
+        const byId = Object.fromEntries(res.results.map((r) => [r.id, r]))
+        assert.equal(byId['o-miss'].status, 'error', `[${label}] explicit missing outline target must fail job`)
+        assert.equal(byId['after-miss'].status, 'skipped', `[${label}] dependent after job must be skipped`)
+        assert.equal(res.ok, false, `[${label}] top-level ok must be false`)
+      } finally {
+        await handle.dispose()
+      }
+    }
+
+    // R2-I12: Post-serialization JSON byte cap in budgetStructuredResults
+    const verboseOutcomes = Array.from({ length: 16 }, (_, i) => ({
+      id: `job-${i}-${'x'.repeat(24)}`,
+      op: 'exec',
+      engine: 'go-helper',
+      status: 'ok',
+      durationMs: 12,
+      data: { stdout: 'S'.repeat(2000), stderr: 'E'.repeat(1000), exitCode: 0 },
+    }))
+    const budgeted = budgetStructuredResults(verboseOutcomes, 512)
+    assert.equal(budgeted.structuredTruncated, true)
+    const serializedBytes = Buffer.byteLength(JSON.stringify(budgeted.results), 'utf8')
+    assert.ok(serializedBytes <= 512, `expected serialized JSON <= 512B, got ${serializedBytes}B`)
+  } finally {
+    await rm(ws, { recursive: true, force: true })
   }
 })

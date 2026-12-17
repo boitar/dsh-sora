@@ -31,20 +31,20 @@ func TestIsPathWithinWindowsRoot(t *testing.T) {
 	}
 }
 
-func TestOpenLockedWindowsDirBlocksRenameUntilClosed(t *testing.T) {
+func TestOpenLockedWindowsDirBlocksRenameAndVerifiesIdentity(t *testing.T) {
 	ws := t.TempDir()
 	sub := filepath.Join(ws, "locked-sub")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	hRoot, rootFinal, err := openLockedWindowsDir(ws)
+	hRoot, rootFinal, rootFI, err := openLockedWindowsDir(ws)
 	if err != nil {
 		t.Fatalf("openLockedWindowsDir(root): %v", err)
 	}
 	defer windows.CloseHandle(hRoot)
 
-	hSub, subFinal, err := openLockedWindowsDir(sub)
+	hSub, subFinal, subFI, err := openLockedWindowsDir(sub)
 	if err != nil {
 		t.Fatalf("openLockedWindowsDir(sub): %v", err)
 	}
@@ -52,8 +52,13 @@ func TestOpenLockedWindowsDirBlocksRenameUntilClosed(t *testing.T) {
 		_ = windows.CloseHandle(hSub)
 		t.Fatalf("subFinal %q not within rootFinal %q", subFinal, rootFinal)
 	}
+	if sameWindowsFileIdentity(rootFI, subFI) {
+		_ = windows.CloseHandle(hSub)
+		t.Fatalf("distinct directories unexpectedly shared identical file index")
+	}
 
-	// While hSub is open without FILE_SHARE_DELETE, Windows kernel MUST block rename (B04).
+	// While hSub is open with FILE_LIST_DIRECTORY and without FILE_SHARE_DELETE,
+	// Windows kernel MUST block rename/delete (R2-B03).
 	renamed := filepath.Join(ws, "renamed-sub")
 	if err := os.Rename(sub, renamed); err == nil {
 		_ = windows.CloseHandle(hSub)
@@ -65,6 +70,43 @@ func TestOpenLockedWindowsDirBlocksRenameUntilClosed(t *testing.T) {
 	}
 	if err := os.Rename(sub, renamed); err != nil {
 		t.Fatalf("expected rename to succeed after releasing directory lock handle: %v", err)
+	}
+}
+
+func TestResolveWindowsExecutableAndEmptyEnvBlock(t *testing.T) {
+	// R2-I04: Empty env MUST return double-NUL block []uint16{0, 0}, NEVER nil!
+	emptyBlock := encodeWindowsEnvBlock(nil)
+	if len(emptyBlock) != 2 || emptyBlock[0] != 0 || emptyBlock[1] != 0 {
+		t.Fatalf("expected empty env block [0, 0], got %v", emptyBlock)
+	}
+
+	// R2-B03: Relative program resolves against dirFinal, NOT helper cwd;
+	// bare command resolves ONLY from sanitized env PATH.
+	dirFinal := t.TempDir()
+	binDir := filepath.Join(dirFinal, "bin")
+	pathDir := t.TempDir()
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relExe := filepath.Join(binDir, "tool.exe")
+	if err := os.WriteFile(relExe, []byte("MZ"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pathExe := filepath.Join(pathDir, "mycmd.exe")
+	if err := os.WriteFile(pathExe, []byte("MZ"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	gotRel, err := resolveWindowsExecutable("./bin/tool.exe", dirFinal, nil)
+	if err != nil || !strings.EqualFold(gotRel, relExe) {
+		t.Fatalf("expected relative executable resolved to %q, got %q (err=%v)", relExe, gotRel, err)
+	}
+	gotPath, err := resolveWindowsExecutable("mycmd", dirFinal, []string{"PATH=" + pathDir, "PATHEXT=.EXE"})
+	if err != nil || !strings.EqualFold(gotPath, pathExe) {
+		t.Fatalf("expected PATH executable resolved to %q, got %q (err=%v)", pathExe, gotPath, err)
+	}
+	if _, err := resolveWindowsExecutable("mycmd", dirFinal, nil); err == nil {
+		t.Fatalf("expected bare command with empty sanitized PATH to fail closed")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -50,8 +51,8 @@ func isForbiddenEnvKey(k string) bool {
 
 // ScrubParentEnv strips all DSH_* (case-insensitive) and sensitive credential
 // names matching (?i)(KEY|PASSWORD|SECRET|TOKEN) from the inherited environment,
-// rejects any forbidden or malformed keys in extra (I01), merges safely, and
-// re-validates the final environment slice.
+// rejects any forbidden, malformed, or case-colliding keys in extra (I01/R2-I04),
+// merges safely, and re-validates the final environment slice.
 func ScrubParentEnv(parent []string, extra map[string]string) ([]string, error) {
 	out := make([]string, 0, len(parent)+len(extra))
 	indexByKey := make(map[string]int, len(parent))
@@ -72,17 +73,36 @@ func ScrubParentEnv(parent []string, extra map[string]string) ([]string, error) 
 			continue
 		}
 		nk := normKey(k)
-		indexByKey[nk] = len(out)
-		out = append(out, entry)
+		if idx, exists := indexByKey[nk]; exists {
+			out[idx] = entry
+		} else {
+			indexByKey[nk] = len(out)
+			out = append(out, entry)
+		}
 	}
 
-	for k, v := range extra {
+	// Reject case-colliding keys in explicit extra env (e.g. "Foo" and "foo") across all platforms (R2-I04).
+	seenExtraUpper := make(map[string]string, len(extra))
+	extraKeys := make([]string, 0, len(extra))
+	for k := range extra {
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+
+	for _, k := range extraKeys {
+		v := extra[k]
 		if k == "" || strings.ContainsRune(k, '=') || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
 			return nil, protoErr(CodeInvalidRequest, "invalid env entry for key %q", k)
 		}
 		if isForbiddenEnvKey(k) {
 			return nil, protoErr(CodeInvalidRequest, "disallowed sensitive or DSH_* env key %q", k)
 		}
+		uk := strings.ToUpper(k)
+		if prev, dup := seenExtraUpper[uk]; dup {
+			return nil, protoErr(CodeInvalidRequest, "ambiguous case-colliding env keys %q and %q", prev, k)
+		}
+		seenExtraUpper[uk] = k
+
 		nk := normKey(k)
 		kv := k + "=" + v
 		if idx, exists := indexByKey[nk]; exists {
@@ -100,11 +120,19 @@ func ScrubParentEnv(parent []string, extra map[string]string) ([]string, error) 
 			return nil, protoErr(CodeInvalidRequest, "disallowed env key %q survived scrub", k)
 		}
 	}
+
+	if runtime.GOOS == "windows" {
+		sort.Slice(out, func(i, j int) bool {
+			ki, _, _ := strings.Cut(out[i], "=")
+			kj, _, _ := strings.Cut(out[j], "=")
+			return strings.ToUpper(ki) < strings.ToUpper(kj)
+		})
+	}
 	return out, nil
 }
 
-// computeReportedCwd derives a display path from already-pinned workspaceRoot+subpath.
-// Execution itself uses kernel-pinned fd (Unix) or non-FILE_SHARE_DELETE handle (Windows).
+// computeReportedCwd derives a syntactic display path from already-pinned
+// workspaceRoot+subpath without performing secondary filesystem string lookups (R2-I02).
 func computeReportedCwd(workspaceRoot, subpath string) string {
 	absRoot, err := filepath.Abs(workspaceRoot)
 	if err != nil {
@@ -113,16 +141,9 @@ func computeReportedCwd(workspaceRoot, subpath string) string {
 	absRoot = filepath.Clean(absRoot)
 	segs, err := parseTurboRelPath(subpath, true)
 	if err != nil || len(segs) == 0 {
-		if realRoot, rerr := filepath.EvalSymlinks(absRoot); rerr == nil {
-			return realRoot
-		}
 		return absRoot
 	}
-	joined := filepath.Join(append([]string{absRoot}, segs...)...)
-	if realTarget, rerr := filepath.EvalSymlinks(joined); rerr == nil {
-		return realTarget
-	}
-	return joined
+	return filepath.Join(append([]string{absRoot}, segs...)...)
 }
 
 type boundedStreamCapture struct {
@@ -174,7 +195,8 @@ func (c *boundedStreamCapture) snapshot() (text string, truncated bool, total in
 	defer c.mu.Unlock()
 	raw := c.buf.Bytes()
 	if c.truncated && len(raw) > 0 {
-		trimmed, _ := truncateBytesUTF8(raw, len(raw))
+		// Safely strip any incomplete trailing multi-byte UTF-8 rune left by the byte cap (R2-I13).
+		trimmed := trimIncompleteTrailingUTF8(raw)
 		return string(trimmed), true, c.total
 	}
 	return string(raw), c.truncated, c.total
@@ -192,8 +214,9 @@ type startedExecProcess struct {
 }
 
 func (s *Server) handleExec(ctx context.Context, workspaceRoot string, p ExecPayload) (*ExecResult, error) {
-	program := strings.TrimSpace(p.Program)
-	if program == "" || strings.ContainsRune(program, 0) {
+	// Do not strip spaces from valid program names/paths (R2-I02); only reject empty/all-whitespace or NUL.
+	program := p.Program
+	if strings.TrimSpace(program) == "" || strings.ContainsRune(program, 0) {
 		return nil, protoErr(CodeInvalidRequest, "exec requires a non-empty program name or path")
 	}
 	for _, a := range p.Args {
@@ -240,7 +263,16 @@ func (s *Server) handleExec(ctx context.Context, workspaceRoot string, p ExecPay
 	timeoutCtx, cancelTimeout := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancelTimeout()
 
-	proc, err := startPinnedExecProcess(workspaceRoot, p.Subpath, program, p.Args, env)
+	// Hold global workerGate across full exec launch and run duration (R2-B05).
+	if err := s.workers.Acquire(timeoutCtx); err != nil {
+		if ctx.Err() != nil {
+			return nil, protoErr(CodeCancelled, "exec cancelled while waiting for worker slot")
+		}
+		return nil, protoErr(CodeTimeout, "exec timed out while waiting for worker slot")
+	}
+	defer s.workers.Release()
+
+	proc, err := startPinnedExecProcess(timeoutCtx, workspaceRoot, p.Subpath, program, p.Args, env)
 	if err != nil {
 		return nil, err
 	}

@@ -21,11 +21,14 @@ import { constants as fsConstants } from 'node:fs'
 import { lstat, open, opendir, readlink, realpath } from 'node:fs/promises'
 import { basename, extname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from 'node:path'
 import { truncateUtf8Bytes } from '../output.ts'
+import { compileLinearRegex, LinearRegexError, type CompiledLinearRegex } from './linear-regex.ts'
 
 const MAX_FILE_INSPECT_BYTES = 2 * 1024 * 1024
 const MAX_READ_SLICE_REQUESTS = 64
 const MAX_SLICE_LINE_BYTES = 64 * 1024
 const MAX_READ_SLICES_TOTAL_BYTES = 4 * 1024 * 1024
+const MAX_OUTLINE_TOTAL_BYTES = 2 * 1024 * 1024
+const MAX_WALK_DIRS = 50_000
 const MAX_PATTERN_LENGTH = 512
 const MAX_SEARCH_PATTERNS = 32
 
@@ -140,7 +143,9 @@ async function verifyAbsoluteDirNoSymlinkAncestors(absDir: string): Promise<stri
     throw new NodeEngineError('INVALID_PATH', `Path lacks filesystem root: ${absDir}`)
   }
   const rest = absDir.slice(fsRoot.length)
-  const segs = rest.split(/[\\/]/).filter((s) => s.length > 0 && s !== '.')
+  // On Unix, '\' is a legal filename character; split on both '/' and '\' ONLY on Windows (R2-B04).
+  const rawSegs = process.platform === 'win32' ? rest.split(/[\\/]/) : rest.split('/')
+  const segs = rawSegs.filter((s) => s.length > 0 && s !== '.')
   let cur = fsRoot
 
   for (let i = 0; i < segs.length; i++) {
@@ -419,13 +424,24 @@ function matchLinearGlob(compiled: CompiledLinearGlob | null, relPath: string): 
   return false
 }
 
+function clampNodeWorkers(requested: unknown, fallback: unknown): number {
+  const candidate =
+    typeof requested === 'number' && Number.isFinite(requested)
+      ? requested
+      : typeof fallback === 'number' && Number.isFinite(fallback)
+        ? fallback
+        : 4
+  return Math.max(1, Math.min(8, Math.round(candidate)))
+}
+
 async function runPool<T>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number) => Promise<void>,
   signal?: AbortSignal,
 ): Promise<void> {
-  const limit = Math.max(1, Math.min(8, concurrency, items.length || 1))
+  const safeConc = Number.isFinite(concurrency) ? Math.floor(concurrency) : 1
+  const limit = Math.max(1, Math.min(8, safeConc, items.length || 1))
   let nextIdx = 0
   const runners: Promise<void>[] = []
   for (let w = 0; w < limit; w++) {
@@ -464,7 +480,7 @@ export interface NodeScanEntry {
 export async function nodeScan(
   workspaceRoot: string,
   payload: NodeScanPayload,
-  defaultParallel: number,
+  defaultParallel: number = 4,
   signal?: AbortSignal,
 ): Promise<{
   readonly entries: NodeScanEntry[]
@@ -479,15 +495,25 @@ export async function nodeScan(
   const glob = compileLinearGlob(payload.glob)
   const maxEntries = Math.max(1, Math.min(50_000, payload.maxEntries ?? 2000))
   const maxDepth = Math.max(1, Math.min(64, payload.maxDepth ?? 32))
-  const workers = Math.max(1, Math.min(8, payload.maxParallel ?? defaultParallel))
+  const workers = clampNodeWorkers(payload.maxParallel, defaultParallel)
 
   const entries: NodeScanEntry[] = []
   let truncated = false
   let skippedSymlinks = 0
   let skippedIgnored = 0
 
-  type QueueItem = { absDir: string; relDir: string; depth: number }
-  const queue: QueueItem[] = [{ absDir: realBase, relDir: '', depth: 0 }]
+  type QueueItem = { absDir: string; relDir: string; depth: number; expectedDev?: bigint; expectedIno?: bigint }
+  const rootLst = await lstat(realBase, { bigint: true }).catch(() => null)
+  const queue: QueueItem[] = [
+    {
+      absDir: realBase,
+      relDir: '',
+      depth: 0,
+      expectedDev: rootLst?.dev,
+      expectedIno: rootLst?.ino,
+    },
+  ]
+  let enqueuedDirs = 1
 
   while (queue.length > 0 && !truncated) {
     throwIfAborted(signal)
@@ -499,12 +525,41 @@ export async function nodeScan(
         if (truncated) return
         throwIfAborted(signal)
 
-        // Verify directory identity before opening with opendir (B05).
-        const dirLst = await lstat(dirJob.absDir).catch(() => null)
+        // Verify directory identity before opening and re-verify via O_DIRECTORY|O_NOFOLLOW handle on Unix (R2-B04).
+        const dirLst = await lstat(dirJob.absDir, { bigint: true }).catch(() => null)
         if (!dirLst || dirLst.isSymbolicLink() || !dirLst.isDirectory()) {
           if (dirLst?.isSymbolicLink()) skippedSymlinks += 1
           return
         }
+        if (
+          dirJob.expectedDev !== undefined &&
+          dirJob.expectedIno !== undefined &&
+          (dirLst.dev !== dirJob.expectedDev || dirLst.ino !== dirJob.expectedIno)
+        ) {
+          throw new NodeEngineError('TOCTOU_DETECTED', `Directory identity changed during scan: ${dirJob.relDir || '.'}`)
+        }
+
+        if (process.platform !== 'win32') {
+          const dirFlags =
+            fsConstants.O_RDONLY |
+            (typeof fsConstants.O_DIRECTORY === 'number' ? fsConstants.O_DIRECTORY : 0) |
+            (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+          let dfh: Awaited<ReturnType<typeof open>> | null = null
+          try {
+            dfh = await open(dirJob.absDir, dirFlags)
+            const dst = await dfh.stat({ bigint: true })
+            if (!dst.isDirectory() || dst.dev !== dirLst.dev || dst.ino !== dirLst.ino) {
+              throw new NodeEngineError('TOCTOU_DETECTED', `Directory swapped before open: ${dirJob.relDir || '.'}`)
+            }
+          } catch (err) {
+            if (err instanceof NodeEngineError) throw err
+            skippedSymlinks += 1
+            return
+          } finally {
+            if (dfh) await dfh.close().catch(() => {})
+          }
+        }
+
         const dirReal = await realpath(dirJob.absDir).catch(() => '')
         if (!dirReal || !isWithinRealRoot(realRoot, dirReal) || !isWithinRealRoot(realBase, dirReal)) {
           skippedSymlinks += 1
@@ -527,7 +582,7 @@ export async function nodeScan(
               continue
             }
             const full = join(dirReal, name)
-            const st = await lstat(full).catch(() => null)
+            const st = await lstat(full, { bigint: true }).catch(() => null)
             if (!st) continue
             if (st.isSymbolicLink()) {
               skippedSymlinks += 1
@@ -544,10 +599,21 @@ export async function nodeScan(
                   truncated = true
                   break
                 }
-                entries.push({ path: rel, isDir: true, size: 0, modTimeNano: Math.trunc(st.mtimeMs * 1e6) })
+                entries.push({ path: rel, isDir: true, size: 0, modTimeNano: Number(st.mtimeNs) })
               }
               if (dirJob.depth + 1 <= maxDepth) {
-                queue.push({ absDir: full, relDir: rel, depth: dirJob.depth + 1 })
+                if (enqueuedDirs >= MAX_WALK_DIRS) {
+                  truncated = true
+                  break
+                }
+                enqueuedDirs += 1
+                queue.push({
+                  absDir: full,
+                  relDir: rel,
+                  depth: dirJob.depth + 1,
+                  expectedDev: st.dev,
+                  expectedIno: st.ino,
+                })
               }
               continue
             }
@@ -557,7 +623,7 @@ export async function nodeScan(
                 truncated = true
                 break
               }
-              entries.push({ path: rel, isDir: false, size: st.size, modTimeNano: Math.trunc(st.mtimeMs * 1e6) })
+              entries.push({ path: rel, isDir: false, size: Number(st.size), modTimeNano: Number(st.mtimeNs) })
             }
           }
         } finally {
@@ -596,7 +662,7 @@ export interface NodeSearchPayload {
 export async function nodeSearch(
   workspaceRoot: string,
   payload: NodeSearchPayload,
-  defaultParallel: number,
+  defaultParallel: number = 4,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(signal)
@@ -625,23 +691,24 @@ export async function nodeSearch(
         find: (line: string): number => (caseSensitive ? line.indexOf(needle) : line.toLowerCase().indexOf(needle)),
       }
     }
-    let re: RegExp
+    // Use guaranteed O(N*M) Thompson NFA regex engine instead of V8 backtracking RegExp (R2-I06).
+    let re: CompiledLinearRegex
     try {
-      re = new RegExp(raw, caseSensitive ? '' : 'i')
+      re = compileLinearRegex(raw, caseSensitive)
     } catch (err) {
+      if (err instanceof LinearRegexError) {
+        throw new NodeEngineError(err.code, `Invalid search regex ${JSON.stringify(raw)}: ${err.message}`)
+      }
       throw new NodeEngineError('INVALID_REQUEST', `Invalid search regex ${JSON.stringify(raw)}: ${err instanceof Error ? err.message : String(err)}`)
     }
     return {
       raw,
-      find: (line: string): number => {
-        const m = re.exec(line)
-        return m ? m.index : -1
-      },
+      find: (line: string): number => re.findIndex(line),
     }
   })
 
   const { realRoot, realBase } = await resolveSafeBaseDir(workspaceRoot, payload.subpath ?? '')
-  const workers = Math.max(1, Math.min(8, payload.maxParallel ?? defaultParallel))
+  const workers = clampNodeWorkers(payload.maxParallel, defaultParallel)
   const maxMatches = Math.max(1, Math.min(5000, payload.maxMatches ?? 200))
   const maxPerFile = Math.max(1, Math.min(500, payload.maxPerFile ?? 20))
   const contextLines = Math.max(0, Math.min(5, payload.contextLines ?? 0))
@@ -707,8 +774,10 @@ export async function nodeSearch(
       let fileHits = 0
       for (let i = 0; i < lines.length; i++) {
         const rawLine = lines[i]!
-        // Cap per-line scan length (I06).
-        const scanLine = rawLine.length > MAX_SLICE_LINE_BYTES ? truncateUtf8Bytes(rawLine, MAX_SLICE_LINE_BYTES).text : rawLine
+        // Cap per-line scan length by UTF-8 byte size (R2-I06).
+        const scanLine = Buffer.byteLength(rawLine, 'utf8') > MAX_SLICE_LINE_BYTES
+          ? truncateUtf8Bytes(rawLine, MAX_SLICE_LINE_BYTES).text
+          : rawLine
         for (let pi = 0; pi < matchers.length; pi++) {
           const col = matchers[pi]!.find(scanLine)
           if (col < 0) continue
@@ -780,7 +849,7 @@ export interface NodeReadSlicesPayload {
 export async function nodeReadSlices(
   workspaceRoot: string,
   payload: NodeReadSlicesPayload,
-  defaultParallel: number,
+  defaultParallel: number = 4,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(signal)
@@ -796,7 +865,11 @@ export async function nodeReadSlices(
     1024,
     Math.min(MAX_READ_SLICES_TOTAL_BYTES, payload.maxTotalBytes ?? MAX_READ_SLICES_TOTAL_BYTES),
   )
-  const workers = Math.max(1, Math.min(8, payload.maxParallel ?? defaultParallel))
+  const workers = clampNodeWorkers(payload.maxParallel, defaultParallel)
+
+  // Live shared global byte budget across all concurrent slice workers (R2-B05).
+  let remainingBudget = totalBudget
+  let anyTrunc = false
 
   const slices: Array<Record<string, unknown>> = new Array(payload.requests.length)
   await runPool(
@@ -804,6 +877,11 @@ export async function nodeReadSlices(
     workers,
     async (spec, idx) => {
       try {
+        if (remainingBudget <= 0) {
+          anyTrunc = true
+          slices[idx] = { path: spec.path, ok: true, totalLines: 0, startLine: 0, endLine: 0, binary: false, truncated: true, content: '' }
+          return
+        }
         const readRes = await readSafeRegularFile(realRoot, realBase, spec.path, MAX_FILE_INSPECT_BYTES)
         if (readRes.binary) {
           slices[idx] = { path: spec.path, ok: true, totalLines: 0, startLine: 0, endLine: 0, binary: true, truncated: false }
@@ -831,25 +909,40 @@ export async function nodeReadSlices(
         if (end < total) truncated = true
 
         const outLines: string[] = []
-        let sliceBytes = 0
         let actualEnd = start - 1
         for (let ln = start; ln <= end; ln++) {
+          const prefix = `${ln}: `
+          const prefixBytes = Buffer.byteLength(prefix, 'utf8')
+          const maxTextBytes = Math.max(0, MAX_SLICE_LINE_BYTES - prefixBytes)
           let lineText = lines[ln - 1]!
-          if (Buffer.byteLength(lineText, 'utf8') > MAX_SLICE_LINE_BYTES) {
-            lineText = `${truncateUtf8Bytes(lineText, MAX_SLICE_LINE_BYTES - 3).text}…`
+          // Enforce strict 64 KiB single-line ceiling INCLUDING line number prefix (R2-B05).
+          if (Buffer.byteLength(lineText, 'utf8') > maxTextBytes) {
+            const ellBytes = 3 // UTF-8 byte length of '…'
+            lineText = maxTextBytes > ellBytes
+              ? `${truncateUtf8Bytes(lineText, maxTextBytes - ellBytes).text}…`
+              : truncateUtf8Bytes(lineText, maxTextBytes).text
             truncated = true
           }
-          const formatted = `${ln}: ${lineText}`
+          const formatted = `${prefix}${lineText}`
           const bLen = Buffer.byteLength(formatted, 'utf8') + (outLines.length > 0 ? 1 : 0)
-          if (sliceBytes + bLen > totalBudget) {
+          if (bLen > remainingBudget) {
+            if (outLines.length === 0 && remainingBudget > 0) {
+              const trimmed = truncateUtf8Bytes(formatted, remainingBudget).text
+              if (trimmed.length > 0) {
+                outLines.push(trimmed)
+                remainingBudget = Math.max(0, remainingBudget - Buffer.byteLength(trimmed, 'utf8'))
+                actualEnd = ln
+              }
+            }
             truncated = true
             break
           }
+          remainingBudget -= bLen
           outLines.push(formatted)
-          sliceBytes += bLen
           actualEnd = ln
         }
         if (actualEnd < start) actualEnd = start
+        if (truncated) anyTrunc = true
         slices[idx] = {
           path: spec.path,
           ok: true,
@@ -878,28 +971,6 @@ export async function nodeReadSlices(
     signal,
   )
 
-  // Enforce deterministic cumulative byte ceiling across all slices (B07).
-  let cumBytes = 0
-  let anyTrunc = false
-  for (const s of slices) {
-    if (!s.ok || s.binary || typeof s.content !== 'string') continue
-    const len = Buffer.byteLength(s.content, 'utf8')
-    if (cumBytes >= totalBudget) {
-      if (len > 0) {
-        s.content = ''
-        s.truncated = true
-        anyTrunc = true
-      }
-      continue
-    }
-    if (cumBytes + len > totalBudget) {
-      s.content = truncateUtf8Bytes(s.content, totalBudget - cumBytes).text
-      s.truncated = true
-      anyTrunc = true
-    }
-    cumBytes += Buffer.byteLength(s.content as string, 'utf8')
-  }
-
   return { slices, truncated: anyTrunc, workersUsed: workers }
 }
 
@@ -912,13 +983,29 @@ const RE_JAVA_DECL =
   /^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|default|sealed|non-sealed)\s+)*(?:(?:class|interface|enum|record)\s+\w+|(?:[\w<>\[\],.?]+\s+)+[a-zA-Z_]\w*\s*\([^;]*\)\s*(?:throws\s+[\w.,\s]+)?\{)/
 const RE_MD_HEAD = /^(#{1,6})\s+\S/
 
-function extractNodeOutline(lang: string, lines: readonly string[], matchRe: RegExp | null, maxSymbols: number) {
+interface OutlineBudgetTracker {
+  remainingSymbols: number
+  remainingBytes: number
+  hitCap: boolean
+}
+
+function extractNodeOutlineBudgeted(
+  lang: string,
+  lines: readonly string[],
+  matchRe: CompiledLinearRegex | null,
+  budget: OutlineBudgetTracker,
+): Array<{ line: number; kind: string; text: string }> {
   const out: Array<{ line: number; kind: string; text: string }> = []
   let inFence = false
   for (let i = 0; i < lines.length; i++) {
-    if (out.length >= maxSymbols) break
+    if (budget.remainingSymbols <= 0 || budget.remainingBytes <= 0) {
+      budget.hitCap = true
+      break
+    }
     const rawLine = lines[i]!
-    const raw = rawLine.length > MAX_SLICE_LINE_BYTES ? truncateUtf8Bytes(rawLine, MAX_SLICE_LINE_BYTES).text : rawLine
+    const raw = Buffer.byteLength(rawLine, 'utf8') > MAX_SLICE_LINE_BYTES
+      ? truncateUtf8Bytes(rawLine, MAX_SLICE_LINE_BYTES).text
+      : rawLine
     const trimmed = raw.trim()
     if (!trimmed) continue
     let matched = false
@@ -944,6 +1031,13 @@ function extractNodeOutline(lang: string, lines: readonly string[], matchRe: Reg
     if (!matched) continue
     const text = truncateUtf8Bytes(trimmed, 240).text
     if (matchRe && !matchRe.test(text)) continue
+    const cost = Buffer.byteLength(text, 'utf8') + 32
+    if (budget.remainingSymbols < 1 || budget.remainingBytes < cost) {
+      budget.hitCap = true
+      break
+    }
+    budget.remainingSymbols -= 1
+    budget.remainingBytes -= cost
     const kind = text.startsWith('#')
       ? 'heading'
       : /\binterface\s/.test(text)
@@ -972,25 +1066,28 @@ export interface NodeOutlinePayload {
 export async function nodeOutline(
   workspaceRoot: string,
   payload: NodeOutlinePayload,
-  defaultParallel: number,
+  defaultParallel: number = 4,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   throwIfAborted(signal)
-  let matchRe: RegExp | null = null
+  let matchRe: CompiledLinearRegex | null = null
   if (typeof payload.match === 'string' && payload.match.trim()) {
     if (payload.match.trim().length > MAX_PATTERN_LENGTH) {
       throw new NodeEngineError('INVALID_REQUEST', `outline match regex exceeds ${MAX_PATTERN_LENGTH} character limit`)
     }
     try {
-      matchRe = new RegExp(payload.match.trim(), 'i')
+      matchRe = compileLinearRegex(payload.match.trim(), false)
     } catch (err) {
+      if (err instanceof LinearRegexError) {
+        throw new NodeEngineError(err.code, `Invalid outline match regex: ${err.message}`)
+      }
       throw new NodeEngineError('INVALID_REQUEST', `Invalid outline match regex: ${err instanceof Error ? err.message : String(err)}`)
     }
   }
   const { realRoot, realBase } = await resolveSafeBaseDir(workspaceRoot, payload.subpath ?? '')
   const maxFiles = Math.max(1, Math.min(2000, payload.maxFiles ?? 200))
   const maxSymbols = Math.max(1, Math.min(10_000, payload.maxSymbols ?? 1000))
-  const workers = Math.max(1, Math.min(8, payload.maxParallel ?? defaultParallel))
+  const workers = clampNodeWorkers(payload.maxParallel, defaultParallel)
 
   const explicit = Array.isArray(payload.paths) && payload.paths.length > 0
   let targets: string[] = []
@@ -1019,18 +1116,29 @@ export async function nodeOutline(
     }
   }
 
+  // Live shared global symbol + byte budget prevents accumulating huge intermediate arrays (R2-B05, R2-I13).
+  const budget: OutlineBudgetTracker = {
+    remainingSymbols: maxSymbols,
+    remainingBytes: MAX_OUTLINE_TOTAL_BYTES,
+    hitCap: false,
+  }
+
   const rawFiles: Array<Record<string, unknown> | null> = new Array(targets.length).fill(null)
   await runPool(
     targets,
     workers,
     async (rel, idx) => {
+      if (budget.remainingSymbols <= 0 || budget.remainingBytes <= 0) {
+        budget.hitCap = true
+        return
+      }
       try {
         const readRes = await readSafeRegularFile(realRoot, realBase, rel, MAX_FILE_INSPECT_BYTES)
         if (readRes.binary) return
         const lang = OUTLINE_EXT_LANG[extname(rel).toLowerCase()] ?? 'generic'
         const lines = readRes.data.toString('utf8').replace(/\r\n/g, '\n').split('\n')
         if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop()
-        const symbols = extractNodeOutline(lang, lines, matchRe, maxSymbols)
+        const symbols = extractNodeOutlineBudgeted(lang, lines, matchRe, budget)
         if (!explicit && symbols.length === 0) return
         rawFiles[idx] = { path: rel, language: lang, totalLines: lines.length, symbols }
       } catch (err) {
@@ -1049,23 +1157,10 @@ export async function nodeOutline(
     signal,
   )
 
-  const files: Array<Record<string, unknown>> = []
-  let symTotal = 0
-  for (const item of rawFiles) {
-    if (!item) continue
-    const syms = Array.isArray(item.symbols) ? item.symbols : []
-    if (symTotal + syms.length > maxSymbols) {
-      const remain = maxSymbols - symTotal
-      if (remain > 0) {
-        files.push({ ...item, symbols: syms.slice(0, remain) })
-      }
-      truncated = true
-      break
-    }
-    symTotal += syms.length
-    files.push(item)
+  if (budget.hitCap) {
+    truncated = true
   }
-
+  const files = rawFiles.filter((item): item is Record<string, unknown> => item !== null)
   return { files, truncated, workersUsed: workers }
 }
 
@@ -1090,6 +1185,7 @@ export function scrubParentEnv(
     out[k] = v
   }
   if (extra) {
+    const seenExtraUpper = new Set<string>()
     for (const [k, v] of Object.entries(extra)) {
       if (typeof v !== 'string') {
         throw new NodeEngineError('INVALID_REQUEST', `Environment value for ${JSON.stringify(k)} must be a string`)
@@ -1100,6 +1196,11 @@ export function scrubParentEnv(
       if (isForbiddenEnvKey(k)) {
         throw new NodeEngineError('INVALID_REQUEST', `Disallowed sensitive or DSH_* env key ${JSON.stringify(k)}`)
       }
+      const uk = k.toUpperCase()
+      if (seenExtraUpper.has(uk)) {
+        throw new NodeEngineError('INVALID_REQUEST', `Ambiguous case-colliding env key ${JSON.stringify(k)}`)
+      }
+      seenExtraUpper.add(uk)
       out[k] = v
     }
   }

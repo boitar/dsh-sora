@@ -678,6 +678,7 @@ func walkPinnedWorkspace(
 	var (
 		mu             sync.Mutex
 		queue          = []walkDirJob{{segs: nil, rel: "", depth: 0}}
+		enqueuedDirs   = 1
 		active         = 0
 		stopCollecting atomic.Bool
 		symCount       atomic.Int64
@@ -744,7 +745,14 @@ func walkPinnedWorkspace(
 					results = append(results, e)
 				}
 				if !stopCollecting.Load() && ctx.Err() == nil && len(subDirs) > 0 {
-					queue = append(queue, subDirs...)
+					for _, sd := range subDirs {
+						if enqueuedDirs >= MaxWalkDirs {
+							stopCollecting.Store(true)
+							break
+						}
+						enqueuedDirs++
+						queue = append(queue, sd)
+					}
 				}
 				active--
 				cond.Broadcast()
@@ -1105,52 +1113,54 @@ func (s *Server) handleSearch(ctx context.Context, workspaceRoot string, p Searc
 				if gerr := s.workers.Acquire(opCtx); gerr != nil {
 					return
 				}
-				cachePath := ent.Path
-				if cachePrefix != "" {
-					cachePath = cachePrefix + "/" + ent.Path
-				}
-				data, bin, _, hit, rerr := readRegularFilePinned(
-					base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
-				)
-				s.workers.Release()
-				if rerr != nil {
-					var pe *ProtoError
-					if errors.As(rerr, &pe) {
-						switch pe.Code {
-						case "FILE_TOO_LARGE":
-							skippedLarge.Add(1)
-						case CodeSymlinkRejected:
-							symExtra.Add(1)
+				func() {
+					defer s.workers.Release()
+					cachePath := ent.Path
+					if cachePrefix != "" {
+						cachePath = cachePrefix + "/" + ent.Path
+					}
+					data, bin, _, hit, rerr := readRegularFilePinned(
+						base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
+					)
+					if rerr != nil {
+						var pe *ProtoError
+						if errors.As(rerr, &pe) {
+							switch pe.Code {
+							case "FILE_TOO_LARGE":
+								skippedLarge.Add(1)
+							case CodeSymlinkRejected:
+								symExtra.Add(1)
+							}
 						}
+						return
 					}
-					continue
-				}
-				if hit {
-					cacheHits.Add(1)
-				} else {
-					cacheMisses.Add(1)
-				}
-				if bin {
-					skippedBinary.Add(1)
-					continue
-				}
+					if hit {
+						cacheHits.Add(1)
+					} else {
+						cacheMisses.Add(1)
+					}
+					if bin {
+						skippedBinary.Add(1)
+						return
+					}
 
-				filesScanned.Add(1)
-				fileMatches := searchLines(ent.Path, data, compiled, contextLines, maxPerFile)
-				if len(fileMatches) == 0 {
-					continue
-				}
-				filesMatched.Add(1)
-				mu.Lock()
-				for _, m := range fileMatches {
-					if len(allMatches) >= maxMatches {
-						truncated.Store(true)
-						break
+					filesScanned.Add(1)
+					fileMatches := searchLines(ent.Path, data, compiled, contextLines, maxPerFile)
+					if len(fileMatches) == 0 {
+						return
 					}
-					allMatches = append(allMatches, m)
-					matchCount.Add(1)
-				}
-				mu.Unlock()
+					filesMatched.Add(1)
+					mu.Lock()
+					for _, m := range fileMatches {
+						if len(allMatches) >= maxMatches {
+							truncated.Store(true)
+							break
+						}
+						allMatches = append(allMatches, m)
+						matchCount.Add(1)
+					}
+					mu.Unlock()
+				}()
 			}
 		}()
 	}
@@ -1225,7 +1235,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 					start = 0
 				}
 				for k := start; k < idx; k++ {
-					before = append(before, truncateLine(lines[k], 400))
+					before = append(before, strings.Clone(truncateLine(lines[k], 400)))
 				}
 			}
 			var after []string
@@ -1235,7 +1245,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 					end = len(lines)
 				}
 				for k := idx + 1; k < end; k++ {
-					after = append(after, truncateLine(lines[k], 400))
+					after = append(after, strings.Clone(truncateLine(lines[k], 400)))
 				}
 			}
 			out = append(out, SearchMatch{
@@ -1244,7 +1254,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 				Column:       col + 1,
 				PatternIndex: pi,
 				Pattern:      pat.raw,
-				Text:         truncateLine(scanLine, 500),
+				Text:         strings.Clone(truncateLine(scanLine, 500)),
 				Before:       before,
 				After:        after,
 			})
@@ -1329,14 +1339,16 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 	}
 	defer base.Close()
 
-	// Pre-budget per slice while also enforcing cumulative ceiling across all slices
-	// before json.Marshal so worst-case memory is strictly bounded (B07).
+	// Atomically reserve cumulative byte budget across all concurrent slice workers
+	// BEFORE appending each line so worst-case allocated memory never exceeds totalBudget (R2-B05).
 	results := make([]ReadSliceItem, len(p.Requests))
 	var (
 		idxCounter      atomic.Int64
-		usedBytes       atomic.Int64
+		remainingBudget atomic.Int64
 		budgetTruncated atomic.Bool
 	)
+	remainingBudget.Store(int64(totalBudget))
+
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -1353,25 +1365,24 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 				if gerr := s.workers.Acquire(opCtx); gerr != nil {
 					return
 				}
-				spec := p.Requests[i]
-				remain := int64(totalBudget) - usedBytes.Load()
-				if remain <= 0 {
-					s.workers.Release()
-					budgetTruncated.Store(true)
-					results[i] = ReadSliceItem{
-						Path:      spec.Path,
-						OK:        true,
-						Truncated: true,
+				func() {
+					defer s.workers.Release()
+					spec := p.Requests[i]
+					if remainingBudget.Load() <= 0 {
+						budgetTruncated.Store(true)
+						results[i] = ReadSliceItem{
+							Path:      spec.Path,
+							OK:        true,
+							Truncated: true,
+						}
+						return
 					}
-					continue
-				}
-				item := s.readOneSlice(base, workspaceRoot, p.Subpath, spec, maxLines, int(remain))
-				s.workers.Release()
-				usedBytes.Add(int64(len(item.Content)))
-				if item.Truncated && usedBytes.Load() >= int64(totalBudget) {
-					budgetTruncated.Store(true)
-				}
-				results[i] = item
+					item := s.readOneSlice(base, workspaceRoot, p.Subpath, spec, maxLines, &remainingBudget)
+					if item.Truncated {
+						budgetTruncated.Store(true)
+					}
+					results[i] = item
+				}()
 			}
 		}()
 	}
@@ -1384,28 +1395,11 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 		return nil, protoErr(CodeCancelled, "read_slices cancelled")
 	}
 
-	// Enforce exact cumulative byte ceiling deterministically in order.
-	cum := 0
 	anyTrunc := budgetTruncated.Load()
 	for i := range results {
-		if !results[i].OK || results[i].Binary {
-			continue
-		}
-		if cum >= totalBudget {
-			if len(results[i].Content) > 0 {
-				results[i].Content = ""
-				results[i].Truncated = true
-				anyTrunc = true
-			}
-			continue
-		}
-		if cum+len(results[i].Content) > totalBudget {
-			trimmed, _ := truncateUTF8Bytes(results[i].Content, totalBudget-cum)
-			results[i].Content = trimmed
-			results[i].Truncated = true
+		if results[i].Truncated {
 			anyTrunc = true
 		}
-		cum += len(results[i].Content)
 	}
 
 	return &ReadSlicesResult{
@@ -1415,7 +1409,28 @@ func (s *Server) handleReadSlices(ctx context.Context, workspaceRoot string, p R
 	}, nil
 }
 
-func (s *Server) readOneSlice(base *os.Root, workspaceRoot, subpath string, spec ReadSliceSpec, maxLines int, byteBudget int) ReadSliceItem {
+// reserveBudgetAtomic atomically deducts up to want bytes from remaining (returning
+// the exact granted amount in [0..want]) so concurrent workers can never oversubscribe (R2-B05).
+func reserveBudgetAtomic(remaining *atomic.Int64, want int64) int64 {
+	if want <= 0 {
+		return 0
+	}
+	for {
+		cur := remaining.Load()
+		if cur <= 0 {
+			return 0
+		}
+		take := want
+		if take > cur {
+			take = cur
+		}
+		if remaining.CompareAndSwap(cur, cur-take) {
+			return take
+		}
+	}
+}
+
+func (s *Server) readOneSlice(base *os.Root, workspaceRoot, subpath string, spec ReadSliceSpec, maxLines int, remainingBudget *atomic.Int64) ReadSliceItem {
 	segs, err := parseTurboRelPath(spec.Path, false)
 	if err != nil {
 		pe := mapRootFSErr(err).(*ProtoError)
@@ -1486,26 +1501,40 @@ func (s *Server) readOneSlice(base *os.Root, workspaceRoot, subpath string, spec
 	var b strings.Builder
 	actualEnd := start - 1
 	for ln := start; ln <= end; ln++ {
+		prefix := fmt.Sprintf("%d: ", ln)
+		maxTextBytes := MaxSliceLineBytes - len(prefix)
+		if maxTextBytes < 0 {
+			maxTextBytes = 0
+		}
 		lineText := lines[ln-1]
-		if len(lineText) > MaxSliceLineBytes {
-			lineText = truncateLine(lineText, MaxSliceLineBytes)
+		if len(lineText) > maxTextBytes {
+			lineText = truncateLine(lineText, maxTextBytes)
 			truncated = true
 		}
-		formatted := fmt.Sprintf("%d: %s", ln, lineText)
-		need := len(formatted)
-		if b.Len() > 0 {
+		formatted := prefix + lineText
+		need := int64(len(formatted))
+		needNewline := b.Len() > 0
+		if needNewline {
 			need++
 		}
-		if b.Len()+need > byteBudget {
-			if b.Len() == 0 && byteBudget > 0 {
-				trimmed, _ := truncateUTF8Bytes(formatted, byteBudget)
-				b.WriteString(trimmed)
-				actualEnd = ln
+		granted := reserveBudgetAtomic(remainingBudget, need)
+		if granted < need {
+			if b.Len() == 0 && granted > 0 {
+				trimmed, _ := truncateUTF8Bytes(formatted, int(granted))
+				if len(trimmed) > 0 {
+					b.WriteString(trimmed)
+					actualEnd = ln
+				}
+				if unused := granted - int64(len(trimmed)); unused > 0 {
+					remainingBudget.Add(unused)
+				}
+			} else if granted > 0 {
+				remainingBudget.Add(granted)
 			}
 			truncated = true
 			break
 		}
-		if b.Len() > 0 {
+		if needNewline {
 			b.WriteByte('\n')
 		}
 		b.WriteString(formatted)
@@ -1665,10 +1694,13 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 	outFiles := make([]OutlineFile, len(targetPaths))
 	var (
 		idxCounter      atomic.Int64
-		symBudgetUsed   atomic.Int64
-		byteBudgetUsed  atomic.Int64
+		symRemaining    atomic.Int64
+		byteRemaining   atomic.Int64
 		budgetTruncated atomic.Bool
 	)
+	symRemaining.Store(int64(maxSymbols))
+	byteRemaining.Store(int64(MaxOutlineResponseBytes))
+
 	var wg sync.WaitGroup
 	cachePrefix := p.Subpath
 	explicitPaths := len(p.Paths) > 0
@@ -1681,7 +1713,7 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 				if opCtx.Err() != nil {
 					return
 				}
-				if int(symBudgetUsed.Load()) >= maxSymbols || int(byteBudgetUsed.Load()) >= MaxOutlineResponseBytes {
+				if symRemaining.Load() <= 0 || byteRemaining.Load() <= 0 {
 					budgetTruncated.Store(true)
 					return
 				}
@@ -1699,49 +1731,42 @@ func (s *Server) handleOutline(ctx context.Context, workspaceRoot string, p Outl
 				if gerr := s.workers.Acquire(opCtx); gerr != nil {
 					return
 				}
-				cachePath := rel
-				if cachePrefix != "" {
-					cachePath = cachePrefix + "/" + rel
-				}
-				data, bin, _, _, rerr := readRegularFilePinned(
-					base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
-				)
-				s.workers.Release()
-				if rerr != nil {
-					if explicitPaths {
-						pe := mapRootFSErr(rerr).(*ProtoError)
-						outFiles[i] = OutlineFile{Path: rel, Code: pe.Code, Error: pe.Message}
+				func() {
+					defer s.workers.Release()
+					cachePath := rel
+					if cachePrefix != "" {
+						cachePath = cachePrefix + "/" + rel
 					}
-					continue
-				}
-				if bin {
-					continue
-				}
-				lang := detectOutlineLang(rel)
-				lines := splitLinesClean(data)
-				remainSyms := maxSymbols - int(symBudgetUsed.Load())
-				if remainSyms <= 0 {
-					budgetTruncated.Store(true)
-					return
-				}
-				syms, hitCap := extractOutlineSymbols(lang, lines, matchRe, remainSyms)
-				if hitCap {
-					budgetTruncated.Store(true)
-				}
-				if len(syms) > 0 {
-					symBudgetUsed.Add(int64(len(syms)))
-					var bytesAdded int64
-					for _, sym := range syms {
-						bytesAdded += int64(len(sym.Text)) + 32
+					data, bin, _, _, rerr := readRegularFilePinned(
+						base, workspaceRoot, cachePath, segs, MaxFileInspectBytes, s.cache,
+					)
+					if rerr != nil {
+						if explicitPaths {
+							if errors.Is(rerr, os.ErrNotExist) {
+								outFiles[i] = OutlineFile{Path: rel, Code: "NOT_FOUND", Error: fmt.Sprintf("file not found: %s", rel)}
+							} else {
+								pe := mapRootFSErr(rerr).(*ProtoError)
+								outFiles[i] = OutlineFile{Path: rel, Code: pe.Code, Error: pe.Message}
+							}
+						}
+						return
 					}
-					byteBudgetUsed.Add(bytesAdded)
-				}
-				outFiles[i] = OutlineFile{
-					Path:       rel,
-					Language:   lang,
-					TotalLines: len(lines),
-					Symbols:    syms,
-				}
+					if bin {
+						return
+					}
+					lang := detectOutlineLang(rel)
+					lines := splitLinesClean(data)
+					syms, hitCap := extractOutlineSymbolsBudgeted(lang, lines, matchRe, &symRemaining, &byteRemaining)
+					if hitCap {
+						budgetTruncated.Store(true)
+					}
+					outFiles[i] = OutlineFile{
+						Path:       rel,
+						Language:   lang,
+						TotalLines: len(lines),
+						Symbols:    syms,
+					}
+				}()
 			}
 		}()
 	}
@@ -1813,11 +1838,17 @@ func detectOutlineLang(relPath string) string {
 	return "generic"
 }
 
-func extractOutlineSymbols(lang string, lines []string, matchRe *regexp.Regexp, maxCount int) ([]OutlineSymbol, bool) {
+func extractOutlineSymbolsBudgeted(
+	lang string,
+	lines []string,
+	matchRe *regexp.Regexp,
+	symRemaining *atomic.Int64,
+	byteRemaining *atomic.Int64,
+) ([]OutlineSymbol, bool) {
 	var out []OutlineSymbol
 	inCodeFence := false
 	for idx, raw := range lines {
-		if maxCount > 0 && len(out) >= maxCount {
+		if symRemaining.Load() <= 0 || byteRemaining.Load() <= 0 {
 			return out, true
 		}
 		scanRaw := raw
@@ -1871,9 +1902,17 @@ func extractOutlineSymbols(lang string, lines []string, matchRe *regexp.Regexp, 
 		if kind == "" {
 			continue
 		}
-		text := truncateLine(trimmed, 240)
+		text := strings.Clone(truncateLine(trimmed, 240))
 		if matchRe != nil && !matchRe.MatchString(text) {
 			continue
+		}
+		cost := int64(len(text)) + 32
+		if reserveBudgetAtomic(symRemaining, 1) < 1 {
+			return out, true
+		}
+		if reserveBudgetAtomic(byteRemaining, cost) < cost {
+			symRemaining.Add(1)
+			return out, true
 		}
 		out = append(out, OutlineSymbol{
 			Line: idx + 1,

@@ -3,11 +3,13 @@ package turbo
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -18,6 +20,10 @@ const (
 	MaxRequestIDLen = 128
 	// MaxInflightRequests bounds concurrent non-cancel requests in ServeLoop.
 	MaxInflightRequests = 16
+	// MaxInflightCancels bounds concurrent cancel response dispatches in ServeLoop (R2-I09).
+	MaxInflightCancels = 32
+	// MaxWalkDirs caps total directories enqueued/visited during scan/search/outline (R2-B05).
+	MaxWalkDirs = 50_000
 	// DefaultCacheMaxMB is the default LRU file content cache ceiling in MiB.
 	DefaultCacheMaxMB = 16
 	// MaxCacheMaxMB is the hard upper bound for LRU file content cache in MiB.
@@ -30,7 +36,7 @@ const (
 	MaxWorkers = 8
 	// MaxFileInspectBytes skips files larger than 2 MiB during search/outline/read.
 	MaxFileInspectBytes = 2 * 1024 * 1024
-	// MaxSliceLineBytes caps any single returned line in read_slices (64 KiB).
+	// MaxSliceLineBytes caps any single returned line (including line number prefix) in read_slices (64 KiB).
 	MaxSliceLineBytes = 64 * 1024
 	// MaxReadSlicesResponseBytes caps cumulative content bytes across one read_slices response (4 MiB).
 	MaxReadSlicesResponseBytes = 4 * 1024 * 1024
@@ -106,6 +112,43 @@ func protoErr(code, format string, args ...any) *ProtoError {
 	}
 }
 
+// trimIncompleteTrailingUTF8 strips an incomplete multi-byte UTF-8 sequence at
+// the end of a byte slice that was cut at a fixed byte ceiling (R2-I13).
+// Complete UTF-8 sequences and ASCII tails are returned untouched.
+func trimIncompleteTrailingUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	// Walk back across up to 3 trailing continuation bytes (10xxxxxx).
+	cont := 0
+	for cont < 3 && n-1-cont >= 0 && (b[n-1-cont]&0xc0) == 0x80 {
+		cont++
+	}
+	start := n - 1 - cont
+	if start < 0 {
+		return b
+	}
+	lead := b[start]
+	expectedLen := 0
+	switch {
+	case lead&0x80 == 0x00:
+		expectedLen = 1
+	case lead&0xe0 == 0xc0:
+		expectedLen = 2
+	case lead&0xf0 == 0xe0:
+		expectedLen = 3
+	case lead&0xf8 == 0xf0:
+		expectedLen = 4
+	default:
+		return b
+	}
+	if expectedLen > 1 && n-start < expectedLen {
+		return b[:start]
+	}
+	return b
+}
+
 // truncateUTF8Bytes trims s to at most maxBytes without splitting a multi-byte UTF-8 rune.
 func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
 	if maxBytes <= 0 {
@@ -118,7 +161,6 @@ func truncateUTF8Bytes(s string, maxBytes int) (string, bool) {
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	// Verify the final rune ending at n is complete (not a truncated prefix).
 	for n > 0 {
 		r, size := utf8.DecodeLastRuneInString(s[:n])
 		if r == utf8.RuneError && size == 1 {
@@ -138,19 +180,7 @@ func truncateBytesUTF8(b []byte, maxBytes int) ([]byte, bool) {
 	if len(b) <= maxBytes {
 		return b, false
 	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(b[n]) {
-		n--
-	}
-	for n > 0 {
-		r, size := utf8.DecodeLastRune(b[:n])
-		if r == utf8.RuneError && size == 1 {
-			n--
-			continue
-		}
-		break
-	}
-	return b[:n], true
+	return trimIncompleteTrailingUTF8(b[:maxBytes]), true
 }
 
 func truncateLine(line string, maxBytes int) string {
@@ -199,16 +229,18 @@ func readLineBounded(r *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 // frameWriter serializes concurrent JSON-lines writes onto stdout with a
-// dedicated high-priority lane for cancel responses so cancel acks never stall
-// behind large normal responses.
+// dedicated high-priority lane for cancel responses and abortable shutdown so
+// stalled stdout pipes can never deadlock ServeLoop teardown (R2-I09).
 type frameWriter struct {
-	w        io.Writer
-	priority chan writeJob
-	normal   chan writeJob
-	done     chan struct{}
+	w         io.Writer
+	priority  chan writeJob
+	normal    chan writeJob
+	stopCh    chan struct{}
+	done      chan struct{}
+	stopOnce  sync.Once
 	closeOnce sync.Once
-	errMu    sync.Mutex
-	writeErr error
+	errMu     sync.Mutex
+	writeErr  error
 }
 
 type writeJob struct {
@@ -221,6 +253,7 @@ func newFrameWriter(w io.Writer) *frameWriter {
 		w:        w,
 		priority: make(chan writeJob, 32),
 		normal:   make(chan writeJob, 64),
+		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 	}
 	go fw.loop()
@@ -232,6 +265,8 @@ func (fw *frameWriter) loop() {
 	for {
 		// Always drain high-priority lane (cancel responses) before normal frames.
 		select {
+		case <-fw.stopCh:
+			return
 		case job, ok := <-fw.priority:
 			if !ok {
 				return
@@ -241,6 +276,8 @@ func (fw *frameWriter) loop() {
 		default:
 		}
 		select {
+		case <-fw.stopCh:
+			return
 		case job, ok := <-fw.priority:
 			if !ok {
 				return
@@ -248,11 +285,19 @@ func (fw *frameWriter) loop() {
 			fw.deliver(job)
 		case job, ok := <-fw.normal:
 			if !ok {
-				// Drain remaining priority jobs before exiting.
-				for p := range fw.priority {
-					fw.deliver(p)
+				for {
+					select {
+					case <-fw.stopCh:
+						return
+					case p, pok := <-fw.priority:
+						if !pok {
+							return
+						}
+						fw.deliver(p)
+					default:
+						return
+					}
 				}
-				return
 			}
 			fw.deliver(job)
 		}
@@ -271,15 +316,40 @@ func (fw *frameWriter) deliver(job writeJob) {
 	}
 	_, err := fw.w.Write(job.data)
 	if err != nil {
-		fw.errMu.Lock()
-		if fw.writeErr == nil {
-			fw.writeErr = err
-		}
-		fw.errMu.Unlock()
+		fw.recordErr(err)
 	}
 	if job.done != nil {
 		job.done <- err
 	}
+}
+
+func (fw *frameWriter) recordErr(err error) {
+	if err == nil {
+		return
+	}
+	fw.errMu.Lock()
+	if fw.writeErr == nil {
+		fw.writeErr = err
+	}
+	fw.errMu.Unlock()
+}
+
+func (fw *frameWriter) currentErr() error {
+	fw.errMu.Lock()
+	defer fw.errMu.Unlock()
+	return fw.writeErr
+}
+
+// Abort immediately unblocks all queued and waiting writers so shutdown never
+// deadlocks on a stalled stdout pipe (R2-I09).
+func (fw *frameWriter) Abort(err error) {
+	if err == nil {
+		err = io.ErrClosedPipe
+	}
+	fw.recordErr(err)
+	fw.stopOnce.Do(func() {
+		close(fw.stopCh)
+	})
 }
 
 func encodeFrame(resp Response) ([]byte, error) {
@@ -316,46 +386,85 @@ func encodeFrame(resp Response) ([]byte, error) {
 }
 
 func (fw *frameWriter) Write(resp Response) error {
-	return fw.writeLane(resp, false)
+	return fw.writeLane(context.Background(), resp, false)
 }
 
 func (fw *frameWriter) WritePriority(resp Response) error {
-	return fw.writeLane(resp, true)
+	return fw.writeLane(context.Background(), resp, true)
 }
 
-func (fw *frameWriter) writeLane(resp Response, highPriority bool) error {
+func (fw *frameWriter) WriteContext(ctx context.Context, resp Response) error {
+	return fw.writeLane(ctx, resp, false)
+}
+
+func (fw *frameWriter) WritePriorityContext(ctx context.Context, resp Response) error {
+	return fw.writeLane(ctx, resp, true)
+}
+
+func (fw *frameWriter) writeLane(ctx context.Context, resp Response, highPriority bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := fw.currentErr(); err != nil {
+		return err
+	}
 	encoded, err := encodeFrame(resp)
 	if err != nil {
 		return err
-	}
-	fw.errMu.Lock()
-	prevErr := fw.writeErr
-	fw.errMu.Unlock()
-	if prevErr != nil {
-		return prevErr
 	}
 	doneCh := make(chan error, 1)
 	job := writeJob{data: encoded, done: doneCh}
 	if highPriority {
 		select {
 		case fw.priority <- job:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-fw.stopCh:
+			if e := fw.currentErr(); e != nil {
+				return e
+			}
+			return io.ErrClosedPipe
 		case <-fw.done:
 			return io.ErrClosedPipe
 		}
 	} else {
 		select {
 		case fw.normal <- job:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-fw.stopCh:
+			if e := fw.currentErr(); e != nil {
+				return e
+			}
+			return io.ErrClosedPipe
 		case <-fw.done:
 			return io.ErrClosedPipe
 		}
 	}
-	return <-doneCh
+	select {
+	case err := <-doneCh:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-fw.stopCh:
+		if e := fw.currentErr(); e != nil {
+			return e
+		}
+		return io.ErrClosedPipe
+	case <-fw.done:
+		return io.ErrClosedPipe
+	}
 }
 
 func (fw *frameWriter) Close() {
 	fw.closeOnce.Do(func() {
-		close(fw.normal)
-		close(fw.priority)
-		<-fw.done
+		fw.stopOnce.Do(func() {
+			close(fw.stopCh)
+		})
+		// Wait briefly for loop exit without hanging forever if fw.w.Write is blocked on an unread pipe.
+		select {
+		case <-fw.done:
+		case <-time.After(250 * time.Millisecond):
+		}
 	})
 }

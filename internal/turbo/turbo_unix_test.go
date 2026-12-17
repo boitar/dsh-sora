@@ -235,7 +235,7 @@ func TestExecTrampolineFdSurvivesPathSwapRace(t *testing.T) {
 
 	proc, err := os.StartProcess(
 		exe,
-		[]string{exe, ExecTrampolineFlag, "--cwd-fd=3", "--err-fd=4", "--", "/bin/cat", "inside.marker"},
+		[]string{exe, ExecTrampolineFlag, "--cwd-fd", "3", "--err-fd", "4", "--", "/bin/cat", "inside.marker"},
 		&os.ProcAttr{
 			Files: []*os.File{os.Stdin, outW, outW, dirFile, errW},
 		},
@@ -253,6 +253,52 @@ func TestExecTrampolineFdSurvivesPathSwapRace(t *testing.T) {
 	}
 	if !st.Success() || strings.TrimSpace(string(outBytes)) != "INSIDE" {
 		t.Fatalf("expected trampoline fchdir to read INSIDE despite path swap, status=%v out=%q err=%q", st, string(outBytes), string(errBytes))
+	}
+
+	// R2-I02: Verify trampoline rejects non-exact / reordered arguments fail-closed!
+	badCases := [][]string{
+		{"--cwd-fd=3", "--err-fd=4", "--", "/bin/true"},
+		{"--err-fd", "4", "--cwd-fd", "3", "--", "/bin/true"},
+		{"--cwd-fd", "5", "--err-fd", "4", "--", "/bin/true"},
+		{"--cwd-fd", "3", "--err-fd", "4", "--extra", "--", "/bin/true"},
+	}
+	for _, badArgs := range badCases {
+		if code := RunExecTrampoline(badArgs); code != 127 {
+			t.Fatalf("expected RunExecTrampoline(%v) to return 127, got %d", badArgs, code)
+		}
+	}
+}
+
+func TestExecRespectsGlobalWorkerGate(t *testing.T) {
+	// R2-B05: With MaxParallel=1, two concurrent exec jobs MUST serialize via workerGate!
+	ws := t.TempDir()
+	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 1})
+
+	start := time.Now()
+	done := make(chan Response, 2)
+	for i := 0; i < 2; i++ {
+		id := "gate-" + strconv.Itoa(i)
+		go func(reqID string) {
+			done <- srv.Handle(context.Background(), Request{
+				ID:            reqID,
+				Op:            "exec",
+				WorkspaceRoot: ws,
+				Payload: mustJSON(t, ExecPayload{
+					Program:   "/bin/sleep",
+					Args:      []string{"0.12"},
+					TimeoutMs: 5000,
+				}),
+			})
+		}(id)
+	}
+	r1 := <-done
+	r2 := <-done
+	elapsed := time.Since(start)
+	if !r1.OK || !r2.OK {
+		t.Fatalf("expected both serialized execs to succeed, got r1=%+v r2=%+v", r1, r2)
+	}
+	if elapsed < 200*time.Millisecond {
+		t.Fatalf("expected MaxParallel=1 workerGate to serialize two 120ms execs (>=200ms), got %s", elapsed)
 	}
 }
 
@@ -511,5 +557,61 @@ func TestReadRegularFileAndSearchRejectFIFO(t *testing.T) {
 	}
 	if !rSearch.OK || len(rSearch.Data.(*SearchResult).Matches) != 1 {
 		t.Fatalf("expected search to skip FIFO and match sibling, got %+v", rSearch)
+	}
+
+	// N02: Verify direct readRegularFileFromRoot returns immediately if a path
+	// previously seen as a regular file is replaced with a FIFO right before open!
+	swapTarget := filepath.Join(ws, "swap.txt")
+	if err := os.WriteFile(swapTarget, []byte("initial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := openPinnedWorkspace(ws, "")
+	if err != nil {
+		t.Fatalf("openPinnedWorkspace: %v", err)
+	}
+	defer pinned.Close()
+	if _, err := pinned.Lstat("swap.txt"); err != nil {
+		t.Fatalf("initial lstat failed: %v", err)
+	}
+	// Replace with FIFO AFTER Lstat!
+	if err := os.Remove(swapTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mkfifo(swapTarget, 0o600); err != nil {
+		t.Fatalf("mkfifo swap failed: %v", err)
+	}
+	swapStart := time.Now()
+	_, _, _, _, swapErr := readRegularFilePinned(pinned, ws, "swap.txt", []string{"swap.txt"}, 1024, nil)
+	if time.Since(swapStart) > 500*time.Millisecond {
+		t.Fatalf("readRegularFilePinned blocked on post-Lstat FIFO swap! elapsed=%s", time.Since(swapStart))
+	}
+	if swapErr == nil {
+		t.Fatalf("expected error reading post-Lstat FIFO swap, got nil")
+	}
+}
+
+func TestExecPreservesTrailingSpaceProgramNameUnix(t *testing.T) {
+	// R2-I02: Valid Unix executable name with trailing space must NOT be corrupted by TrimSpace.
+	ws := t.TempDir()
+	scriptPath := filepath.Join(ws, "run-ok ")
+	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho TRAILING_SPACE_PROG_OK\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})
+	resp := srv.Handle(context.Background(), Request{
+		ID:            "prog-space",
+		Op:            "exec",
+		WorkspaceRoot: ws,
+		Payload: mustJSON(t, ExecPayload{
+			Program:   "./run-ok ",
+			TimeoutMs: 5000,
+		}),
+	})
+	if !resp.OK {
+		t.Fatalf("exec on trailing-space executable failed: %+v", resp.Error)
+	}
+	er := resp.Data.(*ExecResult)
+	if er.ExitCode != 0 || !strings.Contains(er.Stdout, "TRAILING_SPACE_PROG_OK") {
+		t.Fatalf("unexpected result for trailing-space executable: %+v", er)
 	}
 }

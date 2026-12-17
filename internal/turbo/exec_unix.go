@@ -3,6 +3,7 @@
 package turbo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -20,8 +21,9 @@ const ExecTrampolineFlag = "--internal-turbo-exec-trampoline"
 // startPinnedExecProcess opens workspaceRoot+subpath as a kernel-pinned *os.Root,
 // holds its directory fd open across exec, and launches our minimal Unix trampoline
 // which performs unix.Fchdir(dirFD), closes dirFD, and replaces itself in-place via
-// unix.Exec(target) — eliminating 100% of string-path cwd directory-swap TOCTOU (B04).
+// unix.Exec(target) — eliminating 100% of string-path cwd directory-swap TOCTOU (B04, R2-I02).
 func startPinnedExecProcess(
+	ctx context.Context,
 	workspaceRoot string,
 	subpath string,
 	program string,
@@ -91,8 +93,9 @@ func startPinnedExecProcess(
 		return nil, protoErr(CodeIOError, "open devnull: %v", err)
 	}
 
-	trampArgs := make([]string, 0, len(args)+5)
-	trampArgs = append(trampArgs, ExecTrampolineFlag, "--cwd-fd=3", "--err-fd=4", "--", program)
+	// Fixed strict trampoline argv contract (R2-I02).
+	trampArgs := make([]string, 0, len(args)+7)
+	trampArgs = append(trampArgs, ExecTrampolineFlag, "--cwd-fd", "3", "--err-fd", "4", "--", program)
 	trampArgs = append(trampArgs, args...)
 
 	cmd := exec.Command(selfExe, trampArgs...)
@@ -122,22 +125,44 @@ func startPinnedExecProcess(
 	_ = stderrW.Close()
 	_ = errW.Close()
 
-	// Wait for the trampoline to either exec-replace (EOF on CLOEXEC errR) or report a launch error.
-	trampErrBytes, _ := io.ReadAll(io.LimitReader(errR, 4096))
-	_ = errR.Close()
-	if len(trampErrBytes) > 0 {
-		_ = cmd.Wait()
-		_ = stdoutR.Close()
-		_ = stderrR.Close()
-		return nil, protoErr(CodeExecFailed, "exec %q: %s", program, strings.TrimSpace(string(trampErrBytes)))
-	}
-
 	pgid := cmd.Process.Pid
 	var termOnce sync.Once
 	terminate := func(grace time.Duration) {
 		termOnce.Do(func() {
 			terminateUnixProcessGroup(cmd, pgid, grace)
 		})
+	}
+
+	// Read trampoline handshake under ctx cancellation/timeout control (R2-I02).
+	handshakeCh := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(io.LimitReader(errR, 4096))
+		handshakeCh <- b
+	}()
+
+	var trampErrBytes []byte
+	select {
+	case trampErrBytes = <-handshakeCh:
+		_ = errR.Close()
+	case <-ctx.Done():
+		terminate(50 * time.Millisecond)
+		_ = errR.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		<-handshakeCh
+		_ = cmd.Wait()
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, protoErr(CodeTimeout, "exec %q timed out during trampoline startup", program)
+		}
+		return nil, protoErr(CodeCancelled, "exec %q cancelled during trampoline startup", program)
+	}
+
+	if len(trampErrBytes) > 0 {
+		terminate(50 * time.Millisecond)
+		_ = cmd.Wait()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return nil, protoErr(CodeExecFailed, "exec %q: %s", program, strings.TrimSpace(string(trampErrBytes)))
 	}
 
 	return &startedExecProcess{
@@ -157,7 +182,6 @@ func startPinnedExecProcess(
 		},
 		terminate: terminate,
 		close: func() {
-			// Ensure process group cleanup completed; pipes closed by handleExec.
 			terminate(50 * time.Millisecond)
 		},
 	}, nil
@@ -195,5 +219,4 @@ func terminateUnixProcessGroup(cmd *exec.Cmd, pgid int, grace time.Duration) {
 	}
 }
 
-// Keep fmt referenced for clean diagnostics if needed.
 var _ = fmt.Sprintf

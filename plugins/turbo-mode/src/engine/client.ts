@@ -1,14 +1,19 @@
 /**
  * Persistent multiplexed stdio JSON-lines client for `dsh-sora --internal-turbo-helper`.
  *
- * Hardening (B02, I08, I12):
+ * Hardening (B02, I08, I12, R2-B01, R2-B02, R2-I08, R2-I09):
  * - Explicit error phase (`NOT_DISPATCHED` | `DISPATCHED_UNKNOWN` | `CANCELLED` | `CLOSED` | `APPLICATION`)
  *   so non-idempotent `exec` is NEVER replayed after dispatch or shutdown.
- * - Pre-send frame byte ceiling (`MAX_TURBO_FRAME_BYTES`) + backpressure-aware
- *   `stdin.write` queue with high-priority cancel lane.
- * - Serialized, monotonic generation-tracked live config synchronization (`syncConfig`)
- *   so hot updates to `cacheMaxMb` / `maxParallel` apply deterministically to an
- *   already-running helper without stale-write races.
+ * - Pre-send frame byte ceiling (`MAX_TURBO_FRAME_BYTES`) + bounded backpressure-aware
+ *   `stdin.write` queues (entry + byte caps) with high-priority cancel lane.
+ * - Queue item invalidation on timeout/abort/close: unsent frames are immediately
+ *   purged from the write queue and NEVER written to stdin; `cancel` frames are
+ *   sent ONLY for requests already written (`dispatchedToHelper === true`) (R2-B01).
+ * - Synchronous last-instant `beforeWriteAuthorize` callback evaluated in
+ *   `drainWriteQueue()` immediately before `stdin.write()` so revoked permissions
+ *   or workspace switches block queued `exec` frames atomically (R2-B02).
+ * - Serialized, monotonic generation-verified live config synchronization (`syncConfig`)
+ *   that terminates any out-of-sync helper on failure instead of running with stale config (R2-I08).
  *
  * @module @dsh-sora/dsh-turbo-mode/engine/client
  */
@@ -17,6 +22,8 @@ import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 
 export const MAX_TURBO_FRAME_BYTES = 16 * 1024 * 1024
+export const MAX_WRITE_QUEUE_ENTRIES = 64
+export const MAX_WRITE_QUEUE_BYTES = 8 * 1024 * 1024 // 8 MiB
 export const DEFAULT_TURBO_REQUEST_TIMEOUT_MS = 60_000
 const MAX_RESTARTS_IN_WINDOW = 3
 const RESTART_WINDOW_MS = 30_000
@@ -28,6 +35,10 @@ export type TurboErrorPhase =
   | 'CANCELLED'
   | 'CLOSED'
   | 'APPLICATION'
+
+export type BeforeWriteAuthorizeFn = () =>
+  | { readonly ok: true }
+  | { readonly ok: false; readonly code: string; readonly reason: string }
 
 export interface TurboCacheStats {
   readonly enabled: boolean
@@ -100,7 +111,9 @@ interface PendingEntry {
   readonly op: string
   readonly proc: ChildProcess
   readonly generation: number
+  readonly signal?: AbortSignal
   dispatchedToHelper: boolean
+  queueItem?: QueuedStdinWrite
   readonly resolve: (data: unknown) => void
   readonly reject: (err: Error) => void
   readonly timer: ReturnType<typeof setTimeout>
@@ -111,6 +124,12 @@ interface QueuedStdinWrite {
   readonly proc: ChildProcess
   readonly gen: number
   readonly frame: string
+  readonly frameBytes: number
+  readonly highPriority: boolean
+  readonly requestId?: string
+  readonly entry?: PendingEntry
+  readonly beforeWriteAuthorize?: BeforeWriteAuthorizeFn
+  invalidated: boolean
   readonly onBeforeWrite?: () => void
   readonly onWriteError?: (err: Error) => void
 }
@@ -121,12 +140,19 @@ export interface TurboHelperClientOptions {
   readonly maxParallel?: number
   readonly requestTimeoutMs?: number
   readonly maxFrameBytes?: number
+  readonly maxWriteQueueEntries?: number
+  readonly maxWriteQueueBytes?: number
+  /** Optional spawn hook for deterministic backpressure/lifecycle tests. */
+  readonly spawnImpl?: typeof spawn
 }
 
 export class TurboHelperClient {
   readonly helperBin: string
   readonly requestTimeoutMs: number
   readonly maxFrameBytes: number
+  readonly maxWriteQueueEntries: number
+  readonly maxWriteQueueBytes: number
+  private readonly spawnImpl: typeof spawn
 
   private cacheMaxMb: number
   private maxParallel: number
@@ -151,15 +177,20 @@ export class TurboHelperClient {
 
   private priorityWriteQueue: QueuedStdinWrite[] = []
   private normalWriteQueue: QueuedStdinWrite[] = []
+  private priorityQueueBytes = 0
+  private normalQueueBytes = 0
   private flushingWrites = false
 
   constructor(options: TurboHelperClientOptions = {}) {
     const rawBin = options.helperBin ?? process.env.DSH_SORA_TURBO_HELPER ?? ''
-    this.helperBin = typeof rawBin === 'string' ? rawBin.trim() : ''
+    this.helperBin = typeof rawBin === 'string' && rawBin.trim().length > 0 ? rawBin : ''
     this.cacheMaxMb = options.cacheMaxMb ?? 16
     this.maxParallel = options.maxParallel ?? 4
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TURBO_REQUEST_TIMEOUT_MS
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_TURBO_FRAME_BYTES
+    this.maxWriteQueueEntries = options.maxWriteQueueEntries ?? MAX_WRITE_QUEUE_ENTRIES
+    this.maxWriteQueueBytes = options.maxWriteQueueBytes ?? MAX_WRITE_QUEUE_BYTES
+    this.spawnImpl = options.spawnImpl ?? spawn
   }
 
   get isConfigured(): boolean {
@@ -179,10 +210,38 @@ export class TurboHelperClient {
   }
 
   /**
+   * Terminate the active child process when configuration sync fails so no
+   * subsequent request can execute on an out-of-sync helper (R2-I08).
+   */
+  private terminateStaleChild(proc: ChildProcess, gen: number, reason: string): void {
+    const isCurrent = this.child === proc && this.generation === gen
+    const wasSpawned = isCurrent ? this.childSpawned : true
+    if (isCurrent) {
+      this.resetFrameBuffer()
+      this.clearWriteQueues()
+      this.child = null
+      this.childSpawned = false
+      this.lastError = reason
+    }
+    try { proc.stdout?.destroy() } catch { /* ignore */ }
+    try { proc.stderr?.destroy() } catch { /* ignore */ }
+    try { proc.stdin?.destroy() } catch { /* ignore */ }
+    try { proc.kill('SIGKILL') } catch { /* ignore */ }
+    this.rejectAllFor(proc, gen, reason, wasSpawned)
+  }
+
+  /**
    * Update desired live configuration and synchronize it deterministically to
-   * any already-running helper via serialized generation-fenced `configure` (I08).
+   * any already-running helper via serialized generation-fenced `configure` (I08, R2-I08).
+   * Verifies `configGeneration` in the reply and terminates any out-of-sync helper on failure.
    */
   syncConfig(cacheMaxMb: number, maxParallel: number, signal?: AbortSignal): Promise<void> {
+    if (this.lifecycle !== 'open') {
+      return Promise.reject(new TurboHelperError('TURBO_HELPER_CLOSED', 'Turbo helper client is closed', 'CLOSED'))
+    }
+    if (signal?.aborted) {
+      return Promise.reject(new TurboHelperError('CANCELLED', 'Config sync cancelled before dispatch', 'CANCELLED'))
+    }
     const changed = cacheMaxMb !== this.cacheMaxMb || maxParallel !== this.maxParallel
     if (changed) {
       this.cacheMaxMb = cacheMaxMb
@@ -194,7 +253,7 @@ export class TurboHelperClient {
     const targetParallel = this.maxParallel
 
     // If helper is not running yet, next spawn will receive the updated CLI flags.
-    if (!this.child || this.child.exitCode !== null || this.child.killed || this.lifecycle !== 'open') {
+    if (!this.child || this.child.exitCode !== null || this.child.killed) {
       this.syncedConfigGeneration = targetGen
       return Promise.resolve()
     }
@@ -203,25 +262,51 @@ export class TurboHelperClient {
     }
 
     const task = this.configSyncChain.then(async () => {
-      if (this.lifecycle !== 'open' || signal?.aborted) return
-      if (!this.child || this.child.exitCode !== null || this.child.killed) {
+      if (this.lifecycle !== 'open') {
+        throw new TurboHelperError('TURBO_HELPER_CLOSED', 'Turbo helper client closed during config sync', 'CLOSED')
+      }
+      if (signal?.aborted) {
+        throw new TurboHelperError('CANCELLED', 'Config sync cancelled', 'CANCELLED')
+      }
+      const proc = this.child
+      const gen = this.generation
+      if (!proc || proc.exitCode !== null || proc.killed) {
         this.syncedConfigGeneration = Math.max(this.syncedConfigGeneration, targetGen)
         return
       }
       if (this.syncedConfigGeneration >= targetGen) return
-      await this.call(
-        'configure',
-        '',
-        {
-          generation: targetGen,
-          cacheMaxMb: targetCache,
-          maxParallel: targetParallel,
-        },
-        { timeoutMs: 5000, signal },
-      )
-      this.syncedConfigGeneration = Math.max(this.syncedConfigGeneration, targetGen)
+
+      try {
+        const ack = await this.call<TurboPingData>(
+          'configure',
+          '',
+          {
+            generation: targetGen,
+            cacheMaxMb: targetCache,
+            maxParallel: targetParallel,
+          },
+          { timeoutMs: 5000, signal },
+        )
+        const reportedGen = typeof ack?.configGeneration === 'number' ? ack.configGeneration : -1
+        if (reportedGen < targetGen) {
+          throw new TurboHelperError(
+            'CONFIG_SYNC_FAILED',
+            `Helper reported stale configGeneration ${reportedGen} (expected >= ${targetGen})`,
+            'APPLICATION',
+          )
+        }
+        this.syncedConfigGeneration = Math.max(this.syncedConfigGeneration, reportedGen)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        // Kill out-of-sync helper so no batch ever executes under stale limits/cache (R2-I08).
+        this.terminateStaleChild(proc, gen, `Config synchronization failed: ${msg}`)
+        throw err instanceof TurboHelperError
+          ? err
+          : new TurboHelperError('CONFIG_SYNC_FAILED', `Config synchronization failed: ${msg}`, 'APPLICATION')
+      }
     })
 
+    // Do not poison future syncs after a failed attempt has already reset the stale child.
     this.configSyncChain = task.then(
       () => undefined,
       () => undefined,
@@ -240,6 +325,31 @@ export class TurboHelperClient {
   private resetFrameBuffer(): void {
     this.frameChunks = []
     this.frameBytes = 0
+  }
+
+  private clearWriteQueues(): void {
+    for (const item of this.priorityWriteQueue) item.invalidated = true
+    for (const item of this.normalWriteQueue) item.invalidated = true
+    this.priorityWriteQueue = []
+    this.normalWriteQueue = []
+    this.priorityQueueBytes = 0
+    this.normalQueueBytes = 0
+    this.flushingWrites = false
+  }
+
+  private invalidateQueueItem(item: QueuedStdinWrite | undefined): void {
+    if (!item || item.invalidated) return
+    item.invalidated = true
+    const queue = item.highPriority ? this.priorityWriteQueue : this.normalWriteQueue
+    const idx = queue.indexOf(item)
+    if (idx !== -1) {
+      queue.splice(idx, 1)
+      if (item.highPriority) {
+        this.priorityQueueBytes = Math.max(0, this.priorityQueueBytes - item.frameBytes)
+      } else {
+        this.normalQueueBytes = Math.max(0, this.normalQueueBytes - item.frameBytes)
+      }
+    }
   }
 
   private pruneRestarts(now: number): void {
@@ -278,9 +388,7 @@ export class TurboHelperClient {
 
     this.resetFrameBuffer()
     this.stderrTail = ''
-    this.priorityWriteQueue = []
-    this.normalWriteQueue = []
-    this.flushingWrites = false
+    this.clearWriteQueues()
 
     const spawnConfigGen = this.configGeneration
     const args = [
@@ -293,7 +401,7 @@ export class TurboHelperClient {
 
     let proc: ChildProcess
     try {
-      proc = spawn(this.helperBin, args, {
+      proc = this.spawnImpl(this.helperBin, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       })
@@ -343,6 +451,7 @@ export class TurboHelperClient {
       if (this.child !== proc || this.generation !== gen) return
       const wasSpawned = this.childSpawned
       this.resetFrameBuffer()
+      this.clearWriteQueues()
       this.child = null
       this.childSpawned = false
       const msg = `Turbo helper process error: ${err.message}`
@@ -357,6 +466,7 @@ export class TurboHelperClient {
         const trailingChunks = this.frameChunks
         const trailingBytes = this.frameBytes
         this.resetFrameBuffer()
+        this.clearWriteQueues()
         this.child = null
         this.childSpawned = false
 
@@ -380,26 +490,103 @@ export class TurboHelperClient {
     return proc
   }
 
-  private enqueueWrite(job: QueuedStdinWrite, highPriority: boolean): void {
-    if (highPriority) this.priorityWriteQueue.push(job)
-    else this.normalWriteQueue.push(job)
+  private canEnqueueWrite(frameBytes: number, highPriority: boolean): boolean {
+    if (highPriority) {
+      return (
+        this.priorityWriteQueue.length < this.maxWriteQueueEntries
+        && this.priorityQueueBytes + frameBytes <= this.maxWriteQueueBytes
+      )
+    }
+    return (
+      this.normalWriteQueue.length < this.maxWriteQueueEntries
+      && this.normalQueueBytes + frameBytes <= this.maxWriteQueueBytes
+    )
+  }
+
+  private enqueueWrite(job: QueuedStdinWrite): void {
+    if (job.highPriority) {
+      this.priorityWriteQueue.push(job)
+      this.priorityQueueBytes += job.frameBytes
+    } else {
+      this.normalWriteQueue.push(job)
+      this.normalQueueBytes += job.frameBytes
+    }
     if (!this.flushingWrites) {
       this.drainWriteQueue()
     }
   }
 
+  private shiftNextWrite(): QueuedStdinWrite | undefined {
+    if (this.priorityWriteQueue.length > 0) {
+      const item = this.priorityWriteQueue.shift()!
+      this.priorityQueueBytes = Math.max(0, this.priorityQueueBytes - item.frameBytes)
+      return item
+    }
+    if (this.normalWriteQueue.length > 0) {
+      const item = this.normalWriteQueue.shift()!
+      this.normalQueueBytes = Math.max(0, this.normalQueueBytes - item.frameBytes)
+      return item
+    }
+    return undefined
+  }
+
   private drainWriteQueue(): void {
     this.flushingWrites = true
     while (this.priorityWriteQueue.length > 0 || this.normalWriteQueue.length > 0) {
-      const next = this.priorityWriteQueue.shift() ?? this.normalWriteQueue.shift()!
+      const next = this.shiftNextWrite()
+      if (!next || next.invalidated) {
+        continue
+      }
+
+      // Atomic pre-write liveness check: NEVER write cancelled/timed-out/stale frames (R2-B01).
+      if (next.requestId && next.entry) {
+        const active = this.pending.get(next.requestId)
+        if (active !== next.entry || next.entry.signal?.aborted) {
+          next.invalidated = true
+          next.entry.queueItem = undefined
+          continue
+        }
+      }
+
       if (this.child !== next.proc || this.generation !== next.gen || this.lifecycle !== 'open') {
+        next.invalidated = true
+        if (next.entry) next.entry.queueItem = undefined
         next.onWriteError?.(new Error('Turbo helper stdin closed before write'))
         continue
       }
       const stdin = next.proc.stdin
       if (!stdin || stdin.destroyed || !stdin.writable) {
+        next.invalidated = true
+        if (next.entry) next.entry.queueItem = undefined
         next.onWriteError?.(new Error('Turbo helper stdin is not writable'))
         continue
+      }
+
+      // Last-instant synchronous re-authorization immediately before stdin.write() (R2-B02).
+      if (next.beforeWriteAuthorize && next.requestId && next.entry) {
+        const decision = next.beforeWriteAuthorize()
+        if (!decision.ok) {
+          next.invalidated = true
+          next.entry.queueItem = undefined
+          const active = this.pending.get(next.requestId)
+          if (active === next.entry) {
+            this.pending.delete(next.requestId)
+            clearTimeout(active.timer)
+            active.cleanupAbort()
+            active.reject(
+              new TurboHelperError(
+                decision.code || 'PERMISSION_REVOKED',
+                decision.reason || 'Permission revoked while command was queued for write',
+                'APPLICATION',
+              ),
+            )
+          }
+          continue
+        }
+      }
+
+      if (next.entry) {
+        next.entry.queueItem = undefined
       }
       next.onBeforeWrite?.()
       let ok = true
@@ -472,6 +659,7 @@ export class TurboHelperClient {
 
   private failFrameTooLarge(proc: ChildProcess, gen: number, observedBytes: number): void {
     this.resetFrameBuffer()
+    this.clearWriteQueues()
     if (this.child === proc && this.generation === gen) {
       this.child = null
       this.childSpawned = false
@@ -485,6 +673,8 @@ export class TurboHelperClient {
     for (const [id, entry] of this.pending.entries()) {
       if (entry.proc === proc && entry.generation === gen) {
         this.pending.delete(id)
+        this.invalidateQueueItem(entry.queueItem)
+        entry.queueItem = undefined
         clearTimeout(entry.timer)
         entry.cleanupAbort()
         entry.reject(new TurboHelperError('FRAME_TOO_LARGE', msg, entry.dispatchedToHelper ? 'DISPATCHED_UNKNOWN' : 'NOT_DISPATCHED'))
@@ -504,6 +694,8 @@ export class TurboHelperClient {
     if (!entry || entry.proc !== proc || entry.generation !== gen) return
 
     this.pending.delete(resp.id)
+    this.invalidateQueueItem(entry.queueItem)
+    entry.queueItem = undefined
     clearTimeout(entry.timer)
     entry.cleanupAbort()
 
@@ -526,6 +718,8 @@ export class TurboHelperClient {
     for (const [id, entry] of this.pending.entries()) {
       if (entry.proc === proc && entry.generation === gen) {
         this.pending.delete(id)
+        this.invalidateQueueItem(entry.queueItem)
+        entry.queueItem = undefined
         clearTimeout(entry.timer)
         entry.cleanupAbort()
         const phase: TurboErrorPhase = closing
@@ -540,9 +734,21 @@ export class TurboHelperClient {
   }
 
   private sendCancelFrame(proc: ChildProcess, gen: number, targetId: string): void {
+    if (this.child !== proc || this.generation !== gen || this.lifecycle !== 'open') return
     this.seq += 1
     const cancelFrame = `${JSON.stringify({ id: `c${this.seq}`, op: 'cancel', payload: { targetId } })}\n`
-    this.enqueueWrite({ proc, gen, frame: cancelFrame }, true)
+    const frameBytes = Buffer.byteLength(cancelFrame, 'utf8')
+    if (!this.canEnqueueWrite(frameBytes, true)) {
+      return
+    }
+    this.enqueueWrite({
+      proc,
+      gen,
+      frame: cancelFrame,
+      frameBytes,
+      highPriority: true,
+      invalidated: false,
+    })
   }
 
   /**
@@ -552,7 +758,11 @@ export class TurboHelperClient {
     op: string,
     workspaceRoot: string,
     payload: unknown,
-    options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
+    options?: {
+      readonly timeoutMs?: number
+      readonly signal?: AbortSignal
+      readonly beforeWriteAuthorize?: BeforeWriteAuthorizeFn
+    },
   ): Promise<T> {
     if (this.lifecycle !== 'open') {
       return Promise.reject(new TurboHelperError('TURBO_HELPER_CLOSED', 'Turbo helper client is closed', 'CLOSED'))
@@ -571,6 +781,17 @@ export class TurboHelperClient {
         new TurboHelperError(
           'FRAME_TOO_LARGE',
           `Turbo helper request frame exceeds ${this.maxFrameBytes} bytes (${frameBytes} bytes)`,
+          'APPLICATION',
+        ),
+      )
+    }
+
+    // Enforce bounded write queue limits before spawning/queuing (R2-I09).
+    if (!this.canEnqueueWrite(frameBytes, false)) {
+      return Promise.reject(
+        new TurboHelperError(
+          'WRITE_QUEUE_FULL',
+          `Turbo helper outbound write queue full (limit: ${this.maxWriteQueueEntries} entries / ${this.maxWriteQueueBytes} bytes)`,
           'APPLICATION',
         ),
       )
@@ -596,7 +817,13 @@ export class TurboHelperClient {
         if (!active || active.proc !== proc || active.generation !== gen) return
         this.pending.delete(id)
         active.cleanupAbort()
-        this.sendCancelFrame(proc, gen, id)
+        // R2-B01: Purge unsent frame immediately and send cancel ONLY if already dispatched!
+        if (active.dispatchedToHelper) {
+          this.sendCancelFrame(proc, gen, id)
+        } else {
+          this.invalidateQueueItem(active.queueItem)
+          active.queueItem = undefined
+        }
         reject(
           new TurboHelperError(
             'TIMEOUT',
@@ -615,7 +842,13 @@ export class TurboHelperClient {
           if (!active || active.proc !== proc || active.generation !== gen) return
           this.pending.delete(id)
           clearTimeout(active.timer)
-          this.sendCancelFrame(proc, gen, id)
+          // R2-B01: Purge unsent frame immediately and send cancel ONLY if already dispatched!
+          if (active.dispatchedToHelper) {
+            this.sendCancelFrame(proc, gen, id)
+          } else {
+            this.invalidateQueueItem(active.queueItem)
+            active.queueItem = undefined
+          }
           reject(new TurboHelperError('CANCELLED', `Turbo helper op "${op}" cancelled`, 'CANCELLED'))
         }
         sig.addEventListener('abort', onAbort, { once: true })
@@ -627,6 +860,7 @@ export class TurboHelperClient {
         op,
         proc,
         generation: gen,
+        signal: sig,
         dispatchedToHelper: false,
         resolve: resolve as (data: unknown) => void,
         reject,
@@ -635,36 +869,41 @@ export class TurboHelperClient {
       }
       this.pending.set(id, entry)
 
-      this.enqueueWrite(
-        {
-          proc,
-          gen,
-          frame,
-          onBeforeWrite: () => {
-            entry.dispatchedToHelper = true
-          },
-          onWriteError: (writeErr) => {
-            const active = this.pending.get(id)
-            if (!active || active.proc !== proc || active.generation !== gen) return
-            this.pending.delete(id)
-            clearTimeout(active.timer)
-            active.cleanupAbort()
-            const phase: TurboErrorPhase = this.lifecycle !== 'open'
-              ? 'CLOSED'
-              : this.childSpawned && active.dispatchedToHelper
-                ? 'DISPATCHED_UNKNOWN'
-                : 'NOT_DISPATCHED'
-            reject(
-              new TurboHelperError(
-                phase === 'CLOSED' ? 'TURBO_HELPER_CLOSED' : 'TURBO_HELPER_UNAVAILABLE',
-                `Write to turbo helper stdin failed: ${writeErr.message}`,
-                phase,
-              ),
-            )
-          },
+      const queueItem: QueuedStdinWrite = {
+        proc,
+        gen,
+        frame,
+        frameBytes,
+        highPriority: false,
+        requestId: id,
+        entry,
+        beforeWriteAuthorize: options?.beforeWriteAuthorize,
+        invalidated: false,
+        onBeforeWrite: () => {
+          entry.dispatchedToHelper = true
         },
-        false,
-      )
+        onWriteError: (writeErr) => {
+          const active = this.pending.get(id)
+          if (!active || active.proc !== proc || active.generation !== gen) return
+          this.pending.delete(id)
+          clearTimeout(active.timer)
+          active.cleanupAbort()
+          const phase: TurboErrorPhase = this.lifecycle !== 'open'
+            ? 'CLOSED'
+            : this.childSpawned && active.dispatchedToHelper
+              ? 'DISPATCHED_UNKNOWN'
+              : 'NOT_DISPATCHED'
+          reject(
+            new TurboHelperError(
+              phase === 'CLOSED' ? 'TURBO_HELPER_CLOSED' : 'TURBO_HELPER_UNAVAILABLE',
+              `Write to turbo helper stdin failed: ${writeErr.message}`,
+              phase,
+            ),
+          )
+        },
+      }
+      entry.queueItem = queueItem
+      this.enqueueWrite(queueItem)
     })
   }
 
@@ -757,10 +996,10 @@ export class TurboHelperClient {
 
   private async shutdown(): Promise<void> {
     const proc = this.child
-    this.priorityWriteQueue = []
-    this.normalWriteQueue = []
+    this.clearWriteQueues()
     for (const [id, entry] of this.pending.entries()) {
       this.pending.delete(id)
+      entry.queueItem = undefined
       clearTimeout(entry.timer)
       entry.cleanupAbort()
       entry.reject(new TurboHelperError('TURBO_HELPER_CLOSED', 'Turbo helper shutting down', 'CLOSED'))

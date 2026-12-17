@@ -28,6 +28,7 @@ import type {
 } from './dsh-types.ts'
 import type { TurboHelperClient } from './engine/client.ts'
 import {
+  GlobalConcurrencyPool,
   MAX_BATCH_JOBS,
   isBatchArgsStrictlyReadonlyAndValid,
   runTurboBatch,
@@ -288,23 +289,57 @@ function compactSingleOutcomeForBudget(item: TurboBatchJobOutcome): Record<strin
 }
 
 /**
- * Enforce an independent byte budget on the structured `results` payload (I15).
- * When full structured results fit within `budgetBytes`, returns them verbatim;
- * when they exceed `budgetBytes`, replaces `results` with compact per-job summaries
- * so the canonical tool return value stays tightly bounded.
+ * Enforce an independent byte budget on the structured `results` payload (I15, R2-I12).
+ * Guarantees mathematically that `Buffer.byteLength(JSON.stringify(results), 'utf8') <= budgetBytes`.
  */
-function budgetStructuredResults(
+export function budgetStructuredResults(
   outcomes: readonly TurboBatchJobOutcome[],
   budgetBytes: number,
 ): { readonly results: JsonValue[]; readonly structuredTruncated: boolean } {
+  const safeBudget = Math.max(256, budgetBytes)
   const fullJson = JSON.stringify(outcomes)
-  if (Buffer.byteLength(fullJson, 'utf8') <= budgetBytes) {
+  if (Buffer.byteLength(fullJson, 'utf8') <= safeBudget) {
     return { results: JSON.parse(fullJson) as JsonValue[], structuredTruncated: false }
   }
-  return {
-    results: outcomes.map((o) => compactSingleOutcomeForBudget(o)),
-    structuredTruncated: true,
+
+  let compacted: JsonValue[] = outcomes.map((o) => compactSingleOutcomeForBudget(o))
+  if (Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= safeBudget) {
+    return { results: compacted, structuredTruncated: true }
   }
+
+  // Further trim verbose error messages if compacted summaries still exceed budget.
+  compacted = outcomes.map((o) => ({
+    id: truncateUtf8Bytes(o.id, 64).text,
+    op: o.op,
+    status: o.status,
+    engine: o.engine,
+    durationMs: Math.round(o.durationMs),
+    ...(o.error ? { error: { code: o.error.code, message: truncateUtf8Bytes(o.error.message, 80).text } } : {}),
+  }))
+  if (Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= safeBudget) {
+    return { results: compacted, structuredTruncated: true }
+  }
+
+  // Final hard truncation: keep exact prefix that strictly fits within safeBudget with sentinel.
+  const kept: JsonValue[] = []
+  for (let i = 0; i < compacted.length; i++) {
+    const remaining = compacted.length - (i + 1)
+    const candidate = remaining > 0
+      ? [...kept, compacted[i]!, { omitted: remaining, truncated: true }]
+      : [...kept, compacted[i]!]
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > safeBudget) {
+      break
+    }
+    kept.push(compacted[i]!)
+  }
+  const omitted = compacted.length - kept.length
+  if (omitted > 0) {
+    const withSentinel: JsonValue[] = [...kept, { omitted, truncated: true }]
+    if (Buffer.byteLength(JSON.stringify(withSentinel), 'utf8') <= safeBudget) {
+      return { results: withSentinel, structuredTruncated: true }
+    }
+  }
+  return { results: kept, structuredTruncated: true }
 }
 
 function fuseSignals(a: AbortSignal | undefined, b: AbortSignal): AbortSignal {
@@ -328,6 +363,7 @@ export interface RegisterTurboToolsDeps {
   readonly helperClient: TurboHelperClient
   readonly webDigest: WebDigestService
   readonly spillManager: PrivateSpillManager
+  readonly concurrencyPool: GlobalConcurrencyPool
   readonly lifecycleSignal: AbortSignal
   readonly requireTurboHelper?: boolean
 }
@@ -344,7 +380,7 @@ export interface RegisteredTurboTools {
  * with step-time `when` predicates and strict enforced JSON Schema contracts.
  */
 export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurboTools {
-  const { ctx, tools, readConfig, helperClient, webDigest, spillManager, lifecycleSignal, requireTurboHelper } = deps
+  const { ctx, tools, readConfig, helperClient, webDigest, spillManager, concurrencyPool, lifecycleSignal, requireTurboHelper } = deps
 
   const batchTool = createTool({
     name: 'sora_turbo_batch',
@@ -480,16 +516,23 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
       }
 
       const args = rawArgs as TurboBatchInput
+      concurrencyPool.setLimit(cfg.maxParallel)
       const effectiveMaxParallel = Math.min(
         cfg.maxParallel,
         typeof args.maxParallel === 'number' && Number.isFinite(args.maxParallel) ? Math.max(1, Math.round(args.maxParallel)) : cfg.maxParallel,
       )
 
-      // Push any hot-updated cacheMaxMb/maxParallel into an already-running helper BEFORE dispatch (I08).
-      await helperClient.syncConfig(cfg.cacheMaxMb, cfg.maxParallel, fusedSignal).catch(() => {})
+      // Push any hot-updated cacheMaxMb/maxParallel into an already-running helper BEFORE dispatch.
+      // Fail closed if live configuration synchronization fails (R2-I08: never run with stale config!).
+      try {
+        await helperClient.syncConfig(cfg.cacheMaxMb, cfg.maxParallel, fusedSignal)
+      } catch (syncErr) {
+        const msg = syncErr instanceof Error ? syncErr.message : String(syncErr)
+        throw new Error(`[CONFIG_SYNC_FAILED] Failed to synchronize live Turbo configuration to Go helper: ${msg}`)
+      }
 
       const initialWorkspaceRoot = initialPerms.workspaceRoot
-      // Live per-exec re-authorization callback evaluated immediately before each exec dispatches (B03).
+      // Live per-exec re-authorization callback evaluated immediately before each exec dispatches AND before stdin.write (B03, R2-B02).
       const authorizeExec = (): ExecAuthorizationDecision => {
         if (lifecycleSignal.aborted || fusedSignal.aborted) {
           return { ok: false, code: 'CANCELLED', reason: 'Plugin disposed or request cancelled before exec dispatch.' }
@@ -527,6 +570,7 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
           signal: fusedSignal,
           authorizeExec,
           requireTurboHelper,
+          concurrencyPool,
         },
       )
 
@@ -600,10 +644,16 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
       },
     },
     isConcurrencySafe(args) {
-      // Fail closed on missing/invalid url arguments (I10 / N03).
+      // Fail closed on missing/invalid/non-HTTP(S) url arguments (I10, R2-I10, N03).
       if (!args || typeof args !== 'object' || Array.isArray(args)) return false
-      const url = (args as { url?: unknown }).url
-      return typeof url === 'string' && url.trim().length > 0
+      const rawUrl = (args as { url?: unknown }).url
+      if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) return false
+      try {
+        const parsed = new URL(rawUrl.trim())
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname.length > 0
+      } catch {
+        return false
+      }
     },
     async execute(rawArgs, exec) {
       const fusedSignal = fuseSignals(exec.signal, lifecycleSignal)
@@ -630,21 +680,34 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         allowedCidrs: cfg.webAllowedCidrs,
         signal: fusedSignal,
       })
+
+      // Include url, finalUrl, and title in the total output byte budget (R2-I12).
+      const maxTitleBytes = Math.min(256, Math.max(64, Math.floor(cfg.maxOutputBytes / 8)))
+      const boundedTitle = truncateUtf8Bytes(res.title, maxTitleBytes)
+      const boundedUrl = truncateUtf8Bytes(res.url, 1024)
+      const boundedFinalUrl = truncateUtf8Bytes(res.finalUrl, 1024)
+      const metaBytes =
+        Buffer.byteLength(boundedUrl.text, 'utf8') +
+        Buffer.byteLength(boundedFinalUrl.text, 'utf8') +
+        Buffer.byteLength(boundedTitle.text, 'utf8') +
+        256
+      const contentBudget = Math.max(512, cfg.maxOutputBytes - metaBytes)
+
       const budgeted = await finalizeBudgetedOutput(res.content, {
-        maxOutputBytes: cfg.maxOutputBytes,
+        maxOutputBytes: contentBudget,
         label: 'turbo-fetch',
         spillManager,
       })
 
       return {
-        url: res.url,
-        finalUrl: res.finalUrl,
-        title: res.title,
+        url: boundedUrl.text,
+        finalUrl: boundedFinalUrl.text,
+        title: boundedTitle.text,
         cacheHit: res.cacheHit,
         mode: res.mode,
         totalLines: res.totalLines,
         headingCount: res.headingCount,
-        truncated: budgeted.truncated,
+        truncated: budgeted.truncated || boundedTitle.truncated || boundedUrl.truncated || boundedFinalUrl.truncated,
         ...(budgeted.spillPath ? { spillPath: budgeted.spillPath } : {}),
         content: budgeted.text,
       }

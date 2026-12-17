@@ -277,10 +277,11 @@ func main() {
 	}
 
 	startBackend := func(ctx context.Context, dshHome string) (*harness.Process, error) {
-		var extraEnv []string
+		// Unconditionally enforce strict fail-closed Go turbo helper mode in production (R2-B04).
+		extraEnv := []string{"DSH_SORA_REQUIRE_TURBO_HELPER=1"}
 		if exePath, exeErr := os.Executable(); exeErr == nil {
-			if trimmed := strings.TrimSpace(exePath); trimmed != "" {
-				extraEnv = append(extraEnv, "DSH_SORA_TURBO_HELPER="+trimmed)
+			if strings.TrimSpace(exePath) != "" {
+				extraEnv = append(extraEnv, "DSH_SORA_TURBO_HELPER="+exePath)
 			}
 		}
 		return harness.Start(ctx, harness.Options{

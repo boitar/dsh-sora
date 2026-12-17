@@ -54,7 +54,6 @@ const STRICT_WEB_CACHE_FILE_RE = /^web-[0-9a-f]{64}\.json$/
 const STRICT_WEB_TMP_FILE_RE = /^\.tmp-web-[0-9a-f]{64}-\d+-\d+-[0-9a-f]{12}\.json$/
 const STRICT_CIDR_PREFIX_RE = /^(?:0|[1-9]\d*)$/
 const STRICT_DOMAIN_RULE_RE = /^\.?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
-const DISK_PRUNE_THROTTLE_MS = 30_000
 const STALE_TMP_TTL_MS = 5 * 60 * 1000
 
 export class WebDigestError extends Error {
@@ -103,10 +102,14 @@ function parseIpv4ToUint32(ip: string): number | null {
   return acc
 }
 
-function parseIpv6ToBigInt(raw: string): bigint | null {
+function parseIpv6ToBigInt(raw: string, allowZone: boolean = false): bigint | null {
   let ip = raw.trim().toLowerCase()
   const zoneIdx = ip.indexOf('%')
-  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx)
+  if (zoneIdx !== -1) {
+    // Reject IPv6 zone suffixes in CIDR / allowlist configuration (I13).
+    if (!allowZone) return null
+    ip = ip.slice(0, zoneIdx)
+  }
   if (!ip) return null
 
   // Handle embedded IPv4 suffix (e.g. ::ffff:127.0.0.1)
@@ -163,6 +166,9 @@ export function parseAllowedCidrs(raw: string): readonly AllowRule[] {
   for (const token of raw.split(/[\s,;]+/)) {
     const item = token.trim().toLowerCase()
     if (!item) continue
+    if (item.includes('%')) {
+      throw new WebDigestError('INVALID_CIDR', `IPv6 zone suffix is disallowed in allowlist entry ${JSON.stringify(token)}`)
+    }
 
     if (item.includes('/')) {
       const slashParts = item.split('/')
@@ -266,7 +272,7 @@ function isIpExplicitlyAllowed(ip: string, rules: readonly AllowRule[]): boolean
     }
     return false
   }
-  const v6 = parseIpv6ToBigInt(ip)
+  const v6 = parseIpv6ToBigInt(ip, true)
   if (v6 !== null) {
     for (const r of rules) {
       if (r.kind === 'ipv6' && (v6 & r.mask) === r.base) return true
@@ -308,7 +314,7 @@ function classifyAlwaysDangerousIp(ip: string): string | null {
     if (((v4 & ipv4Mask(16)) >>> 0) === 0xa9fe0000) return '169.254.0.0/16 (link-local / IMDS)'
     return null
   }
-  const v6 = parseIpv6ToBigInt(ip)
+  const v6 = parseIpv6ToBigInt(ip, true)
   if (v6 !== null) {
     if (v6 === 0n) return '::/128 (unspecified)'
     if (v6 === 1n) return '::1/128 (loopback)'
@@ -336,7 +342,7 @@ function classifyBlockedIp(ip: string): string | null {
   if (v4 !== null) {
     return classifyBlockedIpv4(v4)
   }
-  const v6 = parseIpv6ToBigInt(ip)
+  const v6 = parseIpv6ToBigInt(ip, true)
   if (v6 !== null) {
     if (v6 === 0n) return '::/128 (unspecified)'
     if (v6 === 1n) return '::1/128 (loopback)'
@@ -368,18 +374,79 @@ export interface ValidatedFetchTarget {
   readonly resolvedAddresses: ReadonlyArray<{ readonly address: string; readonly family: 4 | 6 }>
 }
 
+async function lookupWithDeadline(
+  lookupFn: LookupAllFn,
+  hostname: string,
+  signal?: AbortSignal,
+  timeoutMs: number = DEFAULT_WEB_FETCH_TIMEOUT_MS,
+): Promise<ReadonlyArray<{ readonly address: string; readonly family?: number }>> {
+  if (signal?.aborted) {
+    throw new WebDigestError('CANCELLED', 'Web fetch cancelled during DNS lookup')
+  }
+  if (timeoutMs <= 0) {
+    throw new WebDigestError('FETCH_TIMEOUT', `DNS lookup timed out for ${JSON.stringify(hostname)}`)
+  }
+
+  return await new Promise<ReadonlyArray<{ readonly address: string; readonly family?: number }>>((resolve, reject) => {
+    let settled = false
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const doneResolve = (val: ReadonlyArray<{ readonly address: string; readonly family?: number }>): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(val)
+    }
+    const doneReject = (err: Error): void => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const onAbort = (): void => {
+      doneReject(new WebDigestError('CANCELLED', 'Web fetch cancelled during DNS lookup'))
+    }
+    const timer = setTimeout(() => {
+      doneReject(new WebDigestError('FETCH_TIMEOUT', `DNS lookup timed out after ${timeoutMs}ms for ${JSON.stringify(hostname)}`))
+    }, timeoutMs)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    Promise.resolve()
+      .then(() => lookupFn(hostname))
+      .then(doneResolve, (err) => {
+        doneReject(
+          err instanceof WebDigestError
+            ? err
+            : new WebDigestError(
+                'DNS_FAILED',
+                `Failed to resolve hostname ${JSON.stringify(hostname)}: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+        )
+      })
+  })
+}
+
+export interface ResolveTargetOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
 /**
  * Strictly validate a target URL against SSRF rules (scheme, host, literal IP,
  * and DNS-resolved IP addresses) and return the pinned target IP to bind the
- * actual TCP socket without a second DNS resolution (B01).
+ * actual TCP socket without a second DNS resolution (B01, R2-I01).
  *
- * Always fails closed on DNS lookup failures (zero ambient proxy bypass).
+ * Always fails closed on DNS lookup failures, timeouts, or cancellations.
  */
 export async function resolveValidatedFetchTarget(
   rawUrl: string,
   allowedCidrsRaw: string = '',
   lookupFn: LookupAllFn = defaultLookupAll,
   preParsedRules?: readonly AllowRule[],
+  opts?: ResolveTargetOptions,
 ): Promise<ValidatedFetchTarget> {
   let parsed: URL
   try {
@@ -436,16 +503,12 @@ export async function resolveValidatedFetchTarget(
     }
   }
 
-  let addresses: ReadonlyArray<{ readonly address: string; readonly family?: number }>
-  try {
-    addresses = await lookupFn(hostRaw)
-  } catch (err) {
-    // Fail closed unconditionally on DNS failure (B01: no unverified ambient proxy bypass).
-    throw new WebDigestError(
-      'DNS_FAILED',
-      `Failed to resolve hostname ${JSON.stringify(hostRaw)}: ${err instanceof Error ? err.message : String(err)}`,
-    )
-  }
+  const addresses = await lookupWithDeadline(
+    lookupFn,
+    hostRaw,
+    opts?.signal,
+    opts?.timeoutMs ?? DEFAULT_WEB_FETCH_TIMEOUT_MS,
+  )
 
   if (!addresses || addresses.length === 0) {
     throw new WebDigestError('DNS_FAILED', `No DNS records returned for ${JSON.stringify(hostRaw)}`)
@@ -518,18 +581,22 @@ const HTML_ENTITIES: Record<string, string> = {
   copy: '©',
 }
 
+function isSafeUnicodeCodePoint(cp: number): boolean {
+  return Number.isInteger(cp) && cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)
+}
+
 function decodeHtmlEntities(text: string): string {
   if (!text.includes('&')) return text
   return text.replace(/&(#x[0-9a-f]{1,8}|#\d{1,8}|[a-z]{1,16});/gi, (full, body: string) => {
     const low = body.toLowerCase()
-    if (low in HTML_ENTITIES) return HTML_ENTITIES[low]!
+    if (Object.hasOwn(HTML_ENTITIES, low)) return HTML_ENTITIES[low]!
     if (low.startsWith('#x')) {
       const cp = parseInt(low.slice(2), 16)
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full
+      return isSafeUnicodeCodePoint(cp) ? String.fromCodePoint(cp) : full
     }
     if (low.startsWith('#')) {
       const cp = parseInt(low.slice(1), 10)
-      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full
+      return isSafeUnicodeCodePoint(cp) ? String.fromCodePoint(cp) : full
     }
     return full
   })
@@ -725,17 +792,32 @@ function scanHtmlTokens(html: string, maxTags: number = MAX_HTML_TAGS): HtmlToke
     tokens.push({ kind: 'open', tag, attrs, selfClosing })
     i = p + 1
 
-    // Raw text tags: skip directly to matching </tag> in strict O(N) without copying substrings
+    // Raw text tags: skip directly to matching </tag> with strict tag-boundary check (R2-I07: reject </scriptx>).
     if (!selfClosing && RAW_TEXT_TAGS.has(tag)) {
       const closeNeedle = `</${tag}`
-      const closeStart = indexOfAsciiIgnoreCase(html, closeNeedle, i)
-      if (closeStart === -1) {
+      let searchFrom = i
+      let matchedCloseGt = -1
+      while (searchFrom < len) {
+        const closeStart = indexOfAsciiIgnoreCase(html, closeNeedle, searchFrom)
+        if (closeStart === -1) break
+        const afterIdx = closeStart + closeNeedle.length
+        if (afterIdx >= len) break
+        const boundaryCode = html.charCodeAt(afterIdx)
+        // Must be followed by ASCII whitespace, '>', or '/' to be a genuine closing tag!
+        if (boundaryCode === 62 || boundaryCode === 47 || isAsciiWs(boundaryCode)) {
+          const closeGt = html.indexOf('>', afterIdx)
+          if (closeGt !== -1) {
+            matchedCloseGt = closeGt
+          }
+          break
+        }
+        searchFrom = afterIdx
+      }
+      if (matchedCloseGt === -1) {
         break
       }
-      const closeGt = html.indexOf('>', closeStart + closeNeedle.length)
-      if (closeGt === -1) break
       tokens.push({ kind: 'close', tag })
-      i = closeGt + 1
+      i = matchedCloseGt + 1
     }
   }
 
@@ -801,10 +883,11 @@ interface SubtreeSlice {
   readonly textChars: number
 }
 
-/** Single-pass O(T) stack-based locator for the largest matching subtree. */
+/** Single-pass strict O(T) stack-based locator using O(1) open-tag count map (R2-I07). */
 function findBestSubtree(tokens: readonly HtmlToken[], tags: ReadonlySet<string>): SubtreeSlice | null {
   let best: SubtreeSlice | null = null
   const stack: Array<{ readonly tag: string; readonly start: number; textChars: number }> = []
+  const openCountByTag = new Map<string, number>()
   let skipDepth = 0
 
   for (let i = 0; i < tokens.length; i++) {
@@ -815,20 +898,23 @@ function findBestSubtree(tokens: readonly HtmlToken[], tags: ReadonlySet<string>
       }
       if (tags.has(tok.tag)) {
         stack.push({ tag: tok.tag, start: i + 1, textChars: 0 })
+        openCountByTag.set(tok.tag, (openCountByTag.get(tok.tag) ?? 0) + 1)
       }
     } else if (tok.kind === 'close') {
       if (SKIP_SUBTREE_TAGS.has(tok.tag) && skipDepth > 0) {
         skipDepth -= 1
       }
-      if (tags.has(tok.tag)) {
-        // Pop back to the matching open tag if present
-        for (let k = stack.length - 1; k >= 0; k--) {
-          if (stack[k]!.tag === tok.tag) {
-            const frame = stack[k]!
-            stack.length = k
-            if (stack.length > 0) {
-              stack[stack.length - 1]!.textChars += frame.textChars
-            }
+      if (tags.has(tok.tag) && (openCountByTag.get(tok.tag) ?? 0) > 0) {
+        // Guaranteed matching open tag exists; pop frames strictly once (amortized O(1)).
+        while (stack.length > 0) {
+          const frame = stack.pop()!
+          const prevCount = openCountByTag.get(frame.tag) ?? 1
+          if (prevCount <= 1) openCountByTag.delete(frame.tag)
+          else openCountByTag.set(frame.tag, prevCount - 1)
+          if (stack.length > 0) {
+            stack[stack.length - 1]!.textChars += frame.textChars
+          }
+          if (frame.tag === tok.tag) {
             if (!best || frame.textChars > best.textChars) {
               best = { start: frame.start, end: i, textChars: frame.textChars }
             }
@@ -1131,18 +1217,35 @@ export function htmlToStructuredMarkdown(
   }
   flushTextBuf()
 
-  // Assemble final markdown: collapse whitespace ONLY in non-code segments;
-  // code segments are concatenated verbatim with zero string-replace escaping bugs!
+  // Assemble final markdown: collapse whitespace AND excessive blank lines ONLY
+  // in non-code segments so code blocks preserve internal blank lines verbatim (I07, R2-I07)!
   const assembled: string[] = []
   for (const seg of segments) {
     if (seg.kind === 'code') {
-      assembled.push(seg.content)
+      // Ensure clean separation without disturbing internal code newlines.
+      if (assembled.length > 0) {
+        const prev = assembled[assembled.length - 1]!
+        if (prev.endsWith('\n\n')) {
+          assembled.push(seg.content.replace(/^\n+/, ''))
+        } else if (prev.endsWith('\n')) {
+          assembled.push(seg.content)
+        } else {
+          assembled.push(`\n${seg.content}`)
+        }
+      } else {
+        assembled.push(seg.content)
+      }
     } else {
-      assembled.push(collapseTextLineWhitespace(seg.content))
+      const collapsed = collapseTextLineWhitespace(seg.content).replace(/\n{3,}/g, '\n\n')
+      if (assembled.length > 0 && assembled[assembled.length - 1]!.endsWith('\n')) {
+        assembled.push(collapsed.replace(/^\n{2,}/, '\n'))
+      } else {
+        assembled.push(collapsed)
+      }
     }
   }
 
-  let text = assembled.join('').replace(/\n{3,}/g, '\n\n').trim()
+  let text = assembled.join('').trim()
   if (title && !text.startsWith('# ')) {
     text = text ? `# ${title}\n\n${text}` : `# ${title}`
   }
@@ -1306,6 +1409,24 @@ export function defaultPinnedTransport(reqSpec: PinnedTransportRequest): Promise
       )
     })
 
+    // Reject HTTP 101 protocol upgrades cleanly without leaking sockets (R2-I01).
+    req.once('upgrade', (_res, socket) => {
+      try { socket.destroy() } catch { /* ignore */ }
+      try { req.destroy() } catch { /* ignore */ }
+      finishError(new WebDigestError('HTTP_ERROR', `Unexpected HTTP protocol upgrade rejected for ${target.url.toString()}`))
+    })
+
+    // Ensure requests closed prematurely before a response header never hang forever (R2-I01).
+    req.once('close', () => {
+      if (!settled) {
+        if (signal?.aborted) {
+          finishError(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        } else {
+          finishError(new WebDigestError('FETCH_FAILED', `HTTP connection closed before response for ${target.url.toString()}`))
+        }
+      }
+    })
+
     req.once('response', (res: IncomingMessage) => {
       if (settled) {
         res.destroy()
@@ -1313,16 +1434,25 @@ export function defaultPinnedTransport(reqSpec: PinnedTransportRequest): Promise
       }
       settled = true
 
-      // Keep timer and abort listener alive until body finishes or is cancelled!
-      const stopBodyLifecycle = (): void => {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', onAbort)
-      }
+      // Keep timer and abort listener alive until body finishes or is cancelled,
+      // and detach `onBodyAbort` cleanly to prevent AbortSignal listener leaks (R2-I01)!
+      let bodyLifecycleStopped = false
       const onBodyAbort = (): void => {
+        stopBodyLifecycle()
         res.destroy(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
         req.destroy()
       }
+      const stopBodyLifecycle = (): void => {
+        if (bodyLifecycleStopped) return
+        bodyLifecycleStopped = true
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onBodyAbort)
+      }
       signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        onBodyAbort()
+        return
+      }
       signal?.addEventListener('abort', onBodyAbort, { once: true })
 
       res.once('end', stopBodyLifecycle)
@@ -1568,16 +1698,31 @@ function validateDiskCachedPage(raw: unknown, expectedUrl: string): DigestedWebP
   }
 }
 
-async function assertOwnedNonSymlinkDir(dirPath: string): Promise<void> {
-  const st = await lstat(dirPath)
+interface WebCacheDirIdentity {
+  readonly dev: bigint
+  readonly ino: bigint
+}
+
+async function assertOwnedNonSymlinkDir(
+  dirPath: string,
+  expected?: WebCacheDirIdentity | null,
+): Promise<WebCacheDirIdentity> {
+  const st = await lstat(dirPath, { bigint: true })
   if (st.isSymbolicLink() || !st.isDirectory()) {
     throw new Error(`Refusing symlink or non-directory cache path: ${dirPath}`)
   }
-  if (process.platform !== 'win32' && typeof process.getuid === 'function') {
-    if (st.uid !== process.getuid()) {
-      throw new Error(`Refusing cache directory owned by unexpected uid ${st.uid}: ${dirPath}`)
+  if (process.platform !== 'win32') {
+    if (typeof process.getuid === 'function' && Number(st.uid) !== process.getuid()) {
+      throw new Error(`Refusing cache directory owned by unexpected uid ${String(st.uid)}: ${dirPath}`)
+    }
+    if ((Number(st.mode) & 0o077) !== 0) {
+      throw new Error(`Refusing cache directory with group/other permissions (${(Number(st.mode) & 0o777).toString(8)}): ${dirPath}`)
     }
   }
+  if (expected && (st.dev !== expected.dev || st.ino !== expected.ino)) {
+    throw new Error(`Cache directory identity changed unexpectedly: ${dirPath}`)
+  }
+  return { dev: st.dev, ino: st.ino }
 }
 
 // ── Fetch + Dual-layer Policy-Bound 1-hour Cache + Query Modes ──────────────
@@ -1619,9 +1764,10 @@ export class WebDigestService {
   readonly maxBytes: number
   private readonly explicitCacheDir: string | null
   private ownedCacheDir: string | null = null
+  private pinnedDirId: WebCacheDirIdentity | null = null
   private dirInitPromise: Promise<string> | null = null
+  private diskChain: Promise<void> = Promise.resolve()
   private disposed = false
-  private lastDiskPruneAt = 0
   private readonly transportImpl: PinnedTransportFn
   private readonly lookupImpl: LookupAllFn
   private readonly memCache = new Map<string, DigestedWebPage>()
@@ -1637,6 +1783,15 @@ export class WebDigestService {
     this.lookupImpl = options.lookupImpl ?? defaultLookupAll
   }
 
+  private runDiskSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.diskChain.then(fn, fn)
+    this.diskChain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
   /** Active private or configured disk cache directory (null until created or after dispose). */
   get activeCacheDir(): string | null {
     return this.explicitCacheDir ?? this.ownedCacheDir
@@ -1647,28 +1802,36 @@ export class WebDigestService {
     return this.memBytes
   }
 
-  /** Dispose in-memory cache and remove owned private `mkdtemp` cache directory (B06). */
+  /** Dispose in-memory cache and remove owned private `mkdtemp` cache directory (B06, R2-I05). */
   async dispose(): Promise<void> {
-    if (this.disposed) return
+    if (this.disposed) {
+      await this.diskChain
+      return
+    }
     this.disposed = true
     this.memCache.clear()
     this.memBytes = 0
 
-    let dirToRemove = this.ownedCacheDir
-    if (!dirToRemove && this.dirInitPromise) {
-      dirToRemove = await this.dirInitPromise.catch(() => null)
-    }
-    this.ownedCacheDir = null
-    this.dirInitPromise = null
-
-    if (dirToRemove) {
-      try {
-        await assertOwnedNonSymlinkDir(dirToRemove)
-        await rm(dirToRemove, { recursive: true, force: true })
-      } catch {
-        // Best-effort cleanup
+    const pendingInit = this.dirInitPromise
+    await this.runDiskSerialized(async () => {
+      let dirToRemove = this.ownedCacheDir
+      if (!dirToRemove && pendingInit) {
+        dirToRemove = await pendingInit.catch(() => null)
       }
-    }
+      const id = this.pinnedDirId
+      this.ownedCacheDir = null
+      this.dirInitPromise = null
+      this.pinnedDirId = null
+
+      if (dirToRemove) {
+        try {
+          await assertOwnedNonSymlinkDir(dirToRemove, id)
+          await rm(dirToRemove, { recursive: true, force: true })
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+    })
   }
 
   private async resolveVerifiedCacheDir(createIfMissing: boolean): Promise<string | null> {
@@ -1678,7 +1841,7 @@ export class WebDigestService {
         if (createIfMissing) {
           await mkdir(this.explicitCacheDir, { recursive: true, mode: 0o700 })
         }
-        await assertOwnedNonSymlinkDir(this.explicitCacheDir)
+        this.pinnedDirId = await assertOwnedNonSymlinkDir(this.explicitCacheDir, this.pinnedDirId)
         return this.explicitCacheDir
       } catch {
         return null
@@ -1687,7 +1850,7 @@ export class WebDigestService {
 
     if (this.ownedCacheDir) {
       try {
-        await assertOwnedNonSymlinkDir(this.ownedCacheDir)
+        this.pinnedDirId = await assertOwnedNonSymlinkDir(this.ownedCacheDir, this.pinnedDirId)
         return this.ownedCacheDir
       } catch {
         return null
@@ -1699,12 +1862,13 @@ export class WebDigestService {
     if (!this.dirInitPromise) {
       this.dirInitPromise = (async () => {
         const created = await mkdtemp(join(tmpdir(), WEB_CACHE_DIR_PREFIX))
-        await assertOwnedNonSymlinkDir(created)
+        const id = await assertOwnedNonSymlinkDir(created)
         if (this.disposed) {
           await rm(created, { recursive: true, force: true }).catch(() => {})
           throw new Error('WebDigestService disposed')
         }
         this.ownedCacheDir = created
+        this.pinnedDirId = id
         return created
       })()
     }
@@ -1762,128 +1926,149 @@ export class WebDigestService {
 
   /**
    * Read disk cache entry strictly via fd + `fstat` regular-file & 4 MiB hard
-   * size verification BEFORE reading, followed by complete schema validation (B06).
+   * size verification BEFORE reading, serialized under `diskChain` with identity-
+   * checked eviction (B06, R2-I05).
    */
-  private async getDiskCached(key: string, expectedUrl: string, now: number): Promise<DigestedWebPage | null> {
-    const dir = await this.resolveVerifiedCacheDir(false)
-    if (!dir) return null
-    const fileName = `web-${key}.json`
-    if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return null
-    const filePath = join(dir, fileName)
+  private getDiskCached(key: string, expectedUrl: string, now: number): Promise<DigestedWebPage | null> {
+    return this.runDiskSerialized(async () => {
+      const dir = await this.resolveVerifiedCacheDir(false)
+      if (!dir) return null
+      const fileName = `web-${key}.json`
+      if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return null
+      const filePath = join(dir, fileName)
 
-    const flags =
-      fsConstants.O_RDONLY |
-      (fsConstants.O_NOFOLLOW ?? 0) |
-      (fsConstants.O_NONBLOCK ?? 0)
+      const flags =
+        fsConstants.O_RDONLY |
+        (fsConstants.O_NOFOLLOW ?? 0) |
+        (fsConstants.O_NONBLOCK ?? 0)
 
-    let fh: Awaited<ReturnType<typeof open>> | null = null
-    try {
-      fh = await open(filePath, flags)
-      const st = await fh.stat()
-      if (!st.isFile()) {
-        return null
-      }
-      if (st.size <= 0 || st.size > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
-        await unlink(filePath).catch(() => {})
-        return null
-      }
-      if (now - st.mtimeMs >= this.ttlMs) {
-        await unlink(filePath).catch(() => {})
-        return null
-      }
-
-      // Read bounded chunks from the already-opened fd
-      const chunks: Buffer[] = []
-      let total = 0
-      const buf = Buffer.allocUnsafe(64 * 1024)
-      while (true) {
-        const { bytesRead } = await fh.read(buf, 0, buf.length, null)
-        if (bytesRead <= 0) break
-        total += bytesRead
-        if (total > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
-          await unlink(filePath).catch(() => {})
+      let fh: Awaited<ReturnType<typeof open>> | null = null
+      try {
+        fh = await open(filePath, flags)
+        const st = await fh.stat({ bigint: true })
+        if (!st.isFile()) {
           return null
         }
-        chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
-      }
+        const safeUnlinkIfSame = async (): Promise<void> => {
+          const cur = await lstat(filePath, { bigint: true }).catch(() => null)
+          if (cur && !cur.isSymbolicLink() && cur.isFile() && cur.dev === st.dev && cur.ino === st.ino) {
+            await unlink(filePath).catch(() => {})
+          }
+        }
+        const sizeNum = Number(st.size)
+        if (sizeNum <= 0 || sizeNum > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
+          await safeUnlinkIfSame()
+          return null
+        }
+        if (now - Number(st.mtimeMs) >= this.ttlMs) {
+          await safeUnlinkIfSame()
+          return null
+        }
 
-      const rawText = Buffer.concat(chunks, total).toString('utf8')
-      const parsedJson = JSON.parse(rawText) as unknown
-      const validated = validateDiskCachedPage(parsedJson, expectedUrl)
-      if (!validated) {
-        await unlink(filePath).catch(() => {})
+        // Read bounded chunks from the already-opened fd
+        const chunks: Buffer[] = []
+        let total = 0
+        const buf = Buffer.allocUnsafe(64 * 1024)
+        while (true) {
+          const { bytesRead } = await fh.read(buf, 0, buf.length, null)
+          if (bytesRead <= 0) break
+          total += bytesRead
+          if (total > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
+            await safeUnlinkIfSame()
+            return null
+          }
+          chunks.push(Buffer.from(buf.subarray(0, bytesRead)))
+        }
+
+        const rawText = Buffer.concat(chunks, total).toString('utf8')
+        const parsedJson = JSON.parse(rawText) as unknown
+        const validated = validateDiskCachedPage(parsedJson, expectedUrl)
+        if (!validated) {
+          await safeUnlinkIfSame()
+          return null
+        }
+        if (now - validated.fetchedAt >= this.ttlMs) {
+          await safeUnlinkIfSame()
+          return null
+        }
+        return validated
+      } catch {
         return null
+      } finally {
+        if (fh) await fh.close().catch(() => {})
       }
-      if (now - validated.fetchedAt >= this.ttlMs) {
-        await unlink(filePath).catch(() => {})
-        return null
-      }
-      return validated
-    } catch {
-      return null
-    } finally {
-      if (fh) await fh.close().catch(() => {})
-    }
+    })
   }
 
   /**
-   * Atomically write disk cache entry via exclusive `O_CREAT|O_EXCL` temp file
-   * (`0600`) + `rename` inside verified private cache directory (B06).
+   * Atomically write disk cache entry via serialized pre-write quota reservation
+   * + exclusive `O_CREAT|O_EXCL` temp file (`0600`) + `rename` inside verified
+   * private cache directory (B06, R2-I05, R2-I12).
    */
-  private async putDiskCached(key: string, entry: DigestedWebPage): Promise<void> {
-    if (this.disposed) return
-    const dir = await this.resolveVerifiedCacheDir(true)
-    if (!dir) return
+  private putDiskCached(key: string, entry: DigestedWebPage): Promise<void> {
+    return this.runDiskSerialized(async () => {
+      if (this.disposed) return
+      const dir = await this.resolveVerifiedCacheDir(true)
+      if (!dir) return
 
-    const fileName = `web-${key}.json`
-    if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
-    const serialized = JSON.stringify(entry)
-    if (Buffer.byteLength(serialized, 'utf8') > MAX_WEB_DISK_CACHE_ENTRY_BYTES) {
-      return
-    }
-
-    const tmpName = `.tmp-web-${key}-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.json`
-    const tmpPath = join(dir, tmpName)
-    const finalPath = join(dir, fileName)
-    const flags =
-      fsConstants.O_CREAT |
-      fsConstants.O_EXCL |
-      fsConstants.O_WRONLY |
-      (fsConstants.O_NOFOLLOW ?? 0)
-
-    let fh: Awaited<ReturnType<typeof open>> | null = null
-    try {
-      fh = await open(tmpPath, flags, 0o600)
-      await fh.writeFile(serialized, 'utf8')
-      await fh.close()
-      fh = null
-      await rename(tmpPath, finalPath)
-      const now = Date.now()
-      if (now - this.lastDiskPruneAt >= DISK_PRUNE_THROTTLE_MS) {
-        this.lastDiskPruneAt = now
-        await this.pruneDiskCache(dir, now)
+      const fileName = `web-${key}.json`
+      if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
+      const serialized = JSON.stringify(entry)
+      const incomingBytes = Buffer.byteLength(serialized, 'utf8')
+      if (incomingBytes > MAX_WEB_DISK_CACHE_ENTRY_BYTES || incomingBytes > this.maxBytes) {
+        return
       }
-    } catch {
-      if (fh) await fh.close().catch(() => {})
-      await unlink(tmpPath).catch(() => {})
-    }
+
+      const tmpName = `.tmp-web-${key}-${process.pid}-${Date.now()}-${randomBytes(6).toString('hex')}.json`
+      const tmpPath = join(dir, tmpName)
+      const finalPath = join(dir, fileName)
+      const flags =
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        fsConstants.O_WRONLY |
+        (fsConstants.O_NOFOLLOW ?? 0)
+
+      // Reserve exact count + byte headroom BEFORE committing new file (zero throttle blind spot, R2-I12).
+      await this.pruneDiskCache(dir, Date.now(), finalPath, incomingBytes)
+      if (this.disposed) return
+
+      let fh: Awaited<ReturnType<typeof open>> | null = null
+      try {
+        fh = await open(tmpPath, flags, 0o600)
+        await fh.writeFile(serialized, 'utf8')
+        await fh.close()
+        fh = null
+        await rename(tmpPath, finalPath)
+      } catch {
+        if (fh) await fh.close().catch(() => {})
+        await unlink(tmpPath).catch(() => {})
+      }
+    })
   }
 
-  private async removeDiskCached(key: string): Promise<void> {
-    const dir = await this.resolveVerifiedCacheDir(false)
-    if (!dir) return
-    const fileName = `web-${key}.json`
-    if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
-    await unlink(join(dir, fileName)).catch(() => {})
+  private removeDiskCached(key: string): Promise<void> {
+    return this.runDiskSerialized(async () => {
+      const dir = await this.resolveVerifiedCacheDir(false)
+      if (!dir) return
+      const fileName = `web-${key}.json`
+      if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
+      await unlink(join(dir, fileName)).catch(() => {})
+    })
   }
 
   /**
    * Prune expired and over-quota entries in the verified private cache dir,
-   * matching ONLY strict `web-<sha256>.json` regular non-symlink files (B06, I15).
+   * reserving exact headroom for `incomingBytes` so total count <= `maxEntries`
+   * and total size <= `maxBytes` strictly hold after every write (B06, I15, R2-I12).
    */
-  private async pruneDiskCache(dir: string, now: number): Promise<void> {
+  private async pruneDiskCache(
+    dir: string,
+    now: number,
+    replacingPath: string = '',
+    incomingBytes: number = 0,
+  ): Promise<void> {
     try {
-      await assertOwnedNonSymlinkDir(dir)
+      await assertOwnedNonSymlinkDir(dir, this.pinnedDirId)
       const names = await readdir(dir)
       const liveEntries: Array<{ readonly path: string; readonly mtimeMs: number; readonly size: number }> = []
       let totalBytes = 0
@@ -1898,6 +2083,7 @@ export class WebDigestService {
           continue
         }
         if (!STRICT_WEB_CACHE_FILE_RE.test(name)) continue
+        if (full === replacingPath) continue
         const st = await lstat(full).catch(() => null)
         if (!st || st.isSymbolicLink() || !st.isFile()) continue
         if (now - st.mtimeMs >= this.ttlMs) {
@@ -1908,11 +2094,13 @@ export class WebDigestService {
         totalBytes += st.size
       }
 
-      if (liveEntries.length > this.maxEntries || totalBytes > this.maxBytes) {
+      const maxOtherEntries = incomingBytes > 0 ? Math.max(0, this.maxEntries - 1) : this.maxEntries
+      const maxOtherBytes = incomingBytes > 0 ? Math.max(0, this.maxBytes - incomingBytes) : this.maxBytes
+      if (liveEntries.length > maxOtherEntries || totalBytes > maxOtherBytes) {
         liveEntries.sort((a, b) => a.mtimeMs - b.mtimeMs)
         let remaining = liveEntries.length
         for (const ent of liveEntries) {
-          if (remaining <= this.maxEntries && totalBytes <= this.maxBytes) break
+          if (remaining <= maxOtherEntries && totalBytes <= maxOtherBytes) break
           await unlink(ent.path).catch(() => {})
           remaining -= 1
           totalBytes = Math.max(0, totalBytes - ent.size)
@@ -1925,20 +2113,35 @@ export class WebDigestService {
 
   /**
    * Re-verify `finalUrl` and every hop in `redirectChain` of a cached page
-   * against the current allowlist policy (I14).
+   * against the current allowlist policy under request deadline/signal (I14, R2-I01).
    */
   private async revalidateCachedPageChain(
     page: DigestedWebPage,
     cleanUrl: string,
     allowedCidrs: string,
     rules: readonly AllowRule[],
+    deadlineAt: number,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const urlsToCheck = new Set<string>([page.finalUrl, ...page.redirectChain])
-    urlsToCheck.delete(cleanUrl) // already validated at entry of fetchOrQuery
+    urlsToCheck.delete(cleanUrl)
     for (const hopUrl of urlsToCheck) {
+      const remainMs = deadlineAt - Date.now()
+      if (signal?.aborted) {
+        throw new WebDigestError('CANCELLED', 'Web fetch cancelled')
+      }
+      if (remainMs <= 0) {
+        throw new WebDigestError('FETCH_TIMEOUT', 'Web fetch timed out during cache revalidation')
+      }
       try {
-        await resolveValidatedFetchTarget(hopUrl, allowedCidrs, this.lookupImpl, rules)
-      } catch {
+        await resolveValidatedFetchTarget(hopUrl, allowedCidrs, this.lookupImpl, rules, {
+          signal,
+          timeoutMs: remainMs,
+        })
+      } catch (err) {
+        if (err instanceof WebDigestError && (err.code === 'CANCELLED' || err.code === 'FETCH_TIMEOUT')) {
+          throw err
+        }
         return false
       }
     }
@@ -1950,8 +2153,8 @@ export class WebDigestService {
     initialTarget: ValidatedFetchTarget,
     allowedCidrs: string,
     rules: readonly AllowRule[],
+    deadlineAt: number,
   ): Promise<DigestedWebPage> {
-    const timeoutMs = Math.max(1000, Math.min(60_000, args.timeoutMs ?? DEFAULT_WEB_FETCH_TIMEOUT_MS))
     let currentTarget = initialTarget
     const redirectChain: string[] = [initialTarget.url.toString()]
     let redirects = 0
@@ -1959,6 +2162,10 @@ export class WebDigestService {
     while (true) {
       if (args.signal?.aborted) {
         throw new WebDigestError('CANCELLED', 'Web fetch cancelled')
+      }
+      const remainMs = deadlineAt - Date.now()
+      if (remainMs <= 0) {
+        throw new WebDigestError('FETCH_TIMEOUT', 'Web fetch timed out')
       }
 
       const resp = await this.transportImpl({
@@ -1969,7 +2176,7 @@ export class WebDigestService {
           'user-agent': 'DSH-Sora-TurboDigest/0.2',
         },
         maxBytes: MAX_WEB_FETCH_BYTES,
-        timeoutMs,
+        timeoutMs: remainMs,
         signal: args.signal,
       })
 
@@ -1985,7 +2192,11 @@ export class WebDigestService {
           throw new WebDigestError('TOO_MANY_REDIRECTS', `Exceeded maximum of ${MAX_WEB_REDIRECTS} HTTP redirects`)
         }
         const nextAbs = new URL(loc, currentTarget.url).toString()
-        currentTarget = await resolveValidatedFetchTarget(nextAbs, allowedCidrs, this.lookupImpl, rules)
+        const hopRemainMs = deadlineAt - Date.now()
+        currentTarget = await resolveValidatedFetchTarget(nextAbs, allowedCidrs, this.lookupImpl, rules, {
+          signal: args.signal,
+          timeoutMs: hopRemainMs,
+        })
         redirectChain.push(currentTarget.url.toString())
         continue
       }
@@ -2032,13 +2243,19 @@ export class WebDigestService {
     }
     const cleanUrl = args.url.trim()
     const allowedCidrs = args.allowedCidrs ?? ''
+    const totalTimeoutMs = Math.max(50, Math.min(60_000, args.timeoutMs ?? DEFAULT_WEB_FETCH_TIMEOUT_MS))
+    const deadlineAt = Date.now() + totalTimeoutMs
+
     // Parse allowlist strictly upfront (rejects malformed CIDRs even before cache/network, I13).
     const rules = parseAllowedCidrs(allowedCidrs)
     const policyDigest = computePolicyDigest(rules)
     const key = this.cacheKey(policyDigest, cleanUrl)
 
-    // Always resolve & validate initial URL ONCE (reused for pinned TCP connection on miss, B01).
-    const initialTarget = await resolveValidatedFetchTarget(cleanUrl, allowedCidrs, this.lookupImpl, rules)
+    // Always resolve & validate initial URL ONCE under deadline/signal (B01, R2-I01).
+    const initialTarget = await resolveValidatedFetchTarget(cleanUrl, allowedCidrs, this.lookupImpl, rules, {
+      signal: args.signal,
+      timeoutMs: Math.max(1, deadlineAt - Date.now()),
+    })
 
     const now = Date.now()
     let page: DigestedWebPage | null = null
@@ -2047,7 +2264,14 @@ export class WebDigestService {
     if (!args.refresh) {
       const memHit = this.getMemCached(key, now)
       if (memHit) {
-        const stillValid = await this.revalidateCachedPageChain(memHit, cleanUrl, allowedCidrs, rules)
+        const stillValid = await this.revalidateCachedPageChain(
+          memHit,
+          cleanUrl,
+          allowedCidrs,
+          rules,
+          deadlineAt,
+          args.signal,
+        )
         if (stillValid) {
           page = memHit
           cacheHit = true
@@ -2058,7 +2282,14 @@ export class WebDigestService {
       } else {
         const diskHit = await this.getDiskCached(key, cleanUrl, now)
         if (diskHit) {
-          const stillValid = await this.revalidateCachedPageChain(diskHit, cleanUrl, allowedCidrs, rules)
+          const stillValid = await this.revalidateCachedPageChain(
+            diskHit,
+            cleanUrl,
+            allowedCidrs,
+            rules,
+            deadlineAt,
+            args.signal,
+          )
           if (stillValid) {
             this.putMemCached(key, diskHit)
             page = diskHit
@@ -2071,7 +2302,7 @@ export class WebDigestService {
     }
 
     if (!page) {
-      page = await this.fetchAndDigest(args, initialTarget, allowedCidrs, rules)
+      page = await this.fetchAndDigest(args, initialTarget, allowedCidrs, rules, deadlineAt)
       this.putMemCached(key, page)
       await this.putDiskCached(key, page)
     }

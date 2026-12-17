@@ -83,6 +83,22 @@ func TestPingAndConfigureGenerationOrdering(t *testing.T) {
 		t.Fatalf("stale generation overwrote newer config: %+v", prStale)
 	}
 
+	// Generation 0 mutation MUST be rejected once monotonic generations are active (R2-I08).
+	respGenZero := srv.Handle(context.Background(), Request{
+		ID:      "cfg-0-reject",
+		Op:      "configure",
+		Payload: mustJSON(t, ConfigurePayload{Generation: 0, CacheMaxMB: intPtr(16)}),
+	})
+	if respGenZero.OK || respGenZero.Error == nil || respGenZero.Error.Code != CodeInvalidRequest {
+		t.Fatalf("expected INVALID_REQUEST for generation=0 mutation after gen=2, got %+v", respGenZero)
+	}
+
+	// Read-only ping without mutating fields still succeeds at generation=0.
+	respReadPing := srv.Handle(context.Background(), Request{ID: "p-ro", Op: "ping"})
+	if !respReadPing.OK || respReadPing.Data.(PingResult).ConfigGeneration != 2 {
+		t.Fatalf("expected read-only ping to keep gen=2, got %+v", respReadPing)
+	}
+
 	// Newer generation 3 applies cleanly.
 	resp3 := srv.Handle(context.Background(), Request{
 		ID:      "cfg-3",
@@ -439,14 +455,18 @@ func TestReadSlicesSubpathAndResponseBudgets(t *testing.T) {
 	if !rs.Slices[2].OK || !rs.Slices[2].Binary {
 		t.Fatalf("expected binary=true for raw.bin, got %+v", rs.Slices[2])
 	}
+	if !rs.Truncated {
+		t.Fatalf("expected top-level ReadSlicesResult.Truncated=true when a slice line was truncated (R2-I13)")
+	}
 	if !rs.Slices[3].OK || !rs.Slices[3].Truncated {
 		t.Fatalf("expected long line truncated=true, got %+v", rs.Slices[3])
 	}
 	if !utf8.ValidString(rs.Slices[3].Content) {
 		t.Fatalf("truncated long line produced invalid UTF-8")
 	}
-	if len(rs.Slices[3].Content) > MaxSliceLineBytes+64 {
-		t.Fatalf("long line exceeded per-line cap: %d bytes", len(rs.Slices[3].Content))
+	// Strict 64 KiB ceiling INCLUDING line number prefix "1: " (R2-B05, zero slack!).
+	if len(rs.Slices[3].Content) > MaxSliceLineBytes {
+		t.Fatalf("long line (including prefix) exceeded strict 64 KiB cap: %d > %d bytes", len(rs.Slices[3].Content), MaxSliceLineBytes)
 	}
 	if symlinksSupported && (rs.Slices[4].OK || rs.Slices[4].Code != CodeSymlinkRejected) {
 		t.Fatalf("expected symlink rejected, got %+v", rs.Slices[4])
@@ -558,6 +578,21 @@ func TestOutlineMultiLanguageAndBudgets(t *testing.T) {
 	if len(rOutMatch.Data.(*OutlineResult).Files) != 2 {
 		t.Fatalf("expected 2 filtered outline files, got %+v", rOutMatch.Data)
 	}
+
+	// Explicit missing outline targets report NOT_FOUND error items (R2-I11).
+	rOutMissing := srv.Handle(context.Background(), Request{
+		ID:            "o-missing",
+		Op:            "outline",
+		WorkspaceRoot: ws,
+		Payload:       mustJSON(t, OutlinePayload{Paths: []string{"does-not-exist.go"}}),
+	})
+	if !rOutMissing.OK {
+		t.Fatalf("explicit missing outline failed: %+v", rOutMissing.Error)
+	}
+	om := rOutMissing.Data.(*OutlineResult)
+	if len(om.Files) != 1 || om.Files[0].Code != "NOT_FOUND" || om.Files[0].Error == "" {
+		t.Fatalf("expected explicit missing outline file to carry NOT_FOUND error, got %+v", om.Files)
+	}
 }
 
 func TestScrubParentEnvRejectsSensitiveExtra(t *testing.T) {
@@ -591,6 +626,11 @@ func TestScrubParentEnvRejectsSensitiveExtra(t *testing.T) {
 		if _, err := ScrubParentEnv(parent, map[string]string{badKey: "v"}); err == nil {
 			t.Fatalf("expected ScrubParentEnv to reject explicit env key %q", badKey)
 		}
+	}
+
+	// Case-colliding explicit extra env keys MUST be rejected (R2-I04).
+	if _, err := ScrubParentEnv(parent, map[string]string{"CustomVar": "1", "customvar": "2"}); err == nil {
+		t.Fatalf("expected ScrubParentEnv to reject case-colliding env keys")
 	}
 }
 
@@ -683,7 +723,7 @@ func TestServeLoopRejectsEmptyIDOversizedIDAndOversizedFrame(t *testing.T) {
 	}
 }
 
-func TestTruncateUTF8MultiByteSafe(t *testing.T) {
+func TestTruncateUTF8MultiByteSafeAndBoundedStreamCapture(t *testing.T) {
 	sample := "hello世界🚀测试"
 	for limit := 0; limit <= len(sample)+4; limit++ {
 		s, trunc := truncateUTF8Bytes(sample, limit)
@@ -701,5 +741,69 @@ func TestTruncateUTF8MultiByteSafe(t *testing.T) {
 		if !utf8.Valid(b) || len(b) > limit {
 			t.Fatalf("truncateBytesUTF8(%d) invalid or too long: len=%d", limit, len(b))
 		}
+	}
+
+	// R2-I13 real stream truncation test: feed UTF-8 multi-byte stream exceeding
+	// byte limits that cut RIGHT IN THE MIDDLE of 2-, 3-, and 4-byte runes!
+	streamInput := "Aé中🚀Z" // byte offsets: A(0..1), é(1..3), 中(3..6), 🚀(6..10), Z(10..11)
+	wantPrefix := map[int64]string{
+		1:  "A",
+		2:  "A",     // split 2-byte 'é'
+		3:  "Aé",
+		4:  "Aé",    // 1/3 of '中'
+		5:  "Aé",    // 2/3 of '中'
+		6:  "Aé中",
+		7:  "Aé中",   // 1/4 of '🚀'
+		8:  "Aé中",   // 2/4 of '🚀'
+		9:  "Aé中",   // 3/4 of '🚀'
+		10: "Aé中🚀",
+	}
+	for limit, want := range wantPrefix {
+		cap := newBoundedStreamCapture(limit)
+		cap.drain(strings.NewReader(streamInput))
+		got, trunc, total := cap.snapshot()
+		if !trunc || total != int64(len(streamInput)) {
+			t.Fatalf("limit=%d: expected trunc=true total=%d, got trunc=%v total=%d", limit, len(streamInput), trunc, total)
+		}
+		if !utf8.ValidString(got) || strings.ContainsRune(got, utf8.RuneError) {
+			t.Fatalf("limit=%d: snapshot produced corrupt UTF-8: %q", limit, got)
+		}
+		if got != want {
+			t.Fatalf("limit=%d: got %q, want %q", limit, got, want)
+		}
+	}
+}
+
+func TestServeLoopBlockedStdoutExitsCleanlyOnStdinEOF(t *testing.T) {
+	// R2-I09: Even if stdout has NO reader (pipe write stalls), closing stdin MUST
+	// abort the frame writer and return cleanly without deadlocking wg.Wait()!
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	defer stdoutR.Close()
+
+	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- srv.ServeLoop(stdinR, stdoutW)
+		_ = stdoutW.Close()
+	}()
+
+	// Queue multiple pings while nobody reads stdoutR so writer blocks.
+	_, _ = stdinW.Write([]byte(`{"id":"b1","op":"ping"}` + "\n"))
+	_, _ = stdinW.Write([]byte(`{"id":"b2","op":"ping"}` + "\n"))
+	time.Sleep(40 * time.Millisecond)
+
+	start := time.Now()
+	_ = stdinW.Close()
+	select {
+	case err := <-loopDone:
+		if err != nil {
+			t.Fatalf("ServeLoop returned unexpected error on stalled stdout teardown: %v", err)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("ServeLoop deadlocked when stdout was blocked and stdin closed!")
+	}
+	if time.Since(start) >= time.Second {
+		t.Fatalf("stalled stdout teardown took too long: %s", time.Since(start))
 	}
 }

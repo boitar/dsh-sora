@@ -1,23 +1,26 @@
 /**
  * Concurrent DAG batch scheduler for `sora_turbo_batch`.
  *
- * Security & resource invariants (B02, B03, B04, B05, B07, I10, I11):
- * - Pure side-effect-free `validateBatchArgsShape` reused by `isConcurrencySafe`.
- * - Shared global integer worker token pool: sum of worker tokens across all
- *   simultaneously running jobs NEVER exceeds `maxParallel`.
- * - Real-time `authorizeExec(job)` re-evaluated immediately before dispatching
- *   EVERY `exec` job (catches mid-batch permission revocation or workspace change).
+ * Security & resource invariants (B02, B03, B04, B05, B07, I10, I11, R2-B02, R2-B05, R2-I10, R2-I11, R2-I12):
+ * - Single shared strict validator `validateAndNormalizeBatch` reused identically
+ *   by both `isConcurrencySafe` and `runTurboBatch` (rejects missing required fields,
+ *   contradictory `op`/`type`, oversized `job.id`, invalid deps, or cycles).
+ * - Plugin-instance-level `GlobalConcurrencyPool`: enforces cross-batch total active
+ *   worker tokens strictly <= live `maxParallel`.
+ * - Dual-point real-time `authorizeExec(job)` re-evaluated both at job dispatch AND
+ *   synchronously inside `client.ts` right before `stdin.write()` (R2-B02).
  * - `exec` STRICTLY requires Go Helper (zero Node `exec` fallback, B04 + I04)
  *   and is NEVER replayed on `DISPATCHED_UNKNOWN` / `CANCELLED` / `CLOSED` (B02).
  * - Read-only fallback honors `requireTurboHelper` (`DSH_SORA_REQUIRE_TURBO_HELPER=1`)
  *   and never triggers after plugin disposal / cancellation.
- * - Unified job outcome semantics: non-zero `exitCode`, timeout, cancel, or all
- *   read slices failing all map directly to `status: 'error'` (I11).
+ * - Unified job outcome semantics: non-zero `exitCode`, timeout, cancel, all
+ *   read slices failing, or all explicit `outline` targets failing map directly
+ *   to `status: 'error'` (I11, R2-I11).
  *
  * @module @dsh-sora/dsh-turbo-mode/engine/dag
  */
 
-import { TurboHelperClient, TurboHelperError } from './client.ts'
+import { TurboHelperClient, TurboHelperError, type BeforeWriteAuthorizeFn } from './client.ts'
 import {
   NodeEngineError,
   nodeOutline,
@@ -31,6 +34,11 @@ import {
 } from './node-fallback.ts'
 
 export const MAX_BATCH_JOBS = 16
+export const MAX_JOB_ID_BYTES = 64
+const MAX_PATTERN_LENGTH = 512
+const MAX_SEARCH_PATTERNS = 32
+const MAX_READ_REQUESTS = 64
+const MAX_OUTLINE_PATHS = 2000
 
 export type TurboJobOp = 'scan' | 'search' | 'read' | 'outline' | 'exec'
 
@@ -102,18 +110,131 @@ export type ExecAuthorizationDecision =
   | { readonly ok: true; readonly workspaceRoot: string }
   | { readonly ok: false; readonly code: string; readonly reason: string }
 
+interface PoolWaiter {
+  readonly preferred: number
+  readonly maxCap: number
+  readonly signal?: AbortSignal
+  readonly onAbort?: () => void
+  readonly resolve: (tokens: number) => void
+  readonly reject: (err: Error) => void
+  settled: boolean
+}
+
+/**
+ * Plugin-instance-wide global worker token pool enforcing that simultaneous
+ * `sora_turbo_batch` invocations NEVER collectively exceed `config.maxParallel` (R2-B05).
+ */
+export class GlobalConcurrencyPool {
+  private limit: number
+  private used = 0
+  private readonly waiters: PoolWaiter[] = []
+
+  constructor(initialLimit: number = 4) {
+    this.limit = clampPoolLimit(initialLimit)
+  }
+
+  get currentLimit(): number {
+    return this.limit
+  }
+
+  get activeTokens(): number {
+    return this.used
+  }
+
+  get availableTokens(): number {
+    return Math.max(0, this.limit - this.used)
+  }
+
+  setLimit(next: number): void {
+    this.limit = clampPoolLimit(next)
+    this.wake()
+  }
+
+  acquire(preferred: number, maxCap: number, signal?: AbortSignal): Promise<number> {
+    if (signal?.aborted) {
+      return Promise.reject(new NodeEngineError('CANCELLED', 'Cancelled while waiting for global worker slot'))
+    }
+    const want = Math.max(1, Math.min(preferred, maxCap))
+    const avail = this.availableTokens
+    if (this.waiters.length === 0 && avail > 0) {
+      const granted = Math.min(want, avail)
+      this.used += granted
+      return Promise.resolve(granted)
+    }
+
+    return new Promise<number>((resolve, reject) => {
+      const waiter: PoolWaiter = {
+        preferred: want,
+        maxCap: Math.max(1, maxCap),
+        signal,
+        resolve,
+        reject,
+        settled: false,
+      }
+      if (signal) {
+        const onAbort = (): void => {
+          if (waiter.settled) return
+          waiter.settled = true
+          const idx = this.waiters.indexOf(waiter)
+          if (idx !== -1) this.waiters.splice(idx, 1)
+          reject(new NodeEngineError('CANCELLED', 'Cancelled while waiting for global worker slot'))
+          this.wake()
+        }
+        ;(waiter as { onAbort?: () => void }).onAbort = onAbort
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      this.waiters.push(waiter)
+      this.wake()
+    })
+  }
+
+  release(tokens: number): void {
+    if (tokens <= 0) return
+    this.used = Math.max(0, this.used - tokens)
+    this.wake()
+  }
+
+  private wake(): void {
+    while (this.waiters.length > 0 && this.availableTokens > 0) {
+      const waiter = this.waiters.shift()!
+      if (waiter.settled) continue
+      if (waiter.signal?.aborted) {
+        waiter.settled = true
+        if (waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort)
+        waiter.reject(new NodeEngineError('CANCELLED', 'Cancelled while waiting for global worker slot'))
+        continue
+      }
+      const avail = this.availableTokens
+      const granted = Math.min(Math.max(1, waiter.preferred), waiter.maxCap, avail)
+      this.used += granted
+      waiter.settled = true
+      if (waiter.onAbort && waiter.signal) {
+        waiter.signal.removeEventListener('abort', waiter.onAbort)
+      }
+      waiter.resolve(granted)
+    }
+  }
+}
+
+function clampPoolLimit(n: number): number {
+  if (!Number.isFinite(n)) return 4
+  return Math.max(1, Math.min(8, Math.round(n)))
+}
+
 export interface BatchRuntimeOptions {
   readonly workspaceRoot: string
   readonly defaultMaxParallel: number
   readonly helperClient: TurboHelperClient | null
   readonly signal?: AbortSignal
-  /** Real-time authorization callback invoked right before each `exec` job dispatches (B03). */
+  /** Real-time authorization callback invoked right before each `exec` job dispatches & before stdin.write (B03/R2-B02). */
   readonly authorizeExec?: (job: TurboBatchJobInput) => ExecAuthorizationDecision
   /** When true (or DSH_SORA_REQUIRE_TURBO_HELPER=1), refuse Node read-only fallback (B05). */
   readonly requireTurboHelper?: boolean
+  /** Shared plugin-instance concurrency pool bounding cross-batch parallelism (R2-B05). */
+  readonly concurrencyPool?: GlobalConcurrencyPool
 }
 
-interface NormalizedJob {
+export interface NormalizedJob {
   readonly index: number
   readonly id: string
   readonly op: TurboJobOp
@@ -124,7 +245,184 @@ interface NormalizedJob {
 
 const VALID_OPS = new Set<TurboJobOp>(['scan', 'search', 'read', 'outline', 'exec'])
 
-function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): NormalizedJob[] {
+function assertOptionalFiniteNumber(val: unknown, label: string): void {
+  if (val !== undefined && (typeof val !== 'number' || !Number.isFinite(val))) {
+    throw new NodeEngineError('INVALID_REQUEST', `${label} must be a finite number`)
+  }
+}
+
+function assertOptionalString(val: unknown, label: string): void {
+  if (val !== undefined && typeof val !== 'string') {
+    throw new NodeEngineError('INVALID_REQUEST', `${label} must be a string`)
+  }
+}
+
+function assertOptionalBoolean(val: unknown, label: string): void {
+  if (val !== undefined && typeof val !== 'boolean') {
+    throw new NodeEngineError('INVALID_REQUEST', `${label} must be a boolean`)
+  }
+}
+
+function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJobInput): void {
+  assertOptionalString(raw.subpath, `Job ${JSON.stringify(id)} subpath`)
+  assertOptionalFiniteNumber(raw.timeoutMs, `Job ${JSON.stringify(id)} timeoutMs`)
+
+  switch (op) {
+    case 'scan': {
+      assertOptionalString(raw.glob, `Job ${JSON.stringify(id)} glob`)
+      assertOptionalFiniteNumber(raw.maxEntries, `Job ${JSON.stringify(id)} maxEntries`)
+      assertOptionalFiniteNumber(raw.maxDepth, `Job ${JSON.stringify(id)} maxDepth`)
+      assertOptionalBoolean(raw.includeIgnored, `Job ${JSON.stringify(id)} includeIgnored`)
+      assertOptionalBoolean(raw.includeDirs, `Job ${JSON.stringify(id)} includeDirs`)
+      return
+    }
+    case 'search': {
+      assertOptionalString(raw.include, `Job ${JSON.stringify(id)} include`)
+      assertOptionalBoolean(raw.literal, `Job ${JSON.stringify(id)} literal`)
+      assertOptionalBoolean(raw.caseSensitive, `Job ${JSON.stringify(id)} caseSensitive`)
+      assertOptionalBoolean(raw.includeIgnored, `Job ${JSON.stringify(id)} includeIgnored`)
+      assertOptionalFiniteNumber(raw.contextLines, `Job ${JSON.stringify(id)} contextLines`)
+      assertOptionalFiniteNumber(raw.maxMatches, `Job ${JSON.stringify(id)} maxMatches`)
+      assertOptionalFiniteNumber(raw.maxPerFile, `Job ${JSON.stringify(id)} maxPerFile`)
+
+      const patterns: string[] = []
+      if (raw.patterns !== undefined) {
+        if (!Array.isArray(raw.patterns)) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} "patterns" must be an array of strings`)
+        }
+        for (const p of raw.patterns) {
+          if (typeof p !== 'string' || p.length === 0) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} has invalid empty/non-string search pattern`)
+          }
+          if (p.length > MAX_PATTERN_LENGTH) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search pattern exceeds ${MAX_PATTERN_LENGTH} chars`)
+          }
+          patterns.push(p)
+        }
+      }
+      if (raw.pattern !== undefined) {
+        if (typeof raw.pattern !== 'string') {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} "pattern" must be a string`)
+        }
+        if (raw.pattern.length > MAX_PATTERN_LENGTH) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search pattern exceeds ${MAX_PATTERN_LENGTH} chars`)
+        }
+        if (patterns.length === 0 && raw.pattern.length > 0) {
+          patterns.push(raw.pattern)
+        }
+      }
+      if (patterns.length === 0) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search requires at least one non-empty pattern`)
+      }
+      if (patterns.length > MAX_SEARCH_PATTERNS) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search accepts at most ${MAX_SEARCH_PATTERNS} patterns`)
+      }
+      return
+    }
+    case 'read': {
+      assertOptionalFiniteNumber(raw.maxLines, `Job ${JSON.stringify(id)} maxLines`)
+      assertOptionalFiniteNumber(raw.startLine, `Job ${JSON.stringify(id)} startLine`)
+      assertOptionalFiniteNumber(raw.endLine, `Job ${JSON.stringify(id)} endLine`)
+
+      let count = 0
+      if (raw.requests !== undefined) {
+        if (!Array.isArray(raw.requests)) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} read "requests" must be an array`)
+        }
+        for (const req of raw.requests) {
+          if (!req || typeof req !== 'object' || Array.isArray(req) || typeof req.path !== 'string' || req.path.length === 0) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} read request requires non-empty string path`)
+          }
+          assertOptionalFiniteNumber(req.startLine, `Job ${JSON.stringify(id)} read request startLine`)
+          assertOptionalFiniteNumber(req.endLine, `Job ${JSON.stringify(id)} read request endLine`)
+          count += 1
+        }
+      }
+      if (count === 0) {
+        if (typeof raw.path !== 'string' || raw.path.length === 0) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} read requires non-empty "path" or "requests"`)
+        }
+        count = 1
+      }
+      if (count > MAX_READ_REQUESTS) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} read accepts at most ${MAX_READ_REQUESTS} slice requests`)
+      }
+      return
+    }
+    case 'outline': {
+      assertOptionalString(raw.include, `Job ${JSON.stringify(id)} include`)
+      assertOptionalString(raw.match, `Job ${JSON.stringify(id)} match`)
+      if (typeof raw.match === 'string' && raw.match.length > MAX_PATTERN_LENGTH) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} outline match exceeds ${MAX_PATTERN_LENGTH} chars`)
+      }
+      assertOptionalFiniteNumber(raw.maxFiles, `Job ${JSON.stringify(id)} maxFiles`)
+      assertOptionalFiniteNumber(raw.maxSymbols, `Job ${JSON.stringify(id)} maxSymbols`)
+      assertOptionalBoolean(raw.includeIgnored, `Job ${JSON.stringify(id)} includeIgnored`)
+      if (raw.paths !== undefined) {
+        if (!Array.isArray(raw.paths)) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} outline "paths" must be an array of strings`)
+        }
+        if (raw.paths.length > MAX_OUTLINE_PATHS) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} outline accepts at most ${MAX_OUTLINE_PATHS} paths`)
+        }
+        for (const p of raw.paths) {
+          if (typeof p !== 'string' || p.length === 0) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} outline "paths" must contain non-empty strings`)
+          }
+        }
+      }
+      return
+    }
+    case 'exec': {
+      if (typeof raw.program !== 'string' || raw.program.trim().length === 0 || raw.program.includes('\0')) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec requires a non-empty valid "program"`)
+      }
+      if (raw.args !== undefined) {
+        if (!Array.isArray(raw.args)) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec "args" must be an array of strings`)
+        }
+        for (const a of raw.args) {
+          if (typeof a !== 'string' || a.includes('\0')) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec "args" entries must be NUL-free strings`)
+          }
+        }
+      }
+      assertOptionalFiniteNumber(raw.maxOutputBytes, `Job ${JSON.stringify(id)} maxOutputBytes`)
+      assertOptionalFiniteNumber(raw.graceMs, `Job ${JSON.stringify(id)} graceMs`)
+      if (raw.env !== undefined) {
+        if (!raw.env || typeof raw.env !== 'object' || Array.isArray(raw.env)) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec "env" must be a plain object`)
+        }
+        const seenUpper = new Set<string>()
+        for (const [k, v] of Object.entries(raw.env)) {
+          if (typeof v !== 'string' || k.length === 0 || k.includes('=') || k.includes('\0') || v.includes('\0')) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec has invalid env entry for ${JSON.stringify(k)}`)
+          }
+          const uk = k.toUpperCase()
+          if (seenUpper.has(uk)) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec has ambiguous case-colliding env key ${JSON.stringify(k)}`)
+          }
+          seenUpper.add(uk)
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Single side-effect-free strict validator shared identically by `isConcurrencySafe`
+ * and `runTurboBatch` (R2-I10, R2-I12).
+ */
+export function validateAndNormalizeBatch(args: unknown): NormalizedJob[] {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    throw new NodeEngineError('INVALID_REQUEST', 'batch arguments must be an object')
+  }
+  const obj = args as Record<string, unknown>
+  assertOptionalFiniteNumber(obj.maxParallel, 'maxParallel')
+  assertOptionalBoolean(obj.failFast, 'failFast')
+  assertOptionalBoolean(obj.compact, 'compact')
+
+  const jobs = obj.jobs as readonly TurboBatchJobInput[] | undefined
   if (!Array.isArray(jobs) || jobs.length === 0) {
     throw new NodeEngineError('INVALID_REQUEST', 'jobs must be a non-empty array')
   }
@@ -137,11 +435,25 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new NodeEngineError('INVALID_REQUEST', `Job at index ${idx} must be an object`)
     }
+    if (raw.id !== undefined && typeof raw.id !== 'string') {
+      throw new NodeEngineError('INVALID_REQUEST', `Job at index ${idx} "id" must be a string`)
+    }
     const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `job_${idx + 1}`
+    if (Buffer.byteLength(id, 'utf8') > MAX_JOB_ID_BYTES) {
+      throw new NodeEngineError('INVALID_REQUEST', `Job id ${JSON.stringify(id.slice(0, 32))} exceeds ${MAX_JOB_ID_BYTES} byte limit`)
+    }
     if (seenIds.has(id)) {
       throw new NodeEngineError('INVALID_REQUEST', `Duplicate job id ${JSON.stringify(id)}`)
     }
     seenIds.add(id)
+
+    // Reject contradictory `op` and `type` fields (R2-I10).
+    if (raw.op !== undefined && raw.type !== undefined && raw.op !== raw.type) {
+      throw new NodeEngineError(
+        'INVALID_REQUEST',
+        `Job ${JSON.stringify(id)} specifies conflicting op=${JSON.stringify(raw.op)} and type=${JSON.stringify(raw.type)}`,
+      )
+    }
 
     const opCandidate = raw.op ?? raw.type
     if (typeof opCandidate !== 'string' || !VALID_OPS.has(opCandidate as TurboJobOp)) {
@@ -150,6 +462,7 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
         `Job ${JSON.stringify(id)} has invalid op ${JSON.stringify(opCandidate)} (expected scan|search|read|outline|exec)`,
       )
     }
+    const op = opCandidate as TurboJobOp
 
     if (raw.after !== undefined && !Array.isArray(raw.after)) {
       throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} "after" must be an array of job ids`)
@@ -172,7 +485,10 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
       }
       afterAny.push(d.trim())
     }
-    return { index: idx, id, op: opCandidate as TurboJobOp, after, afterAny, raw }
+
+    validateJobPayloadStrict(id, op, raw)
+
+    return { index: idx, id, op, after, afterAny, raw }
   })
 
   const byId = new Map<string, NormalizedJob>()
@@ -211,13 +527,12 @@ function normalizeAndValidateDag(jobs: readonly TurboBatchJobInput[]): Normalize
 
 /**
  * Pure, side-effect-free validator reused by `sora_turbo_batch.isConcurrencySafe`
- * so malformed, empty, unknown-op, cyclic, or exec-bearing args always fail closed (I10).
+ * so malformed, empty, missing-field, conflicting-op/type, cyclic, or exec-bearing
+ * args always fail closed (I10, R2-I10).
  */
 export function isBatchArgsStrictlyReadonlyAndValid(args: unknown): boolean {
-  if (!args || typeof args !== 'object' || Array.isArray(args)) return false
-  const jobs = (args as { jobs?: unknown }).jobs
   try {
-    const normalized = normalizeAndValidateDag(jobs as readonly TurboBatchJobInput[])
+    const normalized = validateAndNormalizeBatch(args)
     return normalized.every((j) => j.op !== 'exec')
   } catch {
     return false
@@ -332,7 +647,7 @@ async function runSingleReadonlyJobViaNode(
 }
 
 /**
- * Unify job outcome status semantics across exec, read, and standard ops (I11).
+ * Unify job outcome status semantics across exec, read, outline, and standard ops (I11, R2-I11).
  */
 function classifyDataOutcome(
   job: NormalizedJob,
@@ -390,6 +705,28 @@ function classifyDataOutcome(
         error: {
           code: first?.code ?? 'READ_ALL_SLICES_FAILED',
           message: first?.error ?? 'All requested file slices failed',
+        },
+      }
+    }
+  }
+
+  // R2-I11: Explicit outline target paths where EVERY target file errored -> job error!
+  if (job.op === 'outline' && Array.isArray(job.raw.paths) && job.raw.paths.length > 0) {
+    const files = Array.isArray(data.files)
+      ? (data.files as Array<{ code?: string; error?: string }>)
+      : []
+    if (files.length === 0 || files.every((f) => f && typeof f.error === 'string' && f.error.length > 0)) {
+      const first = files[0]
+      return {
+        id: job.id,
+        op: job.op,
+        status: 'error',
+        engine,
+        durationMs,
+        data,
+        error: {
+          code: first?.code ?? 'OUTLINE_ALL_FILES_FAILED',
+          message: first?.error ?? 'All requested outline target files failed',
         },
       }
     }
@@ -454,7 +791,8 @@ async function executeOneJob(
   const helper = runtime.helperClient
   const requireHelper = runtime.requireTurboHelper ?? process.env.DSH_SORA_REQUIRE_TURBO_HELPER === '1'
 
-  // Exec strictly requires Go Helper (B04 + I04) and NEVER replays after dispatch (B02).
+  // Exec strictly requires Go Helper (B04 + I04), NEVER replays after dispatch (B02),
+  // and re-authorizes synchronously right before stdin.write() (R2-B02).
   if (job.op === 'exec') {
     if (!helper || !helper.isConfigured || helper.isClosed) {
       return {
@@ -471,25 +809,38 @@ async function executeOneJob(
         },
       }
     }
-    // Validate env values are strings before marshaling (I01).
-    if (job.raw.env && typeof job.raw.env === 'object') {
-      for (const [k, v] of Object.entries(job.raw.env)) {
-        if (typeof v !== 'string') {
-          return {
-            id: job.id,
-            op: job.op,
-            status: 'error',
-            engine: 'none',
-            durationMs: Date.now() - startedAt,
-            error: { code: 'INVALID_REQUEST', message: `exec env value for ${JSON.stringify(k)} must be a string` },
-          }
+
+    const expectedRoot = effectiveWorkspaceRoot
+    const beforeWriteAuthorize: BeforeWriteAuthorizeFn = () => {
+      if (signal.aborted) {
+        return { ok: false, code: 'CANCELLED', reason: 'Batch cancelled before exec write' }
+      }
+      if (!runtime.authorizeExec) {
+        return { ok: false, code: 'PERMISSION_REVOKED', reason: 'Direct exec authorizer unavailable' }
+      }
+      const live = runtime.authorizeExec(job.raw)
+      if (!live.ok) {
+        return {
+          ok: false,
+          code: live.code === 'CANCELLED' ? 'CANCELLED' : 'PERMISSION_REVOKED',
+          reason: live.reason,
         }
       }
+      if (live.workspaceRoot !== expectedRoot) {
+        return {
+          ok: false,
+          code: 'PERMISSION_REVOKED',
+          reason: 'Session workspaceRoot changed while exec was queued for write',
+        }
+      }
+      return { ok: true }
     }
+
     try {
-      const data = await helper.call<Record<string, unknown>>(goOp, effectiveWorkspaceRoot, payload, {
+      const data = await helper.call<Record<string, unknown>>(goOp, expectedRoot, payload, {
         timeoutMs: typeof job.raw.timeoutMs === 'number' ? Math.max(2000, job.raw.timeoutMs + 5000) : undefined,
         signal,
+        beforeWriteAuthorize,
       })
       return classifyDataOutcome(job, 'go-helper', Date.now() - startedAt, data ?? {})
     } catch (err) {
@@ -536,7 +887,6 @@ async function executeOneJob(
       return classifyDataOutcome(job, 'go-helper', Date.now() - startedAt, data ?? {})
     } catch (err) {
       if (err instanceof TurboHelperError) {
-        // NEVER fall back on CLOSED, CANCELLED, APPLICATION errors, or when helper is strictly required (B02 + B05).
         if (err.phase === 'CLOSED' || err.phase === 'CANCELLED' || err.phase === 'APPLICATION' || requireHelper || signal.aborted) {
           return {
             id: job.id,
@@ -560,7 +910,6 @@ async function executeOneJob(
           error: { code: 'IO_ERROR', message: err instanceof Error ? err.message : String(err) },
         }
       }
-      // Safe read-only fallback on transport failure when helper is not strictly required & not closed.
     }
   } else if (requireHelper) {
     return {
@@ -601,19 +950,21 @@ async function executeOneJob(
 }
 
 /**
- * Run a DAG of workspace jobs respecting global worker token budget (sum <= maxParallel),
- * dependencies, failFast, live exec authorization, and AbortSignal cancellation.
+ * Run a DAG of workspace jobs respecting the plugin-wide `GlobalConcurrencyPool`
+ * (cross-batch total worker tokens <= live `maxParallel`), dependencies, failFast,
+ * live dual-point exec authorization, and AbortSignal cancellation.
  */
 export async function runTurboBatch(
   input: TurboBatchInput,
   runtime: BatchRuntimeOptions,
 ): Promise<TurboBatchRunResult> {
   const startedAt = Date.now()
-  const jobs = normalizeAndValidateDag(input.jobs)
-  const maxParallel = Math.max(
+  const jobs = validateAndNormalizeBatch(input)
+  const batchMaxParallel = Math.max(
     1,
     Math.min(8, typeof input.maxParallel === 'number' && Number.isFinite(input.maxParallel) ? Math.round(input.maxParallel) : runtime.defaultMaxParallel),
   )
+  const pool = runtime.concurrencyPool ?? new GlobalConcurrencyPool(batchMaxParallel)
   const failFast = Boolean(input.failFast)
 
   const batchController = new AbortController()
@@ -633,8 +984,7 @@ export async function runTurboBatch(
   const started = new Set<string>()
   const enginesUsed = new Set<string>()
   let running = 0
-  // Global shared worker token budget (B07): total active tokens ALWAYS <= maxParallel.
-  let freeTokens = maxParallel
+  let batchUsedTokens = 0
   let failedOnce = false
 
   try {
@@ -687,7 +1037,12 @@ export async function runTurboBatch(
           return
         }
 
-        if (batchController.signal.aborted || freeTokens <= 0) {
+        if (batchController.signal.aborted) {
+          return
+        }
+
+        const batchRemainingBudget = batchMaxParallel - batchUsedTokens
+        if (batchRemainingBudget <= 0 || running >= batchMaxParallel) {
           return
         }
 
@@ -701,32 +1056,57 @@ export async function runTurboBatch(
 
         let remainingReady = readyQueue.length
         for (const job of readyQueue) {
-          if (freeTokens <= 0 || running >= maxParallel || batchController.signal.aborted) break
+          const curBatchBudget = batchMaxParallel - batchUsedTokens
+          if (curBatchBudget <= 0 || running >= batchMaxParallel || batchController.signal.aborted) break
 
-          // Exact integer token split so sum(allocated) <= maxParallel always holds!
-          const shareCount = Math.min(remainingReady, freeTokens)
-          const tokens = job.op === 'exec'
+          const shareCount = Math.min(remainingReady, curBatchBudget)
+          const preferred = job.op === 'exec'
             ? 1
-            : Math.max(1, Math.floor(freeTokens / Math.max(1, shareCount)))
+            : Math.max(1, Math.floor(curBatchBudget / Math.max(1, shareCount)))
 
+          // Reserve 1 local batch slot immediately while acquiring from the cross-batch global pool.
           started.add(job.id)
           running += 1
-          freeTokens -= tokens
+          batchUsedTokens += 1
           remainingReady -= 1
 
-          void executeOneJob(job, runtime, tokens, batchController.signal).then((outcome) => {
-            running -= 1
-            freeTokens += tokens
-            outcomes.set(job.id, outcome)
-            if (outcome.engine !== 'none') enginesUsed.add(outcome.engine)
-            if (outcome.status !== 'ok') {
-              failedOnce = true
-              if (failFast && !batchController.signal.aborted) {
-                batchController.abort(new Error(`failFast triggered by job ${job.id}`))
+          void (async () => {
+            let acquired = 0
+            try {
+              acquired = await pool.acquire(preferred, curBatchBudget, batchController.signal)
+              // Adjust local batch token accounting to reflect actual tokens granted by global pool.
+              batchUsedTokens += acquired - 1
+              const outcome = await executeOneJob(job, runtime, acquired, batchController.signal)
+              outcomes.set(job.id, outcome)
+              if (outcome.engine !== 'none') enginesUsed.add(outcome.engine)
+              if (outcome.status !== 'ok') {
+                failedOnce = true
+                if (failFast && !batchController.signal.aborted) {
+                  batchController.abort(new Error(`failFast triggered by job ${job.id}`))
+                }
               }
+            } catch (err) {
+              const code = err instanceof NodeEngineError ? err.code : 'CANCELLED'
+              outcomes.set(job.id, {
+                id: job.id,
+                op: job.op,
+                status: 'error',
+                engine: 'none',
+                durationMs: 0,
+                error: { code, message: err instanceof Error ? err.message : String(err) },
+              })
+              failedOnce = true
+            } finally {
+              if (acquired > 0) {
+                pool.release(acquired)
+                batchUsedTokens = Math.max(0, batchUsedTokens - acquired)
+              } else {
+                batchUsedTokens = Math.max(0, batchUsedTokens - 1)
+              }
+              running -= 1
+              schedule()
             }
-            schedule()
-          })
+          })()
         }
 
         if (outcomes.size === jobs.length && running === 0) {
@@ -743,7 +1123,7 @@ export async function runTurboBatch(
   const ordered = jobs.map((j) => outcomes.get(j.id)!)
   return {
     workspaceRoot: runtime.workspaceRoot,
-    maxParallel,
+    maxParallel: Math.min(batchMaxParallel, pool.currentLimit),
     failFast,
     aborted: batchController.signal.aborted && !failedOnce,
     durationMs: Date.now() - startedAt,

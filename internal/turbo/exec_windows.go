@@ -3,11 +3,13 @@
 package turbo
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,54 +26,69 @@ const ExecTrampolineFlag = "--internal-turbo-exec-trampoline"
 // without ever needing suspended process creation (I02).
 const procThreadAttributeJobList uintptr = 0x0002000d
 
+// fileNameNormalized is Win32 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS (0x0).
+const fileNameNormalized uint32 = 0
+
 // winSpawnMu serializes inheritable handle setup + CreateProcessW calls.
 var winSpawnMu sync.Mutex
 
-// openLockedWindowsDir opens an existing non-reparse directory handle WITHOUT
-// FILE_SHARE_DELETE so the Windows kernel prevents renaming or deleting the
-// directory while the handle remains open, and verifies its normalized final path.
-func openLockedWindowsDir(absPath string) (windows.Handle, string, error) {
+func sameWindowsFileIdentity(a, b windows.ByHandleFileInformation) bool {
+	return a.VolumeSerialNumber == b.VolumeSerialNumber &&
+		a.FileIndexHigh == b.FileIndexHigh &&
+		a.FileIndexLow == b.FileIndexLow
+}
+
+func getFileIdentityByOSFile(f *os.File) (windows.ByHandleFileInformation, error) {
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &fi); err != nil {
+		return fi, err
+	}
+	return fi, nil
+}
+
+// openLockedWindowsDir opens an existing non-reparse directory handle with
+// FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE and WITHOUT
+// FILE_SHARE_DELETE so the Windows kernel enforces rename/delete blocking while
+// the handle remains open, returning both normalized final path and file identity (R2-B03).
+func openLockedWindowsDir(absPath string) (windows.Handle, string, windows.ByHandleFileInformation, error) {
+	var fi windows.ByHandleFileInformation
 	p16, err := windows.UTF16PtrFromString(absPath)
 	if err != nil {
-		return 0, "", protoErr(CodeInvalidPath, "encode Windows directory path: %v", err)
+		return 0, "", fi, protoErr(CodeInvalidPath, "encode Windows directory path: %v", err)
 	}
 	h, err := windows.CreateFile(
 		p16,
-		windows.FILE_READ_ATTRIBUTES,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, // deliberately omit FILE_SHARE_DELETE (B04)
+		windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, // deliberately omit FILE_SHARE_DELETE (B04/R2-B03)
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,
 	)
 	if err != nil {
-		return 0, "", mapRootFSErr(err)
+		return 0, "", fi, mapRootFSErr(err)
 	}
 
-	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
 		_ = windows.CloseHandle(h)
-		return 0, "", mapRootFSErr(err)
+		return 0, "", fi, mapRootFSErr(err)
 	}
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		_ = windows.CloseHandle(h)
-		return 0, "", protoErr(CodeSymlinkRejected, "refusing Windows reparse point / junction directory")
+		return 0, "", fi, protoErr(CodeSymlinkRejected, "refusing Windows reparse point / junction directory")
 	}
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		_ = windows.CloseHandle(h)
-		return 0, "", protoErr(CodeInvalidPath, "target path is not a directory")
+		return 0, "", fi, protoErr(CodeInvalidPath, "target path is not a directory")
 	}
 
 	finalPath, err := getFinalPathByHandle(h)
 	if err != nil {
 		_ = windows.CloseHandle(h)
-		return 0, "", mapRootFSErr(err)
+		return 0, "", fi, mapRootFSErr(err)
 	}
-	return h, finalPath, nil
+	return h, finalPath, fi, nil
 }
-
-// fileNameNormalized is Win32 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS (0x0).
-const fileNameNormalized uint32 = 0
 
 func getFinalPathByHandle(h windows.Handle) (string, error) {
 	buf := make([]uint16, 512)
@@ -101,23 +118,157 @@ func isPathWithinWindowsRoot(rootFinal, targetFinal string) bool {
 	return len(t) > len(r) && strings.EqualFold(t[:len(r)], r)
 }
 
+func isExistingRegularWindowsFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
+}
+
+func parseWindowsPathExts(env []string) []string {
+	raw := ""
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "PATHEXT") {
+			raw = v
+		}
+	}
+	if strings.TrimSpace(raw) == "" {
+		raw = ".COM;.EXE;.BAT;.CMD"
+	}
+	var exts []string
+	for _, part := range strings.Split(raw, ";") {
+		e := strings.TrimSpace(part)
+		if e == "" {
+			continue
+		}
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		exts = append(exts, e)
+	}
+	return exts
+}
+
+func findExecutableCandidate(base string, exts []string) (string, bool) {
+	if isExistingRegularWindowsFile(base) {
+		return base, true
+	}
+	if filepath.Ext(base) == "" {
+		for _, ext := range exts {
+			cand := base + ext
+			if isExistingRegularWindowsFile(cand) {
+				return cand, true
+			}
+		}
+	}
+	return "", false
+}
+
+// resolveWindowsExecutable deterministically resolves program to an absolute
+// path before CreateProcessW (R2-B03):
+// - Relative paths with separators (e.g. "./bin/foo.exe") resolve against verified `dirFinal`,
+//   NOT the helper's own current directory.
+// - Bare command names search ONLY the sanitized `env` PATH directories (never helper cwd).
+func resolveWindowsExecutable(program, dirFinal string, env []string) (string, error) {
+	exts := parseWindowsPathExts(env)
+	normalized := filepath.FromSlash(program)
+
+	// Absolute path or drive-qualified path
+	if filepath.IsAbs(normalized) || (len(normalized) >= 2 && normalized[1] == ':') {
+		cleaned := filepath.Clean(normalized)
+		if found, ok := findExecutableCandidate(cleaned, exts); ok {
+			abs, err := filepath.Abs(found)
+			if err != nil {
+				return found, nil
+			}
+			return abs, nil
+		}
+		return "", protoErr(CodeExecFailed, "executable not found: %q", program)
+	}
+
+	// Relative path containing separator -> anchor strictly to verified child cwd `dirFinal` (R2-B03).
+	if strings.ContainsAny(program, `\/`) {
+		joined := filepath.Clean(filepath.Join(dirFinal, normalized))
+		if found, ok := findExecutableCandidate(joined, exts); ok {
+			return found, nil
+		}
+		return "", protoErr(CodeExecFailed, "relative executable %q not found under %q", program, dirFinal)
+	}
+
+	// Bare command name -> search ONLY sanitized PATH directories from env (never helper cwd).
+	pathVal := ""
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "PATH") {
+			pathVal = v
+		}
+	}
+	if strings.TrimSpace(pathVal) == "" {
+		return "", protoErr(CodeExecFailed, "lookpath %q: sanitized PATH is empty", program)
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			continue
+		}
+		if found, ok := findExecutableCandidate(filepath.Join(absDir, normalized), exts); ok {
+			return found, nil
+		}
+	}
+	return "", protoErr(CodeExecFailed, "executable %q not found in sanitized PATH", program)
+}
+
 // startPinnedExecProcess verifies workspaceRoot+subpath via os.OpenRoot, locks
-// the verified directory handles without FILE_SHARE_DELETE across CreateProcessW
-// (B04), and binds the child atomically to a KILL_ON_JOB_CLOSE Job Object via
-// STARTUPINFOEX + PROC_THREAD_ATTRIBUTE_JOB_LIST (I02, fail-closed on failure).
+// the ENTIRE ancestor chain from root through target without FILE_SHARE_DELETE
+// while proving exact BY_HANDLE_FILE_INFORMATION identity equality against the
+// pinned os.Root descriptors (R2-B03), and binds the child atomically to a
+// KILL_ON_JOB_CLOSE Job Object via STARTUPINFOEX + PROC_THREAD_ATTRIBUTE_JOB_LIST
+// (I02, without suspended process creation, fail-closed on failure).
 func startPinnedExecProcess(
+	ctx context.Context,
 	workspaceRoot string,
 	subpath string,
 	program string,
 	args []string,
 	env []string,
 ) (*startedExecProcess, error) {
-	// 1. Kernel-pinned segment-by-segment check via os.OpenRoot.
-	pinned, err := openPinnedWorkspace(workspaceRoot, subpath)
+	if ctx.Err() != nil {
+		return nil, protoErr(CodeCancelled, "exec cancelled before Windows launch")
+	}
+
+	// 1. Kernel-pinned root & target verification via os.OpenRoot + file identity capture.
+	pinnedRoot, err := openPinnedWorkspace(workspaceRoot, "")
 	if err != nil {
 		return nil, err
 	}
-	defer pinned.Close()
+	defer pinnedRoot.Close()
+	pinnedRootFile, err := pinnedRoot.Open(".")
+	if err != nil {
+		return nil, mapRootFSErr(err)
+	}
+	rootPinnedFI, err := getFileIdentityByOSFile(pinnedRootFile)
+	_ = pinnedRootFile.Close()
+	if err != nil {
+		return nil, mapRootFSErr(err)
+	}
+
+	pinnedTarget, err := openPinnedWorkspace(workspaceRoot, subpath)
+	if err != nil {
+		return nil, err
+	}
+	defer pinnedTarget.Close()
+	pinnedTargetFile, err := pinnedTarget.Open(".")
+	if err != nil {
+		return nil, mapRootFSErr(err)
+	}
+	targetPinnedFI, err := getFileIdentityByOSFile(pinnedTargetFile)
+	_ = pinnedTargetFile.Close()
+	if err != nil {
+		return nil, mapRootFSErr(err)
+	}
 
 	absRoot, err := filepath.Abs(workspaceRoot)
 	if err != nil {
@@ -128,58 +279,74 @@ func startPinnedExecProcess(
 	if err != nil {
 		return nil, err
 	}
-	absTarget := absRoot
-	if len(segs) > 0 {
-		absTarget = filepath.Join(append([]string{absRoot}, segs...)...)
-	}
 
-	// 2. Lock both root and target directories without FILE_SHARE_DELETE and
-	// verify their normalized final paths stay inside workspaceRoot (B04).
-	rootHandle, rootFinal, err := openLockedWindowsDir(absRoot)
+	// 2. Lock every directory along root -> ... -> target WITHOUT FILE_SHARE_DELETE
+	// and verify exact volume + file index identity against os.OpenRoot handles (R2-B03).
+	var lockedHandles []windows.Handle
+	closeLocked := func() {
+		for i := len(lockedHandles) - 1; i >= 0; i-- {
+			_ = windows.CloseHandle(lockedHandles[i])
+		}
+		lockedHandles = nil
+	}
+	defer closeLocked()
+
+	rootHandle, rootFinal, rootLockedFI, err := openLockedWindowsDir(absRoot)
 	if err != nil {
 		return nil, err
 	}
-	defer windows.CloseHandle(rootHandle)
-
-	dirHandle, dirFinal, err := openLockedWindowsDir(absTarget)
-	if err != nil {
-		return nil, err
+	lockedHandles = append(lockedHandles, rootHandle)
+	if !sameWindowsFileIdentity(rootLockedFI, rootPinnedFI) {
+		return nil, protoErr(CodeTOCTOUDetected, "Windows workspaceRoot identity changed before launch")
 	}
-	defer windows.CloseHandle(dirHandle)
 
+	curPath := absRoot
+	dirFinal := rootFinal
+	targetLockedFI := rootLockedFI
+	for _, seg := range segs {
+		curPath = filepath.Join(curPath, seg)
+		h, stepFinal, stepFI, serr := openLockedWindowsDir(curPath)
+		if serr != nil {
+			return nil, serr
+		}
+		lockedHandles = append(lockedHandles, h)
+		if !isPathWithinWindowsRoot(rootFinal, stepFinal) {
+			return nil, protoErr(CodeSymlinkRejected, "resolved Windows cwd ancestor escapes workspaceRoot")
+		}
+		dirFinal = stepFinal
+		targetLockedFI = stepFI
+	}
+	if !sameWindowsFileIdentity(targetLockedFI, targetPinnedFI) {
+		return nil, protoErr(CodeTOCTOUDetected, "Windows exec target directory identity changed before launch")
+	}
 	if !isPathWithinWindowsRoot(rootFinal, dirFinal) {
 		return nil, protoErr(CodeSymlinkRejected, "resolved Windows cwd escapes workspaceRoot")
 	}
 
-	// 3. Resolve executable path cleanly (shell: false, never cmd/pwsh).
-	resolvedExe := program
-	if !strings.ContainsAny(program, `\/:`) {
-		lp, lerr := exec.LookPath(program)
-		if lerr != nil {
-			return nil, protoErr(CodeExecFailed, "lookpath %q: %v", program, lerr)
-		}
-		resolvedExe = lp
+	// 3. Deterministically resolve executable to an absolute path (R2-B03).
+	resolvedExe, err := resolveWindowsExecutable(program, dirFinal, env)
+	if err != nil {
+		return nil, err
 	}
 
-	appNamePtr, err := windows.UTF16PtrFromString(resolvedExe)
+	appNameUTF16, err := windows.UTF16FromString(resolvedExe)
 	if err != nil {
 		return nil, protoErr(CodeExecFailed, "encode executable path: %v", err)
 	}
 	argv := make([]string, 0, len(args)+1)
 	argv = append(argv, resolvedExe)
 	argv = append(argv, args...)
-	cmdLinePtr, err := windows.UTF16PtrFromString(windows.ComposeCommandLine(argv))
+	cmdLineUTF16, err := windows.UTF16FromString(windows.ComposeCommandLine(argv))
 	if err != nil {
 		return nil, protoErr(CodeExecFailed, "encode command line: %v", err)
 	}
-	dirPtr, err := windows.UTF16PtrFromString(dirFinal)
+	dirUTF16, err := windows.UTF16FromString(dirFinal)
 	if err != nil {
 		return nil, protoErr(CodeInvalidPath, "encode cwd: %v", err)
 	}
-	var envPtr *uint16
-	if envBlock := encodeWindowsEnvBlock(env); len(envBlock) > 0 {
-		envPtr = &envBlock[0]
-	}
+	// Always pass a valid double-NUL UTF-16 block (never nil!) so empty env never inherits parent secrets (R2-I04).
+	envBlock := encodeWindowsEnvBlock(env)
+	envPtr := &envBlock[0]
 
 	// 4. Create fail-closed KILL_ON_JOB_CLOSE Job Object (I02: fail loud on error).
 	job, err := createKillOnCloseJob()
@@ -294,7 +461,7 @@ func startPinnedExecProcess(
 	siEx.StartupInfo.StdErr = inheritList[2]
 	siEx.ProcThreadAttributeList = attrList.List()
 
-	// Standard creation flags with EXTENDED_STARTUPINFO_PRESENT (atomic job binding at launch).
+	// Standard creation flags with EXTENDED_STARTUPINFO_PRESENT (atomic job binding at launch, non-suspended).
 	creationFlags := uint32(
 		windows.EXTENDED_STARTUPINFO_PRESENT |
 			windows.CREATE_NO_WINDOW |
@@ -304,17 +471,27 @@ func startPinnedExecProcess(
 
 	var pi windows.ProcessInformation
 	createErr := windows.CreateProcess(
-		appNamePtr,
-		cmdLinePtr,
+		&appNameUTF16[0],
+		&cmdLineUTF16[0],
 		nil,
 		nil,
 		true,
 		creationFlags,
 		envPtr,
-		dirPtr,
+		&dirUTF16[0],
 		&siEx.StartupInfo,
 		&pi,
 	)
+
+	// Explicitly keep all syscall backing buffers and attribute structures alive across CreateProcess (R2-I03).
+	runtime.KeepAlive(appNameUTF16)
+	runtime.KeepAlive(cmdLineUTF16)
+	runtime.KeepAlive(dirUTF16)
+	runtime.KeepAlive(envBlock)
+	runtime.KeepAlive(&inheritList)
+	runtime.KeepAlive(&jobList)
+	runtime.KeepAlive(&siEx)
+	runtime.KeepAlive(attrList)
 
 	attrList.Delete()
 	_ = nulIn.Close()
@@ -328,11 +505,34 @@ func startPinnedExecProcess(
 		return nil, protoErr(CodeExecFailed, "CreateProcessW %q: %v", program, createErr)
 	}
 	_ = windows.CloseHandle(pi.Thread)
+
+	// Duplicate a dedicated handle exclusively for wait() so terminate()/close()
+	// can NEVER close a HANDLE while WaitForSingleObject is waiting on it (R2-I03).
+	var waitHandle windows.Handle
+	currProc := windows.CurrentProcess()
+	dupErr := windows.DuplicateHandle(
+		currProc,
+		pi.Process,
+		currProc,
+		&waitHandle,
+		windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION,
+		false,
+		0,
+	)
+	if dupErr != nil {
+		_ = windows.TerminateJobObject(job, 1)
+		_ = windows.CloseHandle(pi.Process)
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return nil, protoErr(CodeExecFailed, "DuplicateHandle for process wait: %v", dupErr)
+	}
+
 	closeJobOnErr = false
 
 	state := &winExecState{
-		job:     job,
-		process: pi.Process,
+		job:        job,
+		process:    pi.Process,
+		waitHandle: waitHandle,
 	}
 
 	return &startedExecProcess{
@@ -346,55 +546,52 @@ func startPinnedExecProcess(
 }
 
 type winExecState struct {
-	mu       sync.Mutex
-	termOnce sync.Once
-	job      windows.Handle
-	process  windows.Handle
-	waited   bool
-	exitCode int
-	waitErr  error
+	mu         sync.Mutex
+	termOnce   sync.Once
+	waitOnce   sync.Once
+	job        windows.Handle
+	process    windows.Handle
+	waitHandle windows.Handle
+	exitCode   int
+	waitErr    error
 }
 
+// wait owns waitHandle exclusively and closes it upon completion (R2-I03).
 func (s *winExecState) wait() (int, error) {
-	s.mu.Lock()
-	if s.waited {
-		code, err := s.exitCode, s.waitErr
-		s.mu.Unlock()
-		return code, err
-	}
-	proc := s.process
-	s.mu.Unlock()
-
-	if proc == 0 {
-		return 0, nil
-	}
-
-	exitCode := -1
-	var retErr error
-	ev, err := windows.WaitForSingleObject(proc, windows.INFINITE)
-	if err != nil {
-		retErr = fmt.Errorf("WaitForSingleObject: %w", err)
-	} else if ev != windows.WAIT_OBJECT_0 {
-		retErr = fmt.Errorf("WaitForSingleObject unexpected status %d", ev)
-	} else {
-		var code uint32
-		if err := windows.GetExitCodeProcess(proc, &code); err != nil {
-			retErr = fmt.Errorf("GetExitCodeProcess: %w", err)
-		} else {
-			exitCode = int(code)
+	s.waitOnce.Do(func() {
+		wh := s.waitHandle
+		if wh == 0 {
+			return
 		}
-	}
+		defer func() {
+			_ = windows.CloseHandle(wh)
+		}()
+
+		exitCode := -1
+		var retErr error
+		ev, err := windows.WaitForSingleObject(wh, windows.INFINITE)
+		if err != nil {
+			retErr = fmt.Errorf("WaitForSingleObject: %w", err)
+		} else if ev != windows.WAIT_OBJECT_0 {
+			retErr = fmt.Errorf("WaitForSingleObject unexpected status %d", ev)
+		} else {
+			var code uint32
+			if err := windows.GetExitCodeProcess(wh, &code); err != nil {
+				retErr = fmt.Errorf("GetExitCodeProcess: %w", err)
+			} else {
+				exitCode = int(code)
+			}
+		}
+
+		s.mu.Lock()
+		s.exitCode = exitCode
+		s.waitErr = retErr
+		s.mu.Unlock()
+	})
 
 	s.mu.Lock()
-	if s.process != 0 {
-		_ = windows.CloseHandle(s.process)
-		s.process = 0
-	}
-	s.waited = true
-	s.exitCode = exitCode
-	s.waitErr = retErr
-	s.mu.Unlock()
-	return exitCode, retErr
+	defer s.mu.Unlock()
+	return s.exitCode, s.waitErr
 }
 
 func (s *winExecState) terminate(_ time.Duration) {
@@ -462,20 +659,35 @@ func setWinHandleInheritable(f *os.File, inherit bool) error {
 	return windows.SetHandleInformation(windows.Handle(f.Fd()), windows.HANDLE_FLAG_INHERIT, flags)
 }
 
+// encodeWindowsEnvBlock produces a sorted, double-NUL terminated UTF-16
+// Windows environment block. When env is empty, returns []uint16{0, 0} so
+// CreateProcessW receives an explicit empty block instead of nil (R2-I04).
 func encodeWindowsEnvBlock(env []string) []uint16 {
-	if len(env) == 0 {
-		return nil
-	}
-	var out []uint16
+	filtered := make([]string, 0, len(env))
 	for _, entry := range env {
 		if entry == "" || strings.ContainsRune(entry, 0) {
 			continue
 		}
+		filtered = append(filtered, entry)
+	}
+	if len(filtered) == 0 {
+		return []uint16{0, 0}
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		ki, _, _ := strings.Cut(filtered[i], "=")
+		kj, _, _ := strings.Cut(filtered[j], "=")
+		return strings.ToUpper(ki) < strings.ToUpper(kj)
+	})
+	var out []uint16
+	for _, entry := range filtered {
 		u16, err := windows.UTF16FromString(entry)
 		if err != nil {
 			continue
 		}
 		out = append(out, u16...)
+	}
+	if len(out) == 0 {
+		return []uint16{0, 0}
 	}
 	out = append(out, 0)
 	return out

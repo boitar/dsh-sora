@@ -28,6 +28,7 @@ import {
   type WebServerLike,
 } from './dsh-types.ts'
 import { TurboHelperClient } from './engine/client.ts'
+import { GlobalConcurrencyPool } from './engine/dag.ts'
 import { PrivateSpillManager } from './output.ts'
 import {
   checkTurboBatchPermission,
@@ -44,6 +45,7 @@ export * from './dsh-types.ts'
 export * from './permissions.ts'
 export * from './output.ts'
 export * from './engine/client.ts'
+export * from './engine/linear-regex.ts'
 export * from './engine/node-fallback.ts'
 export * from './engine/dag.ts'
 export * from './web-digest.ts'
@@ -171,6 +173,7 @@ export interface TurboModePluginHandle {
   readonly helperClient: TurboHelperClient
   readonly webDigest: WebDigestService
   readonly spillManager: PrivateSpillManager
+  readonly concurrencyPool: GlobalConcurrencyPool
   readonly tools?: RegisteredTurboTools
   readonly readConfig: () => TurboModeConfigValues
   readonly dispose: () => Promise<void>
@@ -191,6 +194,7 @@ export function apply(
   })
   const spillManager = new PrivateSpillManager(config.spillDir)
   const webDigest = new WebDigestService()
+  const concurrencyPool = new GlobalConcurrencyPool(initial.maxParallel)
   const cleanups: Array<() => void> = []
   let disposePromise: Promise<void> | null = null
 
@@ -246,6 +250,7 @@ export function apply(
       helperClient,
       webDigest,
       spillManager,
+      concurrencyPool,
       lifecycleSignal: lifecycleController.signal,
     })
     cleanups.push(registeredTools.dispose)
@@ -365,6 +370,7 @@ export function apply(
     helperClient,
     webDigest,
     spillManager,
+    concurrencyPool,
     tools: registeredTools,
     readConfig,
     dispose: runDispose,
