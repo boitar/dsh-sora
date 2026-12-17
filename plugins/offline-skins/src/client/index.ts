@@ -4,32 +4,42 @@
  * - Removed from left sidebar (`sidebar.footer.action` removed completely).
  * - Registered in `settings.section` (`id: 'dsh-sora-offline-skins'`, `order: 220`)
  *   together with `settings.section.icon` (`id: 'dsh-sora-offline-skins'`).
- * - First-frame synchronous restore from `localStorage` prevents flash-of-white.
- * - Legacy removed image skins migrate smoothly to `light-default` / `dark-default`
- *   with a one-time notice.
- * - Live OKLab 4-color palette editor with rAF-throttled in-place CSS updates,
- *   WCAG contrast readout, "Hold to peek entire UI", Save/Reset, and automatic
- *   unsaved-draft rollback + toast on close.
+ * - Registers two `settings.general.item` controls:
+ *   1. Context meter display (`order: 25`)
+ *   2. Interface motion (`standard` / `off`, `order: 26`) with first-frame
+ *      synchronous `html[data-motion="off"]` enforcement.
+ * - Appearance page: 2 flagship hand-tuned cards (120px mini workbench previews)
+ *   + collapsible Classic 8 preset row (dot preview when collapsed; light/dark
+ *   grouped max-5-column responsive grid when expanded) + 5 polarity-adaptive
+ *   quick accents & Reset Default + focus-preserving 4-color OKLab live palette
+ *   editor (5-pair WCAG check, red-border invalid hex hint, hold-to-preview,
+ *   auto-revert unsaved draft + toast) + offline background image (4–40% opacity)
+ *   + local JSON skin extensions.
  *
  * @module @dsh-sora/dsh-offline-skins/client
  */
 
 import {
+  QUICK_ACCENT_PRESETS,
   contrastRatio,
   derivePaletteTokens,
   hexToHsl,
   hslToHex,
   normalizeHex,
+  resolveQuickAccent,
   validateCorePalette,
   wcagGrade,
   type CorePalette,
   type DerivedPaletteTokens,
+  type MotionPreference,
   type ThemeAppearance,
 } from '../color-engine.ts'
 import {
   BUILTIN_THEMES,
   CUSTOM_THEME_ID,
   DEFAULT_DARK_THEME_ID,
+  DEFAULT_LIGHT_THEME_ID,
+  FLAGSHIP_THEME_IDS,
   getBuiltinThemeById,
   resolveMigratedThemeId,
   type BuiltinThemeDefinition,
@@ -50,6 +60,16 @@ import {
   type ContextMeterDisplayMode,
 } from './context-meter-pref.ts'
 import {
+  MOTION_SETTING_ID,
+  MOTION_SETTING_ORDER,
+  applyMotionPreferenceToDocument,
+  normalizeMotionPreference,
+  readMotionPreference,
+  subscribeMotionPreference,
+  writeMotionPreference,
+  type MotionDocumentLike,
+} from './motion-pref.ts'
+import {
   API_BACKGROUND_CURRENT_URL,
   applyBuiltinTheme,
   applyCustomBackgroundToDocument,
@@ -65,6 +85,7 @@ export { OFFLINE_SKINS_MESSAGES, resolveLocale, t } from './locales.ts'
 export * from '../color-engine.ts'
 export * from '../themes.ts'
 export * from './context-meter-pref.ts'
+export * from './motion-pref.ts'
 export * from './theme-color.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
@@ -121,6 +142,7 @@ export interface StoredClientAppearance {
   readonly activeThemeId: string
   readonly customPalette: CorePalette | null
   readonly background?: ClientCustomBackground | null
+  readonly motion?: MotionPreference
   readonly migrationNotice?: {
     readonly fromId: string
     readonly toId: string
@@ -207,8 +229,9 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
 
 export function readStoredAppearance(storage: StorageLike | null = getLocalStorage()): StoredClientAppearance {
   if (!storage) {
-    return { version: 2, activeThemeId: DEFAULT_DARK_THEME_ID, customPalette: null }
+    return { version: 2, activeThemeId: DEFAULT_DARK_THEME_ID, customPalette: null, motion: 'standard' }
   }
+  const storedMotion = readMotionPreference(storage, STORAGE_KEY_V2)
   // 1. Check v2 storage first
   try {
     const rawV2 = storage.getItem(STORAGE_KEY_V2)
@@ -221,11 +244,12 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         if (checked.ok) customPalette = checked.palette
       }
       const background = parseClientBackground(parsed.background)
+      const motion = parsed.motion === 'off' || parsed.motion === 'standard' ? parsed.motion : storedMotion
       if (id === CUSTOM_THEME_ID && customPalette) {
-        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette, background }
+        return { version: 2, activeThemeId: CUSTOM_THEME_ID, customPalette, background, motion }
       }
       if (id.startsWith('local-')) {
-        return { version: 2, activeThemeId: id, customPalette, background }
+        return { version: 2, activeThemeId: id, customPalette, background, motion }
       }
       const migrated = resolveMigratedThemeId(id)
       const notice = migrated.migratedFromRemovedSkin && migrated.originalId
@@ -236,6 +260,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         activeThemeId: migrated.themeId,
         customPalette,
         background,
+        motion,
         ...(notice ? { migrationNotice: notice } : {}),
       }
     }
@@ -255,6 +280,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         version: 2,
         activeThemeId: migrated.themeId,
         customPalette: null,
+        motion: storedMotion,
         migrationNotice:
           parsed.kind === 'skin' || migrated.migratedFromRemovedSkin
             ? { fromId: parsed.id ?? 'legacy-skin', toId: migrated.themeId }
@@ -267,7 +293,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
     // ignore corrupt v1
   }
 
-  return { version: 2, activeThemeId: DEFAULT_DARK_THEME_ID, customPalette: null }
+  return { version: 2, activeThemeId: DEFAULT_DARK_THEME_ID, customPalette: null, motion: storedMotion }
 }
 
 export function writeStoredAppearance(
@@ -276,6 +302,7 @@ export function writeStoredAppearance(
 ): void {
   if (!storage) return
   try {
+    const motion = normalizeMotionPreference(state.motion ?? readMotionPreference(storage))
     storage.setItem(
       STORAGE_KEY_V2,
       JSON.stringify({
@@ -283,6 +310,7 @@ export function writeStoredAppearance(
         activeThemeId: state.activeThemeId,
         customPalette: state.customPalette,
         background: state.background ?? null,
+        motion,
         ...(state.migrationNotice ? { migrationNotice: state.migrationNotice } : {}),
       }),
     )
@@ -310,6 +338,9 @@ function applyStoredToDocument(
     applyBuiltinTheme(doc, state.activeThemeId)
   }
   applyCustomBackgroundToDocument(doc, state.background ?? null)
+  if (state.motion) {
+    applyMotionPreferenceToDocument(doc as unknown as MotionDocumentLike, state.motion)
+  }
 }
 
 function showFloatingToast(doc: Document | undefined, message: string): void {
@@ -324,10 +355,10 @@ function showFloatingToast(doc: Document | undefined, message: string): void {
   toast.style.zIndex = '10200'
   toast.style.padding = '8px 14px'
   toast.style.borderRadius = '10px'
-  toast.style.fontSize = '12.5px'
-  toast.style.background = 'var(--dsw-alias-toast-bg, #18181b)'
+  toast.style.fontSize = '12px'
+  toast.style.background = 'var(--dsw-alias-toast-bg, #1c1b19)'
   toast.style.color = 'var(--dsw-alias-label-primary-inverted, #ffffff)'
-  toast.style.boxShadow = '0 8px 24px rgba(0,0,0,0.24)'
+  toast.style.boxShadow = '0 6px 16px rgba(0,0,0,0.22)'
   doc.body.appendChild(toast)
   setTimeout(() => {
     try {
@@ -338,17 +369,27 @@ function showFloatingToast(doc: Document | undefined, message: string): void {
   }, 3200)
 }
 
+function sameCorePalette(a: CorePalette, b: CorePalette): boolean {
+  return (
+    a.appearance === b.appearance &&
+    a.bg.toLowerCase() === b.bg.toLowerCase() &&
+    a.bgElevated.toLowerCase() === b.bgElevated.toLowerCase() &&
+    a.fg.toLowerCase() === b.fg.toLowerCase() &&
+    a.accent.toLowerCase() === b.accent.toLowerCase()
+  )
+}
+
 export const UI_CSS = `
 .dsh-os-wrap {
   display: flex;
   flex-direction: column;
-  gap: 18px;
-  color: var(--dsw-alias-label-primary, #18181b);
+  gap: 16px;
+  color: var(--dsw-alias-label-primary, #1c1b19);
   font-size: 13px;
 }
 .dsh-os-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
@@ -358,14 +399,251 @@ export const UI_CSS = `
   font-size: 16px;
   font-weight: 600;
 }
-.dsh-os-bg-card {
+.dsh-os-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-tertiary, #71717a);
+  margin: 0 0 8px 0;
+  letter-spacing: 0.02em;
+}
+.dsh-os-flagship-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+@media (max-width: 480px) {
+  .dsh-os-flagship-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.dsh-os-flagship-card {
+  appearance: none;
+  text-align: left;
+  padding: 0;
   border-radius: 12px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
-  background: var(--dsw-alias-bg-layer-1, transparent);
-  padding: 13px 14px;
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.22));
+  background: var(--dsw-alias-bg-layer-2, transparent);
+  color: inherit;
+  cursor: pointer;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 11px;
+}
+.dsh-os-flagship-card:hover {
+  border-color: var(--dsh-line-2, rgba(128,128,128,0.4));
+}
+.dsh-os-flagship-card[data-active="true"] {
+  border-color: var(--dsh-accent, #2f5bd8);
+  box-shadow: 0 0 0 2px var(--dsh-accent-soft, rgba(47,91,216,0.2));
+}
+.dsh-os-mini-preview {
+  height: 120px;
+  display: grid;
+  grid-template-columns: 32% minmax(0, 1fr);
+  border-bottom: 1px solid var(--dsh-line, rgba(128,128,128,0.18));
+  overflow: hidden;
+  user-select: none;
+}
+.dsh-os-mini-side {
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dsh-os-mini-brand {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 4px;
+}
+.dsh-os-mini-logo {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  flex: none;
+}
+.dsh-os-mini-bar {
+  height: 5px;
+  border-radius: 3px;
+}
+.dsh-os-mini-main {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+.dsh-os-mini-flow {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dsh-os-mini-bubble {
+  align-self: flex-end;
+  width: 58%;
+  height: 16px;
+  border-radius: 7px 7px 2px 7px;
+  padding: 4px 6px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+}
+.dsh-os-mini-reply {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dsh-os-mini-code {
+  height: 18px;
+  border-radius: 4px;
+  padding: 0 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.dsh-os-mini-composer {
+  height: 22px;
+  border-radius: 7px;
+  padding: 0 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.dsh-os-mini-send {
+  width: 20px;
+  height: 12px;
+  border-radius: 4px;
+}
+.dsh-os-flagship-foot {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.dsh-os-flagship-desc {
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dsh-os-classic-box {
+  border-radius: 10px;
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.22));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  overflow: hidden;
+}
+.dsh-os-classic-toggle {
+  appearance: none;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  padding: 10px 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.dsh-os-classic-toggle:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.08));
+}
+.dsh-os-classic-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.dsh-os-dot-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.dsh-os-dot {
+  width: 11px;
+  height: 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(128,128,128,0.35);
+  box-sizing: border-box;
+  flex: none;
+}
+.dsh-os-classic-body {
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--dsh-line, rgba(128,128,128,0.18));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  container-type: inline-size;
+}
+.dsh-os-classic-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 8px;
+}
+@container (max-width: 560px) {
+  .dsh-os-classic-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container (max-width: 360px) {
+  .dsh-os-classic-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.dsh-os-accent-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.22));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+}
+.dsh-os-accent-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dsh-os-accent-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--dsw-alias-label-primary, inherit);
+}
+.dsh-os-accent-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.dsh-os-accent-dot {
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+.dsh-os-accent-dot[data-active="true"] {
+  box-shadow: 0 0 0 2px var(--dsh-bg, #ffffff), 0 0 0 4px var(--dsh-accent, #2f5bd8);
+}
+.dsh-os-bg-card {
+  border-radius: 10px;
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 .dsh-os-bg-head {
   display: flex;
@@ -402,7 +680,7 @@ export const UI_CSS = `
   height: 74px;
   border-radius: 8px;
   object-fit: cover;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.24));
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.24));
   background: var(--dsw-alias-bg-base, transparent);
   display: block;
 }
@@ -434,7 +712,7 @@ export const UI_CSS = `
 .dsh-os-bg-error {
   margin: 0;
   font-size: 11.5px;
-  color: #dc2626;
+  color: var(--dsh-danger, #c0392f);
 }
 .dsh-os-notice {
   display: flex;
@@ -444,50 +722,41 @@ export const UI_CSS = `
   padding: 9px 12px;
   border-radius: 9px;
   font-size: 12.5px;
-  background: color-mix(in srgb, var(--dsh-accent, #2b5ce6) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--dsh-accent, #2b5ce6) 28%, transparent);
-}
-.dsh-os-group-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--dsw-alias-label-tertiary, #71717a);
-  margin: 0 0 8px 0;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
+  background: var(--dsh-accent-soft, rgba(47,91,216,0.1));
+  border: 1px solid var(--dsh-accent, #2f5bd8);
 }
 .dsh-os-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
   gap: 8px;
 }
 .dsh-os-card {
   appearance: none;
   text-align: left;
-  padding: 9px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
-  background: var(--dsw-alias-bg-layer-1, transparent);
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.2));
+  background: var(--dsw-alias-bg-layer-2, transparent);
   color: inherit;
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  gap: 6px;
 }
 .dsh-os-card:hover {
-  border-color: color-mix(in srgb, var(--dsh-fg, #888) 32%, transparent);
+  border-color: var(--dsh-line-2, rgba(128,128,128,0.36));
 }
 .dsh-os-card[data-active="true"] {
-  border-color: var(--dsh-accent, #2b5ce6);
-  box-shadow: 0 0 0 1px var(--dsh-accent, #2b5ce6);
+  border-color: var(--dsh-accent, #2f5bd8);
+  box-shadow: 0 0 0 1px var(--dsh-accent, #2f5bd8);
 }
 .dsh-os-swatches {
   display: flex;
-  gap: 4px;
-  height: 18px;
-  border-radius: 5px;
+  gap: 3px;
+  height: 16px;
+  border-radius: 4px;
   overflow: hidden;
-  border: 1px solid rgba(128,128,128,0.2);
+  border: 1px solid rgba(128,128,128,0.22);
 }
 .dsh-os-swatches span {
   flex: 1 1 0;
@@ -497,20 +766,27 @@ export const UI_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 550;
+  min-width: 0;
+}
+.dsh-os-card-head > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .dsh-os-badge {
   font-size: 10px;
-  padding: 1px 5px;
+  padding: 1px 6px;
   border-radius: 999px;
-  background: var(--dsh-accent, #2b5ce6);
+  background: var(--dsh-accent, #2f5bd8);
   color: var(--dsh-accent-fg, #ffffff);
   font-weight: 600;
+  flex: none;
 }
 .dsh-os-editor {
-  border-radius: 12px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
+  border-radius: 10px;
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.2));
   background: var(--dsw-alias-bg-layer-1, transparent);
   padding: 14px;
   display: flex;
@@ -543,7 +819,7 @@ export const UI_CSS = `
 .dsh-os-color-row {
   padding: 8px 10px;
   border-radius: 8px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.18));
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.18));
   background: var(--dsw-alias-bg-base, transparent);
   display: flex;
   flex-direction: column;
@@ -584,11 +860,19 @@ export const UI_CSS = `
   height: 24px;
   padding: 0 6px;
   border-radius: 5px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.28));
+  border: 1px solid var(--dsh-line-2, rgba(128,128,128,0.3));
   background: var(--dsw-alias-bg-layer-1, transparent);
   color: inherit;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11.5px;
+}
+.dsh-os-hex-input[data-invalid="true"] {
+  border-color: var(--dsh-danger, #c0392f);
+  outline: 1px solid var(--dsh-danger, #c0392f);
+}
+.dsh-os-hex-err {
+  font-size: 11px;
+  color: var(--dsh-danger, #c0392f);
 }
 .dsh-os-sliders {
   display: flex;
@@ -674,19 +958,19 @@ export const UI_CSS = `
 }
 .dsh-os-grade[data-grade="AAA"],
 .dsh-os-grade[data-grade="AA"] {
-  background: rgba(22, 163, 74, 0.16);
-  color: #16a34a;
+  background: var(--dsh-ok-soft, rgba(47, 125, 79, 0.14));
+  color: var(--dsh-ok, #2f7d4f);
 }
 .dsh-os-grade[data-grade="LOW"] {
-  background: rgba(220, 38, 38, 0.16);
-  color: #dc2626;
+  background: var(--dsh-danger-soft, rgba(192, 57, 47, 0.14));
+  color: var(--dsh-danger, #c0392f);
 }
 .dsh-os-btn {
   appearance: none;
-  height: 30px;
-  padding: 0 11px;
+  height: 28px;
+  padding: 0 10px;
   border-radius: 7px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.28));
+  border: 1px solid var(--dsh-line-2, rgba(128,128,128,0.28));
   background: var(--dsw-alias-bg-base, transparent);
   color: inherit;
   font-size: 12px;
@@ -700,19 +984,19 @@ export const UI_CSS = `
   background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
 }
 .dsh-os-btn-primary {
-  background: var(--dsh-accent, #2b5ce6);
+  background: var(--dsh-accent, #2f5bd8);
   color: var(--dsh-accent-fg, #ffffff);
   border-color: transparent;
 }
 .dsh-os-btn-primary:hover {
   opacity: 0.92;
-  background: var(--dsh-accent, #2b5ce6);
+  background: var(--dsh-accent, #2f5bd8);
 }
 .dsh-os-seg {
   display: inline-flex;
   border-radius: 7px;
   padding: 2px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.24));
+  border: 1px solid var(--dsh-line-2, rgba(128,128,128,0.24));
   background: var(--dsw-alias-bg-base, transparent);
 }
 .dsh-os-seg button {
@@ -726,21 +1010,21 @@ export const UI_CSS = `
   cursor: pointer;
 }
 .dsh-os-seg button[data-active="true"] {
-  background: var(--dsh-accent, #2b5ce6);
+  background: var(--dsh-accent, #2f5bd8);
   color: var(--dsh-accent-fg, #ffffff);
 }
 .dsh-os-select {
   height: 28px;
   padding: 0 8px;
   border-radius: 6px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.26));
+  border: 1px solid var(--dsh-line-2, rgba(128,128,128,0.26));
   background: var(--dsw-alias-bg-base, transparent);
   color: inherit;
   font-size: 12px;
 }
 .dsh-os-details {
   border-radius: 10px;
-  border: 1px solid var(--dsh-border, rgba(128,128,128,0.2));
+  border: 1px solid var(--dsh-line, rgba(128,128,128,0.2));
   padding: 10px 12px;
 }
 .dsh-os-details summary {
@@ -760,15 +1044,16 @@ export const UI_CSS = `
   justify-content: space-between;
   gap: 24px;
   padding: 16px 0;
-  border-bottom: 0.5px solid var(--dsw-alias-border-l2, var(--dsh-border, rgba(128,128,128,0.2)));
+  border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l2, rgba(128,128,128,0.2)));
 }
 .dsh-os-general-row-text {
   min-width: 0;
   flex: 1 1 auto;
 }
 .dsh-os-general-row-title {
-  font-size: 14px;
+  font-size: 13px;
   line-height: 20px;
+  font-weight: 500;
   color: var(--dsw-alias-label-primary, inherit);
 }
 .dsh-os-general-row-desc {
@@ -828,7 +1113,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     )
     const initialDraftPalette = React.useMemo((): CorePalette => {
       if (savedState.customPalette) return savedState.customPalette
-      const activePreset = getBuiltinThemeById(savedState.activeThemeId) ?? BUILTIN_THEMES[4]
+      const activePreset = getBuiltinThemeById(savedState.activeThemeId) ?? getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
       return {
         appearance: activePreset.appearance,
         bg: activePreset.bg,
@@ -845,6 +1130,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       fg: initialDraftPalette.fg,
       accent: initialDraftPalette.accent,
     })
+    const [classicOpen, setClassicOpen] = React.useState(false)
     const [dirty, setDirty] = React.useState(false)
     const [saving, setSaving] = React.useState(false)
     const [savedFlash, setSavedFlash] = React.useState(false)
@@ -901,6 +1187,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               activeThemeId?: string
               customPalette?: CorePalette | null
               background?: unknown
+              motion?: unknown
             }
             if (hostState && typeof hostState.activeThemeId === 'string') {
               let nextBg = parseClientBackground(hostState.background)
@@ -918,11 +1205,16 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 }
               }
               if (cancelled) return
+              const nextMotion: MotionPreference =
+                hostState.motion === 'off' || hostState.motion === 'standard'
+                  ? hostState.motion
+                  : (savedStateRef.current.motion ?? readMotionPreference())
               const merged: StoredClientAppearance = {
                 version: 2,
                 activeThemeId: hostState.activeThemeId,
                 customPalette: hostState.customPalette ?? null,
                 background: nextBg,
+                motion: nextMotion,
                 migrationNotice: savedStateRef.current.migrationNotice ?? null,
               }
               setSavedState(merged)
@@ -969,7 +1261,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
     }, [locale])
 
-    // Live rAF-throttled in-place CSS preview during palette editing
+    // Live rAF-throttled in-place CSS variable update (never unmounts pickers or loses focus)
     const scheduleLivePreview = React.useCallback((nextPalette: CorePalette) => {
       if (typeof document === 'undefined') return
       const run = () => {
@@ -987,11 +1279,13 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     }, [])
 
     const persistState = React.useCallback(async (next: StoredClientAppearance) => {
-      setSavedState(next)
-      savedStateRef.current = next
-      writeStoredAppearance(next)
+      const motion = normalizeMotionPreference(next.motion ?? readMotionPreference())
+      const withMotion: StoredClientAppearance = { ...next, motion }
+      setSavedState(withMotion)
+      savedStateRef.current = withMotion
+      writeStoredAppearance(withMotion)
       if (typeof document !== 'undefined') {
-        applyStoredToDocument(document as unknown as DocumentLike, next, localThemesRef.current)
+        applyStoredToDocument(document as unknown as DocumentLike, withMotion, localThemesRef.current)
       }
       if (typeof fetch !== 'function') return
       setSaving(true)
@@ -1001,23 +1295,30 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           credentials: 'same-origin',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
-            activeThemeId: next.activeThemeId,
-            customPalette: next.customPalette,
-            ...(next.background
+            activeThemeId: withMotion.activeThemeId,
+            customPalette: withMotion.customPalette,
+            motion,
+            ...(withMotion.background
               ? {
                   background: {
-                    opacity: next.background.opacity,
-                    blurPx: next.background.blurPx,
-                    surfaceOpacity: next.background.surfaceOpacity,
+                    opacity: withMotion.background.opacity,
+                    blurPx: withMotion.background.blurPx,
+                    surfaceOpacity: withMotion.background.surfaceOpacity,
                   },
                 }
               : {}),
           }),
         })
         if (resp.ok) {
-          const confirmed = (await resp.json()) as { background?: unknown }
+          const confirmed = (await resp.json()) as { background?: unknown; motion?: unknown }
           const confirmedBg = parseClientBackground(confirmed.background)
-          const reconciled: StoredClientAppearance = { ...next, background: confirmedBg }
+          const confirmedMotion =
+            confirmed.motion === 'off' || confirmed.motion === 'standard' ? confirmed.motion : motion
+          const reconciled: StoredClientAppearance = {
+            ...withMotion,
+            background: confirmedBg,
+            motion: confirmedMotion,
+          }
           setSavedState(reconciled)
           savedStateRef.current = reconciled
           setBgDraft(confirmedBg)
@@ -1049,10 +1350,68 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           activeThemeId: id,
           customPalette: savedStateRef.current.customPalette,
           background: savedStateRef.current.background ?? null,
+          motion: savedStateRef.current.motion ?? readMotionPreference(),
           migrationNotice: null,
         })
       },
       [persistState],
+    )
+
+    const selectQuickAccent = React.useCallback(
+      (baseLightHex: string) => {
+        const activeBuiltin = getBuiltinThemeById(savedStateRef.current.activeThemeId)
+        const basePalette: CorePalette = dirtyRef.current
+          ? draftPalette
+          : savedStateRef.current.activeThemeId === CUSTOM_THEME_ID && savedStateRef.current.customPalette
+            ? savedStateRef.current.customPalette
+            : activeBuiltin
+              ? {
+                  appearance: activeBuiltin.appearance,
+                  bg: activeBuiltin.bg,
+                  bgElevated: activeBuiltin.bgElevated,
+                  fg: activeBuiltin.fg,
+                  accent: activeBuiltin.accent,
+                }
+              : draftPalette
+
+        const resolvedAccent = resolveQuickAccent(baseLightHex, basePalette.appearance, basePalette.bg)
+        const nextPalette: CorePalette = { ...basePalette, accent: resolvedAccent }
+
+        setDirty(false)
+        dirtyRef.current = false
+        setDraftPalette(nextPalette)
+        setHexInputs({
+          bg: nextPalette.bg,
+          bgElevated: nextPalette.bgElevated,
+          fg: nextPalette.fg,
+          accent: nextPalette.accent,
+        })
+
+        // If the resulting 4-color palette matches a builtin preset (e.g. flagship ink-blue),
+        // activate that builtin directly so hand-tuned tokens remain active.
+        const matchingBuiltin = BUILTIN_THEMES.find((bt) => sameCorePalette(bt, nextPalette))
+        if (matchingBuiltin) {
+          void persistState({
+            version: 2,
+            activeThemeId: matchingBuiltin.id,
+            customPalette: savedStateRef.current.customPalette,
+            background: savedStateRef.current.background ?? null,
+            motion: savedStateRef.current.motion ?? readMotionPreference(),
+            migrationNotice: null,
+          })
+          return
+        }
+
+        void persistState({
+          version: 2,
+          activeThemeId: CUSTOM_THEME_ID,
+          customPalette: nextPalette,
+          background: savedStateRef.current.background ?? null,
+          motion: savedStateRef.current.motion ?? readMotionPreference(),
+          migrationNotice: null,
+        })
+      },
+      [draftPalette, persistState],
     )
 
     const updateDraftColor = React.useCallback(
@@ -1117,6 +1476,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         activeThemeId: CUSTOM_THEME_ID,
         customPalette: draftPalette,
         background: savedStateRef.current.background ?? null,
+        motion: savedStateRef.current.motion ?? readMotionPreference(),
         migrationNotice: null,
       })
     }, [draftPalette, persistState])
@@ -1160,6 +1520,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           body: JSON.stringify({
             activeThemeId: next.activeThemeId,
             customPalette: next.customPalette,
+            motion: next.motion ?? readMotionPreference(),
             background: {
               opacity: targetBg.opacity,
               blurPx: targetBg.blurPx,
@@ -1224,6 +1585,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             activeThemeId?: string
             customPalette?: CorePalette | null
             background?: unknown
+            motion?: unknown
           }
           const nextBg = parseClientBackground(updated.background)
           const merged: StoredClientAppearance = {
@@ -1237,6 +1599,10 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 ? updated.customPalette
                 : savedStateRef.current.customPalette,
             background: nextBg,
+            motion:
+              updated.motion === 'off' || updated.motion === 'standard'
+                ? updated.motion
+                : savedStateRef.current.motion,
             migrationNotice: savedStateRef.current.migrationNotice ?? null,
           }
           setSavedState(merged)
@@ -1301,7 +1667,9 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     }, [])
 
     const handleResetDefault = React.useCallback(() => {
-      const def = getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
+      const targetId =
+        draftPalette.appearance === 'light' ? DEFAULT_LIGHT_THEME_ID : DEFAULT_DARK_THEME_ID
+      const def = getBuiltinThemeById(targetId) ?? getBuiltinThemeById(DEFAULT_DARK_THEME_ID)!
       selectPresetOrLocal(def.id, {
         appearance: def.appearance,
         bg: def.bg,
@@ -1309,7 +1677,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         fg: def.fg,
         accent: def.accent,
       })
-    }, [selectPresetOrLocal])
+    }, [draftPalette.appearance, selectPresetOrLocal])
 
     // Hold to peek entire UI (sets html[data-dsh-peek-shell="true"] while pointer held)
     const startPeek = React.useCallback(() => {
@@ -1336,18 +1704,134 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       [draftPalette],
     )
 
-    const ratios = React.useMemo(
-      () => ({
-        fgBg: contrastRatio(derived.fg, derived.bg),
-        mutedBg: contrastRatio(derived.fgMuted, derived.bg),
-        accentBtn: contrastRatio(derived.accentFg, derived.accent),
-      }),
+    const wcagChecks = React.useMemo(
+      (): ReadonlyArray<readonly [OfflineSkinsLocaleKey, number, 3 | 4.5]> => [
+        ['editor.contrastFgBg', contrastRatio(derived.fg, derived.bg), 4.5],
+        ['editor.contrastMutedBg', contrastRatio(derived.fg2, derived.bg), 4.5],
+        ['editor.contrastFg3Bg', contrastRatio(derived.fg3, derived.bg), 3],
+        ['editor.contrastAccent', contrastRatio(derived.accentFg, derived.accent), 4.5],
+        ['editor.contrastAccentBg', contrastRatio(derived.accent, derived.bg), 3],
+      ],
       [derived],
     )
-    const allPassAa = ratios.fgBg >= 4.5 && ratios.mutedBg >= 4.5 && ratios.accentBtn >= 4.5
+    const allPassWcag = wcagChecks.every(([, ratio, minAa]) => ratio >= minAa)
 
-    const lightPresets = BUILTIN_THEMES.filter((x) => x.appearance === 'light')
-    const darkPresets = BUILTIN_THEMES.filter((x) => x.appearance === 'dark')
+    const flagshipThemes = FLAGSHIP_THEME_IDS.map((id) => getBuiltinThemeById(id)!).filter(Boolean)
+    const classicThemes = BUILTIN_THEMES.filter((x) => !x.flagship)
+    const classicLightPresets = classicThemes.filter((x) => x.appearance === 'light')
+    const classicDarkPresets = classicThemes.filter((x) => x.appearance === 'dark')
+    const activeClassicTheme = !dirty
+      ? classicThemes.find((x) => x.id === savedState.activeThemeId) ?? null
+      : null
+
+    const renderFlagshipCard = (theme: BuiltinThemeDefinition) => {
+      const active = !dirty && savedState.activeThemeId === theme.id
+      const tk = theme.tokens
+      const bubbleBg = theme.appearance === 'light' ? tk.sunken : tk.raised
+      return React.createElement(
+        'button',
+        {
+          key: theme.id,
+          type: 'button',
+          className: 'dsh-os-flagship-card',
+          'data-flagship-card': theme.id,
+          'data-active': active ? 'true' : undefined,
+          onClick: () =>
+            selectPresetOrLocal(theme.id, {
+              appearance: theme.appearance,
+              bg: theme.bg,
+              bgElevated: theme.bgElevated,
+              fg: theme.fg,
+              accent: theme.accent,
+            }),
+        },
+        React.createElement(
+          'div',
+          {
+            className: 'dsh-os-mini-preview',
+            style: { background: tk.bg, borderBottomColor: tk.line },
+          },
+          // Mini sidebar
+          React.createElement(
+            'div',
+            {
+              className: 'dsh-os-mini-side',
+              style: { background: tk.side, borderRight: `1px solid ${tk.line}` },
+            },
+            React.createElement(
+              'div',
+              { className: 'dsh-os-mini-brand' },
+              React.createElement('span', { className: 'dsh-os-mini-logo', style: { background: tk.fg } }),
+              React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '52%', background: tk.fg2 } }),
+            ),
+            React.createElement('span', {
+              className: 'dsh-os-mini-bar',
+              style: { width: '84%', height: '14px', borderRadius: '4px', background: tk.active },
+            }),
+            React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '70%', background: tk.line2 } }),
+            React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '60%', background: tk.line } }),
+          ),
+          // Mini main conversation pane
+          React.createElement(
+            'div',
+            { className: 'dsh-os-mini-main', style: { background: tk.bg } },
+            React.createElement(
+              'div',
+              { className: 'dsh-os-mini-flow' },
+              React.createElement(
+                'div',
+                {
+                  className: 'dsh-os-mini-bubble',
+                  style: { background: bubbleBg, border: `1px solid ${tk.line}` },
+                },
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '78%', background: tk.fg2 } }),
+              ),
+              React.createElement(
+                'div',
+                { className: 'dsh-os-mini-reply' },
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '88%', background: tk.fg } }),
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '66%', background: tk.fg2 } }),
+              ),
+              React.createElement(
+                'div',
+                {
+                  className: 'dsh-os-mini-code',
+                  style: { background: tk.sunken, border: `1px solid ${tk.line}` },
+                },
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '16%', background: tk.fg3 } }),
+                React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '48%', background: tk.accentText } }),
+              ),
+            ),
+            React.createElement(
+              'div',
+              {
+                className: 'dsh-os-mini-composer',
+                style: { background: tk.raised, border: `1px solid ${tk.line2}` },
+              },
+              React.createElement('span', { className: 'dsh-os-mini-bar', style: { width: '42%', background: tk.fg3 } }),
+              React.createElement('span', { className: 'dsh-os-mini-send', style: { background: tk.accent } }),
+            ),
+          ),
+        ),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-flagship-foot' },
+          React.createElement(
+            'div',
+            { className: 'dsh-os-card-head' },
+            React.createElement('span', null, locale === 'zh' ? theme.nameZh : theme.name),
+            active
+              ? React.createElement('span', { className: 'dsh-os-badge' }, t(locale, 'panel.activeBadge'))
+              : null,
+          ),
+          React.createElement(
+            'div',
+            { className: 'dsh-os-flagship-desc' },
+            locale === 'zh' ? theme.descriptionZh : theme.description,
+          ),
+        ),
+      )
+    }
 
     const renderPresetCard = (theme: BuiltinThemeDefinition) => {
       const active = !dirty && savedState.activeThemeId === theme.id
@@ -1357,6 +1841,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           key: theme.id,
           type: 'button',
           className: 'dsh-os-card',
+          'data-classic-card': theme.id,
           'data-active': active ? 'true' : undefined,
           onClick: () =>
             selectPresetOrLocal(theme.id, {
@@ -1394,11 +1879,11 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     ]
 
     const derivedChips: ReadonlyArray<readonly [string, string]> = [
-      ['surface', derived.surface],
-      ['fgMuted', derived.fgMuted],
-      ['border', derived.border],
-      ['codeBg', derived.codeBg],
-      ['accentFg', derived.accentFg],
+      ['raised', derived.raised],
+      ['sunken', derived.sunken],
+      ['line', derived.line],
+      ['fg2', derived.fg2],
+      ['accentSoft', derived.accentSoft],
     ]
 
     return React.createElement(
@@ -1418,6 +1903,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           {
             type: 'button',
             className: 'dsh-os-btn',
+            'data-peek-hold': 'true',
             onPointerDown: startPeek,
           },
           t(locale, 'panel.peekHold'),
@@ -1453,23 +1939,120 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           )
         : null,
 
-      // Light presets (4)
+      // Flagship Dual Cards (120px mini previews)
       React.createElement(
         'div',
         null,
-        React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.lightGroup')),
-        React.createElement('div', { className: 'dsh-os-grid' }, ...lightPresets.map(renderPresetCard)),
+        React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.flagshipGroup')),
+        React.createElement('div', { className: 'dsh-os-flagship-grid' }, ...flagshipThemes.map(renderFlagshipCard)),
       ),
 
-      // Dark presets (6)
+      // Classic 8 Presets Collapsible Row
       React.createElement(
         'div',
-        null,
-        React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.darkGroup')),
-        React.createElement('div', { className: 'dsh-os-grid' }, ...darkPresets.map(renderPresetCard)),
+        { className: 'dsh-os-classic-box', 'data-classic-presets': 'true' },
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-os-classic-toggle',
+            'data-classic-toggle': 'true',
+            'aria-expanded': classicOpen ? 'true' : 'false',
+            onClick: () => setClassicOpen((v) => !v),
+          },
+          React.createElement('span', null, t(locale, 'panel.classicSummary')),
+          React.createElement(
+            'span',
+            { className: 'dsh-os-classic-right' },
+            activeClassicTheme
+              ? React.createElement(
+                  'span',
+                  { className: 'dsh-os-badge' },
+                  locale === 'zh' ? activeClassicTheme.nameZh : activeClassicTheme.name,
+                )
+              : null,
+            !classicOpen
+              ? React.createElement(
+                  'span',
+                  { className: 'dsh-os-dot-strip', 'aria-hidden': 'true' },
+                  ...classicThemes.map((ct) =>
+                    React.createElement('span', {
+                      key: ct.id,
+                      className: 'dsh-os-dot',
+                      style: {
+                        background: `linear-gradient(135deg, ${ct.bg} 55%, ${ct.accent} 55%)`,
+                      },
+                    }),
+                  ),
+                )
+              : null,
+            React.createElement('span', { 'aria-hidden': 'true' }, classicOpen ? '▾' : '▸'),
+          ),
+        ),
+        classicOpen
+          ? React.createElement(
+              'div',
+              { className: 'dsh-os-classic-body' },
+              React.createElement(
+                'div',
+                null,
+                React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.classicLightGroup')),
+                React.createElement('div', { className: 'dsh-os-classic-grid' }, ...classicLightPresets.map(renderPresetCard)),
+              ),
+              React.createElement(
+                'div',
+                null,
+                React.createElement('div', { className: 'dsh-os-group-label' }, t(locale, 'panel.classicDarkGroup')),
+                React.createElement('div', { className: 'dsh-os-classic-grid' }, ...classicDarkPresets.map(renderPresetCard)),
+              ),
+            )
+          : null,
       ),
 
-      // Compact offline Custom Background Image card
+      // 5 Quick Accents & Reset Default
+      React.createElement(
+        'div',
+        { className: 'dsh-os-accent-bar', 'data-quick-accents': 'true' },
+        React.createElement(
+          'div',
+          { className: 'dsh-os-accent-group' },
+          React.createElement('span', { className: 'dsh-os-accent-label' }, t(locale, 'panel.accentLabel')),
+          React.createElement(
+            'div',
+            { className: 'dsh-os-accent-pills', role: 'group', 'aria-label': t(locale, 'panel.accentLabel') },
+            ...QUICK_ACCENT_PRESETS.map((preset) => {
+              const displayHex = resolveQuickAccent(preset.lightHex, draftPalette.appearance, draftPalette.bg)
+              const active = draftPalette.accent.toLowerCase() === displayHex.toLowerCase()
+              const labelKey = `accent.${preset.id}` as OfflineSkinsLocaleKey
+              const label = t(locale, labelKey)
+              return React.createElement('button', {
+                key: preset.id,
+                type: 'button',
+                className: 'dsh-os-accent-dot',
+                'data-quick-accent': preset.id,
+                'data-active': active ? 'true' : undefined,
+                'aria-label': label,
+                'aria-pressed': active ? 'true' : 'false',
+                title: `${label} (${displayHex})`,
+                style: { background: displayHex },
+                onClick: () => selectQuickAccent(preset.lightHex),
+              })
+            }),
+          ),
+        ),
+        React.createElement(
+          'button',
+          {
+            type: 'button',
+            className: 'dsh-os-btn',
+            'data-reset-default': 'true',
+            onClick: handleResetDefault,
+          },
+          t(locale, 'panel.resetDefault'),
+        ),
+      ),
+
+      // Compact offline Custom Background Image card (4%–40% opacity)
       React.createElement(
         'div',
         { className: 'dsh-os-bg-card', 'data-offline-bg-card': 'true' },
@@ -1488,7 +2071,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         React.createElement(
           'div',
           { className: 'dsh-os-bg-head' },
-          React.createElement('strong', { style: { fontSize: '13.5px' } }, t(locale, 'bg.title')),
+          React.createElement('strong', { style: { fontSize: '13px' } }, t(locale, 'bg.title')),
           bgDraft
             ? React.createElement(
                 'div',
@@ -1550,8 +2133,8 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                   React.createElement('span', null, t(locale, 'bg.opacity')),
                   React.createElement('input', {
                     type: 'range',
-                    min: 5,
-                    max: 45,
+                    min: 4,
+                    max: 40,
                     step: 1,
                     value: Math.round(bgDraft.opacity * 100),
                     onChange: (e: Event) => {
@@ -1609,14 +2192,14 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           : null,
       ),
 
-      // 4-Color OKLab Live Palette Editor
+      // 4-Color OKLab Live Palette Editor (stable keys & in-place style updates prevent picker focus loss)
       React.createElement(
         'div',
-        { className: 'dsh-os-editor' },
+        { className: 'dsh-os-editor', 'data-palette-editor': 'true' },
         React.createElement(
           'div',
           { className: 'dsh-os-editor-top' },
-          React.createElement('strong', { style: { fontSize: '13.5px' } }, t(locale, 'editor.title')),
+          React.createElement('strong', { style: { fontSize: '13px' } }, t(locale, 'editor.title')),
           React.createElement(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
@@ -1667,12 +2250,13 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         React.createElement(
           'div',
           { className: 'dsh-os-editor-body' },
-          // Left: 4 core color rows with color input + hex input + Hue/Lightness sliders
+          // Left: 4 core color rows with color picker + validated hex input + Hue/Lightness sliders
           React.createElement(
             'div',
             { className: 'dsh-os-color-rows' },
             ...colorFields.map(([key, labelKey]) => {
               const hsl = hexToHsl(draftPalette[key])
+              const invalidHex = normalizeHex(hexInputs[key]) === null
               return React.createElement(
                 'div',
                 { key, className: 'dsh-os-color-row' },
@@ -1686,18 +2270,25 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                     React.createElement('input', {
                       type: 'color',
                       className: 'dsh-os-color-picker',
+                      'data-color-picker': key,
                       value: draftPalette[key],
                       onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
                     }),
                     React.createElement('input', {
                       type: 'text',
                       className: 'dsh-os-hex-input',
+                      'data-hex-input': key,
+                      'data-invalid': invalidHex ? 'true' : undefined,
+                      'aria-invalid': invalidHex ? 'true' : undefined,
                       value: hexInputs[key],
                       maxLength: 7,
                       onChange: (e: Event) => updateDraftColor(key, (e.target as HTMLInputElement).value),
                     }),
                   ),
                 ),
+                invalidHex
+                  ? React.createElement('div', { className: 'dsh-os-hex-err', role: 'alert' }, t(locale, 'editor.invalidHex'))
+                  : null,
                 React.createElement(
                   'div',
                   { className: 'dsh-os-sliders' },
@@ -1736,7 +2327,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             }),
           ),
 
-          // Right: Live mini preview + 5 derived OKLab swatches + WCAG contrast readout
+          // Right: Live mini preview + 5 derived OKLab swatches + 5-pair WCAG contrast readout
           React.createElement(
             'div',
             { style: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 } },
@@ -1747,12 +2338,12 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 style: {
                   background: derived.bg,
                   color: derived.fg,
-                  borderColor: derived.border,
+                  borderColor: derived.line,
                 },
               },
               React.createElement(
                 'div',
-                { style: { fontSize: '11px', color: derived.fgMuted, fontWeight: 500 } },
+                { style: { fontSize: '11px', color: derived.fg2, fontWeight: 500 } },
                 t(locale, 'editor.previewTitle'),
               ),
               React.createElement(
@@ -1760,9 +2351,10 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 {
                   style: {
                     alignSelf: 'flex-end',
-                    background: derived.surface,
+                    background: derived.appearance === 'light' ? derived.sunken : derived.raised,
+                    border: `1px solid ${derived.line}`,
                     padding: '6px 9px',
-                    borderRadius: '10px',
+                    borderRadius: '10px 10px 3px 10px',
                     fontSize: '11.5px',
                   },
                 },
@@ -1780,8 +2372,8 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                     margin: 0,
                     padding: '6px 8px',
                     borderRadius: '7px',
-                    background: derived.codeBg,
-                    border: `1px solid ${derived.border}`,
+                    background: derived.sunken,
+                    border: `1px solid ${derived.line}`,
                     fontSize: '11px',
                     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                     overflowX: 'auto',
@@ -1794,7 +2386,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               React.createElement(
                 'div',
                 { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' } },
-                React.createElement('span', { style: { fontSize: '10.5px', color: derived.fgMuted } }, readActiveBrandName()),
+                React.createElement('span', { style: { fontSize: '10.5px', color: derived.fg2 } }, readActiveBrandName()),
                 React.createElement(
                   'span',
                   {
@@ -1835,21 +2427,20 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               ),
             ),
 
-            // WCAG contrast checks
+            // 5-pair WCAG contrast checks
             React.createElement(
               'div',
-              { className: 'dsh-os-wcag-list' },
-              ...(
-                [
-                  ['editor.contrastFgBg', ratios.fgBg],
-                  ['editor.contrastMutedBg', ratios.mutedBg],
-                  ['editor.contrastAccent', ratios.accentBtn],
-                ] as ReadonlyArray<readonly [OfflineSkinsLocaleKey, number]>
-              ).map(([labelKey, ratio]) => {
-                const grade = wcagGrade(ratio)
+              { className: 'dsh-os-wcag-list', 'data-wcag-panel': 'true' },
+              React.createElement(
+                'div',
+                { style: { fontSize: '11px', fontWeight: 550, marginBottom: '2px', color: 'var(--dsw-alias-label-secondary)' } },
+                t(locale, 'editor.contrastTitle'),
+              ),
+              ...wcagChecks.map(([labelKey, ratio, minAa]) => {
+                const grade = wcagGrade(ratio, minAa)
                 return React.createElement(
                   'div',
-                  { key: labelKey, className: 'dsh-os-wcag-row' },
+                  { key: labelKey, className: 'dsh-os-wcag-row', 'data-wcag-row': labelKey },
                   React.createElement('span', null, t(locale, labelKey)),
                   React.createElement(
                     'span',
@@ -1861,8 +2452,14 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               }),
               React.createElement(
                 'div',
-                { style: { fontSize: '11px', marginTop: '2px', color: allPassAa ? 'var(--dsw-alias-label-secondary)' : '#dc2626' } },
-                t(locale, allPassAa ? 'editor.contrastOk' : 'editor.contrastWarning'),
+                {
+                  style: {
+                    fontSize: '11px',
+                    marginTop: '2px',
+                    color: allPassWcag ? 'var(--dsw-alias-label-secondary)' : 'var(--dsh-danger, #c0392f)',
+                  },
+                },
+                t(locale, allPassWcag ? 'editor.contrastOk' : 'editor.contrastWarning'),
               ),
             ),
           ),
@@ -2049,11 +2646,114 @@ function createContextMeterDisplayRow(ctx: OfflineSkinsClientContext) {
   }
 }
 
+function createMotionPreferenceRow(ctx: OfflineSkinsClientContext) {
+  return function MotionPreferenceRow(): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+    const [mode, setMode] = React.useState<MotionPreference>(() =>
+      readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+    )
+
+    React.useEffect(() => {
+      ensureUiStyles(typeof document !== 'undefined' ? document : undefined)
+      return subscribeMotionPreference((next) => {
+        setMode(next)
+        if (typeof document !== 'undefined') {
+          applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, next)
+        }
+      })
+    }, [])
+
+    const selectMode = React.useCallback((nextMode: MotionPreference) => {
+      const committed = writeMotionPreference(nextMode)
+      setMode(committed)
+      if (typeof document !== 'undefined') {
+        applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, committed)
+      }
+      const cur = readStoredAppearance()
+      const nextStored: StoredClientAppearance = { ...cur, motion: committed }
+      writeStoredAppearance(nextStored)
+      if (typeof fetch === 'function') {
+        void fetch(API_STATE_URL, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            activeThemeId: nextStored.activeThemeId,
+            customPalette: nextStored.customPalette,
+            motion: committed,
+            ...(nextStored.background
+              ? {
+                  background: {
+                    opacity: nextStored.background.opacity,
+                    blurPx: nextStored.background.blurPx,
+                    surfaceOpacity: nextStored.background.surfaceOpacity,
+                  },
+                }
+              : {}),
+          }),
+        }).catch(() => {
+          // localStorage already persisted
+        })
+      }
+    }, [])
+
+    const options: ReadonlyArray<readonly [MotionPreference, OfflineSkinsLocaleKey]> = [
+      ['standard', 'general.motion.standard'],
+      ['off', 'general.motion.off'],
+    ]
+
+    return React.createElement(
+      'div',
+      {
+        className: 'dsh-os-general-row',
+        'data-motion-setting': 'true',
+      },
+      React.createElement(
+        'div',
+        { className: 'dsh-os-general-row-text' },
+        React.createElement('div', { className: 'dsh-os-general-row-title' }, t(locale, 'general.motion.title')),
+        React.createElement(
+          'div',
+          { className: 'dsh-os-general-row-desc' },
+          t(locale, 'general.motion.description'),
+        ),
+      ),
+      React.createElement(
+        'div',
+        {
+          className: 'dsh-os-seg',
+          role: 'radiogroup',
+          'aria-label': t(locale, 'general.motion.title'),
+        },
+        ...options.map(([optMode, labelKey]) => {
+          const active = mode === optMode
+          return React.createElement(
+            'button',
+            {
+              key: optMode,
+              type: 'button',
+              role: 'radio',
+              'aria-checked': active ? 'true' : 'false',
+              'data-active': active ? 'true' : undefined,
+              'data-motion-option': optMode,
+              onClick: () => selectMode(optMode),
+            },
+            t(locale, labelKey),
+          )
+        }),
+      ),
+    )
+  }
+}
+
 export function apply(ctx: OfflineSkinsClientContext): void {
-  // First-frame synchronous restore from localStorage to prevent flash of white
+  // First-frame synchronous restore from localStorage to prevent flash of white & apply data-motion="off"
   if (typeof document !== 'undefined') {
     const initial = readStoredAppearance()
-    applyStoredToDocument(document as unknown as DocumentLike, initial)
+    const initialMotion = normalizeMotionPreference(initial.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2))
+    applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, initialMotion)
+    applyStoredToDocument(document as unknown as DocumentLike, { ...initial, motion: initialMotion })
   }
 
   // Reconcile asynchronously with Host persisted state (if available)
@@ -2066,6 +2766,7 @@ export function apply(ctx: OfflineSkinsClientContext): void {
           activeThemeId?: string
           customPalette?: CorePalette | null
           background?: unknown
+          motion?: unknown
         }
         if (hostState && typeof hostState.activeThemeId === 'string') {
           let nextBg = parseClientBackground(hostState.background)
@@ -2083,11 +2784,19 @@ export function apply(ctx: OfflineSkinsClientContext): void {
             }
           }
           const prev = readStoredAppearance()
+          const nextMotion: MotionPreference =
+            hostState.motion === 'off' || hostState.motion === 'standard'
+              ? hostState.motion
+              : normalizeMotionPreference(prev.motion)
+          writeMotionPreference(nextMotion)
+          applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, nextMotion)
+
           const next: StoredClientAppearance = {
             version: 2,
             activeThemeId: hostState.activeThemeId,
             customPalette: hostState.customPalette ?? null,
             background: nextBg,
+            motion: nextMotion,
             migrationNotice: prev.migrationNotice ?? null,
           }
           writeStoredAppearance(next)
@@ -2130,6 +2839,7 @@ export function apply(ctx: OfflineSkinsClientContext): void {
 
   const AppearanceSection = createAppearanceSettingsSection(ctx)
   const ContextMeterDisplayRow = createContextMeterDisplayRow(ctx)
+  const MotionPreferenceRow = createMotionPreferenceRow(ctx)
 
   // Only register settings.section + settings.section.icon + settings.general.item (NO sidebar.footer.action)
   ctx.slots.inject('settings.section', () =>
@@ -2163,6 +2873,18 @@ export function apply(ctx: OfflineSkinsClientContext): void {
         locale: LOCALE_NAMESPACE,
       },
       ContextMeterDisplayRow,
+    ),
+  )
+
+  ctx.slots.inject('settings.general.item', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.general.item',
+        id: MOTION_SETTING_ID,
+        order: MOTION_SETTING_ORDER,
+        locale: LOCALE_NAMESPACE,
+      },
+      MotionPreferenceRow,
     ),
   )
 }

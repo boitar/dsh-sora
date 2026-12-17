@@ -60,6 +60,7 @@ from build_common import (
     patch_entry_customization_visible_pin,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
+    patch_primitives_fence_line_numbers,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
     patch_session_fork_reasoning_effort,
@@ -67,6 +68,7 @@ from build_common import (
     patch_settings_models_default_reasoning,
     patch_sidebar_panel_prefs,
     patch_ui_plugin_manager_offline,
+    patch_web_frontend_fence_line_numbers,
     sha256_file,
 )
 
@@ -1365,6 +1367,24 @@ def build_runtime(
     entry_custom_patch_results = [patch_entry_customization_visible_pin(p) for p in ui_entry_custom_dirs]
     subprocess.run([str(host_node), "--check", str(ui_entry_custom_dirs[0] / "lib" / "client.js")], check=True)
 
+    ui_primitives_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-primitives") if (p / "lib" / "index.js").is_file()
+    ]
+    if not ui_primitives_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-primitives/lib/index.js")
+    primitives_line_numbers_results = [patch_primitives_fence_line_numbers(p) for p in ui_primitives_dirs]
+    subprocess.run([str(host_node), "--check", str(ui_primitives_dirs[0] / "lib" / "index.js")], check=True)
+
+    web_frontend_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-web-frontend") if (p / "dist" / "assets").is_dir()
+    ]
+    if not web_frontend_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-web-frontend/dist/assets")
+    web_frontend_line_numbers_results = [patch_web_frontend_fence_line_numbers(p) for p in web_frontend_dirs]
+    for wf_dir in web_frontend_dirs:
+        for wf_js in sorted((wf_dir / "dist" / "assets").glob("index-*.js")):
+            subprocess.run([str(host_node), "--check", str(wf_js)], check=True)
+
     # 6c. Mandatory security hardening patch for `dsh-annotation`: fail-closed HTTP 503
     # whenever the connection auth service is missing, incomplete, or throws.
     annotation_dirs = [
@@ -1520,6 +1540,8 @@ def build_runtime(
         "brandDocumentTitle": brand_title_patch_results,
         "sidebarPanelPrefs": sidebar_prefs_patch_results,
         "entryCustomizationVisiblePin": entry_custom_patch_results,
+        "primitivesFenceLineNumbers": primitives_line_numbers_results,
+        "webFrontendFenceLineNumbers": web_frontend_line_numbers_results,
         "dshAnnotationFailClosed": annotation_patch_results,
         "dshArtifactEnhanced": artifact_patch_results,
         "dshMnemeMemoryDir": mneme_patch_results,

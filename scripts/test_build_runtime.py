@@ -1223,7 +1223,7 @@ async function run() {
                 + "export function apply(ctx){const workspaceNavigation=ctx.get('uiWorkspace');const panels=_deepseek_ai_dsh_client_store.createSnapshotStore([{id:'plugins',order:1,label:'Plugins'},{id:'artifacts',order:2,label:'Artifacts'},{id:'memory',order:3,label:'Memory'}]);"
                 + _SIDEBAR_APPLY_ANCHOR
                 + "return injectProps;}\n"
-                + "export { sortSidebarPanels };\n"
+                + "export { sortSidebarPanels, WhisperChevronDivider, react };\n"
             )
             client_js = lib / "client.js"
             client_js.write_text(client_src, encoding="utf-8")
@@ -1232,8 +1232,11 @@ async function run() {
             r1 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r1, {"clientJsPatched": True})
             patched = client_js.read_text(encoding="utf-8")
+            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v2 */", patched)
             self.assertIn("dsh-sora.sidebar-panels.v1", patched)
             self.assertIn("dsh-sora-whisper-btn", patched)
+            self.assertIn("html[data-motion=off]", patched)
+            self.assertIn("dataset?.motion===`off`", patched)
             self.assertIn("sidebarPanelPrefs", patched)
             self.assertIn("__DSH_SORA_SIDEBAR_PREFS__", patched)
             self.assertIn("收起上方导航", patched)
@@ -1250,11 +1253,11 @@ async function run() {
             subprocess.run([str(node), "--check", str(client_js)], check=True)
 
             verify_js = (
-                f"import {{ apply, sortSidebarPanels }} from {json.dumps(client_js.as_uri())};"
+                f"import {{ apply, sortSidebarPanels, WhisperChevronDivider, react }} from {json.dumps(client_js.as_uri())};"
                 "const storeMap = new Map([['dsh-sora.sidebar-panels.v1', '{broken']]);"
                 "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
                 "const listeners = [];"
-                "globalThis.window = { addEventListener: (_e, fn) => listeners.push(fn), removeEventListener: (_e, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); } };"
+                "globalThis.window = { addEventListener: (_e, fn) => listeners.push(fn), removeEventListener: (_e, fn) => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); }, matchMedia: () => ({ matches: false }) };"
                 "const cleanups = []; let provided = null;"
                 "const ctx = { get: () => ({}), effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); }, provide: (n, s) => { provided = { n, s }; return () => { provided = null; }; }, layout: { toggleSidebar(){}, selectPanel(){} }, shortcuts: { catalog: {} }, slots: { entriesOfSlot: () => [], subscribe: () => () => {} } };"
                 "apply(ctx);"
@@ -1275,6 +1278,26 @@ async function run() {
                 "if (svc.getSnapshot().unpinned.length !== 0) process.exit(36);"
                 "for (const c of cleanups) c();"
                 "if (listeners.length !== 0 || globalThis.__DSH_SORA_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
+                # Verify WhisperChevronDivider skips rAF animation immediately when document.documentElement.dataset.motion === 'off'
+                "let rafCalls = 0; let lastPathD = null;"
+                "globalThis.requestAnimationFrame = () => { rafCalls += 1; return rafCalls; };"
+                "globalThis.cancelAnimationFrame = () => {};"
+                "globalThis.document = { documentElement: { dataset: { motion: 'off' } } };"
+                "const mockPath = { setAttribute: (k, v) => { if (k === 'd') lastPathD = v; } };"
+                "const refVals = [{ current: mockPath }, { current: 3.75 }, { current: 0 }];"
+                "let refIdx = 0;"
+                "let capturedEffect = null;"
+                "react.useRef = () => refVals[refIdx++];"
+                "react.useEffect = fn => { capturedEffect = fn; };"
+                "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
+                "capturedEffect();"
+                "if (rafCalls !== 0 || lastPathD !== 'M 0 7 L 8 10.25 L 16 7') process.exit(38);"
+                # Verify normal motion mode schedules rAF animation
+                "globalThis.document.documentElement.dataset.motion = 'standard';"
+                "refIdx = 0; refVals[1].current = 3.75; capturedEffect = null;"
+                "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
+                "capturedEffect();"
+                "if (rafCalls !== 1) process.exit(39);"
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 
@@ -1758,6 +1781,136 @@ async function run() {
         )
         pkg_override = build_runtime_package_json(dsh_ver, merged_override["communityPlugins"], repo_root)
         self.assertEqual(pkg_override["dependencies"]["dsh-basics-panel"], custom_spec)
+
+    def test_patch_primitives_fence_line_numbers_idempotent_and_fail_loud(self) -> None:
+        import subprocess
+        from build_common import (
+            _FENCE_LINE_NUMBERS_MARKER,
+            _PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR,
+            _PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR,
+            find_host_node24,
+            patch_primitives_fence_line_numbers,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-client-ui-primitives"
+            lib = pkg / "lib"
+            lib.mkdir(parents=True)
+            index_js = lib / "index.js"
+            index_js.write_text(
+                "const DIFF_FENCE_LANGUAGES = new Set(['diff', 'patch']);\n"
+                "function isDiffFenceLanguage(lang) { return lang !== void 0 && DIFF_FENCE_LANGUAGES.has(lang.toLowerCase()); }\n"
+                "function jsx(type, props) { return { type, props }; }\n"
+                "function CodeBlock(props) {\n"
+                "  const sourceLines = props.lineNumbers ? props.code.trimEnd().split('\\n') : void 0;\n"
+                "  return {\n"
+                "    props,\n"
+                "    " + _PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR + "\n"
+                "  };\n"
+                "}\n"
+                + _PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR
+                + "\nexport { CodeBlock, FenceCodeBlock };\n",
+                encoding="utf-8",
+            )
+
+            r1 = patch_primitives_fence_line_numbers(pkg)
+            self.assertEqual(r1, {"indexJsPatched": True})
+            patched = index_js.read_text(encoding="utf-8")
+            self.assertIn(_FENCE_LINE_NUMBERS_MARKER, patched)
+            self.assertIn("lineNumbers: !(diff ?? isDiffFenceLanguage(lang))", patched)
+            self.assertIn("max(40px, ", patched)
+
+            # Idempotent second call
+            r2 = patch_primitives_fence_line_numbers(pkg)
+            self.assertEqual(r2, {"indexJsPatched": False})
+
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(index_js)], check=True)
+            verify_js = (
+                f"import {{ FenceCodeBlock, CodeBlock }} from {json.dumps(index_js.as_uri())};"
+                "const labels = { copyLabel: 'Copy', copiedLabel: 'Copied', toolbarLabels: {} };"
+                "const tsBlock = FenceCodeBlock({ lang: 'ts', code: 'const a = 1;\\nconst b = 2;', streaming: false, labels, diff: false });"
+                "if (tsBlock.props.lineNumbers !== true) process.exit(41);"
+                "if (tsBlock.props.code !== 'const a = 1;\\nconst b = 2;\\n') process.exit(42);"
+                "const rendered = CodeBlock(tsBlock.props);"
+                "if (rendered.style['--dsl-code-block-line-number-width'] !== 'max(40px, 2ch)') process.exit(43);"
+                "const diffExplicit = FenceCodeBlock({ lang: 'ts', code: '+a\\n-b', streaming: false, labels, diff: true });"
+                "if (diffExplicit.props.lineNumbers !== false) process.exit(44);"
+                "const diffLang = FenceCodeBlock({ lang: 'diff', code: '+a\\n-b', streaming: false, labels });"
+                "if (diffLang.props.lineNumbers !== false) process.exit(45);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # Missing anchor fails loud
+            index_js.write_text("export const broken = true;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_primitives_fence_line_numbers(pkg)
+
+            # Missing file raises FileNotFoundError
+            index_js.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_primitives_fence_line_numbers(pkg)
+
+    def test_patch_web_frontend_fence_line_numbers_idempotent_and_fail_loud(self) -> None:
+        import subprocess
+        from build_common import (
+            _FENCE_LINE_NUMBERS_MARKER,
+            find_host_node24,
+            patch_web_frontend_fence_line_numbers,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = Path(tmp) / "dsh-web-frontend"
+            assets = pkg / "dist" / "assets"
+            assets.mkdir(parents=True)
+            bundle = assets / "index-TestHash.js"
+            bundle.write_text(
+                "const m={jsx:(type,props)=>({type,props})};\n"
+                "function Zb(p){const b=p.lineNumbers?p.code.trimEnd().split('\\n'):void 0;"
+                "return{props:p,style:b===void 0?void 0:{\"--dsl-code-block-line-number-width\":`${Math.max(2,String(b.length).length)}ch`}};}\n"
+                "function Up({lang:e,code:t,streaming:r,labels:i,diff:n}){return m.jsx(Zb,{code:`${t}\n`,lang:e,streaming:r,diff:n,copyLabel:i.copyLabel,copiedLabel:i.copiedLabel,toolbarLabels:i.toolbarLabels})}\n"
+                "const exported={CodeBlock:Zb,FenceCodeBlock:Up};\n"
+                "export { exported };\n",
+                encoding="utf-8",
+            )
+
+            r1 = patch_web_frontend_fence_line_numbers(pkg)
+            self.assertEqual(r1, {"webFrontendPatched": True})
+            patched = bundle.read_text(encoding="utf-8")
+            self.assertIn(_FENCE_LINE_NUMBERS_MARKER, patched)
+            self.assertIn("max(40px,", patched)
+
+            # Idempotent second call
+            r2 = patch_web_frontend_fence_line_numbers(pkg)
+            self.assertEqual(r2, {"webFrontendPatched": False})
+
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+            subprocess.run([str(node), "--check", str(bundle)], check=True)
+            verify_js = (
+                f"import {{ exported }} from {json.dumps(bundle.as_uri())};"
+                "const labels = { copyLabel: 'Copy', copiedLabel: 'Copied', toolbarLabels: {} };"
+                "const pyEl = exported.FenceCodeBlock({ lang: 'python', code: 'print(1)', streaming: false, labels, diff: false });"
+                "if (pyEl.props.lineNumbers !== true) process.exit(51);"
+                "const rendered = exported.CodeBlock(pyEl.props);"
+                "if (rendered.style['--dsl-code-block-line-number-width'] !== 'max(40px,2ch)') process.exit(52);"
+                "const diffEl = exported.FenceCodeBlock({ lang: 'diff', code: '+x', streaming: false, labels });"
+                "if (diffEl.props.lineNumbers !== false) process.exit(53);"
+                "const patchEl = exported.FenceCodeBlock({ lang: 'PATCH', code: '+x', streaming: false, labels });"
+                "if (patchEl.props.lineNumbers !== false) process.exit(54);"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
+
+            # Missing anchor fails loud
+            bundle.write_text("export const FenceCodeBlock = 1;\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                patch_web_frontend_fence_line_numbers(pkg)
+
+            # Missing bundle raises FileNotFoundError
+            bundle.unlink()
+            with self.assertRaises(FileNotFoundError):
+                patch_web_frontend_fence_line_numbers(pkg)
 
 
 if __name__ == "__main__":

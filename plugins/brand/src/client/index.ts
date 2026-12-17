@@ -1,9 +1,15 @@
 /**
  * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-brand`.
  *
- * Replaces official sidebar & hero brand artwork with the customizable emblem,
- * updates document title & favicon, and registers a bilingual "About / 关于"
- * settings section with release metadata and highlights.
+ * - Keeps `BrandMark` (`brand.svgDataUri` / `brand-logo.svg`) strictly scoped
+ *   for favicon, desktop shell chrome, and the 52px About page header emblem.
+ * - Mounts the crisp theme-inverting geometric `SidebarBrandMark` (`›_` inside
+ *   a rounded ink square driven by `--fg` / `--bg` / `--accent`) to
+ *   `sidebar.brand.mark` and `conversation.hero.brand.mark`.
+ * - Registers a compact bilingual "About / 关于" settings section with
+ *   adjacent version + conditional feedback code + one-click copy (with
+ *   clipboard fallback) and clean key-value metadata rows.
+ *
  * @module @dsh-sora/dsh-brand/client
  */
 
@@ -50,6 +56,7 @@ interface ReactLike {
   createElement(type: unknown, props?: Record<string, unknown> | null, ...children: unknown[]): unknown
   useState?<T>(initial: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void]
   useEffect?(effect: () => void | (() => void), deps?: readonly unknown[]): void
+  useRef?<T>(initial: T): { current: T }
 }
 
 function getReact(): ReactLike {
@@ -63,6 +70,7 @@ function getReact(): ReactLike {
 
 interface BrandRuntimePayload {
   readonly name?: string
+  readonly version?: string
   readonly svgDataUri?: string
   readonly feedback?: string
 }
@@ -111,6 +119,7 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
 
 export function readBrandRuntime(): {
   readonly name: string
+  readonly version: string
   readonly svgDataUri: string
   readonly feedback: string
 } {
@@ -119,6 +128,9 @@ export function readBrandRuntime(): {
   const name = typeof payload?.name === 'string' && payload.name.trim()
     ? payload.name.trim()
     : DEFAULT_BRAND_NAME
+  const version = typeof payload?.version === 'string' && payload.version.trim()
+    ? payload.version.trim()
+    : BRAND_ABOUT_MESSAGES.en['about.versionValue']
   const svgDataUri = typeof payload?.svgDataUri === 'string' && payload.svgDataUri.startsWith('data:image/svg+xml')
     ? payload.svgDataUri
     : svgToDataUri(DEFAULT_BRAND_SVG)
@@ -128,7 +140,7 @@ export function readBrandRuntime(): {
   const feedback = rawFeedback.length > MAX_FEEDBACK_LENGTH
     ? rawFeedback.slice(0, MAX_FEEDBACK_LENGTH).trim()
     : rawFeedback
-  return { name, svgDataUri, feedback }
+  return { name, version, svgDataUri, feedback }
 }
 
 export function syncDocumentBrand(name: string, svgDataUri: string): void {
@@ -154,10 +166,14 @@ export function syncDocumentBrand(name: string, svgDataUri: string): void {
   }
 }
 
+/**
+ * Full brand artwork emblem (`brand.svgDataUri` / `brand-logo.svg`).
+ * Scoped to the 52px About page header while preserving desktop/favicon artwork.
+ */
 export function BrandMark(props: { readonly size?: number }) {
   const React = getReact()
   const brand = readBrandRuntime()
-  const px = typeof props?.size === 'number' && props.size > 0 ? props.size : 22
+  const px = typeof props?.size === 'number' && props.size > 0 ? props.size : 52
   const radius = Math.max(4, Math.round(px * 0.22))
   return React.createElement('img', {
     src: brand.svgDataUri,
@@ -174,6 +190,62 @@ export function BrandMark(props: { readonly size?: number }) {
       objectFit: 'contain',
     },
   })
+}
+
+/**
+ * Theme-inverting geometric brand mark for `sidebar.brand.mark` and
+ * `conversation.hero.brand.mark`: rounded ink square + `›` prompt + accent
+ * cursor block, driven purely by CSS variables `--fg`, `--bg`, and `--accent`
+ * so it stays crisp at 18px, 22px, and 32px in both light and dark themes.
+ */
+export function SidebarBrandMark(props: { readonly size?: number; readonly className?: string }) {
+  const React = getReact()
+  const brand = readBrandRuntime()
+  const px = typeof props?.size === 'number' && props.size > 0 ? props.size : 22
+  return React.createElement(
+    'svg',
+    {
+      width: px,
+      height: px,
+      viewBox: '0 0 24 24',
+      fill: 'none',
+      role: 'img',
+      'aria-label': brand.name,
+      'data-brand-mark': 'geometric',
+      className: props?.className,
+      shapeRendering: 'geometricPrecision',
+      style: {
+        width: `${px}px`,
+        height: `${px}px`,
+        display: 'block',
+        flexShrink: 0,
+      },
+    },
+    React.createElement('rect', {
+      x: 1,
+      y: 1,
+      width: 22,
+      height: 22,
+      rx: 5.5,
+      fill: 'var(--fg, var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19)))',
+    }),
+    React.createElement('path', {
+      d: 'M6.5 8.5L10.75 12L6.5 15.5',
+      fill: 'none',
+      stroke: 'var(--bg, var(--dsh-bg, var(--dsw-alias-bg-base, #fbfbf9)))',
+      strokeWidth: 2.4,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+    }),
+    React.createElement('rect', {
+      x: 12.5,
+      y: 13.5,
+      width: 5.5,
+      height: 2.4,
+      rx: 1,
+      fill: 'var(--accent, var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8)))',
+    }),
+  )
 }
 
 export function BrandName() {
@@ -197,74 +269,212 @@ export function BrandName() {
   )
 }
 
+/**
+ * Format the one-click copy string for the About header:
+ * - With feedback configured: `<productName> <version> · 反馈码 <feedback>` (localized prefix)
+ * - Without feedback: `<productName> <version>`
+ */
+export function formatAboutCopyText(
+  productName: string,
+  version: string,
+  feedback: string,
+  locale: SupportedLocale = 'zh',
+): string {
+  const head = `${productName.trim()} ${version.trim()}`.trim()
+  const fb = feedback.trim()
+  if (!fb) return head
+  return `${head} · ${t(locale, 'about.copyFeedbackPrefix')} ${fb}`
+}
+
+export interface ClipboardCopyDeps {
+  readonly clipboard?: { writeText?(text: string): Promise<void> } | null
+  readonly document?: {
+    body?: {
+      appendChild(node: unknown): unknown
+      removeChild?(node: unknown): unknown
+    } | null
+    createElement?(tag: string): {
+      value: string
+      style: Record<string, string>
+      setAttribute?(name: string, value: string): void
+      focus?(): void
+      select?(): void
+      setSelectionRange?(start: number, end: number): void
+      remove?(): void
+    }
+    execCommand?(commandId: string): boolean
+  } | null
+}
+
+/**
+ * Copy text to clipboard via `navigator.clipboard.writeText` with a safe
+ * offscreen `<textarea>` + `document.execCommand('copy')` fallback for WebViews.
+ */
+export async function copyTextWithFallback(
+  text: string,
+  deps?: ClipboardCopyDeps,
+): Promise<boolean> {
+  const clipboard =
+    deps && 'clipboard' in deps
+      ? deps.clipboard
+      : (typeof navigator !== 'undefined' ? navigator.clipboard : null)
+  if (clipboard && typeof clipboard.writeText === 'function') {
+    try {
+      await clipboard.writeText(text)
+      return true
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+
+  const doc =
+    deps && 'document' in deps
+      ? deps.document
+      : (typeof document !== 'undefined' ? (document as unknown as NonNullable<ClipboardCopyDeps['document']>) : null)
+  if (!doc || !doc.body || typeof doc.createElement !== 'function' || typeof doc.execCommand !== 'function') {
+    return false
+  }
+
+  const ta = doc.createElement('textarea')
+  ta.value = text
+  ta.setAttribute?.('readonly', '')
+  ta.style.position = 'fixed'
+  ta.style.top = '-9999px'
+  ta.style.left = '-9999px'
+  ta.style.opacity = '0'
+  doc.body.appendChild(ta)
+  try {
+    ta.focus?.()
+    ta.select?.()
+    ta.setSelectionRange?.(0, text.length)
+    return Boolean(doc.execCommand('copy'))
+  } catch {
+    return false
+  } finally {
+    try {
+      if (typeof ta.remove === 'function') {
+        ta.remove()
+      } else {
+        doc.body.removeChild?.(ta)
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 const ABOUT_STYLE_ID = 'dsh-sora-about-styles'
 const ABOUT_CSS = `
 .dsh-sora-about {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
   color: var(--dsw-alias-label-primary, inherit);
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.5;
 }
-.dsh-sora-about__hero {
+.dsh-sora-about__header {
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 16px 18px;
-  border-radius: 14px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08));
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2)));
+}
+.dsh-sora-about__head-main {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .dsh-sora-about__title {
   margin: 0;
-  font-size: 20px;
-  font-weight: 700;
+  font-size: 18px;
+  font-weight: 650;
   letter-spacing: -0.02em;
+  line-height: 1.25;
 }
 .dsh-sora-about__sub {
-  margin: 4px 0 0;
-  font-size: 12.5px;
-  color: var(--dsw-alias-label-secondary, #94a3b8);
-}
-.dsh-sora-about__meta {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 10px;
-}
-.dsh-sora-about__meta-card {
-  padding: 11px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
-}
-.dsh-sora-about__meta-label {
-  font-size: 11.5px;
-  color: var(--dsw-alias-label-secondary, #94a3b8);
-  margin-bottom: 3px;
-}
-.dsh-sora-about__meta-val {
-  font-size: 13px;
-  font-weight: 600;
-  word-break: break-word;
-}
-.dsh-sora-about__card {
-  padding: 15px 18px;
-  border-radius: 12px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.22));
-  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.05));
-}
-.dsh-sora-about__card h3 {
-  margin: 0 0 10px;
-  font-size: 14px;
-  font-weight: 600;
-}
-.dsh-sora-about__list {
   margin: 0;
-  padding-left: 18px;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-sora-about__identity {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.dsh-sora-about__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.22)));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.08)));
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 12px;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.dsh-sora-about__chip-label {
+  font-family: var(--dsw-font-family, inherit);
+  color: var(--dsw-alias-label-secondary, #71717a);
+  font-size: 11.5px;
+}
+.dsh-sora-about__copy-btn {
+  appearance: none;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28)));
+  background: var(--dsh-raised, var(--dsw-alias-bg-base, transparent));
+  color: var(--dsw-alias-label-primary, inherit);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.dsh-sora-about__copy-btn:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.1));
+}
+.dsh-sora-about__copy-btn[data-copied="true"] {
+  border-color: var(--dsh-ok, #2f7d4f);
+  color: var(--dsh-ok, #2f7d4f);
+}
+.dsh-sora-about__rows {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  border-top: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2)));
+}
+.dsh-sora-about__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2)));
+}
+.dsh-sora-about__row-key {
+  flex: none;
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-sora-about__meta-val {
+  min-width: 0;
+  text-align: right;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, inherit);
+  word-break: break-word;
+}
+.dsh-sora-about__meta-val--mono {
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 12px;
 }
 .dsh-sora-datadir {
   display: flex;
@@ -305,7 +515,7 @@ const ABOUT_CSS = `
 .dsh-sora-datadir__desc {
   margin-top: 3px;
   font-size: 12px;
-  color: var(--dsw-alias-label-secondary, #94a3b8);
+  color: var(--dsw-alias-label-secondary, #71717a);
 }
 .dsh-sora-datadir__path {
   margin-top: 6px;
@@ -332,9 +542,9 @@ const ABOUT_CSS = `
   cursor: not-allowed;
 }
 .dsh-sora-datadir__btn--primary {
-  background: var(--dsw-alias-brand-primary, #2563eb);
+  background: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
   border-color: transparent;
-  color: #ffffff;
+  color: var(--dsh-accent-fg, #ffffff);
 }
 .dsh-sora-datadir__panel {
   display: flex;
@@ -350,7 +560,7 @@ const ABOUT_CSS = `
   flex-wrap: wrap;
   gap: 14px;
   font-size: 12px;
-  color: var(--dsw-alias-label-secondary, #94a3b8);
+  color: var(--dsw-alias-label-secondary, #71717a);
 }
 .dsh-sora-datadir__radio {
   display: flex;
@@ -365,11 +575,11 @@ const ABOUT_CSS = `
 }
 .dsh-sora-datadir__warn {
   font-size: 12px;
-  color: #d97706;
+  color: var(--dsh-warn, #9a5b07);
 }
 .dsh-sora-datadir__err {
   font-size: 12px;
-  color: #dc2626;
+  color: var(--dsh-danger, #c0392f);
 }
 .dsh-sora-datadir__actions {
   display: flex;
@@ -384,19 +594,18 @@ const ABOUT_CSS = `
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(15, 23, 42, 0.72);
-  backdrop-filter: blur(6px);
+  background: var(--dsw-alias-bg-mask-1, rgba(0, 0, 0, 0.55));
   padding: 24px;
 }
 .dsh-sora-datadir-overlay__card {
   max-width: 440px;
   width: 100%;
   padding: 24px 26px;
-  border-radius: 16px;
-  background: var(--dsw-alias-bg-base, #111827);
-  color: var(--dsw-alias-label-primary, #f8fafc);
-  border: 1px solid var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.28));
-  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+  border-radius: 14px;
+  background: var(--dsh-raised, var(--dsw-alias-bg-base, #1d1d20));
+  color: var(--dsw-alias-label-primary, #ececee);
+  border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(148, 163, 184, 0.28)));
+  box-shadow: 0 10px 20px rgba(0, 0, 0, 0.36);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -411,27 +620,22 @@ const ABOUT_CSS = `
   margin: 0;
   font-size: 13px;
   line-height: 1.6;
-  color: var(--dsw-alias-label-secondary, #cbd5e1);
+  color: var(--dsw-alias-label-secondary, #a5a5ad);
 }
 `
 
 function ensureAboutStyles(): void {
   if (typeof document === 'undefined' || !document.head) return
-  if (document.getElementById(ABOUT_STYLE_ID)) return
-  const style = document.createElement('style')
-  style.id = ABOUT_STYLE_ID
-  style.textContent = ABOUT_CSS
-  document.head.appendChild(style)
+  let style = document.getElementById(ABOUT_STYLE_ID)
+  if (!style) {
+    style = document.createElement('style')
+    style.id = ABOUT_STYLE_ID
+    document.head.appendChild(style)
+  }
+  if (style.textContent !== ABOUT_CSS) {
+    style.textContent = ABOUT_CSS
+  }
 }
-
-const HIGHLIGHT_KEYS: readonly BrandAboutLocaleKey[] = [
-  'about.highlight.1',
-  'about.highlight.2',
-  'about.highlight.3',
-  'about.highlight.4',
-  'about.highlight.5',
-  'about.highlight.6',
-]
 
 function createAboutSection(localeSvc?: LocaleServiceLike) {
   return function AboutSettingsSection() {
@@ -439,71 +643,138 @@ function createAboutSection(localeSvc?: LocaleServiceLike) {
     const h = React.createElement
     const brand = readBrandRuntime()
     const locale = detectActiveLocale(localeSvc)
+    const useState = React.useState
+      ?? (<T,>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] => [
+        typeof init === 'function' ? (init as () => T)() : init,
+        () => {},
+      ])
+    const [copied, setCopied] = useState(false)
+    const [dataDir, setDataDir] = useState<string>('')
+    const copyTimerRef = React.useRef
+      ? React.useRef<ReturnType<typeof setTimeout> | null>(null)
+      : { current: null as ReturnType<typeof setTimeout> | null }
 
     if (typeof React.useEffect === 'function') {
       React.useEffect(() => {
         ensureAboutStyles()
+        let active = true
+        void fetchBridgeConfig().then((cfg) => {
+          if (active && cfg.available && cfg.dshHome) {
+            setDataDir(cfg.dshHome)
+          }
+        })
+        return () => {
+          active = false
+          if (copyTimerRef.current !== null) {
+            clearTimeout(copyTimerRef.current)
+            copyTimerRef.current = null
+          }
+        }
       }, [])
     } else {
       ensureAboutStyles()
     }
 
-    const metaRows: ReadonlyArray<readonly [BrandAboutLocaleKey, BrandAboutLocaleKey]> = [
-      ['about.versionLabel', 'about.versionValue'],
-      ['about.authorLabel', 'about.authorValue'],
-      ['about.upstreamLabel', 'about.upstreamValue'],
-      ['about.shellLabel', 'about.shellValue'],
-      ['about.licenseLabel', 'about.licenseValue'],
+    const versionText = brand.version || t(locale, 'about.versionValue')
+    const copyPayload = formatAboutCopyText(brand.name, versionText, brand.feedback, locale)
+
+    const onCopyIdentity = async () => {
+      const ok = await copyTextWithFallback(copyPayload)
+      if (!ok) return
+      setCopied(true)
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current)
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied(false)
+      }, 1800)
+    }
+
+    const infoRows: ReadonlyArray<{
+      readonly key: BrandAboutLocaleKey
+      readonly value: string
+      readonly mono?: boolean
+    }> = [
+      { key: 'about.upstreamLabel', value: t(locale, 'about.upstreamValue'), mono: true },
+      { key: 'about.shellLabel', value: t(locale, 'about.shellValue') },
+      { key: 'about.dataDirLabel', value: dataDir || t(locale, 'about.dataDirFallback'), mono: true },
+      { key: 'about.licenseLabel', value: t(locale, 'about.licenseValue') },
     ]
 
     return h(
       'section',
-      { className: 'dsh-sora-about', 'aria-label': t(locale, 'about.nav') },
+      { className: 'dsh-sora-about', 'aria-label': t(locale, 'about.nav'), 'data-about-section': 'true' },
       h(
         'header',
-        { className: 'dsh-sora-about__hero' },
-        h(BrandMark, { size: 56 }),
+        { className: 'dsh-sora-about__header' },
+        h(BrandMark, { size: 52 }),
         h(
           'div',
-          null,
+          { className: 'dsh-sora-about__head-main' },
           h('h2', { className: 'dsh-sora-about__title' }, brand.name),
           h('p', { className: 'dsh-sora-about__sub' }, t(locale, 'about.subtitle')),
-        ),
-      ),
-      h(
-        'div',
-        { className: 'dsh-sora-about__meta' },
-        ...metaRows.map(([labelKey, valKey]) =>
           h(
             'div',
-            { key: labelKey, className: 'dsh-sora-about__meta-card' },
-            h('div', { className: 'dsh-sora-about__meta-label' }, t(locale, labelKey)),
-            h('div', { className: 'dsh-sora-about__meta-val' }, t(locale, valKey)),
+            { className: 'dsh-sora-about__identity', 'data-about-identity': 'true' },
+            h(
+              'span',
+              {
+                className: 'dsh-sora-about__chip',
+                'data-copy-version': 'true',
+                'data-selectable': 'true',
+              },
+              h('span', { className: 'dsh-sora-about__chip-label' }, t(locale, 'about.versionLabel')),
+              h('span', null, versionText),
+            ),
+            brand.feedback
+              ? h(
+                  'span',
+                  {
+                    className: 'dsh-sora-about__chip',
+                    'data-about-feedback': 'true',
+                    'data-selectable': 'true',
+                  },
+                  h('span', { className: 'dsh-sora-about__chip-label' }, t(locale, 'about.feedbackLabel')),
+                  h('span', null, brand.feedback),
+                )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-sora-about__copy-btn',
+                'data-about-copy': 'true',
+                'data-copied': copied ? 'true' : undefined,
+                'data-copy-text': copyPayload,
+                onClick: () => {
+                  void onCopyIdentity()
+                },
+              },
+              copied ? t(locale, 'about.copiedButton') : t(locale, 'about.copyButton'),
+            ),
           ),
         ),
-        ...(brand.feedback
-          ? [
-              h(
-                'div',
-                { key: 'about.feedbackLabel', className: 'dsh-sora-about__meta-card' },
-                h('div', { className: 'dsh-sora-about__meta-label' }, t(locale, 'about.feedbackLabel')),
-                h(
-                  'div',
-                  { className: 'dsh-sora-about__meta-val', 'data-selectable': 'true' },
-                  brand.feedback,
-                ),
-              ),
-            ]
-          : []),
       ),
       h(
         'div',
-        { className: 'dsh-sora-about__card' },
-        h('h3', null, t(locale, 'about.highlightsTitle')),
-        h(
-          'ul',
-          { className: 'dsh-sora-about__list' },
-          ...HIGHLIGHT_KEYS.map((key) => h('li', { key }, t(locale, key))),
+        { className: 'dsh-sora-about__rows', 'data-about-rows': 'true' },
+        ...infoRows.map((row) =>
+          h(
+            'div',
+            { key: row.key, className: 'dsh-sora-about__row' },
+            h('span', { className: 'dsh-sora-about__row-key' }, t(locale, row.key)),
+            h(
+              'span',
+              {
+                className: row.mono
+                  ? 'dsh-sora-about__meta-val dsh-sora-about__meta-val--mono'
+                  : 'dsh-sora-about__meta-val',
+                'data-selectable': 'true',
+              },
+              row.value,
+            ),
+          ),
         ),
       ),
     )
@@ -803,15 +1074,17 @@ export function apply(ctx: BrandClientContext): void {
     }
   }
 
+  // Mount theme-inverting geometric SidebarBrandMark for sidebar & empty-state hero;
+  // keep BrandMark (brand.svgDataUri) isolated for desktop/favicon/About 52px header.
   ctx.slots.inject('sidebar.brand.mark', () =>
     ctx.slots.inject('sidebar.brand.name', function* () {
-      yield ctx.slots.register({ name: 'sidebar.brand.mark', id: 'dsh-sora-brand-mark' }, BrandMark)
+      yield ctx.slots.register({ name: 'sidebar.brand.mark', id: 'dsh-sora-brand-mark' }, SidebarBrandMark)
       yield ctx.slots.register({ name: 'sidebar.brand.name', id: 'dsh-sora-brand-name' }, BrandName)
     }),
   )
 
   ctx.slots.inject('conversation.hero.brand.mark', () =>
-    ctx.slots.register({ name: 'conversation.hero.brand.mark', id: 'dsh-sora-hero-mark' }, BrandMark),
+    ctx.slots.register({ name: 'conversation.hero.brand.mark', id: 'dsh-sora-hero-mark' }, SidebarBrandMark),
   )
 
   const AboutSection = createAboutSection(ctx.locale)

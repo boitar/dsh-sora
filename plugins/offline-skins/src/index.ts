@@ -48,6 +48,7 @@ import {
 import {
   validateCorePalette,
   type CorePalette,
+  type MotionPreference,
 } from './color-engine.ts'
 import {
   scanLocalJsonThemes,
@@ -84,6 +85,7 @@ export interface PersistedAppearanceState {
   readonly activeThemeId: string
   readonly customPalette: CorePalette | null
   readonly background: CustomBackgroundState | null
+  readonly motion?: MotionPreference
   readonly updatedAt: string
 }
 
@@ -525,6 +527,7 @@ export async function readBoundedJsonBody(
 export function validateAppearanceStateUpdate(
   raw: unknown,
   serverBackground: CustomBackgroundState | null = null,
+  fallbackMotion: MotionPreference = 'standard',
 ): { ok: true; state: PersistedAppearanceState } | { ok: false; error: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return { ok: false, error: 'State payload must be a JSON object' }
@@ -547,6 +550,14 @@ export function validateAppearanceStateUpdate(
   const isLocalJson = activeThemeId.startsWith('local-') && /^local-[a-z0-9._-]{1,64}$/i.test(activeThemeId)
   if (!isKnownBuiltin && activeThemeId !== CUSTOM_THEME_ID && !isLocalJson) {
     return { ok: false, error: `Unsupported activeThemeId: ${activeThemeId}` }
+  }
+
+  let motion: MotionPreference = fallbackMotion
+  if (obj.motion !== undefined && obj.motion !== null) {
+    if (obj.motion !== 'standard' && obj.motion !== 'off') {
+      return { ok: false, error: 'motion must be "standard" or "off"' }
+    }
+    motion = obj.motion
   }
 
   // Always treat server-side background identity (`fileName`, `mimeType`, `revision`)
@@ -580,6 +591,7 @@ export function validateAppearanceStateUpdate(
       activeThemeId,
       customPalette,
       background: nextBackground,
+      motion,
       updatedAt: new Date().toISOString(),
     },
   }
@@ -603,6 +615,7 @@ export class OfflineSkinsStateStore {
       activeThemeId: this.defaultThemeId,
       customPalette: null,
       background: null,
+      motion: 'standard',
       updatedAt: new Date(0).toISOString(),
     }
   }
@@ -758,7 +771,11 @@ export function apply(
           }
           const outcome = await store.enqueueWrite(async () => {
             const existing = await store.getState()
-            const validated = validateAppearanceStateUpdate(parsed.value, existing.background)
+            const validated = validateAppearanceStateUpdate(
+              parsed.value,
+              existing.background,
+              existing.motion ?? 'standard',
+            )
             if (!validated.ok) {
               return { ok: false as const, error: validated.error }
             }
@@ -826,6 +843,7 @@ export function apply(
                 fileIdentity: written.fileIdentity,
                 ...prevSettings,
               },
+              motion: existing.motion ?? 'standard',
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
@@ -846,6 +864,7 @@ export function apply(
               activeThemeId: existing.activeThemeId,
               customPalette: existing.customPalette,
               background: null,
+              motion: existing.motion ?? 'standard',
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)

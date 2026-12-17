@@ -1897,7 +1897,7 @@ _SIDEBAR_PANEL_PINS_ANCHOR = (
 )
 
 _SIDEBAR_PANEL_PINS_REPLACEMENT = (
-    "/* dsh-sora-sidebar-panel-prefs */"
+    "/* dsh-sora-sidebar-panel-prefs-v2 */"
     "const SIDEBAR_PREFS_STORAGE_KEY=`dsh-sora.sidebar-panels.v1`;"
     "const NO_PANELS=[];"
     "function normalizeSidebarIdList(raw){"
@@ -1942,7 +1942,8 @@ _SIDEBAR_PANEL_PINS_REPLACEMENT = (
     "const yRef=(0,react.useRef)(collapsed?10.25:3.75);"
     "const rafRef=(0,react.useRef)(0);"
     "(0,react.useEffect)(()=>{const targetY=collapsed?10.25:3.75;const el=pathRef.current;"
-    "const reduced=typeof window!==`undefined`&&typeof window.matchMedia===`function`&&window.matchMedia(`(prefers-reduced-motion: reduce)`).matches;"
+    "const motionOff=typeof document!==`undefined`&&document.documentElement?.dataset?.motion===`off`;"
+    "const reduced=motionOff||(typeof window!==`undefined`&&typeof window.matchMedia===`function`&&window.matchMedia(`(prefers-reduced-motion: reduce)`).matches);"
     "if(!el||reduced||typeof requestAnimationFrame!==`function`){yRef.current=targetY;if(el)el.setAttribute(`d`,`M 0 7 L 8 `+targetY.toFixed(2)+` L 16 7`);return}"
     "if(rafRef.current)cancelAnimationFrame(rafRef.current);"
     "const startY=yRef.current;"
@@ -1981,6 +1982,7 @@ _SIDEBAR_CSS_REPLACEMENT = (
     ".dsh-sora-whisper-line{flex:1;height:1.25px;background:currentColor;border-radius:1px}"
     ".dsh-sora-whisper-svg{flex:none;display:block;overflow:visible}"
     "@media (prefers-reduced-motion:reduce){.dsh-sora-nav-collapse,.dsh-sora-nav-collapse-inner,.dsh-sora-whisper-btn{transition:none}}"
+    "html[data-motion=off] .dsh-sora-nav-collapse,html[data-motion=off] .dsh-sora-nav-collapse-inner,html[data-motion=off] .dsh-sora-whisper-btn{transition:none}"
     ".hHd-Xa_panelList{flex-direction:column;flex:none;gap:2px;margin-bottom:4px;display:flex}"
 )
 
@@ -2116,7 +2118,7 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
         raise FileNotFoundError(f"Expected dsh-client-ui-sidebar client bundle missing: {client_js}")
 
     raw = client_js.read_text(encoding="utf-8")
-    if "/* dsh-sora-sidebar-panel-prefs */" in raw:
+    if "/* dsh-sora-sidebar-panel-prefs-v2 */" in raw:
         return {"clientJsPatched": False}
 
     replacements: tuple[tuple[str, str, str], ...] = (
@@ -2793,3 +2795,183 @@ def patch_dsh_mneme_memory_dir(pkg_dir: Path) -> dict[str, bool]:
         encoding="utf-8",
     )
     return {"pathsJsPatched": True}
+
+
+_FENCE_LINE_NUMBERS_MARKER = "/* dsh-sora-fence-line-numbers-v1 */"
+
+_PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR = (
+    "function FenceCodeBlock({ lang, code, streaming, labels, diff }) {\n"
+    "\treturn jsx(CodeBlock, {\n"
+    "\t\tcode: `${code}\\n`,\n"
+    "\t\tlang,\n"
+    "\t\tstreaming,\n"
+    "\t\tdiff,\n"
+    "\t\tcopyLabel: labels.copyLabel,\n"
+    "\t\tcopiedLabel: labels.copiedLabel,\n"
+    "\t\ttoolbarLabels: labels.toolbarLabels\n"
+    "\t});\n"
+    "}"
+)
+
+_PRIMITIVES_FENCE_CODE_BLOCK_REPLACEMENT = (
+    f"{_FENCE_LINE_NUMBERS_MARKER}\n"
+    "function FenceCodeBlock({ lang, code, streaming, labels, diff }) {\n"
+    "\treturn jsx(CodeBlock, {\n"
+    "\t\tcode: `${code}\\n`,\n"
+    "\t\tlang,\n"
+    "\t\tstreaming,\n"
+    "\t\tdiff,\n"
+    "\t\tlineNumbers: !(diff ?? isDiffFenceLanguage(lang)),\n"
+    "\t\tcopyLabel: labels.copyLabel,\n"
+    "\t\tcopiedLabel: labels.copiedLabel,\n"
+    "\t\ttoolbarLabels: labels.toolbarLabels\n"
+    "\t});\n"
+    "}"
+)
+
+_PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR = (
+    'style: sourceLines === void 0 ? void 0 : { "--dsl-code-block-line-number-width": `${Math.max(2, String(sourceLines.length).length)}ch` },'
+)
+
+_PRIMITIVES_CODE_BLOCK_WIDTH_REPLACEMENT = (
+    'style: sourceLines === void 0 ? void 0 : { "--dsl-code-block-line-number-width": `max(40px, ${Math.max(2, String(sourceLines.length).length)}ch)` },'
+)
+
+_WEB_FRONTEND_FENCE_RE = re.compile(
+    r"function (?P<fn>[A-Za-z_$][\w$]*)\(\{"
+    r"lang:(?P<lang>[A-Za-z_$][\w$]*),"
+    r"code:(?P<code>[A-Za-z_$][\w$]*),"
+    r"streaming:(?P<streaming>[A-Za-z_$][\w$]*),"
+    r"labels:(?P<labels>[A-Za-z_$][\w$]*),"
+    r"diff:(?P<diff>[A-Za-z_$][\w$]*)"
+    r"\}\)\{return (?P<jsx>[A-Za-z_$][\w$]*)\.jsx\((?P<cb>[A-Za-z_$][\w$]*),\{"
+    r"code:`\$\{(?P=code)\}\n`,"
+    r"lang:(?P=lang),"
+    r"streaming:(?P=streaming),"
+    r"diff:(?P=diff),"
+    r"copyLabel:(?P=labels)\.copyLabel,"
+    r"copiedLabel:(?P=labels)\.copiedLabel,"
+    r"toolbarLabels:(?P=labels)\.toolbarLabels"
+    r"\}\)\}"
+)
+
+_WEB_FRONTEND_WIDTH_RE = re.compile(
+    r'\{"--dsl-code-block-line-number-width":`\$\{Math\.max\(2,String\((?P<lines>[A-Za-z_$][\w$]*)\.length\)\.length\)\}ch`\}'
+)
+
+
+def patch_primitives_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-primitives/lib/index.js` so Markdown
+    `FenceCodeBlock` enables CSS-counter line numbers on all non-diff fences
+    with a >=40px right-aligned monospace gutter without altering copied plain
+    code text (`pre.textContent`).
+
+    Idempotent; raises FileNotFoundError if `lib/index.js` is missing and
+    RuntimeError if either upstream anchor is absent.
+    """
+    index_js = pkg_dir / "lib" / "index.js"
+    if not index_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-client-ui-primitives entry missing: {index_js}")
+
+    raw = index_js.read_text(encoding="utf-8")
+    if _FENCE_LINE_NUMBERS_MARKER in raw:
+        return {"indexJsPatched": False}
+
+    if _PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR not in raw:
+        raise RuntimeError(
+            f"Failed to patch dsh-client-ui-primitives lib/index.js ({index_js}): "
+            "FenceCodeBlock anchor not found"
+        )
+    if _PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR not in raw:
+        raise RuntimeError(
+            f"Failed to patch dsh-client-ui-primitives lib/index.js ({index_js}): "
+            "CodeBlock line-number width anchor not found"
+        )
+
+    patched = raw.replace(_PRIMITIVES_FENCE_CODE_BLOCK_ANCHOR, _PRIMITIVES_FENCE_CODE_BLOCK_REPLACEMENT, 1)
+    patched = patched.replace(_PRIMITIVES_CODE_BLOCK_WIDTH_ANCHOR, _PRIMITIVES_CODE_BLOCK_WIDTH_REPLACEMENT, 1)
+    index_js.write_text(patched, encoding="utf-8")
+    return {"indexJsPatched": True}
+
+
+def patch_web_frontend_fence_line_numbers(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch the prebuilt `@deepseek-ai/dsh-web-frontend/dist/assets/index-*.js`
+    shared runtime chunk (which exposes `FenceCodeBlock` & `CodeBlock` to the
+    browser via `__ModuleLoader__`) so Markdown code blocks render >=40px
+    right-aligned CSS-counter line numbers on non-diff fences while keeping
+    copied code text untouched.
+
+    Idempotent; raises FileNotFoundError if `dist/assets/index-*.js` is missing
+    and RuntimeError if either structural anchor does not match uniquely.
+    """
+    assets_dir = pkg_dir / "dist" / "assets"
+    if not assets_dir.is_dir():
+        raise FileNotFoundError(f"Expected dsh-web-frontend assets directory missing: {assets_dir}")
+
+    candidates = sorted(p for p in assets_dir.glob("index-*.js") if p.is_file())
+    if not candidates:
+        raise FileNotFoundError(f"Expected dsh-web-frontend index-*.js bundle missing in: {assets_dir}")
+
+    target_js: Path | None = None
+    for cand in candidates:
+        txt = cand.read_text(encoding="utf-8")
+        if "FenceCodeBlock:" in txt or _FENCE_LINE_NUMBERS_MARKER in txt:
+            target_js = cand
+            break
+    if target_js is None:
+        raise RuntimeError(
+            f"Failed to locate FenceCodeBlock export inside dsh-web-frontend assets ({assets_dir})"
+        )
+
+    raw = target_js.read_text(encoding="utf-8")
+    if _FENCE_LINE_NUMBERS_MARKER in raw:
+        return {"webFrontendPatched": False}
+
+    fence_matches = list(_WEB_FRONTEND_FENCE_RE.finditer(raw))
+    if len(fence_matches) != 1:
+        raise RuntimeError(
+            f"Failed to patch dsh-web-frontend ({target_js}): expected 1 FenceCodeBlock match, found {len(fence_matches)}"
+        )
+    fm = fence_matches[0]
+    fn_name = fm.group("fn")
+    if f"FenceCodeBlock:{fn_name}" not in raw:
+        raise RuntimeError(
+            f"Failed to patch dsh-web-frontend ({target_js}): matched function {fn_name!r} is not exported as FenceCodeBlock"
+        )
+
+    width_matches = list(_WEB_FRONTEND_WIDTH_RE.finditer(raw))
+    if len(width_matches) != 1:
+        raise RuntimeError(
+            f"Failed to patch dsh-web-frontend ({target_js}): expected 1 line-number width match, found {len(width_matches)}"
+        )
+
+    lang_v = fm.group("lang")
+    code_v = fm.group("code")
+    stream_v = fm.group("streaming")
+    labels_v = fm.group("labels")
+    diff_v = fm.group("diff")
+    jsx_v = fm.group("jsx")
+    cb_v = fm.group("cb")
+    fence_replacement = (
+        f"{_FENCE_LINE_NUMBERS_MARKER}"
+        f"function {fn_name}({{lang:{lang_v},code:{code_v},streaming:{stream_v},labels:{labels_v},diff:{diff_v}}})"
+        f"{{return {jsx_v}.jsx({cb_v},{{code:`${{{code_v}}}\n`,lang:{lang_v},streaming:{stream_v},diff:{diff_v},"
+        f"lineNumbers:!({diff_v}??({lang_v}!==void 0&&/^(?:diff|patch)$/i.test({lang_v}))),"
+        f"copyLabel:{labels_v}.copyLabel,copiedLabel:{labels_v}.copiedLabel,toolbarLabels:{labels_v}.toolbarLabels}})}}"
+    )
+
+    wm = width_matches[0]
+    lines_v = wm.group("lines")
+    width_replacement = (
+        f'{{"--dsl-code-block-line-number-width":`max(40px,${{Math.max(2,String({lines_v}.length).length)}}ch)`}}'
+    )
+
+    patched = raw[: fm.start()] + fence_replacement + raw[fm.end() :]
+    wm2 = list(_WEB_FRONTEND_WIDTH_RE.finditer(patched))
+    if len(wm2) != 1:
+        raise RuntimeError(f"Unexpected line-number width anchor shift while patching {target_js}")
+    patched = patched[: wm2[0].start()] + width_replacement + patched[wm2[0].end() :]
+    target_js.write_text(patched, encoding="utf-8")
+    return {"webFrontendPatched": True}

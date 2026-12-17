@@ -19,9 +19,12 @@ import {
   BrandName,
   DATA_DIR_SETTING_ID,
   DATA_DIR_SETTING_ORDER,
+  SidebarBrandMark,
   apply as applyClient,
   applyDshHome,
+  copyTextWithFallback,
   fetchBridgeConfig,
+  formatAboutCopyText,
   formatByteSize,
   inject,
   inspectDshHome,
@@ -113,20 +116,15 @@ describe('@dsh-sora/dsh-brand', () => {
     dispose()
   })
 
-  it('client plugin registers sidebar/hero brand slots and bilingual About settings section', () => {
+  it('client plugin mounts geometric SidebarBrandMark for sidebar/hero while isolating BrandMark (52px) for streamlined About page', () => {
     assert.deepEqual(inject, ['slots', 'locale'])
     assert.deepEqual(Object.keys(BRAND_ABOUT_MESSAGES.zh).sort(), Object.keys(BRAND_ABOUT_MESSAGES.en).sort())
     assert.equal(t('zh', 'about.versionValue'), 'v0.2.4')
     assert.equal(t('en', 'about.versionValue'), 'v0.2.4')
-    assert.equal(t('zh', 'about.authorValue'), 'Gemini 4 Neon')
-    assert.equal(t('zh', 'about.feedbackLabel'), '问题反馈')
+    assert.equal(t('zh', 'about.feedbackLabel'), '反馈码')
     assert.equal(t('en', 'about.feedbackLabel'), 'Feedback')
-    assert.match(t('zh', 'about.highlight.1'), /会话导入.*共享目录遍历/)
-    assert.match(t('zh', 'about.highlight.2'), /Node Worker.*AbortController/)
-    assert.match(t('zh', 'about.highlight.3'), /提示词暂存.*Buffer\[\]/)
-    assert.match(t('zh', 'about.highlight.4'), /离线背景图.*ETag/)
-    assert.match(t('zh', 'about.highlight.5'), /Windows.*互斥锁/)
-    assert.match(t('zh', 'about.highlight.6'), /O_NOFOLLOW.*MCP/)
+    assert.equal(t('zh', 'about.copyButton'), '复制版本信息')
+    assert.equal(t('en', 'about.copyButton'), 'Copy version info')
 
     const registered = []
     const dicts = []
@@ -154,15 +152,39 @@ describe('@dsh-sora/dsh-brand', () => {
 
     globalThis.__DSH_TEST_REACT__ = {
       createElement(type, props, ...children) {
-        return { type, props, children }
+        return { type, props: props ?? {}, children: children.flat() }
+      },
+      useState(init) {
+        return [typeof init === 'function' ? init() : init, () => {}]
       },
       useEffect() {},
+      useRef(init) {
+        return { current: init }
+      },
     }
     try {
       applyClient(ctx)
-      assert.ok(registered.some((r) => r.spec.name === 'sidebar.brand.mark'))
-      assert.ok(registered.some((r) => r.spec.name === 'sidebar.brand.name'))
-      assert.ok(registered.some((r) => r.spec.name === 'conversation.hero.brand.mark'))
+      const sidebarMarkEntry = registered.find((r) => r.spec.name === 'sidebar.brand.mark')
+      const sidebarNameEntry = registered.find((r) => r.spec.name === 'sidebar.brand.name')
+      const heroMarkEntry = registered.find((r) => r.spec.name === 'conversation.hero.brand.mark')
+      assert.ok(sidebarMarkEntry)
+      assert.ok(sidebarNameEntry)
+      assert.ok(heroMarkEntry)
+      assert.equal(sidebarMarkEntry.component, SidebarBrandMark, 'sidebar.brand.mark must use geometric SidebarBrandMark')
+      assert.equal(heroMarkEntry.component, SidebarBrandMark, 'conversation.hero.brand.mark must use geometric SidebarBrandMark')
+
+      // Verify geometric SidebarBrandMark uses --fg / --bg / --accent CSS variables cleanly at 18/22/32px
+      for (const sz of [18, 22, 32]) {
+        const geo = SidebarBrandMark({ size: sz })
+        assert.equal(geo.type, 'svg')
+        assert.equal(geo.props.width, sz)
+        assert.equal(geo.props.height, sz)
+        assert.equal(geo.props['data-brand-mark'], 'geometric')
+        const flatGeo = JSON.stringify(geo)
+        assert.ok(flatGeo.includes('var(--fg'))
+        assert.ok(flatGeo.includes('var(--bg'))
+        assert.ok(flatGeo.includes('var(--accent'))
+      }
 
       const aboutEntry = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === ABOUT_SECTION_ID)
       assert.ok(aboutEntry)
@@ -171,13 +193,20 @@ describe('@dsh-sora/dsh-brand', () => {
 
       const aboutTree = aboutEntry.component()
       assert.equal(aboutTree.type, 'section')
-      const metaGrid = aboutTree.children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
-      assert.ok(metaGrid)
-      assert.equal(metaGrid.children.length, 5)
+      const header = aboutTree.children.find((c) => c?.type === 'header')
+      assert.ok(header)
+      // About page preserves BrandMark at 52px
+      assert.equal(header.children[0].type, BrandMark)
+      assert.equal(header.children[0].props.size, 52)
+      // Compact 4 key-value metadata rows (upstream, shell, dataDir, license)
+      const rowsEl = aboutTree.children.find((c) => c?.props?.['data-about-rows'] === 'true')
+      assert.ok(rowsEl)
+      assert.equal(rowsEl.children.length, 4)
 
-      const markEl = BrandMark({ size: 24 })
+      // BrandMark still renders brand.svgDataUri <img>
+      const markEl = BrandMark({ size: 52 })
       assert.equal(markEl.type, 'img')
-      assert.equal(markEl.props.width, 24)
+      assert.equal(markEl.props.width, 52)
       assert.ok(markEl.props.src.startsWith('data:image/svg+xml'))
 
       const nameEl = BrandName()
@@ -213,13 +242,83 @@ describe('@dsh-sora/dsh-brand', () => {
     assert.ok(!headScript.includes('\u2029'))
   })
 
-  it('supports optional feedback field with trimming, 120-char clamp, and conditional 6th About card', () => {
+  it('supports optional feedback field adjacent to version and one-click copy with clipboard fallback', async () => {
     assert.equal(resolveFeedback(undefined), '')
     assert.equal(resolveFeedback('   '), '')
     assert.equal(resolveFeedback('  support@example.org  '), 'support@example.org')
     assert.equal(resolveFeedback('\x00  help\n\tdesk\x7f  '), 'helpdesk')
     const overlong = 'a'.repeat(MAX_FEEDBACK_LENGTH + 25)
     assert.equal(resolveFeedback(overlong).length, MAX_FEEDBACK_LENGTH)
+
+    // Verify exact copy formatting with & without feedback
+    assert.equal(
+      formatAboutCopyText('Example Workspace', 'v0.2.4', 'FB-9001', 'zh'),
+      'Example Workspace v0.2.4 · 反馈码 FB-9001',
+    )
+    assert.equal(
+      formatAboutCopyText('Example Workspace', 'v0.2.4', 'FB-9001', 'en'),
+      'Example Workspace v0.2.4 · Feedback FB-9001',
+    )
+    assert.equal(
+      formatAboutCopyText('Example Workspace', 'v0.2.4', '', 'zh'),
+      'Example Workspace v0.2.4',
+    )
+
+    // Verify copyTextWithFallback primary navigator.clipboard path & execCommand fallback
+    const copiedPrimary = []
+    const okPrimary = await copyTextWithFallback('Example Workspace v0.2.4 · 反馈码 FB-9001', {
+      clipboard: {
+        async writeText(txt) {
+          copiedPrimary.push(txt)
+        },
+      },
+      document: null,
+    })
+    assert.equal(okPrimary, true)
+    assert.deepEqual(copiedPrimary, ['Example Workspace v0.2.4 · 反馈码 FB-9001'])
+
+    let createdTextarea = null
+    let removed = false
+    let execCalled = false
+    const okFallback = await copyTextWithFallback('Fallback Copy Payload', {
+      clipboard: {
+        async writeText() {
+          throw new Error('clipboard denied')
+        },
+      },
+      document: {
+        body: {
+          appendChild(node) {
+            createdTextarea = node
+            return node
+          },
+          removeChild() {
+            removed = true
+          },
+        },
+        createElement() {
+          return {
+            value: '',
+            style: {},
+            setAttribute() {},
+            focus() {},
+            select() {},
+            setSelectionRange() {},
+            remove() {
+              removed = true
+            },
+          }
+        },
+        execCommand(cmd) {
+          execCalled = cmd === 'copy'
+          return execCalled
+        },
+      },
+    })
+    assert.equal(okFallback, true)
+    assert.equal(execCalled, true)
+    assert.equal(createdTextarea.value, 'Fallback Copy Payload')
+    assert.equal(removed, true)
 
     const listeners = new Map()
     const hostCtx = {
@@ -258,49 +357,102 @@ describe('@dsh-sora/dsh-brand', () => {
       },
     })
 
+    const findNode = (node, pred) => {
+      if (!node || typeof node !== 'object') return null
+      if (pred(node)) return node
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) {
+          const found = findNode(ch, pred)
+          if (found) return found
+        }
+      }
+      return null
+    }
+
     const prevBrand = globalThis.__DSH_SORA_BRAND__
+    const prevNavigator = globalThis.navigator
+    const stateSlots = []
+    let stateIdx = 0
+    const copiedByClick = []
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        language: 'zh-CN',
+        clipboard: {
+          async writeText(text) {
+            copiedByClick.push(text)
+          },
+        },
+      },
+    })
     globalThis.__DSH_TEST_REACT__ = {
       createElement(type, props, ...children) {
-        return { type, props, children }
+        return { type, props: props ?? {}, children: children.flat() }
+      },
+      useState(init) {
+        const idx = stateIdx++
+        if (idx >= stateSlots.length) {
+          stateSlots.push(typeof init === 'function' ? init() : init)
+        }
+        return [
+          stateSlots[idx],
+          (next) => {
+            stateSlots[idx] = typeof next === 'function' ? next(stateSlots[idx]) : next
+          },
+        ]
       },
       useEffect() {},
+      useRef(init) {
+        return { current: init }
+      },
     }
     try {
       globalThis.__DSH_SORA_BRAND__ = {
         name: 'Example Workspace',
+        version: 'v0.2.4',
         feedback: '  support@example.org  ',
       }
       assert.equal(readBrandRuntime().feedback, 'support@example.org')
 
       applyClient(makeCtx('zh'))
       const zhAbout = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === ABOUT_SECTION_ID)
+      stateIdx = 0
       const zhTree = zhAbout.component()
-      const zhMetaGrid = zhTree.children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
-      assert.equal(zhMetaGrid.children.length, 6)
-      const licenseCard = zhMetaGrid.children[4]
-      const feedbackCard = zhMetaGrid.children[5]
-      assert.equal(licenseCard.props.key, 'about.licenseLabel')
-      assert.equal(feedbackCard.props.key, 'about.feedbackLabel')
-      assert.equal(feedbackCard.children[0].children[0], '问题反馈')
-      assert.equal(feedbackCard.children[1].props.className, 'dsh-sora-about__meta-val')
-      assert.equal(feedbackCard.children[1].props['data-selectable'], 'true')
-      assert.equal(feedbackCard.children[1].children[0], 'support@example.org')
+      const identityRow = findNode(zhTree, (n) => n.props?.['data-about-identity'] === 'true')
+      assert.ok(identityRow)
+      const versionChip = findNode(identityRow, (n) => n.props?.['data-copy-version'] === 'true')
+      const feedbackChip = findNode(identityRow, (n) => n.props?.['data-about-feedback'] === 'true')
+      const copyBtn = findNode(identityRow, (n) => n.props?.['data-about-copy'] === 'true')
+      assert.ok(versionChip)
+      assert.ok(feedbackChip)
+      assert.ok(copyBtn)
+      assert.equal(copyBtn.props['data-copy-text'], 'Example Workspace v0.2.4 · 反馈码 support@example.org')
 
-      registered.length = 0
-      applyClient(makeCtx('en'))
-      const enAbout = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === ABOUT_SECTION_ID)
-      const enMetaGrid = enAbout.component().children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
-      assert.equal(enMetaGrid.children.length, 6)
-      assert.equal(enMetaGrid.children[5].children[0].children[0], 'Feedback')
+      // Click one-click copy button and confirm state flips to "已复制"
+      copyBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 10))
+      assert.deepEqual(copiedByClick, ['Example Workspace v0.2.4 · 反馈码 support@example.org'])
+      stateIdx = 0
+      const zhTreeCopied = zhAbout.component()
+      const copiedBtn = findNode(zhTreeCopied, (n) => n.props?.['data-about-copy'] === 'true')
+      assert.equal(copiedBtn.props['data-copied'], 'true')
+      assert.equal(copiedBtn.children[0], '已复制')
 
-      globalThis.__DSH_SORA_BRAND__ = { name: 'Example Workspace', feedback: '   ' }
+      // When feedback is empty/blank, feedback chip is hidden and copy text omits feedback prefix
+      globalThis.__DSH_SORA_BRAND__ = { name: 'Example Workspace', version: 'v0.2.4', feedback: '   ' }
       assert.equal(readBrandRuntime().feedback, '')
-      const emptyMetaGrid = enAbout.component().children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
-      assert.equal(emptyMetaGrid.children.length, 5)
+      stateSlots.length = 0
+      stateIdx = 0
+      const noFeedbackTree = zhAbout.component()
+      assert.equal(findNode(noFeedbackTree, (n) => n.props?.['data-about-feedback'] === 'true'), null)
+      const noFbCopyBtn = findNode(noFeedbackTree, (n) => n.props?.['data-about-copy'] === 'true')
+      assert.equal(noFbCopyBtn.props['data-copy-text'], 'Example Workspace v0.2.4')
     } finally {
       delete globalThis.__DSH_TEST_REACT__
       if (prevBrand === undefined) delete globalThis.__DSH_SORA_BRAND__
       else globalThis.__DSH_SORA_BRAND__ = prevBrand
+      if (prevNavigator === undefined) delete globalThis.navigator
+      else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator })
     }
   })
 

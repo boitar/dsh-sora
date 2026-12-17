@@ -37,8 +37,8 @@ export const ALLOWED_BG_FILENAMES = [
   'custom-bg.gif',
 ] as const
 
-export const BG_OPACITY_MIN = 0.05
-export const BG_OPACITY_MAX = 0.45
+export const BG_OPACITY_MIN = 0.04
+export const BG_OPACITY_MAX = 0.4
 export const BG_OPACITY_DEFAULT = 0.18
 
 export const BG_BLUR_MIN = 0

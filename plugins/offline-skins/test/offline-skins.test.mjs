@@ -18,7 +18,9 @@ import {
   MAX_SKIPPED_FILES,
   MAX_STATE_BODY_BYTES,
   MINIMAL_SHELL_CSS,
+  OLED_FLOOR_TOKENS,
   OfflineSkinsStateStore,
+  QUICK_ACCENT_PRESETS,
   REMOVED_LEGACY_IMAGE_SKINS,
   STATE_FILENAME,
   apply as applyHost,
@@ -26,14 +28,20 @@ import {
   contrastRatio,
   derivePaletteTokens,
   detectImageMagic,
+  getBuiltinThemeById,
+  hexToOklch,
   mixOklab,
+  parseHex,
+  pickAccentFg,
   readBoundedHandle,
   readBoundedJsonBody,
   readBoundedSkinFile,
   relativeLuminance,
   renderAllBuiltinThemesCss,
   resolveMigratedThemeId,
+  resolveQuickAccent,
   scanLocalJsonThemes,
+  wcagGrade,
 } from '../src/index.ts'
 import {
   CONTEXT_METER_EVENT_NAME,
@@ -41,6 +49,10 @@ import {
   CONTEXT_METER_SETTING_ORDER,
   CONTEXT_METER_STORAGE_KEY,
   LEGACY_STORAGE_KEY_V1,
+  MOTION_EVENT_NAME,
+  MOTION_SETTING_ID,
+  MOTION_SETTING_ORDER,
+  MOTION_STORAGE_KEY,
   OFFLINE_SKINS_MESSAGES,
   SETTINGS_SECTION_ID,
   STORAGE_KEY_V2,
@@ -49,12 +61,17 @@ import {
   applyBuiltinTheme,
   applyCustomBackgroundToDocument,
   applyCustomPalette,
+  applyMotionPreferenceToDocument,
   normalizeContextMeterMode,
+  normalizeMotionPreference,
   readActiveBrandName,
   readContextMeterMode,
+  readMotionPreference,
   readStoredAppearance,
   subscribeContextMeterMode,
+  subscribeMotionPreference,
   writeContextMeterMode,
+  writeMotionPreference,
 } from '../src/client/index.ts'
 
 function createMockDocument() {
@@ -163,15 +180,77 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
 
     for (const theme of BUILTIN_THEMES) {
       const fgBg = contrastRatio(theme.tokens.fg, theme.tokens.bg)
-      const mutedBg = contrastRatio(theme.tokens.fgMuted, theme.tokens.bg)
+      const fg2Bg = contrastRatio(theme.tokens.fg2, theme.tokens.bg)
+      const fg3Bg = contrastRatio(theme.tokens.fg3, theme.tokens.bg)
       const accentBtn = contrastRatio(theme.tokens.accentFg, theme.tokens.accent)
+      const accentBg = contrastRatio(theme.tokens.accent, theme.tokens.bg)
+      const accentTextBg = contrastRatio(theme.tokens.accentText, theme.tokens.bg)
       assert.ok(fgBg >= 4.5, `${theme.id} fg/bg contrast ${fgBg.toFixed(2)} < 4.5`)
-      assert.ok(mutedBg >= 4.5, `${theme.id} fgMuted/bg contrast ${mutedBg.toFixed(2)} < 4.5`)
+      assert.ok(fg2Bg >= 4.5, `${theme.id} fg2/bg contrast ${fg2Bg.toFixed(2)} < 4.5`)
+      assert.ok(fg3Bg >= 3.0, `${theme.id} fg3/bg contrast ${fg3Bg.toFixed(2)} < 3.0`)
       assert.ok(accentBtn >= 4.5, `${theme.id} accentFg/accent contrast ${accentBtn.toFixed(2)} < 4.5`)
+      assert.ok(accentBg >= 3.0, `${theme.id} accent/bg contrast ${accentBg.toFixed(2)} < 3.0`)
+      assert.ok(accentTextBg >= 4.5, `${theme.id} accentText/bg contrast ${accentTextBg.toFixed(2)} < 4.5`)
     }
   })
 
-  it('protects OLED pure-black floor on border and codeBg derivation', () => {
+  it('uses exact hand-tuned tokens for flagship light-default (纸墨白) and dark-default (石墨黑)', () => {
+    const paper = getBuiltinThemeById('light-default')
+    assert.ok(paper)
+    assert.equal(paper.flagship, true)
+    assert.equal(paper.tokens.bg, '#fbfbf9')
+    assert.equal(paper.tokens.side, '#f3f2ef')
+    assert.equal(paper.tokens.bgElevated, '#f3f2ef')
+    assert.equal(paper.tokens.raised, '#ffffff')
+    assert.equal(paper.tokens.sunken, '#f5f4f1')
+    assert.equal(paper.tokens.hover, '#eae9e5')
+    assert.equal(paper.tokens.active, '#e2e1dc')
+    assert.equal(paper.tokens.line, '#e6e4df')
+    assert.equal(paper.tokens.line2, '#d4d2cc')
+    assert.equal(paper.tokens.fg, '#1c1b19')
+    assert.equal(paper.tokens.fg2, '#5c5a54')
+    assert.equal(paper.tokens.fg3, '#8c8a83')
+    assert.equal(paper.tokens.accent, '#2f5bd8')
+    assert.equal(paper.tokens.accentFg, '#ffffff')
+    assert.equal(paper.tokens.accentSoft, '#e9eefb')
+    assert.equal(paper.tokens.ok, '#2f7d4f')
+    assert.equal(paper.tokens.warn, '#9a5b07')
+    assert.equal(paper.tokens.danger, '#c0392f')
+
+    const graphite = getBuiltinThemeById('dark-default')
+    assert.ok(graphite)
+    assert.equal(graphite.flagship, true)
+    assert.equal(graphite.tokens.bg, '#161618')
+    assert.equal(graphite.tokens.side, '#111113')
+    assert.equal(graphite.tokens.bgElevated, '#111113')
+    assert.equal(graphite.tokens.raised, '#1d1d20')
+    assert.equal(graphite.tokens.sunken, '#0e0e10')
+    assert.equal(graphite.tokens.hover, '#1e1e22')
+    assert.equal(graphite.tokens.active, '#28282d')
+    assert.equal(graphite.tokens.line, '#29292e')
+    assert.equal(graphite.tokens.line2, '#38383e')
+    assert.equal(graphite.tokens.fg, '#ececee')
+    assert.equal(graphite.tokens.fg2, '#a5a5ad')
+    assert.equal(graphite.tokens.fg3, '#71717a')
+    assert.equal(graphite.tokens.accent, '#8aa6ff')
+    assert.equal(graphite.tokens.accentFg, '#0c1022')
+    assert.equal(graphite.tokens.accentSoft, '#1d2440')
+    assert.equal(graphite.tokens.ok, '#6fca93')
+    assert.equal(graphite.tokens.warn, '#e6b05a')
+    assert.equal(graphite.tokens.danger, '#f07a72')
+
+    // applyBuiltinTheme preserves flagship hand-tuned tokens directly (e.g. dark-default accentFg #0c1022)
+    const doc = createMockDocument()
+    const appliedDark = applyBuiltinTheme(doc, 'dark-default')
+    assert.equal(appliedDark.tokens.accentFg, '#0c1022')
+    assert.equal(appliedDark.tokens.raised, '#1d1d20')
+    assert.ok(doc.getElementById('dsh-sora-offline-theme-css').textContent.includes('--accent-fg: #0c1022'))
+    const appliedLight = applyBuiltinTheme(doc, 'light-default')
+    assert.equal(appliedLight.tokens.bg, '#fbfbf9')
+    assert.equal(appliedLight.tokens.accentSoft, '#e9eefb')
+  })
+
+  it('enforces OLED pure-black lower-bound floors and OKLab derivation rules', () => {
     const oled = derivePaletteTokens({
       appearance: 'dark',
       bg: '#000000',
@@ -180,12 +259,30 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
       accent: '#5e95ff',
     })
     assert.ok(relativeLuminance(oled.bg) < 0.005)
-    assert.equal(oled.border, mixOklab('#0c0c0e', '#ededed', 0.13))
-    assert.equal(oled.codeBg, mixOklab('#0c0c0e', '#ededed', 0.03))
-    assert.notEqual(oled.codeBg, '#000000', 'OLED codeBg must remain visibly elevated above #000000')
-    assert.ok(contrastRatio(oled.fgMuted, oled.bg) >= 4.55)
+    const assertGeHex = (actual, floor, label) => {
+      const a = parseHex(actual)
+      const f = parseHex(floor)
+      assert.ok(
+        a.r >= f.r && a.g >= f.g && a.b >= f.b,
+        `OLED ${label} (${actual}) fell below floor ${floor}`,
+      )
+    }
+    assertGeHex(oled.raised, OLED_FLOOR_TOKENS.raised, 'raised')
+    assertGeHex(oled.sunken, OLED_FLOOR_TOKENS.sunken, 'sunken')
+    assertGeHex(oled.line, OLED_FLOOR_TOKENS.line, 'line')
+    assertGeHex(oled.line2, OLED_FLOOR_TOKENS.line2, 'line2')
+    assertGeHex(oled.hover, OLED_FLOOR_TOKENS.hover, 'hover')
+    assertGeHex(oled.active, OLED_FLOOR_TOKENS.active, 'active')
+    assert.equal(oled.raised, '#111113')
+    assert.equal(oled.sunken, '#070708')
+    assert.equal(oled.line, '#232327')
+    assert.equal(oled.line2, '#323238')
+    assert.equal(oled.hover, '#18181b')
+    assert.equal(oled.active, '#222226')
+    assert.ok(contrastRatio(oled.fg2, oled.bg) >= 4.5)
+    assert.ok(contrastRatio(oled.fg3, oled.bg) >= 3.0)
 
-    // Non-OLED dark theme mixes bg toward #000000 by 0.22 for codeBg
+    // Non-OLED dark theme uses exact OKLab mixing ratios
     const mocha = derivePaletteTokens({
       appearance: 'dark',
       bg: '#1e1e2e',
@@ -193,11 +290,60 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
       fg: '#cdd6f4',
       accent: '#cba6f7',
     })
-    assert.equal(mocha.codeBg, mixOklab('#1e1e2e', '#000000', 0.22))
+    assert.equal(mocha.raised, mixOklab('#1e1e2e', '#cdd6f4', 0.05))
+    assert.equal(mocha.sunken, mixOklab('#1e1e2e', '#000000', 0.25))
+    assert.equal(mocha.hover, mixOklab('#181825', '#cdd6f4', 0.065))
+    assert.equal(mocha.active, mixOklab('#181825', '#cdd6f4', 0.11))
+    assert.equal(mocha.line, mixOklab('#1e1e2e', '#cdd6f4', 0.12))
+    assert.equal(mocha.line2, mixOklab('#1e1e2e', '#cdd6f4', 0.19))
+    assert.equal(mocha.accentSoft, mixOklab('#1e1e2e', '#cba6f7', 0.17))
+    assert.equal(mocha.diffAdd, mixOklab(mocha.sunken, mocha.ok, 0.125))
+    assert.equal(mocha.diffDel, mixOklab(mocha.sunken, mocha.danger, 0.115))
     assert.equal(mocha.accentFg, '#111111')
+
+    // Light classic theme OKLab ratios
+    const latte = derivePaletteTokens({
+      appearance: 'light',
+      bg: '#eff1f5',
+      bgElevated: '#e6e9ef',
+      fg: '#4c4f69',
+      accent: '#7235d9',
+    })
+    assert.equal(latte.raised, mixOklab('#eff1f5', '#ffffff', 0.72))
+    assert.equal(latte.sunken, mixOklab('#eff1f5', '#4c4f69', 0.03))
+    assert.equal(latte.hover, mixOklab('#e6e9ef', '#4c4f69', 0.05))
+    assert.equal(latte.active, mixOklab('#e6e9ef', '#4c4f69', 0.085))
+    assert.equal(latte.line, mixOklab('#eff1f5', '#4c4f69', 0.105))
+    assert.equal(latte.line2, mixOklab('#eff1f5', '#4c4f69', 0.18))
+    assert.equal(latte.accentSoft, mixOklab('#eff1f5', '#7235d9', 0.1))
+    assert.equal(latte.accentFg, '#ffffff')
   })
 
-  it('protects native Composer model, reasoning_effort, and permission selectors in minimal shell CSS', () => {
+  it('adapts all 5 quick accents to OKLCH L=0.76 on dark bases while passing WCAG across all 10 themes', () => {
+    assert.equal(QUICK_ACCENT_PRESETS.length, 5)
+    for (const preset of QUICK_ACCENT_PRESETS) {
+      for (const theme of BUILTIN_THEMES) {
+        const resolved = resolveQuickAccent(preset.lightHex, theme.appearance, theme.bg)
+        const fg = pickAccentFg(resolved)
+        const accentBg = contrastRatio(resolved, theme.bg)
+        const fgAccent = contrastRatio(fg, resolved)
+        assert.ok(accentBg >= 3.0, `${preset.id} on ${theme.id} accent/bg ${accentBg.toFixed(2)} < 3.0`)
+        assert.ok(fgAccent >= 4.5, `${preset.id} on ${theme.id} accentFg/accent ${fgAccent.toFixed(2)} < 4.5`)
+        if (theme.appearance === 'dark') {
+          const lch = hexToOklch(resolved)
+          assert.ok(lch.L >= 0.74 && lch.L <= 0.8, `dark ${preset.id} OKLCH L=${lch.L.toFixed(3)} expected ~0.76`)
+        }
+      }
+    }
+    assert.equal(wcagGrade(4.6, 3), 'AAA')
+    assert.equal(wcagGrade(3.2, 3), 'AA')
+    assert.equal(wcagGrade(2.5, 3), 'LOW')
+    assert.equal(wcagGrade(7.1), 'AAA')
+    assert.equal(wcagGrade(4.6), 'AA')
+    assert.equal(wcagGrade(4.2), 'LOW')
+  })
+
+  it('enforces VDI zero-blur guardrails, 760px unified reading axis, Trajectory calibration, bubble, composer, code & diff CSS', () => {
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-slot="conversation.input.model"]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-slot="conversation.input.permission"]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-composer-card]'))
@@ -206,8 +352,38 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
       !MINIMAL_SHELL_CSS.includes('display: none'),
       'Minimal shell CSS must never hide native DSH controls',
     )
+    // Old 740px / +28px overrides removed
+    assert.ok(!MINIMAL_SHELL_CSS.includes('740px'))
+    assert.ok(!MINIMAL_SHELL_CSS.includes('+ 28px'))
+    // 760px unified axis scoped to chat (excluding embeddedBody) + 28px padding + scrollbar-gutter + Trajectory calibration
+    assert.ok(MINIMAL_SHELL_CSS.includes('[data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"])'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-chat-content-width: 760px !important'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-composer-card-max-width: 760px !important'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-composer-side-clearance: 28px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('scrollbar-gutter: stable both-edges'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('[data-conversation-scroll]:has([data-conversation-composer-overlay]) > [data-composer-seat]'))
+    // VDI guardrails & data-motion="off"
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsw-mask-blur: none'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsw-menu-backdrop-filter: none'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('backdrop-filter: none !important'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-motion="off"]'))
+    // User bubble exact selector & directional radius
+    assert.ok(MINIMAL_SHELL_CSS.includes('[data-chat-flow-kind="user"] [data-message-bubble]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('border-radius: 14px 14px 4px 14px'))
+    assert.ok(!MINIMAL_SHELL_CSS.includes('[data-chat-flow-kind="user"] > div'))
+    // Composer 14px radius, --line-2 border, --raised bg, solid 3px --accent-soft focus ring
+    assert.ok(MINIMAL_SHELL_CSS.includes('box-shadow: 0 0 0 3px var(--accent-soft, var(--dsh-accent-soft))'))
+    // Code block <= 32px header, >= 40px line-number gutter, DiffBlock +/- column
+    assert.ok(MINIMAL_SHELL_CSS.includes('max-height: 32px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('max(40px,'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('[data-diff]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('var(--diff-add'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('var(--diff-del'))
+
     const allCss = renderAllBuiltinThemesCss()
-    assert.ok(allCss.length < 60_000, `All 10 themes + minimal shell CSS unexpectedly large: ${allCss.length}`)
+    assert.ok(allCss.includes('rgba(24, 24, 20, 0.28)'))
+    assert.ok(allCss.includes('rgba(0, 0, 0, 0.55)'))
+    assert.ok(allCss.length < 95_000, `All 10 themes + minimal shell CSS unexpectedly large: ${allCss.length}`)
   })
 
   it('disables global chrome text selection with valid CSS selectors, content whitelist, and inner button protection', () => {
@@ -1009,7 +1185,7 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   })
 
   const names = registered.map((r) => r.spec.name)
-  assert.deepEqual(names, ['settings.section', 'settings.section.icon', 'settings.general.item'])
+  assert.deepEqual(names, ['settings.section', 'settings.section.icon', 'settings.general.item', 'settings.general.item'])
   assert.ok(!names.includes('sidebar.footer.action'), 'Must not register in left sidebar')
   assert.equal(registered[0].spec.id, SETTINGS_SECTION_ID)
   assert.equal(registered[0].spec.order, 220)
@@ -1017,6 +1193,9 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   assert.equal(registered[2].spec.id, CONTEXT_METER_SETTING_ID)
   assert.equal(registered[2].spec.order, CONTEXT_METER_SETTING_ORDER)
   assert.equal(CONTEXT_METER_SETTING_ORDER, 25)
+  assert.equal(registered[3].spec.id, MOTION_SETTING_ID)
+  assert.equal(registered[3].spec.order, MOTION_SETTING_ORDER)
+  assert.equal(MOTION_SETTING_ORDER, 26)
 
   // DOM theme + theme-color sync
   const doc = createMockDocument()
@@ -1482,9 +1661,32 @@ describe('Offline custom background image routes & security gates', () => {
       assert.equal(clampedState.background.fileName, state1.background.fileName)
       assert.equal(clampedState.background.mimeType, 'image/png')
       assert.equal(clampedState.background.revision, rev1)
-      assert.equal(clampedState.background.opacity, 0.45)
+      assert.equal(clampedState.background.opacity, 0.4)
       assert.equal(clampedState.background.blurPx, 24)
       assert.equal(clampedState.background.surfaceOpacity, 0.78)
+
+      const clampedMin = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          activeThemeId: 'dark-default',
+          customPalette: null,
+          background: { opacity: 0.01 },
+        }),
+      })
+      assert.equal(clampedMin.status, 200)
+      assert.equal((await clampedMin.json()).background.opacity, 0.04)
+
+      // Restore 0.4 before WebP replacement assertion
+      await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          activeThemeId: 'dark-default',
+          customPalette: null,
+          background: { opacity: 0.4 },
+        }),
+      })
 
       // 11. Uploading WebP cleans up old PNG & preserves slider settings
       const upWebp = await fetch(`${base}${API_BACKGROUND_PATH}`, { method: 'PUT', body: WEBP_BYTES })
@@ -1493,7 +1695,7 @@ describe('Offline custom background image routes & security gates', () => {
       assert.equal(state2.background.fileName, 'custom-bg-' + state2.background.revision + '.webp')
       assert.equal(state2.background.mimeType, 'image/webp')
       assert.notEqual(state2.background.revision, rev1)
-      assert.equal(state2.background.opacity, 0.45)
+      assert.equal(state2.background.opacity, 0.4)
       await assert.rejects(() => stat(join(dir, 'skins', 'backgrounds', state1.background.fileName)))
       assert.ok((await stat(join(dir, 'skins', 'backgrounds', state2.background.fileName))).isFile())
 
@@ -1883,6 +2085,357 @@ describe('Offline custom background image routes & security gates', () => {
         await new Promise((r) => server.close(r))
       }
       await rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('Interface motion (data-motion="off") preference, first-frame sync, host persistence & Appearance UI', () => {
+  it('normalizes, persists, broadcasts, applies html[data-motion="off"] synchronously on first frame, and toggles via settings.general.item', async () => {
+    assert.equal(normalizeMotionPreference('off'), 'off')
+    assert.equal(normalizeMotionPreference('standard'), 'standard')
+    assert.equal(normalizeMotionPreference('invalid'), 'standard')
+    assert.equal(normalizeMotionPreference(null), 'standard')
+
+    const map = new Map()
+    const storage = {
+      getItem: (k) => map.get(k) ?? null,
+      setItem: (k, v) => map.set(k, String(v)),
+    }
+    const listeners = new Map()
+    const dispatched = []
+    const fakeWin = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        dispatched.push(ev)
+        for (const fn of listeners.get(ev.type) ?? []) fn(ev)
+        return true
+      },
+    }
+
+    const doc = createMockDocument()
+    assert.equal(readMotionPreference(storage), 'standard')
+    const observed = []
+    const unsub = subscribeMotionPreference((m) => observed.push(m), fakeWin, storage)
+
+    assert.equal(writeMotionPreference('off', storage, fakeWin), 'off')
+    assert.equal(map.get(MOTION_STORAGE_KEY), 'off')
+    assert.equal(readMotionPreference(storage), 'off')
+    assert.equal(dispatched.length, 1)
+    assert.equal(dispatched[0].type, MOTION_EVENT_NAME)
+    assert.deepEqual(observed, ['off'])
+
+    applyMotionPreferenceToDocument(doc, 'off')
+    assert.equal(doc.documentElement.getAttribute('data-motion'), 'off')
+    applyMotionPreferenceToDocument(doc, 'standard')
+    assert.equal(doc.documentElement.getAttribute('data-motion'), null)
+    unsub()
+
+    // First-frame synchronous applyClient restores html[data-motion="off"] immediately
+    const prevDoc = globalThis.document
+    const prevStorage = globalThis.localStorage
+    const prevWindow = globalThis.window
+    const prevReact = globalThis.__DSH_TEST_REACT__
+    const prevFetch = globalThis.fetch
+
+    const liveStorageMap = new Map([[MOTION_STORAGE_KEY, 'off']])
+    const liveDoc = createMockDocument()
+    const liveListeners = new Map()
+    const putCalls = []
+    globalThis.document = liveDoc
+    globalThis.localStorage = {
+      getItem: (k) => liveStorageMap.get(k) ?? null,
+      setItem: (k, v) => liveStorageMap.set(k, String(v)),
+      removeItem: (k) => liveStorageMap.delete(k),
+    }
+    globalThis.window = {
+      addEventListener(type, fn) {
+        if (!liveListeners.has(type)) liveListeners.set(type, new Set())
+        liveListeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        liveListeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        for (const fn of liveListeners.get(ev.type) ?? []) fn(ev)
+        return true
+      },
+    }
+    globalThis.fetch = async (url, init) => {
+      if (init?.method === 'PUT') {
+        putCalls.push({ url, body: JSON.parse(String(init.body)) })
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    let motionState = null
+    let hasMotionState = false
+    const cleanups = []
+    globalThis.__DSH_TEST_REACT__ = {
+      createElement(type, props, ...children) {
+        return { type, props: props ?? {}, children }
+      },
+      useState(init) {
+        if (!hasMotionState) {
+          motionState = typeof init === 'function' ? init() : init
+          hasMotionState = true
+        }
+        return [
+          motionState,
+          (next) => {
+            motionState = typeof next === 'function' ? next(motionState) : next
+          },
+        ]
+      },
+      useEffect(fn) {
+        const c = fn()
+        if (typeof c === 'function') cleanups.push(c)
+      },
+      useCallback(fn) {
+        return fn
+      },
+    }
+
+    try {
+      const registered = []
+      applyClient({
+        slots: {
+          inject(_name, fn) {
+            fn()
+          },
+          register(spec, comp) {
+            registered.push({ spec, comp })
+          },
+        },
+        locale: {
+          getSnapshot: () => ({ active: 'zh' }),
+          register() {},
+        },
+      })
+
+      assert.equal(
+        liveDoc.documentElement.getAttribute('data-motion'),
+        'off',
+        'applyClient must synchronously apply html[data-motion="off"] on first frame',
+      )
+
+      const motionRow = registered.find((r) => r.spec.id === MOTION_SETTING_ID)
+      assert.ok(motionRow)
+      const tree1 = motionRow.comp()
+      assert.equal(tree1.props['data-motion-setting'], 'true')
+      const [stdBtn, offBtn] = tree1.children[1].children
+      assert.equal(stdBtn.props['data-motion-option'], 'standard')
+      assert.equal(offBtn.props['data-motion-option'], 'off')
+      assert.equal(offBtn.props['aria-checked'], 'true')
+
+      // Switch to standard
+      stdBtn.props.onClick()
+      assert.equal(liveStorageMap.get(MOTION_STORAGE_KEY), 'standard')
+      assert.equal(liveDoc.documentElement.getAttribute('data-motion'), null)
+      assert.equal(putCalls.at(-1)?.body?.motion, 'standard')
+
+      // Switch back to off
+      offBtn.props.onClick()
+      assert.equal(liveStorageMap.get(MOTION_STORAGE_KEY), 'off')
+      assert.equal(liveDoc.documentElement.getAttribute('data-motion'), 'off')
+      assert.equal(putCalls.at(-1)?.body?.motion, 'off')
+
+      for (const c of cleanups) c()
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document
+      else globalThis.document = prevDoc
+      if (prevStorage === undefined) delete globalThis.localStorage
+      else globalThis.localStorage = prevStorage
+      if (prevWindow === undefined) delete globalThis.window
+      else globalThis.window = prevWindow
+      if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+      else globalThis.__DSH_TEST_REACT__ = prevReact
+      if (prevFetch === undefined) delete globalThis.fetch
+      else globalThis.fetch = prevFetch
+    }
+  })
+
+  it('persists motion preference via Host GET/PUT /state and rejects invalid motion values', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-motion-host-'))
+    let server = null
+    try {
+      const routes = new Map()
+      applyHost(
+        {
+          webServer: {
+            register(route) {
+              routes.set(route.path, route.handler)
+              return () => {}
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        { dshHome: dir },
+      )
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const { port } = server.address()
+      const base = `http://127.0.0.1:${port}`
+
+      const initial = await (await fetch(`${base}${API_STATE_PATH}`)).json()
+      assert.equal(initial.motion, 'standard')
+
+      const badRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activeThemeId: 'dark-default', customPalette: null, motion: 'turbo' }),
+      })
+      assert.equal(badRes.status, 400)
+
+      const okRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activeThemeId: 'light-default', customPalette: null, motion: 'off' }),
+      })
+      assert.equal(okRes.status, 200)
+      assert.equal((await okRes.json()).motion, 'off')
+
+      // Subsequent PUT omitting motion preserves persisted 'off'
+      const preserveRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activeThemeId: 'dark-default', customPalette: null }),
+      })
+      assert.equal(preserveRes.status, 200)
+      assert.equal((await preserveRes.json()).motion, 'off')
+    } finally {
+      if (server) await new Promise((r) => server.close(r))
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('renders refactored Appearance UI: 2 flagship 120px cards, collapsible classic 8, 5 quick accents, invalid-hex red border & 5 WCAG rows', () => {
+    const prevReact = globalThis.__DSH_TEST_REACT__
+    const states = []
+    let cursor = 0
+    const refs = []
+    let refCursor = 0
+
+    globalThis.__DSH_TEST_REACT__ = {
+      createElement(type, props, ...children) {
+        return { type, props: props ?? {}, children: children.flat() }
+      },
+      useState(init) {
+        const idx = cursor++
+        if (idx >= states.length) {
+          states.push(typeof init === 'function' ? init() : init)
+        }
+        return [
+          states[idx],
+          (next) => {
+            states[idx] = typeof next === 'function' ? next(states[idx]) : next
+          },
+        ]
+      },
+      useEffect() {},
+      useMemo(fn) {
+        return fn()
+      },
+      useCallback(fn) {
+        return fn
+      },
+      useRef(init) {
+        const idx = refCursor++
+        if (idx >= refs.length) refs.push({ current: init })
+        return refs[idx]
+      },
+    }
+
+    const findNodes = (node, pred, acc = []) => {
+      if (!node || typeof node !== 'object') return acc
+      if (pred(node)) acc.push(node)
+      if (Array.isArray(node.children)) {
+        for (const ch of node.children) findNodes(ch, pred, acc)
+      }
+      return acc
+    }
+
+    try {
+      const registered = []
+      applyClient({
+        slots: {
+          inject(_name, fn) {
+            fn()
+          },
+          register(spec, comp) {
+            registered.push({ spec, comp })
+          },
+        },
+        locale: {
+          getSnapshot: () => ({ active: 'zh' }),
+          register() {},
+        },
+      })
+      const appearance = registered.find((r) => r.spec.id === SETTINGS_SECTION_ID && r.spec.name === 'settings.section')
+      assert.ok(appearance)
+
+      const renderOnce = () => {
+        cursor = 0
+        refCursor = 0
+        return appearance.comp()
+      }
+
+      const tree1 = renderOnce()
+      // 2 flagship cards with 120px mini previews
+      const flagshipCards = findNodes(tree1, (n) => Boolean(n.props?.['data-flagship-card']))
+      assert.equal(flagshipCards.length, 2)
+      assert.deepEqual(flagshipCards.map((n) => n.props['data-flagship-card']), ['light-default', 'dark-default'])
+      assert.match(UI_CSS, /\.dsh-os-mini-preview\s*\{[^}]*height:\s*120px;/s)
+
+      // Classic 8 starts collapsed with 8 color dots
+      const classicToggle = findNodes(tree1, (n) => n.props?.['data-classic-toggle'] === 'true')[0]
+      assert.ok(classicToggle)
+      assert.equal(classicToggle.props['aria-expanded'], 'false')
+      assert.equal(findNodes(tree1, (n) => n.props?.className === 'dsh-os-dot').length, 8)
+      assert.equal(findNodes(tree1, (n) => Boolean(n.props?.['data-classic-card'])).length, 0)
+
+      // Expand Classic 8 -> renders 8 preset cards (3 light + 5 dark)
+      classicToggle.props.onClick()
+      const tree2 = renderOnce()
+      assert.equal(findNodes(tree2, (n) => Boolean(n.props?.['data-classic-card'])).length, 8)
+      assert.match(UI_CSS, /\.dsh-os-classic-grid\s*\{[^}]*repeat\(5,\s*minmax\(0,\s*1fr\)\);/s)
+
+      // 5 quick accents
+      const accentBtns = findNodes(tree2, (n) => Boolean(n.props?.['data-quick-accent']))
+      assert.equal(accentBtns.length, 5)
+
+      // 5 WCAG contrast rows
+      const wcagRows = findNodes(tree2, (n) => Boolean(n.props?.['data-wcag-row']))
+      assert.equal(wcagRows.length, 5)
+
+      // Invalid hex shows red-border data-invalid="true" without mutating draftPalette
+      const bgHexInput = findNodes(tree2, (n) => n.props?.['data-hex-input'] === 'bg')[0]
+      const bgPickerBefore = findNodes(tree2, (n) => n.props?.['data-color-picker'] === 'bg')[0].props.value
+      bgHexInput.props.onChange({ target: { value: '#zzzzzz' } })
+      const tree3 = renderOnce()
+      const bgHexAfter = findNodes(tree3, (n) => n.props?.['data-hex-input'] === 'bg')[0]
+      const bgPickerAfter = findNodes(tree3, (n) => n.props?.['data-color-picker'] === 'bg')[0]
+      assert.equal(bgHexAfter.props['data-invalid'], 'true')
+      assert.equal(bgHexAfter.props['aria-invalid'], 'true')
+      assert.equal(bgPickerAfter.props.value, bgPickerBefore, 'Invalid hex must not overwrite applied palette')
+    } finally {
+      if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+      else globalThis.__DSH_TEST_REACT__ = prevReact
     }
   })
 })
