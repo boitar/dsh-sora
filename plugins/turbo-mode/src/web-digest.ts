@@ -50,7 +50,7 @@ export const MAX_MD_LINES = 20_000
 export const MAX_HEADINGS = 500
 export const MAX_CODE_BLOCKS = 500
 
-const STRICT_WEB_CACHE_FILE_RE = /^web-[0-9a-f]{64}\.json$/
+const STRICT_WEB_CACHE_FILE_RE = /^web-[0-9a-f]{64}(?:-[0-9a-f]{16})?\.json$/
 const STRICT_WEB_TMP_FILE_RE = /^\.tmp-web-[0-9a-f]{64}-\d+-\d+-[0-9a-f]{12}\.json$/
 const STRICT_CIDR_PREFIX_RE = /^(?:0|[1-9]\d*)$/
 const STRICT_DOMAIN_RULE_RE = /^\.?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/
@@ -517,6 +517,10 @@ export async function resolveValidatedFetchTarget(
   const validated: Array<{ readonly address: string; readonly family: 4 | 6 }> = []
   for (const rec of addresses) {
     const addr = typeof rec?.address === 'string' ? rec.address.trim() : ''
+    // Reject any IPv6 zone suffix `%` returned by DNS lookup fail-closed (I13 residual).
+    if (!addr || addr.includes('%')) {
+      throw new WebDigestError('SSRF_BLOCKED', `Hostname ${JSON.stringify(hostRaw)} resolved to invalid or zoned IP ${JSON.stringify(addr)}`)
+    }
     const kind = isIP(addr)
     if (kind !== 4 && kind !== 6) {
       throw new WebDigestError('SSRF_BLOCKED', `Hostname ${JSON.stringify(hostRaw)} resolved to invalid IP ${JSON.stringify(addr)}`)
@@ -782,8 +786,20 @@ function scanHtmlTokens(html: string, maxTags: number = MAX_HTML_TAGS): HtmlToke
     let trimEnd = attrEnd
     while (trimEnd > attrStart && isAsciiWs(html.charCodeAt(trimEnd - 1))) trimEnd -= 1
     if (trimEnd > attrStart && html.charCodeAt(trimEnd - 1) === 47) {
-      selfClosing = true
-      attrEnd = trimEnd - 1
+      // Only treat trailing '/' as self-closing if not glued onto an unquoted attribute value
+      // (e.g. `<a href=https://example.com/>`) and never self-close raw-text tags (I07 residual).
+      const slashIdx = trimEnd - 1
+      const prevCode = slashIdx > attrStart ? html.charCodeAt(slashIdx - 1) : 0
+      const cleanSlashBoundary =
+        slashIdx === attrStart || isAsciiWs(prevCode) || prevCode === 34 || prevCode === 39
+      if (cleanSlashBoundary && !RAW_TEXT_TAGS.has(tag)) {
+        selfClosing = true
+        attrEnd = slashIdx
+      } else {
+        attrEnd = trimEnd
+      }
+    } else {
+      attrEnd = trimEnd
     }
 
     const attrs = html.slice(attrStart, attrEnd)
@@ -1432,7 +1448,14 @@ export function defaultPinnedTransport(reqSpec: PinnedTransportRequest): Promise
         res.destroy()
         return
       }
-      settled = true
+      signal?.removeEventListener('abort', onAbort)
+      if (signal?.aborted) {
+        // Settle via finishError BEFORE marking settled so concurrent abort never hangs the Promise (I01 residual).
+        res.destroy(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        req.destroy()
+        finishError(new WebDigestError('CANCELLED', 'Web fetch cancelled'))
+        return
+      }
 
       // Keep timer and abort listener alive until body finishes or is cancelled,
       // and detach `onBodyAbort` cleanly to prevent AbortSignal listener leaks (R2-I01)!
@@ -1448,17 +1471,13 @@ export function defaultPinnedTransport(reqSpec: PinnedTransportRequest): Promise
         clearTimeout(timer)
         signal?.removeEventListener('abort', onBodyAbort)
       }
-      signal?.removeEventListener('abort', onAbort)
-      if (signal?.aborted) {
-        onBodyAbort()
-        return
-      }
       signal?.addEventListener('abort', onBodyAbort, { once: true })
 
       res.once('end', stopBodyLifecycle)
       res.once('close', stopBodyLifecycle)
       res.once('error', stopBodyLifecycle)
 
+      settled = true
       resolve({
         status: res.statusCode ?? 0,
         statusText: res.statusMessage ?? '',
@@ -1734,6 +1753,8 @@ export interface WebDigestServiceOptions {
   readonly maxBytes?: number
   readonly transportImpl?: PinnedTransportFn
   readonly lookupImpl?: LookupAllFn
+  /** Optional unlink hook for deterministic disk-quota failure tests (Important-02). */
+  readonly unlinkImpl?: typeof unlink
 }
 
 export interface WebFetchArgs {
@@ -1770,6 +1791,8 @@ export class WebDigestService {
   private disposed = false
   private readonly transportImpl: PinnedTransportFn
   private readonly lookupImpl: LookupAllFn
+  private readonly unlinkImpl: typeof unlink
+  private readonly keyToDiskFile = new Map<string, string>()
   private readonly memCache = new Map<string, DigestedWebPage>()
   private memBytes = 0
 
@@ -1781,6 +1804,7 @@ export class WebDigestService {
     this.maxBytes = options.maxBytes ?? WEB_CACHE_MAX_BYTES
     this.transportImpl = options.transportImpl ?? defaultPinnedTransport
     this.lookupImpl = options.lookupImpl ?? defaultLookupAll
+    this.unlinkImpl = options.unlinkImpl ?? unlink
   }
 
   private runDiskSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -1924,17 +1948,48 @@ export class WebDigestService {
     }
   }
 
+  private isFileForKey(name: string, key: string): boolean {
+    return name === `web-${key}.json` || (name.startsWith(`web-${key}-`) && STRICT_WEB_CACHE_FILE_RE.test(name))
+  }
+
+  private async resolveDiskFileNameForKey(dir: string, key: string): Promise<string | null> {
+    const tracked = this.keyToDiskFile.get(key)
+    if (tracked && STRICT_WEB_CACHE_FILE_RE.test(tracked)) {
+      const st = await lstat(join(dir, tracked)).catch(() => null)
+      if (st && !st.isSymbolicLink() && st.isFile()) {
+        return tracked
+      }
+      this.keyToDiskFile.delete(key)
+    }
+    const names = await readdir(dir).catch(() => [] as string[])
+    let newestName: string | null = null
+    let newestMtime = -1
+    for (const name of names) {
+      if (!this.isFileForKey(name, key)) continue
+      const st = await lstat(join(dir, name)).catch(() => null)
+      if (!st || st.isSymbolicLink() || !st.isFile()) continue
+      if (st.mtimeMs >= newestMtime) {
+        newestMtime = st.mtimeMs
+        newestName = name
+      }
+    }
+    if (newestName) {
+      this.keyToDiskFile.set(key, newestName)
+    }
+    return newestName
+  }
+
   /**
    * Read disk cache entry strictly via fd + `fstat` regular-file & 4 MiB hard
-   * size verification BEFORE reading, serialized under `diskChain` with identity-
-   * checked eviction (B06, R2-I05).
+   * size verification BEFORE reading, serialized under `diskChain` with version-
+   * & inode-verified eviction (B06, R2-I05, Important-02).
    */
   private getDiskCached(key: string, expectedUrl: string, now: number): Promise<DigestedWebPage | null> {
     return this.runDiskSerialized(async () => {
       const dir = await this.resolveVerifiedCacheDir(false)
       if (!dir) return null
-      const fileName = `web-${key}.json`
-      if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return null
+      const fileName = await this.resolveDiskFileNameForKey(dir, key)
+      if (!fileName || !STRICT_WEB_CACHE_FILE_RE.test(fileName)) return null
       const filePath = join(dir, fileName)
 
       const flags =
@@ -1950,9 +2005,19 @@ export class WebDigestService {
           return null
         }
         const safeUnlinkIfSame = async (): Promise<void> => {
+          // Verify both tracked version and exact inode match before removing (Important-02).
+          const curTracked = this.keyToDiskFile.get(key)
+          if (curTracked && curTracked !== fileName) return
           const cur = await lstat(filePath, { bigint: true }).catch(() => null)
           if (cur && !cur.isSymbolicLink() && cur.isFile() && cur.dev === st.dev && cur.ino === st.ino) {
-            await unlink(filePath).catch(() => {})
+            try {
+              await this.unlinkImpl(filePath)
+              if (this.keyToDiskFile.get(key) === fileName) {
+                this.keyToDiskFile.delete(key)
+              }
+            } catch {
+              // Skip if unlink fails
+            }
           }
         }
         const sizeNum = Number(st.size)
@@ -2001,9 +2066,10 @@ export class WebDigestService {
   }
 
   /**
-   * Atomically write disk cache entry via serialized pre-write quota reservation
-   * + exclusive `O_CREAT|O_EXCL` temp file (`0600`) + `rename` inside verified
-   * private cache directory (B06, R2-I05, R2-I12).
+   * Atomically write versioned disk cache entry via serialized pre-write quota
+   * reservation + exclusive `O_CREAT|O_EXCL` temp file (`0600`) + `rename`.
+   * If quota pruning cannot free enough slots/bytes (e.g. unlink fails),
+   * refuses to write the new cache file so quotas are NEVER exceeded (B06, Important-02).
    */
   private putDiskCached(key: string, entry: DigestedWebPage): Promise<void> {
     return this.runDiskSerialized(async () => {
@@ -2011,11 +2077,12 @@ export class WebDigestService {
       const dir = await this.resolveVerifiedCacheDir(true)
       if (!dir) return
 
-      const fileName = `web-${key}.json`
+      const versionSuffix = randomBytes(8).toString('hex')
+      const fileName = `web-${key}-${versionSuffix}.json`
       if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
       const serialized = JSON.stringify(entry)
       const incomingBytes = Buffer.byteLength(serialized, 'utf8')
-      if (incomingBytes > MAX_WEB_DISK_CACHE_ENTRY_BYTES || incomingBytes > this.maxBytes) {
+      if (incomingBytes > MAX_WEB_DISK_CACHE_ENTRY_BYTES || incomingBytes > this.maxBytes || this.maxEntries <= 0) {
         return
       }
 
@@ -2028,9 +2095,9 @@ export class WebDigestService {
         fsConstants.O_WRONLY |
         (fsConstants.O_NOFOLLOW ?? 0)
 
-      // Reserve exact count + byte headroom BEFORE committing new file (zero throttle blind spot, R2-I12).
-      await this.pruneDiskCache(dir, Date.now(), finalPath, incomingBytes)
-      if (this.disposed) return
+      // Reserve exact count + byte headroom BEFORE committing new file; refuse write if quota cannot be met (Important-02).
+      const hasHeadroom = await this.pruneDiskCache(dir, Date.now(), key, incomingBytes)
+      if (!hasHeadroom || this.disposed) return
 
       let fh: Awaited<ReturnType<typeof open>> | null = null
       try {
@@ -2039,9 +2106,10 @@ export class WebDigestService {
         await fh.close()
         fh = null
         await rename(tmpPath, finalPath)
+        this.keyToDiskFile.set(key, fileName)
       } catch {
         if (fh) await fh.close().catch(() => {})
-        await unlink(tmpPath).catch(() => {})
+        await this.unlinkImpl(tmpPath).catch(() => {})
       }
     })
   }
@@ -2050,27 +2118,38 @@ export class WebDigestService {
     return this.runDiskSerialized(async () => {
       const dir = await this.resolveVerifiedCacheDir(false)
       if (!dir) return
-      const fileName = `web-${key}.json`
-      if (!STRICT_WEB_CACHE_FILE_RE.test(fileName)) return
-      await unlink(join(dir, fileName)).catch(() => {})
+      const names = await readdir(dir).catch(() => [] as string[])
+      for (const name of names) {
+        if (!this.isFileForKey(name, key)) continue
+        const full = join(dir, name)
+        const st = await lstat(full).catch(() => null)
+        if (!st || st.isSymbolicLink() || !st.isFile()) continue
+        try {
+          await this.unlinkImpl(full)
+        } catch {
+          // Leave untouched if unlink fails
+        }
+      }
+      this.keyToDiskFile.delete(key)
     })
   }
 
   /**
-   * Prune expired and over-quota entries in the verified private cache dir,
-   * reserving exact headroom for `incomingBytes` so total count <= `maxEntries`
-   * and total size <= `maxBytes` strictly hold after every write (B06, I15, R2-I12).
+   * Prune expired, superseded, and over-quota entries in the verified private cache dir,
+   * only crediting quota when unlink actually succeeds. Returns `true` ONLY when total
+   * remaining entries <= `maxEntries - 1` and remaining bytes <= `maxBytes - incomingBytes`
+   * (B06, I15, R2-I12, Important-02).
    */
   private async pruneDiskCache(
     dir: string,
     now: number,
-    replacingPath: string = '',
+    replacingKey: string = '',
     incomingBytes: number = 0,
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       await assertOwnedNonSymlinkDir(dir, this.pinnedDirId)
       const names = await readdir(dir)
-      const liveEntries: Array<{ readonly path: string; readonly mtimeMs: number; readonly size: number }> = []
+      const liveEntries: Array<{ readonly path: string; readonly name: string; readonly mtimeMs: number; readonly size: number }> = []
       let totalBytes = 0
 
       for (const name of names) {
@@ -2078,36 +2157,61 @@ export class WebDigestService {
         if (STRICT_WEB_TMP_FILE_RE.test(name)) {
           const st = await lstat(full).catch(() => null)
           if (st && !st.isSymbolicLink() && st.isFile() && now - st.mtimeMs >= STALE_TMP_TTL_MS) {
-            await unlink(full).catch(() => {})
+            await this.unlinkImpl(full).catch(() => {})
           }
           continue
         }
         if (!STRICT_WEB_CACHE_FILE_RE.test(name)) continue
-        if (full === replacingPath) continue
         const st = await lstat(full).catch(() => null)
         if (!st || st.isSymbolicLink() || !st.isFile()) continue
-        if (now - st.mtimeMs >= this.ttlMs) {
-          await unlink(full).catch(() => {})
-          continue
+
+        // Remove previous version(s) of the same cache key or expired entries first.
+        const shouldRemove = (replacingKey !== '' && this.isFileForKey(name, replacingKey)) || now - st.mtimeMs >= this.ttlMs
+        if (shouldRemove) {
+          let removed = false
+          try {
+            await this.unlinkImpl(full)
+            removed = true
+          } catch {
+            removed = false
+          }
+          if (removed) {
+            if (replacingKey && this.keyToDiskFile.get(replacingKey) === name) {
+              this.keyToDiskFile.delete(replacingKey)
+            }
+            continue
+          }
+          // Unlink failed: keep counting the surviving file in quota accounting (Important-02)!
         }
-        liveEntries.push({ path: full, mtimeMs: st.mtimeMs, size: st.size })
+        liveEntries.push({ path: full, name, mtimeMs: st.mtimeMs, size: st.size })
         totalBytes += st.size
       }
 
       const maxOtherEntries = incomingBytes > 0 ? Math.max(0, this.maxEntries - 1) : this.maxEntries
       const maxOtherBytes = incomingBytes > 0 ? Math.max(0, this.maxBytes - incomingBytes) : this.maxBytes
-      if (liveEntries.length > maxOtherEntries || totalBytes > maxOtherBytes) {
+      let remaining = liveEntries.length
+      if (remaining > maxOtherEntries || totalBytes > maxOtherBytes) {
         liveEntries.sort((a, b) => a.mtimeMs - b.mtimeMs)
-        let remaining = liveEntries.length
         for (const ent of liveEntries) {
           if (remaining <= maxOtherEntries && totalBytes <= maxOtherBytes) break
-          await unlink(ent.path).catch(() => {})
-          remaining -= 1
-          totalBytes = Math.max(0, totalBytes - ent.size)
+          try {
+            await this.unlinkImpl(ent.path)
+            remaining -= 1
+            totalBytes = Math.max(0, totalBytes - ent.size)
+            for (const [k, tracked] of this.keyToDiskFile.entries()) {
+              if (tracked === ent.name) {
+                this.keyToDiskFile.delete(k)
+                break
+              }
+            }
+          } catch {
+            // Unlink failed: do NOT decrement remaining or totalBytes!
+          }
         }
       }
+      return remaining <= maxOtherEntries && totalBytes <= maxOtherBytes
     } catch {
-      // Best-effort pruning
+      return false
     }
   }
 

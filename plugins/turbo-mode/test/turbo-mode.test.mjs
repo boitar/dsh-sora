@@ -31,6 +31,7 @@ import {
   parseAllowedCidrs,
   readLiveConfig,
   resolveSessionPermissions,
+  runPool,
   runTurboBatch,
   scrubParentEnv,
   stripAnsiAndOsc,
@@ -1727,8 +1728,17 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
       await client1.close()
     }
 
-    // 2. R2-B02: Permission revoked OR workspaceRoot changed while exec waits in backpressure queue -> PERMISSION_REVOKED, NEVER written!
-    for (const mode of ['revoke-perm', 'switch-workspace']) {
+    // 2. R2-B02 + Blocking-01: All 5 revocation modes + sync abort inside authorize + deadline expiry + throwing authorize!
+    for (const mode of [
+      'preset-readonly',
+      'sandbox-readonly',
+      'enabled-false',
+      'allowDirectExec-false',
+      'switch-workspace',
+      'sync-abort-inside-auth',
+      'deadline-expired-event-loop-lag',
+      'auth-throws-no-wedge',
+    ]) {
       const mock2 = createBackpressureMockSpawn()
       const client2 = new TurboHelperClient({
         helperBin: 'mock-helper',
@@ -1740,8 +1750,100 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
         pPing.catch(() => {})
         assert.equal(mock2.writtenFrames.length, 1)
 
-        let allowed = true
-        let liveRoot = ws
+        if (mode === 'deadline-expired-event-loop-lag') {
+          // Queue exec with 25ms timeout, busy-spin event loop for 35ms BEFORE drain -> deadlineMs check MUST reject without writing!
+          const pLate = client2.call(
+            'exec',
+            ws,
+            { program: '/bin/echo', args: ['late'] },
+            { timeoutMs: 25, beforeWriteAuthorize: () => ({ ok: true }) },
+          )
+          pLate.catch(() => {})
+          const spinUntil = Date.now() + 35
+          while (Date.now() < spinUntil) {
+            // Busy-wait so setTimeout callback hasn't fired yet before drain runs!
+          }
+          mock2.releaseDrain()
+          await assert.rejects(
+            () => pLate,
+            (err) => err && err.code === 'TIMEOUT' && err.phase === 'NOT_DISPATCHED',
+          )
+          assert.equal(mock2.writtenFrames.length, 1, '[deadline-expired] expired exec must NEVER be written!')
+          mock2.reply({ id: mock2.writtenFrames[0].id, ok: true, data: { pong: true } })
+          await pPing
+          continue
+        }
+
+        if (mode === 'auth-throws-no-wedge') {
+          // Throwing beforeWriteAuthorize rejects the exec cleanly AND does NOT wedge flushingWrites!
+          const pThrow = client2.call(
+            'exec',
+            ws,
+            { program: '/bin/echo', args: ['boom'] },
+            {
+              timeoutMs: 5000,
+              beforeWriteAuthorize: () => {
+                throw new Error('simulated auth callback crash')
+              },
+            },
+          )
+          pThrow.catch(() => {})
+          const pAfter = client2.call('ping', ws, {}, { timeoutMs: 5000 })
+          pAfter.catch(() => {})
+
+          mock2.releaseDrain()
+          await assert.rejects(
+            () => pThrow,
+            (err) => err && err.code === 'PERMISSION_REVOKED',
+          )
+          // Subsequent ping MUST still flush cleanly (proving flushingWrites was NOT wedged)!
+          assert.equal(mock2.writtenFrames.length, 2, 'second ping must flush after throwing auth callback')
+          assert.equal(mock2.writtenFrames.some((f) => f.op === 'exec'), false)
+          mock2.reply({ id: mock2.writtenFrames[0].id, ok: true, data: { pong: true } })
+          mock2.reply({ id: mock2.writtenFrames[1].id, ok: true, data: { pong: true } })
+          await pPing
+          const afterOut = await pAfter
+          assert.equal(afterOut.pong, true)
+          continue
+        }
+
+        if (mode === 'sync-abort-inside-auth') {
+          // Callback triggers ac.abort() synchronously and still returns { ok: true } -> post-authorize barrier MUST block write!
+          const ac = new AbortController()
+          const pReEntrant = client2.call(
+            'exec',
+            ws,
+            { program: '/bin/echo', args: ['reentrant'] },
+            {
+              timeoutMs: 5000,
+              signal: ac.signal,
+              beforeWriteAuthorize: () => {
+                ac.abort(new Error('reentrant abort during authorize'))
+                return { ok: true }
+              },
+            },
+          )
+          pReEntrant.catch(() => {})
+          mock2.releaseDrain()
+          await assert.rejects(
+            () => pReEntrant,
+            (err) => err && err.code === 'CANCELLED' && err.phase === 'CANCELLED',
+          )
+          assert.equal(mock2.writtenFrames.length, 1, 're-entrantly aborted exec must NEVER be written!')
+          mock2.reply({ id: mock2.writtenFrames[0].id, ok: true, data: { pong: true } })
+          await pPing
+          continue
+        }
+
+        // Real host-level permission revocation across all 5 modes via resolveSessionPermissions!
+        const enabledVol = makeVolatile(true)
+        const allowDirectVol = makeVolatile(true)
+        const permHost = createMockHost({
+          preset: 'danger-full-access',
+          sandboxMode: 'danger-full-access',
+          workspaceRoot: ws,
+        })
+        const session = { id: `sess-${mode}`, header: { cwd: ws } }
         let authCalls = 0
         const batchPromise = runTurboBatch(
           { jobs: [{ id: 'queued-exec', op: 'exec', program: '/bin/echo', args: ['should-not-write'] }] },
@@ -1751,9 +1853,12 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
             helperClient: client2,
             authorizeExec: () => {
               authCalls += 1
-              return allowed
-                ? { ok: true, workspaceRoot: liveRoot }
-                : { ok: false, code: 'PERMISSION_REVOKED', reason: 'Permission revoked mid-queue' }
+              const liveCfg = readLiveConfig({ enabled: enabledVol, allowDirectExec: allowDirectVol })
+              const livePerms = resolveSessionPermissions(permHost.ctx, session, liveCfg)
+              if (!livePerms.directExecAllowed) {
+                return { ok: false, code: 'PERMISSION_REVOKED', reason: livePerms.directExecDenyReason ?? 'revoked' }
+              }
+              return { ok: true, workspaceRoot: livePerms.workspaceRoot }
             },
           },
         )
@@ -1763,11 +1868,11 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
         assert.equal(authCalls, 1, `[${mode}] initial pre-enqueue authorizeExec must have passed once`)
         assert.equal(mock2.writtenFrames.length, 1, 'exec must still be buffered before drain')
 
-        if (mode === 'revoke-perm') {
-          allowed = false
-        } else {
-          liveRoot = join(ws, 'other-workspace')
-        }
+        if (mode === 'preset-readonly') permHost.setPreset('read-only')
+        else if (mode === 'sandbox-readonly') permHost.setSandboxMode('read-only')
+        else if (mode === 'enabled-false') enabledVol.set(false)
+        else if (mode === 'allowDirectExec-false') allowDirectVol.set(false)
+        else if (mode === 'switch-workspace') permHost.setWorkspaceRoot(join(ws, 'other-workspace'))
 
         // Release drain -> beforeWriteAuthorize MUST block stdin.write()!
         mock2.releaseDrain()
@@ -1788,20 +1893,27 @@ test('R2-B01, R2-B02, R2-I09: Backpressure queue drops cancelled/timed-out/revok
   }
 })
 
-test('R2-B04 & R2-I04: main.go unconditionally sets DSH_SORA_REQUIRE_TURBO_HELPER=1, Unix backslash dir works, env case-collision rejected', async () => {
-  // 1. Static contract check on cmd/dsh-sora/main.go (R2-B04)
-  const mainGo = await readFile(join(REPO_ROOT, 'cmd', 'dsh-sora', 'main.go'), 'utf8')
-  const startIdx = mainGo.indexOf('DSH_SORA_REQUIRE_TURBO_HELPER=1')
-  assert.ok(startIdx > 0, 'cmd/dsh-sora/main.go must unconditionally inject DSH_SORA_REQUIRE_TURBO_HELPER=1')
-  // Confirm DSH_SORA_REQUIRE_TURBO_HELPER=1 is placed BEFORE `if exeErr == nil` (unconditional!)
-  const exeBranchIdx = mainGo.indexOf('DSH_SORA_TURBO_HELPER=')
-  assert.ok(exeBranchIdx > startIdx, 'DSH_SORA_REQUIRE_TURBO_HELPER=1 must be unconditional even if os.Executable() fails')
+test('R2-B04 & R2-I04: Compiled helper starts at gen=1, strict mode blocks Node fallback, Unix backslash dir works, Windows env case dedup', async () => {
+  // 1. Live compiled Go helper binary behavioral verification (Important-03, Test #2;
+  //    cmd/dsh-sora/main.go startBackend AST check is verified directly via go/ast in internal/turbo/turbo_test.go).
+  const liveClient = new TurboHelperClient({ helperBin: compiledHelperBin })
+  try {
+    const ping = await liveClient.ping()
+    assert.equal(ping.pong, true)
+    assert.equal(ping.configGeneration, 1, 'Go helper must start at monotonic configGeneration=1 (Important-03)')
+  } finally {
+    await liveClient.close()
+  }
 
-  // 2. R2-I04: Case-colliding explicit env keys rejected fail-closed
+  // 2. R2-I04: Case-colliding explicit env keys rejected fail-closed + Windows parent key dedup
   assert.throws(
     () => scrubParentEnv({ PATH: '/usr/bin' }, { Foo: '1', foo: '2' }),
     (err) => err && err.code === 'INVALID_REQUEST',
   )
+  const winMerged = scrubParentEnv({ Path: 'C:\\old', KEEP: 'ok' }, { PATH: 'C:\\new' }, true)
+  assert.equal(winMerged.PATH, 'C:\\new')
+  assert.equal('Path' in winMerged, false, 'case-insensitive platform must remove superseded parent Path key')
+  assert.equal(winMerged.KEEP, 'ok')
 
   // 3. R2-B04: On Unix, literal backslash in workspace dir path must NOT be mis-split!
   if (process.platform !== 'win32') {
@@ -1824,7 +1936,7 @@ test('R2-B04 & R2-I04: main.go unconditionally sets DSH_SORA_REQUIRE_TURBO_HELPE
 test('R2-B05 & R2-I13: Cross-batch GlobalConcurrencyPool cap, exact 64 KiB prefix cap, 4 MiB shared read cap, and live nodeOutline cap', async () => {
   const ws = await mkdtemp(join(tmpdir(), 'turbo-r2-b05-'))
   try {
-    // 1. Cross-batch GlobalConcurrencyPool strictly enforces maxParallel=2 across concurrent callers!
+    // 1. Cross-batch GlobalConcurrencyPool + Blocking-04 dual-scan cap + runPool allSettled cleanup (Test #3)
     const pool = new GlobalConcurrencyPool(2)
     let active = 0
     let peak = 0
@@ -1840,6 +1952,53 @@ test('R2-B05 & R2-I13: Cross-batch GlobalConcurrencyPool cap, exact 64 KiB prefi
     await Promise.all(tasks)
     assert.ok(peak >= 1 && peak <= 2, `expected peak concurrency <= 2 across batches, got ${peak}`)
     assert.equal(pool.activeTokens, 0)
+
+    // Real concurrent dual runTurboBatch sharing ONE GlobalConcurrencyPool(2)
+    await writeFile(join(ws, 'seed.txt'), 'hello\n', 'utf8')
+    const sharedPool2 = new GlobalConcurrencyPool(2)
+    const [b1, b2] = await Promise.all([
+      runTurboBatch(
+        { jobs: [{ id: 'a1', op: 'scan' }, { id: 'a2', op: 'scan' }] },
+        { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, concurrencyPool: sharedPool2 },
+      ),
+      runTurboBatch(
+        { jobs: [{ id: 'b1', op: 'scan' }, { id: 'b2', op: 'scan' }] },
+        { workspaceRoot: ws, defaultMaxParallel: 2, helperClient: null, concurrencyPool: sharedPool2 },
+      ),
+    ])
+    assert.equal(b1.results.every((r) => r.status === 'ok'), true)
+    assert.equal(b2.results.every((r) => r.status === 'ok'), true)
+    assert.equal(sharedPool2.activeTokens, 0)
+
+    // Blocking-04: Global pool=8, batch maxParallel=4, two simultaneous scans MUST sum <= 4 (never 5)!
+    const pool8 = new GlobalConcurrencyPool(8)
+    const dualScan = await runTurboBatch(
+      { maxParallel: 4, jobs: [{ id: 's1', op: 'scan' }, { id: 's2', op: 'scan' }] },
+      { workspaceRoot: ws, defaultMaxParallel: 4, helperClient: null, concurrencyPool: pool8 },
+    )
+    const dualSum =
+      Number(dualScan.results[0].data.workersUsed ?? 0) + Number(dualScan.results[1].data.workersUsed ?? 0)
+    assert.ok(dualSum <= 4, `dual scans under global=8/batch=4 oversubscribed batch cap: sum=${dualSum}`)
+    assert.equal(pool8.activeTokens, 0)
+
+    // Blocking-04: runPool waits for ALL started sibling workers to finish finally blocks before rejecting!
+    let closedHandles = 0
+    await assert.rejects(
+      () =>
+        runPool([0, 1, 2], 3, async (item) => {
+          if (item === 0) {
+            await new Promise((r) => setTimeout(r, 5))
+            throw new Error('worker-0 boom')
+          }
+          try {
+            await new Promise((r) => setTimeout(r, 35))
+          } finally {
+            closedHandles += 1
+          }
+        }),
+      /worker-0 boom/,
+    )
+    assert.equal(closedHandles, 2, 'runPool MUST wait for sibling workers to run finally and close handles before rejecting!')
 
     // 2. Exact 64 KiB single-line ceiling INCLUDING "1: " prefix + top-level truncated=true (R2-B05/R2-I13)
     const bigEmojiLine = '🚀'.repeat(20_000) // 80,000 UTF-8 bytes
@@ -1867,7 +2026,7 @@ test('R2-B05 & R2-I13: Cross-batch GlobalConcurrencyPool cap, exact 64 KiB prefi
           { path: 'big-3.txt', startLine: 1, endLine: 1500 },
         ],
         maxLines: 1500,
-        workers: 4,
+        maxParallel: 4,
       },
     )
     const totalReturnedBytes = multiRes.slices.reduce(
@@ -1882,7 +2041,7 @@ test('R2-B05 & R2-I13: Cross-batch GlobalConcurrencyPool cap, exact 64 KiB prefi
     for (let i = 0; i < 4; i++) {
       await writeFile(join(ws, `mod-${i}.ts`), tsFile, 'utf8')
     }
-    const outlineRes = await nodeOutline(ws, { maxSymbols: 3, workers: 4 })
+    const outlineRes = await nodeOutline(ws, { maxSymbols: 3, maxParallel: 4 })
     const totalSymbols = outlineRes.files.reduce((sum, f) => sum + f.symbols.length, 0)
     assert.ok(totalSymbols <= 3, `expected live maxSymbols<=3, got ${totalSymbols}`)
     assert.equal(outlineRes.truncated, true, 'outline symbol budget hit must set top-level truncated=true')
@@ -1906,14 +2065,28 @@ test('R2-I06: Linear Thompson NFA regex engine prevents ReDoS and rejects non-re
     assert.equal(re2.findIndex('BAR   42'), 0)
     assert.equal(re2.findIndex('baz 42'), -1)
 
-    // 2. Non-regular features (backreference, lookahead, lookbehind) fail closed with REGEX_REQUIRES_TURBO_HELPER!
-    for (const bad of ['(a)\\1', 'foo(?=bar)', 'foo(?!bar)', '(?<=a)b', '(?<!a)b']) {
+    // 2. Non-regular features & unsupported/unknown escapes fail closed with REGEX_REQUIRES_TURBO_HELPER (Important-01)!
+    for (const bad of ['(a)\\1', 'foo(?=bar)', 'foo(?!bar)', '(?<=a)b', '(?<!a)b', '\\Aabc', 'abc\\z', 'abc\\Z', '\\bfoo', '\\Bfoo', '\\p{L}', '\\P{L}', '\\q']) {
       assert.throws(
         () => compileLinearRegex(bad, true),
         (err) => err && err.code === 'REGEX_REQUIRES_TURBO_HELPER',
         `expected REGEX_REQUIRES_TURBO_HELPER for ${bad}`,
       )
     }
+
+    // 2b. Important-01: Unicode code-point matching (supplementary plane emoji) & Greek case folding & 512 UTF-8 byte ceiling!
+    assert.equal(compileLinearRegex('^.$', true).test('😀'), true, '^.$ must match single emoji code point')
+    assert.equal(compileLinearRegex('^[😀]$', true).test('😀'), true, '^[😀]$ must match 😀')
+    assert.equal(compileLinearRegex('[😀]', true).test('😁'), false, '[😀] must NOT match 😁 via shared high surrogate!')
+    assert.equal(compileLinearRegex('^😀+$', true).test('😀😀'), true, '^😀+$ must match 😀😀')
+    assert.equal(compileLinearRegex('σ', false).test('Σ'), true, 'case-insensitive σ must match Σ')
+    assert.equal(compileLinearRegex('σ', false).test('ς'), true, 'case-insensitive σ must match final sigma ς')
+    assert.equal(compileLinearRegex('ς', false).test('Σ'), true, 'case-insensitive ς must match Σ')
+    assert.throws(
+      () => compileLinearRegex('界'.repeat(171), true), // 171 * 3 = 513 UTF-8 bytes > 512
+      (err) => err && err.code === 'INVALID_REQUEST',
+      'pattern > 512 UTF-8 bytes must be rejected',
+    )
 
     // 3. End-to-end via nodeSearch: evil ReDoS pattern runs cleanly and fast without hanging!
     await writeFile(join(ws, 'evil.txt'), `${'a'.repeat(20_000)}!\nmatch_here\n`, 'utf8')
@@ -1943,7 +2116,8 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
   const httpServer = createServer((req, res) => {
     if (req.url === '/long-title') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(`<html><head><title>${'T'.repeat(5000)}</title></head><body><h1>Head</h1><p>Body text</p></body></html>`)
+      // Long Chinese title (3000B) + 3500 double quotes whose JSON escaping doubles byte size (Important-04, Test #6)!
+      res.end(`<html><head><title>${'标题'.repeat(500)}</title></head><body><h1>Head</h1><p>${'"'.repeat(3500)}</p></body></html>`)
       return
     }
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
@@ -2012,9 +2186,41 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
         'AbortSignal must have ZERO lingering abort listeners after fetches complete!',
       )
 
-      // 5. R2-I12: Immediate disk cache quota pruning (maxEntries=2 -> <=2 web-*.json files immediately, no 30s blind spot!)
-      const diskFiles = (await readdir(cacheDir)).filter((f) => /^web-[0-9a-f]{64}\.json$/.test(f))
-      assert.ok(diskFiles.length <= 2, `expected immediate disk cache pruning to <=2 files, found ${diskFiles.length}`)
+      // 5. R2-I12 + Test #5: Immediate disk cache quota pruning (assert >=1 && <=2 to prevent zero-write false green!)
+      const diskFiles = (await readdir(cacheDir)).filter((f) => /^web-[0-9a-f]{64}(?:-[0-9a-f]{16})?\.json$/.test(f))
+      assert.ok(
+        diskFiles.length >= 1 && diskFiles.length <= 2,
+        `expected immediate disk cache pruning to 1..2 files, found ${diskFiles.length}`,
+      )
+
+      // 5b. Important-02: When quota unlink fails, service refuses to write a 3rd cache file (strict quota invariant!)
+      const failUnlinkDir = await mkdtemp(join(tmpdir(), 'turbo-r4-unlinkfail-'))
+      const strictDigest = new WebDigestService({
+        cacheDir: failUnlinkDir,
+        maxEntries: 2,
+        unlinkImpl: async () => {
+          throw new Error('EACCES simulated unlink failure')
+        },
+      })
+      try {
+        await strictDigest.fetchOrQuery({ url: `http://127.0.0.1:${httpPort}/u1`, allowedCidrs: '127.0.0.1/32' })
+        await strictDigest.fetchOrQuery({ url: `http://127.0.0.1:${httpPort}/u2`, allowedCidrs: '127.0.0.1/32' })
+        await strictDigest.fetchOrQuery({ url: `http://127.0.0.1:${httpPort}/u3`, allowedCidrs: '127.0.0.1/32' })
+        const surviving = (await readdir(failUnlinkDir)).filter((f) => /^web-[0-9a-f]{64}(?:-[0-9a-f]{16})?\.json$/.test(f))
+        assert.equal(surviving.length, 2, 'must refuse writing 3rd cache file when eviction unlink fails!')
+      } finally {
+        await strictDigest.dispose()
+        await rm(failUnlinkDir, { recursive: true, force: true })
+      }
+
+      // 5c. I13 residual: DNS lookup returning an IPv6 address with `%` zone suffix MUST be rejected fail-closed!
+      await assert.rejects(
+        () =>
+          validateFetchTargetUrl('http://zoned.example.org/doc', '', async () => [
+            { address: 'fe80::1%eth0', family: 6 },
+          ]),
+        (err) => err && err.code === 'SSRF_BLOCKED',
+      )
     } finally {
       await digest.dispose()
     }
@@ -2059,6 +2265,39 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
       )
       assert.ok(Buffer.byteLength(out.title, 'utf8') <= 256, `expected oversized title truncated <=256B, got ${Buffer.byteLength(out.title, 'utf8')}`)
       assert.equal(out.truncated, true)
+      const totalJsonBytes = Buffer.byteLength(JSON.stringify(out), 'utf8')
+      assert.ok(totalJsonBytes <= 4096, `Important-04: total JSON.stringify(out) exceeded 4096B (got ${totalJsonBytes}B)`)
+
+      // Important-04 (Test #6): batch top-level truncated MUST reflect child scan truncation even when rendered text is short!
+      for (let i = 0; i < 5; i++) {
+        await writeFile(join(ws, `f-${i}.txt`), `file ${i}\n`, 'utf8')
+      }
+      const batchDef = host.registeredTools.get('sora_turbo_batch').def
+      const childTruncOut = await batchDef.execute(
+        { jobs: [{ id: 'tiny-scan', op: 'scan', maxEntries: 1 }] },
+        { name: 'sora_turbo_batch', arguments: {}, agent: { session: { id: 's', header: { cwd: ws } } }, signal: new AbortController().signal },
+      )
+      assert.equal(childTruncOut.results[0].data.truncated, true)
+      assert.equal(childTruncOut.truncated, true, 'top-level batch truncated must merge child data.truncated!')
+
+      // Important-05 (Test #8): execute() validates rawArgs BEFORE config override/syncConfig & enforces safe integers!
+      await assert.rejects(
+        () =>
+          batchDef.execute(
+            { jobs: [{ id: 's1', op: 'scan' }], maxParallel: 'bad' },
+            { name: 'sora_turbo_batch', arguments: {}, agent: { session: { id: 's', header: { cwd: ws } } }, signal: new AbortController().signal },
+          ),
+        /INVALID_REQUEST|safe integer/i,
+      )
+      assert.equal(batchDef.isConcurrencySafe({ jobs: [{ op: 'read', path: 'f-0.txt', startLine: 1.5 }] }), false)
+      await assert.rejects(
+        () =>
+          batchDef.execute(
+            { jobs: [{ id: 'r1', op: 'read', path: 'f-0.txt', startLine: 1.5 }] },
+            { name: 'sora_turbo_batch', arguments: {}, agent: { session: { id: 's', header: { cwd: ws } } }, signal: new AbortController().signal },
+          ),
+        /INVALID_REQUEST|safe integer/i,
+      )
     } finally {
       await handle.dispose()
       await rm(ws, { recursive: true, force: true })
@@ -2070,16 +2309,36 @@ test('R2-I01, R2-I07, R2-I12, I13-residual: HTTP 101 reject, DNS deadline, zero 
   }
 })
 
-test('R2-I05: Concurrent writeSpill + dispose() race leaves zero orphan dir and refuses world-writable spill dir', async () => {
-  // 1. Concurrent writeSpill + immediate dispose() race
-  const mgr = new PrivateSpillManager()
+test('R2-I05 (Test #7): Controlled hanging mkdtemp + dispose() race leaves zero orphan dir and refuses world-writable spill dir', async () => {
+  // 1. Real deterministic race: mkdtemp hangs until dispose() has been invoked (initCalls === 1)!
+  let initCalls = 0
+  let createdDirPath = ''
+  let releaseMkdtemp = null
+  const mkdtempEntered = new Promise((resolveEntered) => {
+    const gatedMkdtemp = async (prefix) => {
+      initCalls += 1
+      resolveEntered()
+      await new Promise((r) => {
+        releaseMkdtemp = r
+      })
+      createdDirPath = await mkdtemp(prefix)
+      return createdDirPath
+    }
+    globalThis.__turboTestGatedMkdtemp = gatedMkdtemp
+  })
+  const mgr = new PrivateSpillManager(undefined, { mkdtempImpl: globalThis.__turboTestGatedMkdtemp })
+  delete globalThis.__turboTestGatedMkdtemp
+
   const writePromise = mgr.writeSpill('race', 'payload-content-for-race')
-  await mgr.dispose()
-  const maybePath = await writePromise
+  await mkdtempEntered
+  assert.equal(initCalls, 1, 'mkdtemp must be actively in-flight when dispose() starts')
+  const disposePromise = mgr.dispose()
+  releaseMkdtemp()
+  const [maybePath] = await Promise.all([writePromise, disposePromise])
+  assert.equal(maybePath, null, 'writeSpill racing with dispose() must return null')
   assert.equal(mgr.activeDir, null)
-  if (maybePath) {
-    await assert.rejects(() => access(maybePath), 'disposed spill dir must not survive concurrent writeSpill!')
-  }
+  assert.ok(createdDirPath.length > 0, 'gated mkdtemp must have created a real dir to test cleanup')
+  await assert.rejects(() => access(createdDirPath), 'dir created during concurrent dispose() must be deleted from disk!')
 
   // 2. Non-Windows rejects 0777 world-writable explicit spillDir
   if (process.platform !== 'win32') {
@@ -2109,7 +2368,7 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => {
   const req = JSON.parse(line);
   if (req.op === 'ping') {
-    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 0, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 1, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
     return;
   }
   if (req.op === 'configure') {
@@ -2157,6 +2416,48 @@ rl.on('line', (line) => {
       alive = false
     }
     assert.equal(alive, false, `stale helper pid ${stalePid} must be killed after configure failure`)
+
+    // Important-03 (Test #8): Over-advanced configGeneration ACK (99 != expected 2) MUST also be rejected & kill helper!
+    const aheadHelper = join(ws, 'ahead-cfg-helper.sh')
+    await writeFile(
+      aheadHelper,
+      `#!${process.execPath}
+const readline = require('node:readline');
+const rl = readline.createInterface({ input: process.stdin });
+rl.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'ping') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 1, cache: { enabled: true, maxBytes: 16777216, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    return;
+  }
+  if (req.op === 'configure') {
+    // Deliberately return over-advanced generation 99 instead of exact targetGen!
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, data: { pong: true, version: '2.1.0', platform: process.platform, arch: process.arch, numCpu: 4, defaultWorkers: 4, maxWorkers: 8, configGeneration: 99, cache: { enabled: false, maxBytes: 0, bytes: 0, entries: 0, hits: 0, misses: 0 } } }) + '\\n');
+    return;
+  }
+});
+`,
+      'utf8',
+    )
+    await chmod(aheadHelper, 0o700)
+    const aheadCache = makeVolatile(16)
+    const aheadHost = createMockHost({ workspaceRoot: ws })
+    const aheadHandle = apply(aheadHost.ctx, { enabled: true, cacheMaxMb: aheadCache, helperBin: aheadHelper })
+    try {
+      await aheadHandle.helperClient.ping()
+      aheadCache.set(0)
+      const aheadBatch = aheadHost.registeredTools.get('sora_turbo_batch').def
+      await assert.rejects(
+        () =>
+          aheadBatch.execute(
+            { jobs: [{ id: 's-ahead', op: 'scan' }] },
+            { name: 'sora_turbo_batch', arguments: {}, agent: { session }, signal: new AbortController().signal },
+          ),
+        /CONFIG_SYNC_FAILED/i,
+      )
+    } finally {
+      await aheadHandle.dispose()
+    }
   } finally {
     await handle.dispose()
     await rm(ws, { recursive: true, force: true })

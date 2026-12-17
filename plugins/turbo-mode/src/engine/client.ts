@@ -20,6 +20,7 @@
 
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import { performance } from 'node:perf_hooks'
 
 export const MAX_TURBO_FRAME_BYTES = 16 * 1024 * 1024
 export const MAX_WRITE_QUEUE_ENTRIES = 64
@@ -112,6 +113,8 @@ interface PendingEntry {
   readonly proc: ChildProcess
   readonly generation: number
   readonly signal?: AbortSignal
+  readonly deadlineMs: number
+  aborted: boolean
   dispatchedToHelper: boolean
   queueItem?: QueuedStdinWrite
   readonly resolve: (data: unknown) => void
@@ -142,6 +145,8 @@ export interface TurboHelperClientOptions {
   readonly maxFrameBytes?: number
   readonly maxWriteQueueEntries?: number
   readonly maxWriteQueueBytes?: number
+  /** Optional plugin lifecycle signal checked right before stdin.write (Blocking-01). */
+  readonly lifecycleSignal?: AbortSignal
   /** Optional spawn hook for deterministic backpressure/lifecycle tests. */
   readonly spawnImpl?: typeof spawn
 }
@@ -152,12 +157,14 @@ export class TurboHelperClient {
   readonly maxFrameBytes: number
   readonly maxWriteQueueEntries: number
   readonly maxWriteQueueBytes: number
+  private readonly lifecycleSignal?: AbortSignal
   private readonly spawnImpl: typeof spawn
 
   private cacheMaxMb: number
   private maxParallel: number
-  private configGeneration = 0
-  private syncedConfigGeneration = 0
+  // Both Go NewServer and client start at monotonic generation 1 (Important-03).
+  private configGeneration = 1
+  private syncedConfigGeneration = 1
   private configSyncChain: Promise<void> = Promise.resolve()
 
   private child: ChildProcess | null = null
@@ -190,6 +197,7 @@ export class TurboHelperClient {
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_TURBO_FRAME_BYTES
     this.maxWriteQueueEntries = options.maxWriteQueueEntries ?? MAX_WRITE_QUEUE_ENTRIES
     this.maxWriteQueueBytes = options.maxWriteQueueBytes ?? MAX_WRITE_QUEUE_BYTES
+    this.lifecycleSignal = options.lifecycleSignal
     this.spawnImpl = options.spawnImpl ?? spawn
   }
 
@@ -211,11 +219,21 @@ export class TurboHelperClient {
 
   /**
    * Terminate the active child process when configuration sync fails so no
-   * subsequent request can execute on an out-of-sync helper (R2-I08).
+   * subsequent request can execute on an out-of-sync helper (R2-I08, Important-03).
+   * If any request was already dispatched in flight, closes stdin first and gives
+   * the helper a brief 300ms EOF grace window to reap child process groups before SIGKILL.
    */
-  private terminateStaleChild(proc: ChildProcess, gen: number, reason: string): void {
+  private async terminateStaleChild(proc: ChildProcess, gen: number, reason: string): Promise<void> {
     const isCurrent = this.child === proc && this.generation === gen
     const wasSpawned = isCurrent ? this.childSpawned : true
+    let hadDispatchedInflight = false
+    for (const entry of this.pending.values()) {
+      if (entry.proc === proc && entry.generation === gen && entry.dispatchedToHelper) {
+        hadDispatchedInflight = true
+        break
+      }
+    }
+
     if (isCurrent) {
       this.resetFrameBuffer()
       this.clearWriteQueues()
@@ -223,11 +241,41 @@ export class TurboHelperClient {
       this.childSpawned = false
       this.lastError = reason
     }
+    this.rejectAllFor(proc, gen, reason, wasSpawned)
+
+    if (hadDispatchedInflight && proc.exitCode === null && proc.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        let done = false
+        const finish = (): void => {
+          if (done) return
+          done = true
+          clearTimeout(graceTimer)
+          resolve()
+        }
+        const graceTimer = setTimeout(() => {
+          try { proc.stdout?.destroy() } catch { /* ignore */ }
+          try { proc.stderr?.destroy() } catch { /* ignore */ }
+          try { proc.stdin?.destroy() } catch { /* ignore */ }
+          try { proc.kill('SIGKILL') } catch { /* ignore */ }
+          finish()
+        }, 300)
+        graceTimer.unref?.()
+        proc.once('close', finish)
+        proc.once('exit', finish)
+        try {
+          proc.stdin?.end()
+        } catch {
+          try { proc.kill('SIGKILL') } catch { /* ignore */ }
+          finish()
+        }
+      })
+      return
+    }
+
     try { proc.stdout?.destroy() } catch { /* ignore */ }
     try { proc.stderr?.destroy() } catch { /* ignore */ }
     try { proc.stdin?.destroy() } catch { /* ignore */ }
     try { proc.kill('SIGKILL') } catch { /* ignore */ }
-    this.rejectAllFor(proc, gen, reason, wasSpawned)
   }
 
   /**
@@ -288,18 +336,19 @@ export class TurboHelperClient {
           { timeoutMs: 5000, signal },
         )
         const reportedGen = typeof ack?.configGeneration === 'number' ? ack.configGeneration : -1
-        if (reportedGen < targetGen) {
+        // Strict equality: reject BOTH stale (< targetGen) AND over-advanced (> targetGen) ACKs (Important-03).
+        if (reportedGen !== targetGen) {
           throw new TurboHelperError(
             'CONFIG_SYNC_FAILED',
-            `Helper reported stale configGeneration ${reportedGen} (expected >= ${targetGen})`,
+            `Helper reported unexpected configGeneration ${reportedGen} (expected exact ${targetGen})`,
             'APPLICATION',
           )
         }
-        this.syncedConfigGeneration = Math.max(this.syncedConfigGeneration, reportedGen)
+        this.syncedConfigGeneration = targetGen
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        // Kill out-of-sync helper so no batch ever executes under stale limits/cache (R2-I08).
-        this.terminateStaleChild(proc, gen, `Config synchronization failed: ${msg}`)
+        // Gracefully tear down out-of-sync helper so no batch ever executes under stale limits/cache (R2-I08, Important-03).
+        await this.terminateStaleChild(proc, gen, `Config synchronization failed: ${msg}`)
         throw err instanceof TurboHelperError
           ? err
           : new TurboHelperError('CONFIG_SYNC_FAILED', `Config synchronization failed: ${msg}`, 'APPLICATION')
@@ -530,83 +579,189 @@ export class TurboHelperClient {
     return undefined
   }
 
+  private rejectQueuedPendingEntry(
+    requestId: string,
+    entry: PendingEntry,
+    err: TurboHelperError,
+  ): void {
+    const active = this.pending.get(requestId)
+    if (active === entry) {
+      this.pending.delete(requestId)
+      entry.aborted = true
+      entry.queueItem = undefined
+      clearTimeout(entry.timer)
+      entry.cleanupAbort()
+      entry.reject(err)
+    }
+  }
+
   private drainWriteQueue(): void {
     this.flushingWrites = true
-    while (this.priorityWriteQueue.length > 0 || this.normalWriteQueue.length > 0) {
-      const next = this.shiftNextWrite()
-      if (!next || next.invalidated) {
-        continue
-      }
-
-      // Atomic pre-write liveness check: NEVER write cancelled/timed-out/stale frames (R2-B01).
-      if (next.requestId && next.entry) {
-        const active = this.pending.get(next.requestId)
-        if (active !== next.entry || next.entry.signal?.aborted) {
-          next.invalidated = true
-          next.entry.queueItem = undefined
+    let waitingForDrain = false
+    try {
+      while (this.priorityWriteQueue.length > 0 || this.normalWriteQueue.length > 0) {
+        const next = this.shiftNextWrite()
+        if (!next || next.invalidated) {
           continue
         }
-      }
 
-      if (this.child !== next.proc || this.generation !== next.gen || this.lifecycle !== 'open') {
-        next.invalidated = true
-        if (next.entry) next.entry.queueItem = undefined
-        next.onWriteError?.(new Error('Turbo helper stdin closed before write'))
-        continue
-      }
-      const stdin = next.proc.stdin
-      if (!stdin || stdin.destroyed || !stdin.writable) {
-        next.invalidated = true
-        if (next.entry) next.entry.queueItem = undefined
-        next.onWriteError?.(new Error('Turbo helper stdin is not writable'))
-        continue
-      }
-
-      // Last-instant synchronous re-authorization immediately before stdin.write() (R2-B02).
-      if (next.beforeWriteAuthorize && next.requestId && next.entry) {
-        const decision = next.beforeWriteAuthorize()
-        if (!decision.ok) {
-          next.invalidated = true
-          next.entry.queueItem = undefined
+        // Atomic pre-authorize liveness + monotonic deadline check (R2-B01, Blocking-01).
+        if (next.requestId && next.entry) {
           const active = this.pending.get(next.requestId)
-          if (active === next.entry) {
-            this.pending.delete(next.requestId)
-            clearTimeout(active.timer)
-            active.cleanupAbort()
-            active.reject(
+          if (active !== next.entry || next.entry.aborted) {
+            next.invalidated = true
+            next.entry.queueItem = undefined
+            continue
+          }
+          if (next.entry.signal?.aborted || this.lifecycleSignal?.aborted) {
+            next.invalidated = true
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
+              new TurboHelperError('CANCELLED', `Turbo helper op "${next.entry.op}" cancelled before write`, 'CANCELLED'),
+            )
+            continue
+          }
+          if (performance.now() >= next.entry.deadlineMs) {
+            next.invalidated = true
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
+              new TurboHelperError('TIMEOUT', `Turbo helper op "${next.entry.op}" deadline expired before write`, 'NOT_DISPATCHED'),
+            )
+            continue
+          }
+        }
+
+        if (this.child !== next.proc || this.generation !== next.gen || this.lifecycle !== 'open' || this.lifecycleSignal?.aborted) {
+          next.invalidated = true
+          if (next.entry) next.entry.queueItem = undefined
+          next.onWriteError?.(new Error('Turbo helper stdin closed before write'))
+          continue
+        }
+        let stdin = next.proc.stdin
+        if (!stdin || stdin.destroyed || !stdin.writable) {
+          next.invalidated = true
+          if (next.entry) next.entry.queueItem = undefined
+          next.onWriteError?.(new Error('Turbo helper stdin is not writable'))
+          continue
+        }
+
+        // Last-instant synchronous re-authorization wrapped in try/catch so thrown errors
+        // NEVER escape and wedge flushingWrites (R2-B02, Blocking-01).
+        if (next.beforeWriteAuthorize && next.requestId && next.entry) {
+          let decision: ReturnType<BeforeWriteAuthorizeFn>
+          try {
+            decision = next.beforeWriteAuthorize()
+          } catch (authErr) {
+            next.invalidated = true
+            const msg = authErr instanceof Error ? authErr.message : String(authErr)
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
+              new TurboHelperError('PERMISSION_REVOKED', `Pre-write authorization threw: ${msg}`, 'APPLICATION'),
+            )
+            continue
+          }
+          if (!decision || !decision.ok) {
+            next.invalidated = true
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
               new TurboHelperError(
-                decision.code || 'PERMISSION_REVOKED',
-                decision.reason || 'Permission revoked while command was queued for write',
+                decision?.code || 'PERMISSION_REVOKED',
+                decision?.reason || 'Permission revoked while command was queued for write',
                 'APPLICATION',
               ),
             )
+            continue
+          }
+        }
+
+        // Post-authorize final synchronous barrier immediately before stdin.write():
+        // catches re-entrant abort/close/invalidation/deadline expiry caused during authorization (Blocking-01).
+        if (next.invalidated) {
+          if (next.entry) next.entry.queueItem = undefined
+          continue
+        }
+        if (this.child !== next.proc || this.generation !== next.gen || this.lifecycle !== 'open') {
+          next.invalidated = true
+          if (next.requestId && next.entry) {
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
+              new TurboHelperError(
+                this.lifecycle !== 'open' ? 'TURBO_HELPER_CLOSED' : 'TURBO_HELPER_UNAVAILABLE',
+                'Turbo helper state changed before write',
+                this.lifecycle !== 'open' ? 'CLOSED' : 'NOT_DISPATCHED',
+              ),
+            )
+          } else {
+            next.onWriteError?.(new Error('Turbo helper state changed before write'))
           }
           continue
         }
-      }
+        if (next.requestId && next.entry) {
+          const active = this.pending.get(next.requestId)
+          if (active !== next.entry || next.entry.aborted) {
+            next.invalidated = true
+            next.entry.queueItem = undefined
+            continue
+          }
+          if (next.entry.signal?.aborted || this.lifecycleSignal?.aborted) {
+            next.invalidated = true
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
+              new TurboHelperError('CANCELLED', `Turbo helper op "${next.entry.op}" cancelled before write`, 'CANCELLED'),
+            )
+            continue
+          }
+          if (performance.now() >= next.entry.deadlineMs) {
+            next.invalidated = true
+            this.rejectQueuedPendingEntry(
+              next.requestId,
+              next.entry,
+              new TurboHelperError('TIMEOUT', `Turbo helper op "${next.entry.op}" deadline expired before write`, 'NOT_DISPATCHED'),
+            )
+            continue
+          }
+        }
+        stdin = next.proc.stdin
+        if (!stdin || stdin.destroyed || !stdin.writable) {
+          next.invalidated = true
+          if (next.entry) next.entry.queueItem = undefined
+          next.onWriteError?.(new Error('Turbo helper stdin became unwritable before write'))
+          continue
+        }
 
-      if (next.entry) {
-        next.entry.queueItem = undefined
+        if (next.entry) {
+          next.entry.queueItem = undefined
+        }
+        next.onBeforeWrite?.()
+        let ok = true
+        try {
+          ok = stdin.write(next.frame, 'utf8', (writeErr) => {
+            if (writeErr) next.onWriteError?.(writeErr)
+          })
+        } catch (err) {
+          next.onWriteError?.(err instanceof Error ? err : new Error(String(err)))
+          continue
+        }
+        if (!ok) {
+          // Respect Node stream backpressure before flushing further frames (I12).
+          waitingForDrain = true
+          stdin.once('drain', () => {
+            this.drainWriteQueue()
+          })
+          return
+        }
       }
-      next.onBeforeWrite?.()
-      let ok = true
-      try {
-        ok = stdin.write(next.frame, 'utf8', (writeErr) => {
-          if (writeErr) next.onWriteError?.(writeErr)
-        })
-      } catch (err) {
-        next.onWriteError?.(err instanceof Error ? err : new Error(String(err)))
-        continue
-      }
-      if (!ok) {
-        // Respect Node stream backpressure before flushing further frames (I12).
-        stdin.once('drain', () => {
-          this.drainWriteQueue()
-        })
-        return
+    } finally {
+      if (!waitingForDrain) {
+        this.flushingWrites = false
       }
     }
-    this.flushingWrites = false
   }
 
   private onStdoutChunk(proc: ChildProcess, gen: number, raw: Buffer | string): void {
@@ -810,12 +965,14 @@ export class TurboHelperClient {
     }
 
     const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs
+    const deadlineMs = performance.now() + timeoutMs
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         const active = this.pending.get(id)
         if (!active || active.proc !== proc || active.generation !== gen) return
         this.pending.delete(id)
+        active.aborted = true
         active.cleanupAbort()
         // R2-B01: Purge unsent frame immediately and send cancel ONLY if already dispatched!
         if (active.dispatchedToHelper) {
@@ -841,6 +998,7 @@ export class TurboHelperClient {
           const active = this.pending.get(id)
           if (!active || active.proc !== proc || active.generation !== gen) return
           this.pending.delete(id)
+          active.aborted = true
           clearTimeout(active.timer)
           // R2-B01: Purge unsent frame immediately and send cancel ONLY if already dispatched!
           if (active.dispatchedToHelper) {
@@ -861,6 +1019,8 @@ export class TurboHelperClient {
         proc,
         generation: gen,
         signal: sig,
+        deadlineMs,
+        aborted: false,
         dispatchedToHelper: false,
         resolve: resolve as (data: unknown) => void,
         reject,

@@ -191,6 +191,7 @@ export function apply(
     helperBin: config.helperBin,
     cacheMaxMb: initial.cacheMaxMb,
     maxParallel: initial.maxParallel,
+    lifecycleSignal: lifecycleController.signal,
   })
   const spillManager = new PrivateSpillManager(config.spillDir)
   const webDigest = new WebDigestService()

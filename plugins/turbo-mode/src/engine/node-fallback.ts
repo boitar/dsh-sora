@@ -434,7 +434,7 @@ function clampNodeWorkers(requested: unknown, fallback: unknown): number {
   return Math.max(1, Math.min(8, Math.round(candidate)))
 }
 
-async function runPool<T>(
+export async function runPool<T>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T, index: number) => Promise<void>,
@@ -443,21 +443,48 @@ async function runPool<T>(
   const safeConc = Number.isFinite(concurrency) ? Math.floor(concurrency) : 1
   const limit = Math.max(1, Math.min(8, safeConc, items.length || 1))
   let nextIdx = 0
+  let hasError = false
+  let firstError: unknown = null
   const runners: Promise<void>[] = []
   for (let w = 0; w < limit; w++) {
     runners.push(
       (async () => {
         while (true) {
-          throwIfAborted(signal)
+          if (hasError) return
+          if (signal?.aborted) {
+            if (!hasError) {
+              hasError = true
+              firstError = new NodeEngineError('CANCELLED', 'Turbo Node fallback operation cancelled')
+            }
+            return
+          }
           const idx = nextIdx
           if (idx >= items.length) return
           nextIdx += 1
-          await worker(items[idx]!, idx)
+          try {
+            await worker(items[idx]!, idx)
+          } catch (err) {
+            if (!hasError) {
+              hasError = true
+              firstError = err
+            }
+            return
+          }
         }
       })(),
     )
   }
-  await Promise.all(runners)
+  // Wait for ALL started workers to finish their finally blocks and close handles
+  // before throwing the first error or letting callers release tokens (Blocking-04).
+  const settled = await Promise.allSettled(runners)
+  if (hasError) {
+    throw firstError
+  }
+  for (const s of settled) {
+    if (s.status === 'rejected') {
+      throw s.reason
+    }
+  }
 }
 
 export interface NodeScanPayload {
@@ -539,42 +566,64 @@ export async function nodeScan(
           throw new NodeEngineError('TOCTOU_DETECTED', `Directory identity changed during scan: ${dirJob.relDir || '.'}`)
         }
 
-        if (process.platform !== 'win32') {
-          const dirFlags =
-            fsConstants.O_RDONLY |
-            (typeof fsConstants.O_DIRECTORY === 'number' ? fsConstants.O_DIRECTORY : 0) |
-            (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
-          let dfh: Awaited<ReturnType<typeof open>> | null = null
-          try {
-            dfh = await open(dirJob.absDir, dirFlags)
-            const dst = await dfh.stat({ bigint: true })
-            if (!dst.isDirectory() || dst.dev !== dirLst.dev || dst.ino !== dirLst.ino) {
-              throw new NodeEngineError('TOCTOU_DETECTED', `Directory swapped before open: ${dirJob.relDir || '.'}`)
+        // Hold verified O_DIRECTORY|O_NOFOLLOW handle open across the ENTIRE directory
+        // enumeration (never close-before-opendir!) and re-verify dev/ino after opendir
+        // and after enumeration, discarding staged entries on any replacement (Blocking-03).
+        let pinnedDev = dirLst.dev
+        let pinnedIno = dirLst.ino
+        let dfh: Awaited<ReturnType<typeof open>> | null = null
+        let dirHandle: Awaited<ReturnType<typeof opendir>> | null = null
+        try {
+          if (process.platform !== 'win32') {
+            const dirFlags =
+              fsConstants.O_RDONLY |
+              (typeof fsConstants.O_DIRECTORY === 'number' ? fsConstants.O_DIRECTORY : 0) |
+              (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+            try {
+              dfh = await open(dirJob.absDir, dirFlags)
+              const dst = await dfh.stat({ bigint: true })
+              if (!dst.isDirectory() || dst.dev !== dirLst.dev || dst.ino !== dirLst.ino) {
+                throw new NodeEngineError('DIR_REPLACED_DURING_SCAN', `Directory swapped before open: ${dirJob.relDir || '.'}`)
+              }
+              pinnedDev = dst.dev
+              pinnedIno = dst.ino
+            } catch (err) {
+              if (err instanceof NodeEngineError) throw err
+              skippedSymlinks += 1
+              return
             }
-          } catch (err) {
-            if (err instanceof NodeEngineError) throw err
+          }
+
+          const dirReal = await realpath(dirJob.absDir).catch(() => '')
+          if (!dirReal || !isWithinRealRoot(realRoot, dirReal) || !isWithinRealRoot(realBase, dirReal)) {
             skippedSymlinks += 1
             return
-          } finally {
-            if (dfh) await dfh.close().catch(() => {})
           }
-        }
 
-        const dirReal = await realpath(dirJob.absDir).catch(() => '')
-        if (!dirReal || !isWithinRealRoot(realRoot, dirReal) || !isWithinRealRoot(realBase, dirReal)) {
-          skippedSymlinks += 1
-          return
-        }
+          try {
+            dirHandle = await opendir(dirReal)
+          } catch {
+            return
+          }
 
-        let dirHandle
-        try {
-          dirHandle = await opendir(dirReal)
-        } catch {
-          return
-        }
-        try {
+          // Immediately re-verify absDir identity against held handle right after opendir (Blocking-03).
+          const postOpenLst = await lstat(dirJob.absDir, { bigint: true }).catch(() => null)
+          if (
+            !postOpenLst ||
+            postOpenLst.isSymbolicLink() ||
+            !postOpenLst.isDirectory() ||
+            postOpenLst.dev !== pinnedDev ||
+            postOpenLst.ino !== pinnedIno
+          ) {
+            throw new NodeEngineError('DIR_REPLACED_DURING_SCAN', `Directory replaced during opendir: ${dirJob.relDir || '.'}`)
+          }
+
+          const localEntries: NodeScanEntry[] = []
+          const localChildren: QueueItem[] = []
+          let localTruncated = false
+
           for await (const dirent of dirHandle) {
-            if (truncated) break
+            if (truncated || localTruncated) break
             throwIfAborted(signal)
             const name = dirent.name
             if (dirent.isSymbolicLink()) {
@@ -595,19 +644,18 @@ export async function nodeScan(
                 continue
               }
               if (payload.includeDirs && matchLinearGlob(glob, rel)) {
-                if (entries.length >= maxEntries) {
-                  truncated = true
+                if (entries.length + localEntries.length >= maxEntries) {
+                  localTruncated = true
                   break
                 }
-                entries.push({ path: rel, isDir: true, size: 0, modTimeNano: Number(st.mtimeNs) })
+                localEntries.push({ path: rel, isDir: true, size: 0, modTimeNano: Number(st.mtimeNs) })
               }
               if (dirJob.depth + 1 <= maxDepth) {
-                if (enqueuedDirs >= MAX_WALK_DIRS) {
-                  truncated = true
+                if (enqueuedDirs + localChildren.length >= MAX_WALK_DIRS) {
+                  localTruncated = true
                   break
                 }
-                enqueuedDirs += 1
-                queue.push({
+                localChildren.push({
                   absDir: full,
                   relDir: rel,
                   depth: dirJob.depth + 1,
@@ -619,15 +667,55 @@ export async function nodeScan(
             }
             if (!st.isFile()) continue
             if (matchLinearGlob(glob, rel)) {
-              if (entries.length >= maxEntries) {
+              if (entries.length + localEntries.length >= maxEntries) {
+                localTruncated = true
+                break
+              }
+              localEntries.push({ path: rel, isDir: false, size: Number(st.size), modTimeNano: Number(st.mtimeNs) })
+            }
+          }
+
+          // Final post-enumeration identity verification before committing collected entries (Blocking-03).
+          const endLst = await lstat(dirJob.absDir, { bigint: true }).catch(() => null)
+          if (
+            !endLst ||
+            endLst.isSymbolicLink() ||
+            !endLst.isDirectory() ||
+            endLst.dev !== pinnedDev ||
+            endLst.ino !== pinnedIno
+          ) {
+            throw new NodeEngineError('DIR_REPLACED_DURING_SCAN', `Directory replaced during enumeration: ${dirJob.relDir || '.'}`)
+          }
+          if (dfh) {
+            const endFdStat = await dfh.stat({ bigint: true }).catch(() => null)
+            if (!endFdStat || endFdStat.dev !== pinnedDev || endFdStat.ino !== pinnedIno) {
+              throw new NodeEngineError('DIR_REPLACED_DURING_SCAN', `Directory descriptor drift during scan: ${dirJob.relDir || '.'}`)
+            }
+          }
+
+          for (const item of localEntries) {
+            if (entries.length >= maxEntries) {
+              truncated = true
+              break
+            }
+            entries.push(item)
+          }
+          if (localTruncated) {
+            truncated = true
+          }
+          if (!truncated) {
+            for (const ch of localChildren) {
+              if (enqueuedDirs >= MAX_WALK_DIRS) {
                 truncated = true
                 break
               }
-              entries.push({ path: rel, isDir: false, size: Number(st.size), modTimeNano: Number(st.mtimeNs) })
+              enqueuedDirs += 1
+              queue.push(ch)
             }
           }
         } finally {
-          await dirHandle.close().catch(() => {})
+          if (dirHandle) await dirHandle.close().catch(() => {})
+          if (dfh) await dfh.close().catch(() => {})
         }
       },
       signal,
@@ -677,8 +765,8 @@ export async function nodeSearch(
     throw new NodeEngineError('INVALID_REQUEST', `search accepts at most ${MAX_SEARCH_PATTERNS} patterns`)
   }
   for (const pat of rawPatterns) {
-    if (pat.length > MAX_PATTERN_LENGTH) {
-      throw new NodeEngineError('INVALID_REQUEST', `search pattern exceeds ${MAX_PATTERN_LENGTH} character limit`)
+    if (Buffer.byteLength(pat, 'utf8') > MAX_PATTERN_LENGTH) {
+      throw new NodeEngineError('INVALID_REQUEST', `search pattern exceeds ${MAX_PATTERN_LENGTH} UTF-8 byte limit`)
     }
   }
 
@@ -1072,8 +1160,8 @@ export async function nodeOutline(
   throwIfAborted(signal)
   let matchRe: CompiledLinearRegex | null = null
   if (typeof payload.match === 'string' && payload.match.trim()) {
-    if (payload.match.trim().length > MAX_PATTERN_LENGTH) {
-      throw new NodeEngineError('INVALID_REQUEST', `outline match regex exceeds ${MAX_PATTERN_LENGTH} character limit`)
+    if (Buffer.byteLength(payload.match.trim(), 'utf8') > MAX_PATTERN_LENGTH) {
+      throw new NodeEngineError('INVALID_REQUEST', `outline match regex exceeds ${MAX_PATTERN_LENGTH} UTF-8 byte limit`)
     }
     try {
       matchRe = compileLinearRegex(payload.match.trim(), false)
@@ -1177,11 +1265,21 @@ function isForbiddenEnvKey(k: string): boolean {
 export function scrubParentEnv(
   parent: NodeJS.ProcessEnv = process.env,
   extra?: Readonly<Record<string, unknown>>,
+  caseInsensitiveKeys: boolean = process.platform === 'win32',
 ): Record<string, string> {
   const out: Record<string, string> = {}
+  const upperToKey = new Map<string, string>()
   for (const [k, v] of Object.entries(parent)) {
     if (v === undefined) continue
     if (isForbiddenEnvKey(k)) continue
+    if (caseInsensitiveKeys) {
+      const uk = k.toUpperCase()
+      const prev = upperToKey.get(uk)
+      if (prev && prev !== k) {
+        delete out[prev]
+      }
+      upperToKey.set(uk, k)
+    }
     out[k] = v
   }
   if (extra) {
@@ -1201,6 +1299,14 @@ export function scrubParentEnv(
         throw new NodeEngineError('INVALID_REQUEST', `Ambiguous case-colliding env key ${JSON.stringify(k)}`)
       }
       seenExtraUpper.add(uk)
+      if (caseInsensitiveKeys) {
+        // Remove any case-colliding parent env key (e.g. parent `Path` when extra sets `PATH`, R2-I04).
+        const prev = upperToKey.get(uk)
+        if (prev && prev !== k) {
+          delete out[prev]
+        }
+        upperToKey.set(uk, k)
+      }
       out[k] = v
     }
   }

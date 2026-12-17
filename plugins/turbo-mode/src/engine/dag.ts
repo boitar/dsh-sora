@@ -245,9 +245,9 @@ export interface NormalizedJob {
 
 const VALID_OPS = new Set<TurboJobOp>(['scan', 'search', 'read', 'outline', 'exec'])
 
-function assertOptionalFiniteNumber(val: unknown, label: string): void {
-  if (val !== undefined && (typeof val !== 'number' || !Number.isFinite(val))) {
-    throw new NodeEngineError('INVALID_REQUEST', `${label} must be a finite number`)
+function assertOptionalSafeInteger(val: unknown, label: string): void {
+  if (val !== undefined && (typeof val !== 'number' || !Number.isSafeInteger(val))) {
+    throw new NodeEngineError('INVALID_REQUEST', `${label} must be a safe integer`)
   }
 }
 
@@ -265,13 +265,13 @@ function assertOptionalBoolean(val: unknown, label: string): void {
 
 function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJobInput): void {
   assertOptionalString(raw.subpath, `Job ${JSON.stringify(id)} subpath`)
-  assertOptionalFiniteNumber(raw.timeoutMs, `Job ${JSON.stringify(id)} timeoutMs`)
+  assertOptionalSafeInteger(raw.timeoutMs, `Job ${JSON.stringify(id)} timeoutMs`)
 
   switch (op) {
     case 'scan': {
       assertOptionalString(raw.glob, `Job ${JSON.stringify(id)} glob`)
-      assertOptionalFiniteNumber(raw.maxEntries, `Job ${JSON.stringify(id)} maxEntries`)
-      assertOptionalFiniteNumber(raw.maxDepth, `Job ${JSON.stringify(id)} maxDepth`)
+      assertOptionalSafeInteger(raw.maxEntries, `Job ${JSON.stringify(id)} maxEntries`)
+      assertOptionalSafeInteger(raw.maxDepth, `Job ${JSON.stringify(id)} maxDepth`)
       assertOptionalBoolean(raw.includeIgnored, `Job ${JSON.stringify(id)} includeIgnored`)
       assertOptionalBoolean(raw.includeDirs, `Job ${JSON.stringify(id)} includeDirs`)
       return
@@ -281,9 +281,9 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
       assertOptionalBoolean(raw.literal, `Job ${JSON.stringify(id)} literal`)
       assertOptionalBoolean(raw.caseSensitive, `Job ${JSON.stringify(id)} caseSensitive`)
       assertOptionalBoolean(raw.includeIgnored, `Job ${JSON.stringify(id)} includeIgnored`)
-      assertOptionalFiniteNumber(raw.contextLines, `Job ${JSON.stringify(id)} contextLines`)
-      assertOptionalFiniteNumber(raw.maxMatches, `Job ${JSON.stringify(id)} maxMatches`)
-      assertOptionalFiniteNumber(raw.maxPerFile, `Job ${JSON.stringify(id)} maxPerFile`)
+      assertOptionalSafeInteger(raw.contextLines, `Job ${JSON.stringify(id)} contextLines`)
+      assertOptionalSafeInteger(raw.maxMatches, `Job ${JSON.stringify(id)} maxMatches`)
+      assertOptionalSafeInteger(raw.maxPerFile, `Job ${JSON.stringify(id)} maxPerFile`)
 
       const patterns: string[] = []
       if (raw.patterns !== undefined) {
@@ -294,8 +294,8 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
           if (typeof p !== 'string' || p.length === 0) {
             throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} has invalid empty/non-string search pattern`)
           }
-          if (p.length > MAX_PATTERN_LENGTH) {
-            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search pattern exceeds ${MAX_PATTERN_LENGTH} chars`)
+          if (Buffer.byteLength(p, 'utf8') > MAX_PATTERN_LENGTH) {
+            throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search pattern exceeds ${MAX_PATTERN_LENGTH} bytes`)
           }
           patterns.push(p)
         }
@@ -304,8 +304,8 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
         if (typeof raw.pattern !== 'string') {
           throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} "pattern" must be a string`)
         }
-        if (raw.pattern.length > MAX_PATTERN_LENGTH) {
-          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search pattern exceeds ${MAX_PATTERN_LENGTH} chars`)
+        if (Buffer.byteLength(raw.pattern, 'utf8') > MAX_PATTERN_LENGTH) {
+          throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} search pattern exceeds ${MAX_PATTERN_LENGTH} bytes`)
         }
         if (patterns.length === 0 && raw.pattern.length > 0) {
           patterns.push(raw.pattern)
@@ -320,9 +320,9 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
       return
     }
     case 'read': {
-      assertOptionalFiniteNumber(raw.maxLines, `Job ${JSON.stringify(id)} maxLines`)
-      assertOptionalFiniteNumber(raw.startLine, `Job ${JSON.stringify(id)} startLine`)
-      assertOptionalFiniteNumber(raw.endLine, `Job ${JSON.stringify(id)} endLine`)
+      assertOptionalSafeInteger(raw.maxLines, `Job ${JSON.stringify(id)} maxLines`)
+      assertOptionalSafeInteger(raw.startLine, `Job ${JSON.stringify(id)} startLine`)
+      assertOptionalSafeInteger(raw.endLine, `Job ${JSON.stringify(id)} endLine`)
 
       let count = 0
       if (raw.requests !== undefined) {
@@ -333,8 +333,8 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
           if (!req || typeof req !== 'object' || Array.isArray(req) || typeof req.path !== 'string' || req.path.length === 0) {
             throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} read request requires non-empty string path`)
           }
-          assertOptionalFiniteNumber(req.startLine, `Job ${JSON.stringify(id)} read request startLine`)
-          assertOptionalFiniteNumber(req.endLine, `Job ${JSON.stringify(id)} read request endLine`)
+          assertOptionalSafeInteger(req.startLine, `Job ${JSON.stringify(id)} read request startLine`)
+          assertOptionalSafeInteger(req.endLine, `Job ${JSON.stringify(id)} read request endLine`)
           count += 1
         }
       }
@@ -352,11 +352,11 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
     case 'outline': {
       assertOptionalString(raw.include, `Job ${JSON.stringify(id)} include`)
       assertOptionalString(raw.match, `Job ${JSON.stringify(id)} match`)
-      if (typeof raw.match === 'string' && raw.match.length > MAX_PATTERN_LENGTH) {
-        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} outline match exceeds ${MAX_PATTERN_LENGTH} chars`)
+      if (typeof raw.match === 'string' && Buffer.byteLength(raw.match, 'utf8') > MAX_PATTERN_LENGTH) {
+        throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} outline match exceeds ${MAX_PATTERN_LENGTH} bytes`)
       }
-      assertOptionalFiniteNumber(raw.maxFiles, `Job ${JSON.stringify(id)} maxFiles`)
-      assertOptionalFiniteNumber(raw.maxSymbols, `Job ${JSON.stringify(id)} maxSymbols`)
+      assertOptionalSafeInteger(raw.maxFiles, `Job ${JSON.stringify(id)} maxFiles`)
+      assertOptionalSafeInteger(raw.maxSymbols, `Job ${JSON.stringify(id)} maxSymbols`)
       assertOptionalBoolean(raw.includeIgnored, `Job ${JSON.stringify(id)} includeIgnored`)
       if (raw.paths !== undefined) {
         if (!Array.isArray(raw.paths)) {
@@ -387,8 +387,8 @@ function validateJobPayloadStrict(id: string, op: TurboJobOp, raw: TurboBatchJob
           }
         }
       }
-      assertOptionalFiniteNumber(raw.maxOutputBytes, `Job ${JSON.stringify(id)} maxOutputBytes`)
-      assertOptionalFiniteNumber(raw.graceMs, `Job ${JSON.stringify(id)} graceMs`)
+      assertOptionalSafeInteger(raw.maxOutputBytes, `Job ${JSON.stringify(id)} maxOutputBytes`)
+      assertOptionalSafeInteger(raw.graceMs, `Job ${JSON.stringify(id)} graceMs`)
       if (raw.env !== undefined) {
         if (!raw.env || typeof raw.env !== 'object' || Array.isArray(raw.env)) {
           throw new NodeEngineError('INVALID_REQUEST', `Job ${JSON.stringify(id)} exec "env" must be a plain object`)
@@ -418,7 +418,7 @@ export function validateAndNormalizeBatch(args: unknown): NormalizedJob[] {
     throw new NodeEngineError('INVALID_REQUEST', 'batch arguments must be an object')
   }
   const obj = args as Record<string, unknown>
-  assertOptionalFiniteNumber(obj.maxParallel, 'maxParallel')
+  assertOptionalSafeInteger(obj.maxParallel, 'maxParallel')
   assertOptionalBoolean(obj.failFast, 'failFast')
   assertOptionalBoolean(obj.compact, 'compact')
 
@@ -1060,22 +1060,29 @@ export async function runTurboBatch(
           if (curBatchBudget <= 0 || running >= batchMaxParallel || batchController.signal.aborted) break
 
           const shareCount = Math.min(remainingReady, curBatchBudget)
-          const preferred = job.op === 'exec'
+          // Synchronously reserve the full local batch ceiling upfront (never split 1 + async top-up!)
+          // so two concurrent scans under global=8 / batch=4 strictly total <= 4 (Blocking-04).
+          const localCap = job.op === 'exec'
             ? 1
             : Math.max(1, Math.floor(curBatchBudget / Math.max(1, shareCount)))
 
-          // Reserve 1 local batch slot immediately while acquiring from the cross-batch global pool.
           started.add(job.id)
           running += 1
-          batchUsedTokens += 1
+          batchUsedTokens += localCap
           remainingReady -= 1
 
           void (async () => {
+            let localHeld = localCap
             let acquired = 0
             try {
-              acquired = await pool.acquire(preferred, curBatchBudget, batchController.signal)
-              // Adjust local batch token accounting to reflect actual tokens granted by global pool.
-              batchUsedTokens += acquired - 1
+              acquired = await pool.acquire(localCap, localCap, batchController.signal)
+              // Return any unused local batch reservation immediately if global pool granted fewer tokens.
+              const excess = localHeld - acquired
+              if (excess > 0) {
+                batchUsedTokens = Math.max(0, batchUsedTokens - excess)
+                localHeld = acquired
+                schedule()
+              }
               const outcome = await executeOneJob(job, runtime, acquired, batchController.signal)
               outcomes.set(job.id, outcome)
               if (outcome.engine !== 'none') enginesUsed.add(outcome.engine)
@@ -1099,9 +1106,9 @@ export async function runTurboBatch(
             } finally {
               if (acquired > 0) {
                 pool.release(acquired)
-                batchUsedTokens = Math.max(0, batchUsedTokens - acquired)
-              } else {
-                batchUsedTokens = Math.max(0, batchUsedTokens - 1)
+              }
+              if (localHeld > 0) {
+                batchUsedTokens = Math.max(0, batchUsedTokens - localHeld)
               }
               running -= 1
               schedule()

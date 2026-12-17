@@ -678,7 +678,7 @@ func walkPinnedWorkspace(
 	var (
 		mu             sync.Mutex
 		queue          = []walkDirJob{{segs: nil, rel: "", depth: 0}}
-		enqueuedDirs   = 1
+		visitedDirs    atomic.Int64
 		active         = 0
 		stopCollecting atomic.Bool
 		symCount       atomic.Int64
@@ -686,6 +686,7 @@ func walkPinnedWorkspace(
 		results        = make([]ScanEntry, 0, 256)
 		cond           = sync.NewCond(&mu)
 	)
+	visitedDirs.Store(1)
 
 	stopWake := context.AfterFunc(ctx, func() {
 		mu.Lock()
@@ -726,7 +727,7 @@ func walkPinnedWorkspace(
 
 				subDirs, localEntries, dirTrunc := scanSinglePinnedDir(
 					ctx, base, job, glob, maxDepth, maxEntries, includeIgnored, includeDirs,
-					&stopCollecting, &symCount, &ignCount,
+					&stopCollecting, &visitedDirs, &symCount, &ignCount,
 				)
 
 				if gate != nil {
@@ -745,14 +746,7 @@ func walkPinnedWorkspace(
 					results = append(results, e)
 				}
 				if !stopCollecting.Load() && ctx.Err() == nil && len(subDirs) > 0 {
-					for _, sd := range subDirs {
-						if enqueuedDirs >= MaxWalkDirs {
-							stopCollecting.Store(true)
-							break
-						}
-						enqueuedDirs++
-						queue = append(queue, sd)
-					}
+					queue = append(queue, subDirs...)
 				}
 				active--
 				cond.Broadcast()
@@ -777,8 +771,21 @@ func walkPinnedWorkspace(
 	return results, stopCollecting.Load(), int(symCount.Load()), int(ignCount.Load()), nil
 }
 
+func reserveDirSlot(counter *atomic.Int64, limit int64) bool {
+	for {
+		cur := counter.Load()
+		if cur >= limit {
+			return false
+		}
+		if counter.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
 // scanSinglePinnedDir reads directory entries in bounded batches of 128 so
-// huge directories stop immediately upon cancellation or hitting maxEntries.
+// huge directories stop immediately upon cancellation, hitting maxEntries,
+// or exhausting the global MaxWalkDirs directory budget (Blocking-05).
 func scanSinglePinnedDir(
 	ctx context.Context,
 	base *os.Root,
@@ -789,6 +796,7 @@ func scanSinglePinnedDir(
 	includeIgnored bool,
 	includeDirs bool,
 	stopCollecting *atomic.Bool,
+	visitedDirs *atomic.Int64,
 	symCount *atomic.Int64,
 	ignCount *atomic.Int64,
 ) ([]walkDirJob, []ScanEntry, bool) {
@@ -865,6 +873,11 @@ func scanSinglePinnedDir(
 					})
 				}
 				if job.depth+1 <= maxDepth {
+					if !reserveDirSlot(visitedDirs, MaxWalkDirs) {
+						truncated = true
+						stopCollecting.Store(true)
+						break
+					}
 					childSegs := make([]string, len(job.segs)+1)
 					copy(childSegs, job.segs)
 					childSegs[len(job.segs)] = name
@@ -1219,7 +1232,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 	}
 	var out []SearchMatch
 	for idx, line := range lines {
-		scanLine := line
+		scanLine := strings.ToValidUTF8(line, "\uFFFD")
 		if len(scanLine) > MaxSliceLineBytes {
 			scanLine, _ = truncateUTF8Bytes(scanLine, MaxSliceLineBytes)
 		}
@@ -1235,7 +1248,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 					start = 0
 				}
 				for k := start; k < idx; k++ {
-					before = append(before, strings.Clone(truncateLine(lines[k], 400)))
+					before = append(before, strings.Clone(truncateLine(strings.ToValidUTF8(lines[k], "\uFFFD"), 400)))
 				}
 			}
 			var after []string
@@ -1245,7 +1258,7 @@ func searchLines(relPath string, data []byte, patterns []compiledPattern, contex
 					end = len(lines)
 				}
 				for k := idx + 1; k < end; k++ {
-					after = append(after, strings.Clone(truncateLine(lines[k], 400)))
+					after = append(after, strings.Clone(truncateLine(strings.ToValidUTF8(lines[k], "\uFFFD"), 400)))
 				}
 			}
 			out = append(out, SearchMatch{
@@ -1506,7 +1519,9 @@ func (s *Server) readOneSlice(base *os.Root, workspaceRoot, subpath string, spec
 		if maxTextBytes < 0 {
 			maxTextBytes = 0
 		}
-		lineText := lines[ln-1]
+		// Normalize invalid UTF-8 BEFORE byte budgeting/truncation so json.Marshal
+		// cannot amplify 0xFF (1B -> 3B U+FFFD) past 64 KiB / 4 MiB ceilings (Blocking-05).
+		lineText := strings.ToValidUTF8(lines[ln-1], "\uFFFD")
 		if len(lineText) > maxTextBytes {
 			lineText = truncateLine(lineText, maxTextBytes)
 			truncated = true
@@ -1851,7 +1866,7 @@ func extractOutlineSymbolsBudgeted(
 		if symRemaining.Load() <= 0 || byteRemaining.Load() <= 0 {
 			return out, true
 		}
-		scanRaw := raw
+		scanRaw := strings.ToValidUTF8(raw, "\uFFFD")
 		if len(scanRaw) > MaxSliceLineBytes {
 			scanRaw, _ = truncateUTF8Bytes(scanRaw, MaxSliceLineBytes)
 		}

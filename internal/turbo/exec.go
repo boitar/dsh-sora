@@ -194,23 +194,31 @@ func (c *boundedStreamCapture) snapshot() (text string, truncated bool, total in
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	raw := c.buf.Bytes()
-	if c.truncated && len(raw) > 0 {
+	trunc := c.truncated
+	if trunc && len(raw) > 0 {
 		// Safely strip any incomplete trailing multi-byte UTF-8 rune left by the byte cap (R2-I13).
-		trimmed := trimIncompleteTrailingUTF8(raw)
-		return string(trimmed), true, c.total
+		raw = trimIncompleteTrailingUTF8(raw)
 	}
-	return string(raw), c.truncated, c.total
+	// Normalize any invalid UTF-8 bytes BEFORE returning so json.Marshal cannot
+	// amplify 1-byte invalid bytes into 3-byte U+FFFD past c.limit (Blocking-05).
+	valid := strings.ToValidUTF8(string(raw), "\uFFFD")
+	if c.limit > 0 && int64(len(valid)) > c.limit {
+		valid, _ = truncateUTF8Bytes(valid, int(c.limit))
+		trunc = true
+	}
+	return valid, trunc, c.total
 }
 
 // startedExecProcess abstracts platform-specific race-free process launch,
 // wait, and idempotent whole-tree termination.
 type startedExecProcess struct {
-	cwd       string
-	stdoutR   *os.File
-	stderrR   *os.File
-	wait      func() (int, error)
-	terminate func(grace time.Duration)
-	close     func()
+	cwd                  string
+	stdoutR              *os.File
+	stderrR              *os.File
+	wait                 func() (int, error)
+	terminate            func(grace time.Duration)
+	close                func()
+	inspectJobMembership func() (bool, error)
 }
 
 func (s *Server) handleExec(ctx context.Context, workspaceRoot string, p ExecPayload) (*ExecResult, error) {

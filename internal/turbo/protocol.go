@@ -251,7 +251,7 @@ type writeJob struct {
 func newFrameWriter(w io.Writer) *frameWriter {
 	fw := &frameWriter{
 		w:        w,
-		priority: make(chan writeJob, 32),
+		priority: make(chan writeJob, 64),
 		normal:   make(chan writeJob, 64),
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
@@ -305,6 +305,18 @@ func (fw *frameWriter) loop() {
 }
 
 func (fw *frameWriter) deliver(job writeJob) {
+	select {
+	case <-fw.stopCh:
+		if job.done != nil {
+			if prev := fw.currentErr(); prev != nil {
+				job.done <- prev
+			} else {
+				job.done <- io.ErrClosedPipe
+			}
+		}
+		return
+	default:
+	}
 	fw.errMu.Lock()
 	prevErr := fw.writeErr
 	fw.errMu.Unlock()
@@ -401,6 +413,38 @@ func (fw *frameWriter) WritePriorityContext(ctx context.Context, resp Response) 
 	return fw.writeLane(ctx, resp, true)
 }
 
+// TryEnqueuePriority attempts a strictly non-blocking enqueue onto the priority
+// lane so ServeLoop's read loop NEVER blocks on a stalled stdout pipe (Blocking-06).
+// Returns false if the writer is stopped/errored or the priority queue is saturated.
+func (fw *frameWriter) TryEnqueuePriority(resp Response) bool {
+	if fw.currentErr() != nil {
+		return false
+	}
+	select {
+	case <-fw.stopCh:
+		return false
+	case <-fw.done:
+		return false
+	default:
+	}
+	encoded, err := encodeFrame(resp)
+	if err != nil {
+		fw.recordErr(err)
+		return false
+	}
+	job := writeJob{data: encoded, done: nil}
+	select {
+	case <-fw.stopCh:
+		return false
+	case <-fw.done:
+		return false
+	case fw.priority <- job:
+		return true
+	default:
+		return false
+	}
+}
+
 func (fw *frameWriter) writeLane(ctx context.Context, resp Response, highPriority bool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -464,7 +508,7 @@ func (fw *frameWriter) Close() {
 		// Wait briefly for loop exit without hanging forever if fw.w.Write is blocked on an unread pipe.
 		select {
 		case <-fw.done:
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(150 * time.Millisecond):
 		}
 	})
 }

@@ -134,15 +134,19 @@ func startPinnedExecProcess(
 	}
 
 	// Read trampoline handshake under ctx cancellation/timeout control (R2-I02).
-	handshakeCh := make(chan []byte, 1)
+	type handshakeOutcome struct {
+		data []byte
+		err  error
+	}
+	handshakeCh := make(chan handshakeOutcome, 1)
 	go func() {
-		b, _ := io.ReadAll(io.LimitReader(errR, 4096))
-		handshakeCh <- b
+		b, rerr := io.ReadAll(io.LimitReader(errR, 4096))
+		handshakeCh <- handshakeOutcome{data: b, err: rerr}
 	}()
 
-	var trampErrBytes []byte
+	var trampOutcome handshakeOutcome
 	select {
-	case trampErrBytes = <-handshakeCh:
+	case trampOutcome = <-handshakeCh:
 		_ = errR.Close()
 	case <-ctx.Done():
 		terminate(50 * time.Millisecond)
@@ -157,12 +161,20 @@ func startPinnedExecProcess(
 		return nil, protoErr(CodeCancelled, "exec %q cancelled during trampoline startup", program)
 	}
 
-	if len(trampErrBytes) > 0 {
+	if trampOutcome.err != nil {
 		terminate(50 * time.Millisecond)
 		_ = cmd.Wait()
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
-		return nil, protoErr(CodeExecFailed, "exec %q: %s", program, strings.TrimSpace(string(trampErrBytes)))
+		return nil, protoErr(CodeExecFailed, "read trampoline handshake for %q: %v", program, trampOutcome.err)
+	}
+
+	if len(trampOutcome.data) > 0 {
+		terminate(50 * time.Millisecond)
+		_ = cmd.Wait()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		return nil, protoErr(CodeExecFailed, "exec %q: %s", program, strings.TrimSpace(string(trampOutcome.data)))
 	}
 
 	return &startedExecProcess{

@@ -78,6 +78,7 @@ func NewServer(opts ServerOptions) *Server {
 	}
 	w := clampWorkers(opts.MaxParallel)
 	return &Server{
+		configGen:      1,
 		defaultWorkers: w,
 		workers:        newWorkerGate(w),
 		cache:          NewFileCache(cacheMB),
@@ -373,14 +374,14 @@ readLoop:
 				break readLoop
 			}
 			if errors.Is(err, errFrameTooLarge) {
-				if werr := writer.WritePriorityContext(rootCtx, Response{
+				if !writer.TryEnqueuePriority(Response{
 					OK: false,
 					Error: &ErrorPayload{
 						Code:    CodeFrameTooLarge,
 						Message: fmt.Sprintf("request frame exceeds %d bytes", MaxFrameBytes),
 					},
-				}); werr != nil {
-					recordWriteErr(werr)
+				}) {
+					recordWriteErr(io.ErrClosedPipe)
 					break readLoop
 				}
 				continue
@@ -394,14 +395,14 @@ readLoop:
 
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
-			if werr := writer.WritePriorityContext(rootCtx, Response{
+			if !writer.TryEnqueuePriority(Response{
 				OK: false,
 				Error: &ErrorPayload{
 					Code:    CodeInvalidRequest,
 					Message: fmt.Sprintf("invalid JSON request: %v", err),
 				},
-			}); werr != nil {
-				recordWriteErr(werr)
+			}) {
+				recordWriteErr(io.ErrClosedPipe)
 				break readLoop
 			}
 			continue
@@ -409,18 +410,18 @@ readLoop:
 
 		// Validate non-empty bounded request ID for every frame (I12).
 		if req.ID == "" || len(req.ID) > MaxRequestIDLen {
-			if werr := writer.WritePriorityContext(rootCtx, errorResponse(
+			if !writer.TryEnqueuePriority(errorResponse(
 				req.ID,
 				protoErr(CodeInvalidRequest, "request id must be 1..%d bytes", MaxRequestIDLen),
-			)); werr != nil {
-				recordWriteErr(werr)
+			)) {
+				recordWriteErr(io.ErrClosedPipe)
 				break readLoop
 			}
 			continue
 		}
 
 		// Handle cancel immediately without consuming regular inflight slots,
-		// while bounding concurrent cancel reply goroutines (R2-I09).
+		// while bounding concurrent cancel reply goroutines and never blocking readLoop (R2-I09, Blocking-06).
 		if req.Op == "cancel" {
 			resp := s.Handle(rootCtx, req)
 			select {
@@ -438,27 +439,27 @@ readLoop:
 				}(resp)
 			default:
 				// Cancel itself was already triggered synchronously above; if >32 cancel
-				// replies are already backed up, return busy synchronously on priority lane.
-				if werr := writer.WritePriorityContext(rootCtx, errorResponse(
+				// replies are already backed up, enqueue busy non-blockingly on priority lane.
+				if !writer.TryEnqueuePriority(errorResponse(
 					req.ID,
 					protoErr(CodeBusy, "cancel reply queue saturated (%d pending)", MaxInflightCancels),
-				)); werr != nil {
-					recordWriteErr(werr)
+				)) {
+					recordWriteErr(io.ErrClosedPipe)
 					break readLoop
 				}
 			}
 			continue
 		}
 
-		// Enforce global in-flight cap non-blockingly so helper stays responsive to cancel (B07/R2-I09).
+		// Enforce global in-flight cap non-blockingly so helper stays responsive to cancel (B07/R2-I09/Blocking-06).
 		select {
 		case s.inflightSem <- struct{}{}:
 		default:
-			if werr := writer.WritePriorityContext(rootCtx, errorResponse(
+			if !writer.TryEnqueuePriority(errorResponse(
 				req.ID,
 				protoErr(CodeBusy, "helper reached maximum of %d concurrent in-flight requests", MaxInflightRequests),
-			)); werr != nil {
-				recordWriteErr(werr)
+			)) {
+				recordWriteErr(io.ErrClosedPipe)
 				break readLoop
 			}
 			continue
@@ -468,8 +469,8 @@ readLoop:
 		if regErr := s.registerInflightAtomically(req.ID, reqCancel); regErr != nil {
 			reqCancel()
 			<-s.inflightSem
-			if werr := writer.WritePriorityContext(rootCtx, errorResponse(req.ID, regErr)); werr != nil {
-				recordWriteErr(werr)
+			if !writer.TryEnqueuePriority(errorResponse(req.ID, regErr)) {
+				recordWriteErr(io.ErrClosedPipe)
 				break readLoop
 			}
 			continue

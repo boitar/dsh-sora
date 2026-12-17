@@ -1,15 +1,22 @@
 /**
- * Pure TypeScript linear-time Thompson NFA regular expression engine for
- * `@dsh-sora/dsh-turbo-mode` Node fallback search & outline filtering (R2-I06).
+ * Pure TypeScript Unicode-code-point linear-time Thompson NFA regular expression
+ * engine for `@dsh-sora/dsh-turbo-mode` Node fallback search & outline filtering
+ * (R2-I06, Important-01).
  *
- * Security & performance guarantees:
+ * Security & correctness guarantees:
  * - Strict O(N * M) lockstep NFA simulation: completely immune to catastrophic
  *   backtracking (ReDoS) on adversarial inputs like `(a+)+$` or `([a-z]+)*b`.
- * - Bounded NFA state count (`MAX_NFA_STATES = 4096`) to prevent `{m,n}`
- *   expansion memory DoS.
- * - Explicitly rejects non-regular features (backreferences `\1`, lookarounds
- *   `(?=...)` / `(?!...)` / `(?<=...)` / `(?<!...)`) fail-closed with
- *   `REGEX_REQUIRES_TURBO_HELPER`.
+ * - Operates natively on Unicode code points (supplementary planes such as `😀`
+ *   are single code points, never split UTF-16 surrogates) and handles Unicode
+ *   case folding including Greek `Σ`/`σ`/`ς`.
+ * - Enforces UTF-8 byte pattern ceiling (`MAX_LINEAR_REGEX_BYTES = 512`),
+ *   bounded NFA state count (`MAX_NFA_STATES = 4096`), sorted/merged character
+ *   class intervals with O(log R) binary search, and a hard per-line simulation
+ *   step cap (`MAX_NFA_STEPS_PER_LINE`).
+ * - Strictly rejects unsupported/non-regular syntax (`\1..\9`, `\k<...>`,
+ *   `(?=...)`/`(?!...)`/`(?<=...)`/`(?<!...)`, `\A`/`\z`/`\Z`/`\b`/`\B`,
+ *   `\p{...}`/`\P{...}`, and ANY unknown ASCII letter escape like `\q`) fail-closed
+ *   with `REGEX_REQUIRES_TURBO_HELPER` instead of silently matching literals.
  * - Zero external dependencies and strictly Node 24 `stripTypeScriptTypes` safe.
  *
  * @module @dsh-sora/dsh-turbo-mode/engine/linear-regex
@@ -17,7 +24,9 @@
 
 export const MAX_LINEAR_REGEX_LENGTH = 512
 export const MAX_NFA_STATES = 4096
+export const MAX_NFA_STEPS_PER_LINE = 2_000_000
 const MAX_QUANTIFIER_BOUND = 256
+const MAX_UNICODE_CODEPOINT = 0x10ffff
 
 export class LinearRegexError extends Error {
   readonly code: string
@@ -29,50 +38,147 @@ export class LinearRegexError extends Error {
   }
 }
 
-type CharPredicate = (code: number) => boolean
+type CharPredicate = (cp: number) => boolean
 
 type NfaState =
   | { readonly kind: 'match' }
   | { readonly kind: 'split'; out1: number; out2: number }
-  | { readonly kind: 'anchor'; readonly anchor: '^' | '$' | 'b' | 'B'; out: number }
+  | { readonly kind: 'anchor'; readonly anchor: '^' | '$'; out: number }
   | { readonly kind: 'char'; readonly pred: CharPredicate; out: number }
 
 interface Fragment {
   readonly start: number
-  readonly outs: number[] // indices of states whose unresolved out pointers should be patched
+  readonly outs: number[]
 }
 
-// Track which pointer slot to patch: encoded as (stateIdx * 2 + slot), slot 0 = out/out1, slot 1 = out2.
 function encodePatch(stateIdx: number, slot: 0 | 1 = 0): number {
   return stateIdx * 2 + slot
 }
 
-function isWordCode(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) || // 0-9
-    (code >= 65 && code <= 90) || // A-Z
-    (code >= 97 && code <= 122) || // a-z
-    code === 95 // _
-  )
+function isDigitCode(cp: number): boolean {
+  return cp >= 48 && cp <= 57
 }
 
-function isSpaceCode(code: number): boolean {
-  return code === 32 || code === 9 || code === 10 || code === 13 || code === 12 || code === 11 || code === 0xa0
+function isAsciiLetter(cp: number): boolean {
+  return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
 }
 
-function isDigitCode(code: number): boolean {
-  return code >= 48 && code <= 57
+function isWordCode(cp: number): boolean {
+  return isDigitCode(cp) || isAsciiLetter(cp) || cp === 95
 }
 
-function foldAsciiLower(code: number): number {
-  return code >= 65 && code <= 90 ? code + 32 : code
+function isSpaceCode(cp: number): boolean {
+  return cp === 32 || cp === 9 || cp === 10 || cp === 13 || cp === 12 || cp === 11 || cp === 0xa0
 }
 
-function foldCharCode(code: number, caseSensitive: boolean): number {
-  if (caseSensitive) return code
-  if (code < 128) return foldAsciiLower(code)
-  const lower = String.fromCharCode(code).toLowerCase()
-  return lower.length === 1 ? lower.charCodeAt(0) : code
+function isHexDigit(cp: number): boolean {
+  return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)
+}
+
+/**
+ * Canonical Unicode simple case-folding mapping (covers ASCII, Greek final sigma
+ * `Σ`/`σ`/`ς`, Kelvin `K`, long s `ſ`, micro `µ`, and general 1:1 Unicode case pairs).
+ */
+const SPECIAL_CASE_FOLD = new Map<number, number>([
+  [0x03c2, 0x03c3], // Greek final sigma ς -> σ
+  [0x03a3, 0x03c3], // Greek capital Σ -> σ
+  [0x017f, 0x0073], // Latin small long s ſ -> s
+  [0x212a, 0x006b], // Kelvin sign K -> k
+  [0x00b5, 0x03bc], // Micro sign µ -> μ
+  [0x03d0, 0x03b2], // Greek beta symbol ϐ -> β
+  [0x03d1, 0x03b8], // Greek theta symbol ϑ -> θ
+  [0x03d5, 0x03c6], // Greek phi symbol ϕ -> φ
+  [0x03d6, 0x03c0], // Greek pi symbol ϖ -> π
+  [0x03f0, 0x03ba], // Greek kappa symbol ϰ -> κ
+  [0x03f1, 0x03c1], // Greek rho symbol ϱ -> ρ
+  [0x03f5, 0x03b5], // Greek lunate epsilon ϵ -> ε
+  [0x1e9b, 0x1e61], // Latin small long s with dot above
+])
+
+function foldCodePoint(cp: number, caseSensitive: boolean): number {
+  if (caseSensitive) return cp
+  if (cp >= 65 && cp <= 90) return cp + 32
+  if (cp < 128) return cp
+  const special = SPECIAL_CASE_FOLD.get(cp)
+  if (special !== undefined) return special
+  const lower = String.fromCodePoint(cp).toLowerCase()
+  const lowerCp = lower.codePointAt(0)
+  if (lowerCp !== undefined && lower.length === (lowerCp > 0xffff ? 2 : 1)) {
+    const folded = SPECIAL_CASE_FOLD.get(lowerCp)
+    return folded !== undefined ? folded : lowerCp
+  }
+  return cp
+}
+
+/** Return all case-equivalent code points for a single code point (used to build folded intervals). */
+function caseEquivalents(cp: number): number[] {
+  const base = foldCodePoint(cp, false)
+  const eq = new Set<number>([cp, base])
+  if (base >= 97 && base <= 122) {
+    eq.add(base - 32)
+  } else {
+    const upper = String.fromCodePoint(base).toUpperCase()
+    const ucp = upper.codePointAt(0)
+    if (ucp !== undefined && upper.length === (ucp > 0xffff ? 2 : 1)) {
+      eq.add(ucp)
+    }
+  }
+  // Include any special aliases folding to the same base (e.g. σ <-> ς <-> Σ).
+  for (const [alias, target] of SPECIAL_CASE_FOLD.entries()) {
+    if (target === base) eq.add(alias)
+  }
+  return [...eq]
+}
+
+interface CodePointInterval {
+  readonly lo: number
+  readonly hi: number
+}
+
+function mergeIntervals(raw: readonly CodePointInterval[]): CodePointInterval[] {
+  if (raw.length <= 1) return [...raw]
+  const sorted = [...raw].sort((a, b) => (a.lo !== b.lo ? a.lo - b.lo : a.hi - b.hi))
+  const merged: CodePointInterval[] = [sorted[0]!]
+  for (let i = 1; i < sorted.length; i++) {
+    const cur = sorted[i]!
+    const prev = merged[merged.length - 1]!
+    if (cur.lo <= prev.hi + 1) {
+      merged[merged.length - 1] = { lo: prev.lo, hi: Math.max(prev.hi, cur.hi) }
+    } else {
+      merged.push(cur)
+    }
+  }
+  return merged
+}
+
+function inMergedIntervals(intervals: readonly CodePointInterval[], cp: number): boolean {
+  let lo = 0
+  let hi = intervals.length - 1
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const iv = intervals[mid]!
+    if (cp < iv.lo) {
+      hi = mid - 1
+    } else if (cp > iv.hi) {
+      lo = mid + 1
+    } else {
+      return true
+    }
+  }
+  return false
+}
+
+function toCodePoints(str: string): { readonly cps: number[]; readonly utf16Offsets: number[] } {
+  const cps: number[] = []
+  const utf16Offsets: number[] = []
+  let i = 0
+  while (i < str.length) {
+    const cp = str.codePointAt(i)!
+    cps.push(cp)
+    utf16Offsets.push(i)
+    i += cp > 0xffff ? 2 : 1
+  }
+  return { cps, utf16Offsets }
 }
 
 class NfaBuilder {
@@ -100,7 +206,7 @@ class NfaBuilder {
     return { start: id, outs: [encodePatch(id, 0)] }
   }
 
-  addAnchor(anchor: '^' | '$' | 'b' | 'B'): Fragment {
+  addAnchor(anchor: '^' | '$'): Fragment {
     const id = this.alloc({ kind: 'anchor', anchor, out: -1 })
     return { start: id, outs: [encodePatch(id, 0)] }
   }
@@ -160,42 +266,48 @@ class NfaBuilder {
   }
 
   empty(): Fragment {
-    // Epsilon pass-through using split with single target
     const s = this.addSplit(-1, -1)
     return { start: s, outs: [encodePatch(s, 0), encodePatch(s, 1)] }
   }
 }
 
-// AST nodes allow bounded {m,n} cloning cleanly before NFA construction.
 type AstNode =
   | { readonly kind: 'empty' }
   | { readonly kind: 'char'; readonly pred: CharPredicate }
-  | { readonly kind: 'anchor'; readonly anchor: '^' | '$' | 'b' | 'B' }
+  | { readonly kind: 'anchor'; readonly anchor: '^' | '$' }
   | { readonly kind: 'concat'; readonly items: readonly AstNode[] }
   | { readonly kind: 'alt'; readonly branches: readonly AstNode[] }
   | { readonly kind: 'repeat'; readonly body: AstNode; readonly min: number; readonly max: number | null; readonly nonGreedy: boolean }
 
+// Explicitly unsupported escape letters (always rejected fail-closed with REGEX_REQUIRES_TURBO_HELPER).
+const UNSUPPORTED_FEATURE_ESCAPES = new Set<string>([
+  'A', 'z', 'Z', 'b', 'B', 'p', 'P', 'k', 'c', 'g', 'G', 'N', 'R', 'X',
+])
+
 class RegexParser {
   private pos = 0
-  private readonly src: string
+  private readonly cps: readonly number[]
   private readonly caseSensitive: boolean
 
   constructor(src: string, caseSensitive: boolean) {
-    this.src = src
+    this.cps = toCodePoints(src).cps
     this.caseSensitive = caseSensitive
   }
 
   parse(): AstNode {
     const ast = this.parseAlt()
-    if (this.pos < this.src.length) {
-      throw new LinearRegexError('INVALID_REQUEST', `Unexpected token ${JSON.stringify(this.src[this.pos])} at offset ${this.pos}`)
+    if (this.pos < this.cps.length) {
+      throw new LinearRegexError(
+        'INVALID_REQUEST',
+        `Unexpected token ${JSON.stringify(String.fromCodePoint(this.cps[this.pos]!))} at code-point offset ${this.pos}`,
+      )
     }
     return ast
   }
 
   private parseAlt(): AstNode {
     const branches: AstNode[] = [this.parseConcat()]
-    while (this.pos < this.src.length && this.src[this.pos] === '|') {
+    while (this.pos < this.cps.length && this.cps[this.pos] === 124 /* '|' */) {
       this.pos += 1
       branches.push(this.parseConcat())
     }
@@ -204,9 +316,9 @@ class RegexParser {
 
   private parseConcat(): AstNode {
     const items: AstNode[] = []
-    while (this.pos < this.src.length) {
-      const ch = this.src[this.pos]
-      if (ch === '|' || ch === ')') break
+    while (this.pos < this.cps.length) {
+      const cp = this.cps[this.pos]!
+      if (cp === 124 /* '|' */ || cp === 41 /* ')' */) break
       items.push(this.parseQuantified())
     }
     if (items.length === 0) return { kind: 'empty' }
@@ -216,25 +328,25 @@ class RegexParser {
 
   private parseQuantified(): AstNode {
     const atom = this.parseAtom()
-    if (this.pos >= this.src.length) return atom
+    if (this.pos >= this.cps.length) return atom
 
-    const ch = this.src[this.pos]
+    const cp = this.cps[this.pos]!
     let min = -1
     let max: number | null = null
 
-    if (ch === '*') {
+    if (cp === 42 /* '*' */) {
       this.pos += 1
       min = 0
       max = null
-    } else if (ch === '+') {
+    } else if (cp === 43 /* '+' */) {
       this.pos += 1
       min = 1
       max = null
-    } else if (ch === '?') {
+    } else if (cp === 63 /* '?' */) {
       this.pos += 1
       min = 0
       max = 1
-    } else if (ch === '{') {
+    } else if (cp === 123 /* '{' */) {
       const parsed = this.tryParseBraceQuantifier()
       if (parsed) {
         min = parsed.min
@@ -248,41 +360,46 @@ class RegexParser {
     }
 
     let nonGreedy = false
-    if (this.pos < this.src.length && this.src[this.pos] === '?') {
+    if (this.pos < this.cps.length && this.cps[this.pos] === 63 /* '?' */) {
       this.pos += 1
       nonGreedy = true
     }
-    // Reject nested stacked quantifiers like a++ or a**
-    if (this.pos < this.src.length && (this.src[this.pos] === '*' || this.src[this.pos] === '+' || this.src[this.pos] === '?')) {
+    if (
+      this.pos < this.cps.length &&
+      (this.cps[this.pos] === 42 || this.cps[this.pos] === 43 || this.cps[this.pos] === 63)
+    ) {
       throw new LinearRegexError('INVALID_REQUEST', `Invalid stacked quantifier at offset ${this.pos}`)
     }
     return { kind: 'repeat', body: atom, min, max, nonGreedy }
   }
 
+  private readDigits(): string {
+    let out = ''
+    while (this.pos < this.cps.length && isDigitCode(this.cps[this.pos]!)) {
+      out += String.fromCharCode(this.cps[this.pos]!)
+      this.pos += 1
+    }
+    return out
+  }
+
   private tryParseBraceQuantifier(): { min: number; max: number | null } | null {
     const save = this.pos
     this.pos += 1 // skip '{'
-    const minStart = this.pos
-    while (this.pos < this.src.length && isDigitCode(this.src.charCodeAt(this.pos))) this.pos += 1
-    if (this.pos === minStart) {
+    const minStr = this.readDigits()
+    if (minStr.length === 0) {
       this.pos = save
       return null
     }
-    const min = Number(this.src.slice(minStart, this.pos))
+    const min = Number(minStr)
     let max: number | null = min
 
-    if (this.pos < this.src.length && this.src[this.pos] === ',') {
+    if (this.pos < this.cps.length && this.cps[this.pos] === 44 /* ',' */) {
       this.pos += 1
-      const maxStart = this.pos
-      while (this.pos < this.src.length && isDigitCode(this.src.charCodeAt(this.pos))) this.pos += 1
-      if (this.pos === maxStart) {
-        max = null
-      } else {
-        max = Number(this.src.slice(maxStart, this.pos))
-      }
+      const maxStr = this.readDigits()
+      max = maxStr.length === 0 ? null : Number(maxStr)
     }
 
-    if (this.pos >= this.src.length || this.src[this.pos] !== '}') {
+    if (this.pos >= this.cps.length || this.cps[this.pos] !== 125 /* '}' */) {
       this.pos = save
       return null
     }
@@ -298,91 +415,125 @@ class RegexParser {
   }
 
   private parseAtom(): AstNode {
-    const ch = this.src[this.pos]!
-    if (ch === '^') {
+    const cp = this.cps[this.pos]!
+    if (cp === 94 /* '^' */) {
       this.pos += 1
       return { kind: 'anchor', anchor: '^' }
     }
-    if (ch === '$') {
+    if (cp === 36 /* '$' */) {
       this.pos += 1
       return { kind: 'anchor', anchor: '$' }
     }
-    if (ch === '.') {
+    if (cp === 46 /* '.' */) {
       this.pos += 1
       return { kind: 'char', pred: (c) => c !== 10 && c !== 13 }
     }
-    if (ch === '(') {
+    if (cp === 40 /* '(' */) {
       this.pos += 1
-      if (this.pos < this.src.length && this.src[this.pos] === '?') {
-        const next = this.src[this.pos + 1]
-        if (next === ':') {
+      if (this.pos < this.cps.length && this.cps[this.pos] === 63 /* '?' */) {
+        const nextCp = this.cps[this.pos + 1]
+        if (nextCp === 58 /* ':' */) {
           this.pos += 2
-        } else if (next === '=' || next === '!' || next === '<') {
-          throw new LinearRegexError(
-            'REGEX_REQUIRES_TURBO_HELPER',
-            'Lookaround or named group regex features are disallowed in Node fallback; use Go turbo helper or standard regular expressions',
-          )
         } else {
+          const nextCh = nextCp !== undefined ? String.fromCodePoint(nextCp) : ''
           throw new LinearRegexError(
             'REGEX_REQUIRES_TURBO_HELPER',
-            `Unsupported regex group modifier "(?${next ?? ''}" in linear NFA engine`,
+            `Unsupported regex group modifier "(?${nextCh}" in Node fallback; use Go turbo helper`,
           )
         }
       }
       const inner = this.parseAlt()
-      if (this.pos >= this.src.length || this.src[this.pos] !== ')') {
+      if (this.pos >= this.cps.length || this.cps[this.pos] !== 41 /* ')' */) {
         throw new LinearRegexError('INVALID_REQUEST', 'Unclosed "(" group in regex')
       }
       this.pos += 1
       return inner
     }
-    if (ch === '[') {
+    if (cp === 91 /* '[' */) {
       return this.parseCharClass()
     }
-    if (ch === '\\') {
+    if (cp === 92 /* '\\' */) {
       return this.parseEscapeAtom()
     }
-    if (ch === '*' || ch === '+' || ch === '?') {
-      throw new LinearRegexError('INVALID_REQUEST', `Nothing to repeat before ${JSON.stringify(ch)} at offset ${this.pos}`)
+    if (cp === 42 || cp === 43 || cp === 63) {
+      throw new LinearRegexError(
+        'INVALID_REQUEST',
+        `Nothing to repeat before ${JSON.stringify(String.fromCodePoint(cp))} at offset ${this.pos}`,
+      )
     }
     this.pos += 1
-    const target = foldCharCode(ch.charCodeAt(0), this.caseSensitive)
-    return { kind: 'char', pred: (c) => foldCharCode(c, this.caseSensitive) === target }
+    const target = foldCodePoint(cp, this.caseSensitive)
+    const cs = this.caseSensitive
+    return { kind: 'char', pred: (c) => foldCodePoint(c, cs) === target }
+  }
+
+  private readHexDigits(count: number, label: string): number {
+    if (this.pos + count > this.cps.length) {
+      throw new LinearRegexError('INVALID_REQUEST', `Invalid ${label} escape at offset ${this.pos}`)
+    }
+    let hex = ''
+    for (let i = 0; i < count; i++) {
+      const c = this.cps[this.pos + i]!
+      if (!isHexDigit(c)) {
+        throw new LinearRegexError('INVALID_REQUEST', `Invalid ${label} escape at offset ${this.pos}`)
+      }
+      hex += String.fromCharCode(c)
+    }
+    this.pos += count
+    return parseInt(hex, 16)
+  }
+
+  private readUnicodeEscape(): number {
+    if (this.pos < this.cps.length && this.cps[this.pos] === 123 /* '{' */) {
+      this.pos += 1
+      let hex = ''
+      while (this.pos < this.cps.length && this.cps[this.pos] !== 125 /* '}' */) {
+        const c = this.cps[this.pos]!
+        if (!isHexDigit(c) || hex.length >= 6) {
+          throw new LinearRegexError('INVALID_REQUEST', `Invalid \\u{...} escape at offset ${this.pos}`)
+        }
+        hex += String.fromCharCode(c)
+        this.pos += 1
+      }
+      if (hex.length === 0 || this.pos >= this.cps.length || this.cps[this.pos] !== 125) {
+        throw new LinearRegexError('INVALID_REQUEST', 'Unclosed \\u{...} escape')
+      }
+      this.pos += 1 // skip '}'
+      const val = parseInt(hex, 16)
+      if (val > MAX_UNICODE_CODEPOINT) {
+        throw new LinearRegexError('INVALID_REQUEST', `Unicode code point out of range: 0x${hex}`)
+      }
+      return val
+    }
+    return this.readHexDigits(4, '\\u')
   }
 
   private parseEscapeAtom(): AstNode {
     this.pos += 1 // skip '\'
-    if (this.pos >= this.src.length) {
+    if (this.pos >= this.cps.length) {
       throw new LinearRegexError('INVALID_REQUEST', 'Trailing backslash in regex')
     }
-    const ch = this.src[this.pos]!
-    if (ch >= '1' && ch <= '9') {
+    const escCp = this.cps[this.pos]!
+    if (escCp >= 49 && escCp <= 57 /* '1'..'9' */) {
       throw new LinearRegexError(
         'REGEX_REQUIRES_TURBO_HELPER',
-        `Backreference \\${ch} is non-regular and disallowed in Node fallback`,
+        `Backreference \\${String.fromCharCode(escCp)} is non-regular and disallowed in Node fallback`,
       )
     }
-    if (ch === 'k') {
+    const escCh = String.fromCodePoint(escCp)
+    if (UNSUPPORTED_FEATURE_ESCAPES.has(escCh)) {
       throw new LinearRegexError(
         'REGEX_REQUIRES_TURBO_HELPER',
-        'Named backreference \\k is non-regular and disallowed in Node fallback',
+        `Unsupported regex escape \\${escCh} in Node fallback; use Go turbo helper`,
       )
     }
-    if (ch === 'b') {
-      this.pos += 1
-      return { kind: 'anchor', anchor: 'b' }
-    }
-    if (ch === 'B') {
-      this.pos += 1
-      return { kind: 'anchor', anchor: 'B' }
-    }
-    const pred = this.parseEscapeCharOrClass(ch)
+    const pred = this.parseSupportedEscape(escCp, escCh)
     return { kind: 'char', pred }
   }
 
-  private parseEscapeCharOrClass(ch: string): CharPredicate {
+  private parseSupportedEscape(escCp: number, escCh: string): CharPredicate {
     this.pos += 1
-    switch (ch) {
+    switch (escCh) {
       case 'd':
         return isDigitCode
       case 'D':
@@ -408,94 +559,164 @@ class RegexParser {
       case '0':
         return (c) => c === 0
       case 'x': {
-        const hex = this.src.slice(this.pos, this.pos + 2)
-        if (!/^[0-9a-fA-F]{2}$/.test(hex)) {
-          throw new LinearRegexError('INVALID_REQUEST', `Invalid \\x escape at offset ${this.pos}`)
-        }
-        this.pos += 2
-        const code = foldCharCode(parseInt(hex, 16), this.caseSensitive)
-        return (c) => foldCharCode(c, this.caseSensitive) === code
+        const raw = this.readHexDigits(2, '\\x')
+        const target = foldCodePoint(raw, this.caseSensitive)
+        const cs = this.caseSensitive
+        return (c) => foldCodePoint(c, cs) === target
       }
       case 'u': {
-        const hex = this.src.slice(this.pos, this.pos + 4)
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
-          throw new LinearRegexError('INVALID_REQUEST', `Invalid \\u escape at offset ${this.pos}`)
-        }
-        this.pos += 4
-        const code = foldCharCode(parseInt(hex, 16), this.caseSensitive)
-        return (c) => foldCharCode(c, this.caseSensitive) === code
+        const raw = this.readUnicodeEscape()
+        const target = foldCodePoint(raw, this.caseSensitive)
+        const cs = this.caseSensitive
+        return (c) => foldCodePoint(c, cs) === target
       }
       default: {
-        const target = foldCharCode(ch.charCodeAt(0), this.caseSensitive)
-        return (c) => foldCharCode(c, this.caseSensitive) === target
+        // Strictly reject ALL unknown ASCII letter escapes (e.g. `\q`) fail-closed (Important-01)!
+        if (isAsciiLetter(escCp)) {
+          throw new LinearRegexError(
+            'REGEX_REQUIRES_TURBO_HELPER',
+            `Unsupported or unknown escape \\${escCh} in Node fallback`,
+          )
+        }
+        const target = foldCodePoint(escCp, this.caseSensitive)
+        const cs = this.caseSensitive
+        return (c) => foldCodePoint(c, cs) === target
       }
     }
   }
 
-  private readClassUnit(): { readonly singleCode?: number; readonly pred: CharPredicate } {
-    const ch = this.src[this.pos]!
-    if (ch === '\\') {
+  private readClassUnit(): { readonly singleCode?: number; readonly pred?: CharPredicate } {
+    const cp = this.cps[this.pos]!
+    if (cp === 92 /* '\\' */) {
       this.pos += 1
-      if (this.pos >= this.src.length) {
+      if (this.pos >= this.cps.length) {
         throw new LinearRegexError('INVALID_REQUEST', 'Trailing backslash inside character class')
       }
-      const esc = this.src[this.pos]!
-      if (esc === 'd' || esc === 'D' || esc === 'w' || esc === 'W' || esc === 's' || esc === 'S') {
-        return { pred: this.parseEscapeCharOrClass(esc) }
+      const escCp = this.cps[this.pos]!
+      const escCh = String.fromCodePoint(escCp)
+      if (escCp >= 49 && escCp <= 57) {
+        throw new LinearRegexError(
+          'REGEX_REQUIRES_TURBO_HELPER',
+          `Unsupported numeric escape \\${escCh} inside character class`,
+        )
       }
-      if (esc === 'n') { this.pos += 1; return { singleCode: 10, pred: (c) => c === 10 } }
-      if (esc === 'r') { this.pos += 1; return { singleCode: 13, pred: (c) => c === 13 } }
-      if (esc === 't') { this.pos += 1; return { singleCode: 9, pred: (c) => c === 9 } }
-      if (esc === 'f') { this.pos += 1; return { singleCode: 12, pred: (c) => c === 12 } }
-      if (esc === 'v') { this.pos += 1; return { singleCode: 11, pred: (c) => c === 11 } }
-      if (esc === '0') { this.pos += 1; return { singleCode: 0, pred: (c) => c === 0 } }
-      if (esc === 'x') {
-        this.pos += 1
-        const hex = this.src.slice(this.pos, this.pos + 2)
-        if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw new LinearRegexError('INVALID_REQUEST', 'Invalid \\x in char class')
-        this.pos += 2
-        const raw = parseInt(hex, 16)
-        const folded = foldCharCode(raw, this.caseSensitive)
-        return { singleCode: raw, pred: (c) => foldCharCode(c, this.caseSensitive) === folded }
+      if (UNSUPPORTED_FEATURE_ESCAPES.has(escCh)) {
+        throw new LinearRegexError(
+          'REGEX_REQUIRES_TURBO_HELPER',
+          `Unsupported escape \\${escCh} inside character class`,
+        )
       }
-      if (esc === 'u') {
+      if (escCh === 'd' || escCh === 'D' || escCh === 'w' || escCh === 'W' || escCh === 's' || escCh === 'S') {
+        return { pred: this.parseSupportedEscape(escCp, escCh) }
+      }
+      if (escCh === 'n') { this.pos += 1; return { singleCode: 10 } }
+      if (escCh === 'r') { this.pos += 1; return { singleCode: 13 } }
+      if (escCh === 't') { this.pos += 1; return { singleCode: 9 } }
+      if (escCh === 'f') { this.pos += 1; return { singleCode: 12 } }
+      if (escCh === 'v') { this.pos += 1; return { singleCode: 11 } }
+      if (escCh === '0') { this.pos += 1; return { singleCode: 0 } }
+      if (escCh === 'x') {
         this.pos += 1
-        const hex = this.src.slice(this.pos, this.pos + 4)
-        if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw new LinearRegexError('INVALID_REQUEST', 'Invalid \\u in char class')
-        this.pos += 4
-        const raw = parseInt(hex, 16)
-        const folded = foldCharCode(raw, this.caseSensitive)
-        return { singleCode: raw, pred: (c) => foldCharCode(c, this.caseSensitive) === folded }
+        return { singleCode: this.readHexDigits(2, '\\x') }
+      }
+      if (escCh === 'u') {
+        this.pos += 1
+        return { singleCode: this.readUnicodeEscape() }
+      }
+      if (isAsciiLetter(escCp)) {
+        throw new LinearRegexError(
+          'REGEX_REQUIRES_TURBO_HELPER',
+          `Unsupported or unknown escape \\${escCh} inside character class`,
+        )
       }
       this.pos += 1
-      const raw = esc.charCodeAt(0)
-      const folded = foldCharCode(raw, this.caseSensitive)
-      return { singleCode: raw, pred: (c) => foldCharCode(c, this.caseSensitive) === folded }
+      return { singleCode: escCp }
     }
     this.pos += 1
-    const raw = ch.charCodeAt(0)
-    const folded = foldCharCode(raw, this.caseSensitive)
-    return { singleCode: raw, pred: (c) => foldCharCode(c, this.caseSensitive) === folded }
+    return { singleCode: cp }
+  }
+
+  private addSingleCodeIntervals(intervals: CodePointInterval[], cp: number): void {
+    if (this.caseSensitive) {
+      intervals.push({ lo: cp, hi: cp })
+      return
+    }
+    for (const eq of caseEquivalents(cp)) {
+      intervals.push({ lo: eq, hi: eq })
+    }
+  }
+
+  private addRangeIntervals(intervals: CodePointInterval[], lo: number, hi: number): void {
+    intervals.push({ lo, hi })
+    if (this.caseSensitive) return
+
+    // Fold ASCII letter overlap deterministically in O(1)
+    if (lo <= 90 && hi >= 65) {
+      const aLo = Math.max(lo, 65) + 32
+      const aHi = Math.min(hi, 90) + 32
+      intervals.push({ lo: aLo, hi: aHi })
+    }
+    if (lo <= 122 && hi >= 97) {
+      const aLo = Math.max(lo, 97) - 32
+      const aHi = Math.min(hi, 122) - 32
+      intervals.push({ lo: aLo, hi: aHi })
+    }
+    // For bounded non-ASCII ranges, expand Unicode case equivalents up to 4096 code points;
+    // for giant Unicode spans, fold endpoints and include matching special aliases.
+    if (hi >= 128) {
+      const nonAsciiLo = Math.max(lo, 128)
+      if (hi - nonAsciiLo <= 4096) {
+        for (let cp = nonAsciiLo; cp <= hi; cp++) {
+          for (const eq of caseEquivalents(cp)) {
+            if (eq < lo || eq > hi) {
+              intervals.push({ lo: eq, hi: eq })
+            }
+          }
+        }
+      } else {
+        for (const [alias, target] of SPECIAL_CASE_FOLD.entries()) {
+          if ((alias >= lo && alias <= hi) || (target >= lo && target <= hi)) {
+            for (const eq of caseEquivalents(target)) {
+              intervals.push({ lo: eq, hi: eq })
+            }
+          }
+        }
+      }
+    }
   }
 
   private parseCharClass(): AstNode {
     this.pos += 1 // skip '['
     let negated = false
-    if (this.pos < this.src.length && this.src[this.pos] === '^') {
+    if (this.pos < this.cps.length && this.cps[this.pos] === 94 /* '^' */) {
       negated = true
       this.pos += 1
     }
-    const preds: CharPredicate[] = []
+    const rawIntervals: CodePointInterval[] = []
+    const extraPreds: CharPredicate[] = []
     let first = true
-    while (this.pos < this.src.length) {
-      if (!first && this.src[this.pos] === ']') {
+    while (this.pos < this.cps.length) {
+      if (!first && this.cps[this.pos] === 93 /* ']' */) {
         this.pos += 1
-        const combined: CharPredicate = (code) => {
+        const merged = mergeIntervals(rawIntervals)
+        const cs = this.caseSensitive
+        const hasExtra = extraPreds.length > 0
+        const hasIntervals = merged.length > 0
+        const combined: CharPredicate = (cp) => {
           let hit = false
-          for (let i = 0; i < preds.length; i++) {
-            if (preds[i]!(code)) {
-              hit = true
-              break
+          if (hasIntervals) {
+            hit = inMergedIntervals(merged, cp)
+            if (!hit && !cs) {
+              const folded = foldCodePoint(cp, false)
+              if (folded !== cp) hit = inMergedIntervals(merged, folded)
+            }
+          }
+          if (!hit && hasExtra) {
+            for (let i = 0; i < extraPreds.length; i++) {
+              if (extraPreds[i]!(cp)) {
+                hit = true
+                break
+              }
             }
           }
           return negated ? !hit : hit
@@ -506,9 +727,9 @@ class RegexParser {
       const left = this.readClassUnit()
       if (
         left.singleCode !== undefined &&
-        this.pos + 1 < this.src.length &&
-        this.src[this.pos] === '-' &&
-        this.src[this.pos + 1] !== ']'
+        this.pos + 1 < this.cps.length &&
+        this.cps[this.pos] === 45 /* '-' */ &&
+        this.cps[this.pos + 1] !== 93 /* ']' */
       ) {
         this.pos += 1 // skip '-'
         const right = this.readClassUnit()
@@ -520,24 +741,11 @@ class RegexParser {
         if (hi < lo) {
           throw new LinearRegexError('INVALID_REQUEST', `Out-of-order character class range ${lo}-${hi}`)
         }
-        const cs = this.caseSensitive
-        preds.push((code) => {
-          if (code >= lo && code <= hi) return true
-          if (!cs) {
-            const lc = foldCharCode(code, false)
-            if (lc >= foldCharCode(lo, false) && lc <= foldCharCode(hi, false)) return true
-            if (code >= 65 && code <= 90) {
-              const lower = code + 32
-              if (lower >= lo && lower <= hi) return true
-            } else if (code >= 97 && code <= 122) {
-              const upper = code - 32
-              if (upper >= lo && upper <= hi) return true
-            }
-          }
-          return false
-        })
-      } else {
-        preds.push(left.pred)
+        this.addRangeIntervals(rawIntervals, lo, hi)
+      } else if (left.singleCode !== undefined) {
+        this.addSingleCodeIntervals(rawIntervals, left.singleCode)
+      } else if (left.pred) {
+        extraPreds.push(left.pred)
       }
     }
     throw new LinearRegexError('INVALID_REQUEST', 'Unclosed "[" character class in regex')
@@ -576,7 +784,6 @@ function buildAst(builder: NfaBuilder, node: AstNode): Fragment {
       if (node.min === 0 && node.max === 1) {
         return builder.zeroOrOne(buildAst(builder, node.body), node.nonGreedy)
       }
-      // Bounded {min, max}: expand required copies + optional/star tail within MAX_NFA_STATES.
       let acc: Fragment | null = null
       for (let i = 0; i < node.min; i++) {
         acc = builder.concat(acc, buildAst(builder, node.body))
@@ -599,7 +806,6 @@ export class CompiledLinearRegex {
   private readonly states: readonly NfaState[]
   private readonly startState: number
 
-  // Reusable simulation buffers (zero allocations per character in single-threaded JS)
   private readonly curStamp: Int32Array
   private readonly curStartIdx: Int32Array
   private readonly nextStamp: Int32Array
@@ -637,12 +843,19 @@ export class CompiledLinearRegex {
     gen: number,
     stateIdx: number,
     startIdx: number,
-    text: string,
+    cpLen: number,
     pos: number,
+    budget: { steps: number },
   ): void {
-    // Iterative explicit stack prevents JS call-stack overflow on deep epsilon graphs.
     const stack: number[] = [stateIdx]
     while (stack.length > 0) {
+      budget.steps += 1
+      if (budget.steps > MAX_NFA_STEPS_PER_LINE) {
+        throw new LinearRegexError(
+          'REGEX_REQUIRES_TURBO_HELPER',
+          `Linear regex simulation exceeded ${MAX_NFA_STEPS_PER_LINE} step budget`,
+        )
+      }
       const idx = stack.pop()!
       if (idx < 0 || idx >= this.states.length) continue
       if (stamps[idx] === gen) {
@@ -661,16 +874,7 @@ export class CompiledLinearRegex {
         continue
       }
       if (st.kind === 'anchor') {
-        let ok = false
-        if (st.anchor === '^') {
-          ok = pos === 0
-        } else if (st.anchor === '$') {
-          ok = pos === text.length
-        } else {
-          const prevW = pos > 0 && isWordCode(text.charCodeAt(pos - 1))
-          const nextW = pos < text.length && isWordCode(text.charCodeAt(pos))
-          ok = st.anchor === 'b' ? prevW !== nextW : prevW === nextW
-        }
+        const ok = st.anchor === '^' ? pos === 0 : pos === cpLen
         if (ok && st.out >= 0) {
           stack.push(st.out)
         }
@@ -681,11 +885,13 @@ export class CompiledLinearRegex {
   }
 
   /**
-   * Return the 0-based start index of the leftmost match in `text`, or `-1`.
-   * Guaranteed worst-case O(text.length * states.length) time (zero backtracking).
+   * Return the 0-based UTF-16 start offset of the leftmost match in `text`, or `-1`.
+   * Executes natively on Unicode code points with guaranteed linear worst-case time
+   * and a hard per-line step budget (R2-I06, Important-01).
    */
   findIndex(text: string): number {
-    const len = text.length
+    const { cps, utf16Offsets } = toCodePoints(text)
+    const cpLen = cps.length
     let curList = this.curList
     let nextList = this.nextList
     let curStamp = this.curStamp
@@ -695,57 +901,61 @@ export class CompiledLinearRegex {
 
     curList.length = 0
     let gen = this.bumpStamp()
-    let bestMatchStart = -1
+    let bestMatchCpStart = -1
+    const budget = { steps: 0 }
 
-    for (let pos = 0; pos <= len; pos++) {
-      // Only spawn a new thread at `pos` if it could still beat an existing match start.
-      if (bestMatchStart === -1 || pos < bestMatchStart) {
-        this.addState(curList, curStamp, curStart, gen, this.startState, pos, text, pos)
+    for (let pos = 0; pos <= cpLen; pos++) {
+      if (bestMatchCpStart === -1 || pos < bestMatchCpStart) {
+        this.addState(curList, curStamp, curStart, gen, this.startState, pos, cpLen, pos, budget)
       }
 
-      // Check for matches & earliest surviving thread start
-      let minActiveStart = len + 1
+      let minActiveStart = cpLen + 1
       for (let i = 0; i < curList.length; i++) {
         const idx = curList[i]!
         const sStart = curStart[idx]!
         const st = this.states[idx]!
         if (st.kind === 'match') {
-          if (bestMatchStart === -1 || sStart < bestMatchStart) {
-            bestMatchStart = sStart
+          if (bestMatchCpStart === -1 || sStart < bestMatchCpStart) {
+            bestMatchCpStart = sStart
           }
         } else if (sStart < minActiveStart) {
           minActiveStart = sStart
         }
       }
 
-      // If we already found a match whose start <= every active thread, we are done!
-      if (bestMatchStart !== -1 && bestMatchStart <= minActiveStart) {
-        return bestMatchStart
+      if (bestMatchCpStart !== -1 && bestMatchCpStart <= minActiveStart) {
+        return bestMatchCpStart < utf16Offsets.length ? utf16Offsets[bestMatchCpStart]! : text.length
       }
-      if (pos === len) break
+      if (pos === cpLen) break
 
-      // Advance all active character states on text[pos]
-      const code = text.charCodeAt(pos)
+      const cp = cps[pos]!
       nextList.length = 0
       const nextGen = this.bumpStamp()
       for (let i = 0; i < curList.length; i++) {
+        budget.steps += 1
+        if (budget.steps > MAX_NFA_STEPS_PER_LINE) {
+          throw new LinearRegexError(
+            'REGEX_REQUIRES_TURBO_HELPER',
+            `Linear regex simulation exceeded ${MAX_NFA_STEPS_PER_LINE} step budget`,
+          )
+        }
         const idx = curList[i]!
         const sStart = curStart[idx]!
-        if (bestMatchStart !== -1 && sStart >= bestMatchStart) continue
+        if (bestMatchCpStart !== -1 && sStart >= bestMatchCpStart) continue
         const st = this.states[idx]!
-        if (st.kind === 'char' && st.pred(code)) {
-          this.addState(nextList, nextStamp, nextStart, nextGen, st.out, sStart, text, pos + 1)
+        if (st.kind === 'char' && st.pred(cp)) {
+          this.addState(nextList, nextStamp, nextStart, nextGen, st.out, sStart, cpLen, pos + 1, budget)
         }
       }
 
-      // Swap cur <-> next
       const tmpL = curList; curList = nextList; nextList = tmpL
       const tmpS = curStamp; curStamp = nextStamp; nextStamp = tmpS
       const tmpI = curStart; curStart = nextStart; nextStart = tmpI
       gen = nextGen
     }
 
-    return bestMatchStart
+    if (bestMatchCpStart === -1) return -1
+    return bestMatchCpStart < utf16Offsets.length ? utf16Offsets[bestMatchCpStart]! : text.length
   }
 
   test(text: string): boolean {
@@ -754,15 +964,19 @@ export class CompiledLinearRegex {
 }
 
 /**
- * Compile a user-provided regular expression into a guaranteed linear-time
- * Thompson NFA matcher (R2-I06).
+ * Compile a user-provided regular expression into a guaranteed Unicode-safe,
+ * linear-time Thompson NFA matcher (R2-I06, Important-01).
  */
 export function compileLinearRegex(pattern: string, caseSensitive: boolean = true): CompiledLinearRegex {
   if (typeof pattern !== 'string' || pattern.length === 0) {
     throw new LinearRegexError('INVALID_REQUEST', 'Regex pattern must be a non-empty string')
   }
-  if (pattern.length > MAX_LINEAR_REGEX_LENGTH) {
-    throw new LinearRegexError('INVALID_REQUEST', `Regex pattern exceeds ${MAX_LINEAR_REGEX_LENGTH} character limit`)
+  // Enforce UTF-8 byte ceiling aligned with Go (rejects 171×'界' = 513 bytes, Important-01).
+  if (Buffer.byteLength(pattern, 'utf8') > MAX_LINEAR_REGEX_LENGTH) {
+    throw new LinearRegexError(
+      'INVALID_REQUEST',
+      `Regex pattern exceeds ${MAX_LINEAR_REGEX_LENGTH} UTF-8 byte limit`,
+    )
   }
   const parser = new RegexParser(pattern, caseSensitive)
   const ast = parser.parse()

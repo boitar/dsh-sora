@@ -4,6 +4,7 @@ package turbo
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -108,6 +109,47 @@ func TestResolveWindowsExecutableAndEmptyEnvBlock(t *testing.T) {
 	if _, err := resolveWindowsExecutable("mycmd", dirFinal, nil); err == nil {
 		t.Fatalf("expected bare command with empty sanitized PATH to fail closed")
 	}
+
+	// Blocking-02: Reject drive-relative `C:foo.exe`, skip relative PATH entries like `.`,
+	// and filter unsafe PATHEXT entries!
+	if _, err := resolveWindowsExecutable("C:foo.exe", dirFinal, []string{"PATH=" + pathDir}); err == nil {
+		t.Fatalf("expected drive-relative C:foo.exe to be rejected fail-closed")
+	} else {
+		var pe *ProtoError
+		if !errors.As(err, &pe) || pe.Code != CodeInvalidPath {
+			t.Fatalf("expected INVALID_PATH for C:foo.exe, got %v", err)
+		}
+	}
+
+	// Place a decoy executable in helper cwd and put "." BEFORE pathDir in PATH:
+	// resolveWindowsExecutable MUST skip "." and resolve ONLY the absolute pathDir entry!
+	helperCwd := t.TempDir()
+	origWd, err := os.Getwd()
+	if err == nil {
+		_ = os.Chdir(helperCwd)
+		defer func() { _ = os.Chdir(origWd) }()
+		decoy := filepath.Join(helperCwd, "mycmd.exe")
+		if werr := os.WriteFile(decoy, []byte("DECOY"), 0o600); werr == nil {
+			gotSafe, rerr := resolveWindowsExecutable(
+				"mycmd",
+				dirFinal,
+				[]string{"PATH=.;" + pathDir, `PATHEXT=.EXE;..\BAD;.CMD`},
+			)
+			if rerr != nil || !strings.EqualFold(gotSafe, pathExe) {
+				t.Fatalf("relative PATH '.' must be skipped: got %q (want %q, err=%v)", gotSafe, pathExe, rerr)
+			}
+			// Only "." in PATH -> MUST fail closed (never resolve helper cwd decoy!)
+			if gotDotOnly, dotErr := resolveWindowsExecutable("mycmd", dirFinal, []string{"PATH=."}); dotErr == nil {
+				t.Fatalf("expected PATH=. alone to fail closed, resolved %q", gotDotOnly)
+			}
+		}
+	}
+
+	// Verify PATHEXT validation drops unsafe segments containing separators/spaces/wildcards.
+	exts := parseWindowsPathExts([]string{`PATHEXT=.EXE;bad;..\evil;.BAT;.C M D;.CMD`})
+	if len(exts) != 3 || exts[0] != ".EXE" || exts[1] != ".BAT" || exts[2] != ".CMD" {
+		t.Fatalf("unexpected sanitized PATHEXT: %v", exts)
+	}
 }
 
 func TestWindowsJobObjectAtomicBindingExec(t *testing.T) {
@@ -119,6 +161,33 @@ func TestWindowsJobObjectAtomicBindingExec(t *testing.T) {
 	whereExe := filepath.Join(sysRoot, "System32", "where.exe")
 	if _, err := os.Stat(whereExe); err != nil {
 		t.Skipf("where.exe not available at %s: %v", whereExe, err)
+	}
+
+	// Verify IsProcessInJob confirms atomic Job Object membership for the actual spawned child (Test #9).
+	started, err := startPinnedExecProcess(
+		context.Background(),
+		ws,
+		"",
+		whereExe,
+		[]string{"where.exe"},
+		[]string{"SystemRoot=" + sysRoot, "PATH=" + filepath.Join(sysRoot, "System32")},
+	)
+	if err != nil {
+		t.Fatalf("startPinnedExecProcess failed: %v", err)
+	}
+	if started.inspectJobMembership == nil {
+		started.close()
+		t.Fatalf("expected inspectJobMembership hook on Windows")
+	}
+	inJob, jerr := started.inspectJobMembership()
+	if jerr != nil || !inJob {
+		started.close()
+		t.Fatalf("expected spawned child to be bound to Job Object (IsProcessInJob), got inJob=%v err=%v", inJob, jerr)
+	}
+	exitCode, werr := started.wait()
+	started.close()
+	if werr != nil || exitCode != 0 {
+		t.Fatalf("direct startPinnedExecProcess wait failed: exit=%d err=%v", exitCode, werr)
 	}
 
 	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})

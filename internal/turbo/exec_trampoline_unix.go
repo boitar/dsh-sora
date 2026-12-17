@@ -33,9 +33,16 @@ func RunExecTrampoline(args []string) int {
 		return 127
 	}
 
-	// Verify fd 4 is a valid FIFO/pipe before using it for structured error reporting.
+	// Verify fd 4 is a writable FIFO/pipe before using it for structured error reporting (R2-I02).
 	var errStat unix.Stat_t
 	errFDValid := unix.Fstat(trampolineErrFD, &errStat) == nil && (errStat.Mode&unix.S_IFMT) == unix.S_IFIFO
+	if errFDValid {
+		fl, flErr := unix.FcntlInt(uintptr(trampolineErrFD), unix.F_GETFL, 0)
+		accMode := fl & unix.O_ACCMODE
+		if flErr != nil || (accMode != unix.O_WRONLY && accMode != unix.O_RDWR) {
+			errFDValid = false
+		}
+	}
 
 	reportErr := func(msg string) int {
 		if errFDValid {

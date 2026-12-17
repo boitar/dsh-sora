@@ -6,6 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,6 +56,9 @@ func TestPingAndConfigureGenerationOrdering(t *testing.T) {
 	}
 	if !pr.Cache.Enabled || pr.Cache.MaxBytes != 16*1024*1024 {
 		t.Fatalf("unexpected cache config: %+v", pr.Cache)
+	}
+	if pr.ConfigGeneration != 1 {
+		t.Fatalf("expected initial ConfigGeneration=1 (Important-03), got %d", pr.ConfigGeneration)
 	}
 
 	// Generation 2 disables cache and lowers maxParallel to 2 (I08).
@@ -805,5 +811,188 @@ func TestServeLoopBlockedStdoutExitsCleanlyOnStdinEOF(t *testing.T) {
 	}
 	if time.Since(start) >= time.Second {
 		t.Fatalf("stalled stdout teardown took too long: %s", time.Since(start))
+	}
+}
+
+func TestServeLoopBlockedStdoutAllErrorPathsExitFast(t *testing.T) {
+	// Blocking-06: With a completely unread/blocked stdout pipe, readLoop MUST NEVER block
+	// when receiving pings, malformed JSON, empty ID, duplicate ID, 17 concurrent requests
+	// (HELPER_BUSY), and 33 concurrent cancels; closing stdin exits cleanly in < 1.5s!
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+	defer stdoutR.Close()
+
+	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})
+	loopDone := make(chan error, 1)
+	go func() {
+		loopDone <- srv.ServeLoop(stdinR, stdoutW)
+		_ = stdoutW.Close()
+	}()
+
+	send := func(line string) {
+		_, _ = stdinW.Write([]byte(line + "\n"))
+	}
+
+	// Fill stdout pipe with an initial ping, then hammer EVERY synchronous readLoop error path!
+	send(`{"id":"init-ping","op":"ping"}`)
+	time.Sleep(25 * time.Millisecond)
+
+	// Malformed JSON + empty ID
+	send(`{not-valid-json`)
+	send(`{"id":"","op":"ping"}`)
+
+	// Duplicate ID + 17 normal requests exceeding MaxInflightRequests (16 -> HELPER_BUSY)
+	for i := 0; i < 18; i++ {
+		send(fmt.Sprintf(`{"id":"burst-%d","op":"ping"}`, i))
+	}
+	send(`{"id":"burst-0","op":"ping"}`)
+
+	// 33 concurrent cancel frames exceeding MaxInflightCancels (32 -> saturated cancel busy)
+	for i := 0; i < 35; i++ {
+		send(fmt.Sprintf(`{"id":"c-%d","op":"cancel","payload":{"targetId":"burst-0"}}`, i))
+	}
+
+	start := time.Now()
+	_ = stdinW.Close()
+	select {
+	case <-loopDone:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("ServeLoop hung under blocked stdout + error/busy/cancel storm!")
+	}
+	if elapsed := time.Since(start); elapsed >= 1500*time.Millisecond {
+		t.Fatalf("ServeLoop blocked-stdout teardown took too long: %s", elapsed)
+	}
+}
+
+func TestInvalidUTF8ReadSlicesAndExecBudgetNoAmplification(t *testing.T) {
+	// Blocking-05: Invalid UTF-8 bytes expand 1B -> 3B (U+FFFD) during JSON marshaling;
+	// read_slices & exec MUST normalize invalid UTF-8 BEFORE byte budgeting/truncation
+	// so valid UTF-8 output stays strictly <= MaxSliceLineBytes and 4 MiB total!
+	ws := t.TempDir()
+	// Case A: 30,000 consecutive 0xFF bytes (would expand to 90,000B under json.Marshal without pre-normalization)
+	runBytes := append(bytes.Repeat([]byte{0xff}, 30_000), '\n')
+	if err := os.WriteFile(filepath.Join(ws, "invalid-run.txt"), runBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Case B: 20,000 alternating {0xFF, 'x'} pairs (40,000 raw bytes -> 80,000 valid UTF-8 bytes > 65,536!)
+	altBytes := append(bytes.Repeat([]byte{0xff, 'x'}, 20_000), '\n')
+	if err := os.WriteFile(filepath.Join(ws, "invalid-alt.txt"), altBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(ServerOptions{CacheMaxMB: 4, MaxParallel: 2})
+	resp := srv.Handle(context.Background(), Request{
+		ID:            "inv-utf8",
+		Op:            "read_slices",
+		WorkspaceRoot: ws,
+		Payload: mustJSON(t, ReadSlicesPayload{
+			Requests: []ReadSliceSpec{
+				{Path: "invalid-run.txt", StartLine: 1, EndLine: 1},
+				{Path: "invalid-alt.txt", StartLine: 1, EndLine: 1},
+			},
+		}),
+	})
+	if !resp.OK {
+		t.Fatalf("read_slices on invalid UTF-8 failed: %+v", resp.Error)
+	}
+	rs := resp.Data.(*ReadSlicesResult)
+	if len(rs.Slices) != 2 || !rs.Slices[0].OK || !rs.Slices[1].OK {
+		t.Fatalf("expected both slices ok, got %+v", rs.Slices)
+	}
+	for i, sl := range rs.Slices {
+		if !utf8.ValidString(sl.Content) {
+			t.Fatalf("slice[%d] content is not valid UTF-8", i)
+		}
+		if len(sl.Content) > MaxSliceLineBytes {
+			t.Fatalf("slice[%d] invalid UTF-8 amplification broke MaxSliceLineBytes: got %d > %d", i, len(sl.Content), MaxSliceLineBytes)
+		}
+	}
+	if !rs.Slices[1].Truncated || !rs.Truncated {
+		t.Fatalf("expected Truncated=true on alternating 0xFF slice (%v) and top-level (%v)", rs.Slices[1].Truncated, rs.Truncated)
+	}
+	marshaled, merr := json.Marshal(resp)
+	if merr != nil {
+		t.Fatalf("json.Marshal(resp) failed: %v", merr)
+	}
+	if len(marshaled) > 2*MaxSliceLineBytes {
+		t.Fatalf("json.Marshal amplified invalid UTF-8 payload unexpectedly: %d bytes", len(marshaled))
+	}
+
+	// Verify boundedStreamCapture also enforces limit AFTER UTF-8 normalization (Blocking-05).
+	capStream := newBoundedStreamCapture(1024)
+	capStream.drain(bytes.NewReader(bytes.Repeat([]byte{0xff, 'x'}, 400))) // 800B raw -> 1600B valid UTF-8 > 1024B
+	gotText, trunc, _ := capStream.snapshot()
+	if !utf8.ValidString(gotText) {
+		t.Fatalf("stream capture returned invalid UTF-8")
+	}
+	if len(gotText) > 1024 || !trunc {
+		t.Fatalf("invalid UTF-8 amplified stream capture beyond 1024B: len=%d trunc=%v", len(gotText), trunc)
+	}
+}
+
+func TestMainGoStartBackendASTUnconditionallyRequiresTurboHelper(t *testing.T) {
+	// Test #2: Parse cmd/dsh-sora/main.go with go/ast (not fragile source-string ordering)
+	// and verify startBackend unconditionally sets DSH_SORA_REQUIRE_TURBO_HELPER=1 at top-level
+	// block scope (NOT nested inside an IfStmt) and wires ExtraEnv into harness.Options.
+	mainPath := filepath.Join("..", "..", "cmd", "dsh-sora", "main.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, mainPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse cmd/dsh-sora/main.go: %v", err)
+	}
+
+	var startBackendBody *ast.BlockStmt
+	ast.Inspect(file, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) != 1 || len(assign.Rhs) != 1 {
+			return true
+		}
+		ident, ok := assign.Lhs[0].(*ast.Ident)
+		if !ok || ident.Name != "startBackend" {
+			return true
+		}
+		fnLit, ok := assign.Rhs[0].(*ast.FuncLit)
+		if ok {
+			startBackendBody = fnLit.Body
+		}
+		return false
+	})
+	if startBackendBody == nil {
+		t.Fatalf("could not find startBackend closure in cmd/dsh-sora/main.go")
+	}
+
+	unconditionalRequireFound := false
+	extraEnvWired := false
+	for _, stmt := range startBackendBody.List {
+		// Check top-level (unconditional, non-IfStmt) statement initializing DSH_SORA_REQUIRE_TURBO_HELPER=1.
+		if _, isIf := stmt.(*ast.IfStmt); !isIf {
+			ast.Inspect(stmt, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if ok && lit.Value == `"DSH_SORA_REQUIRE_TURBO_HELPER=1"` {
+					unconditionalRequireFound = true
+					return false
+				}
+				return true
+			})
+		}
+		// Check harness.Options sets ExtraEnv field.
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			kv, ok := n.(*ast.KeyValueExpr)
+			if !ok {
+				return true
+			}
+			key, ok := kv.Key.(*ast.Ident)
+			if ok && key.Name == "ExtraEnv" {
+				extraEnvWired = true
+				return false
+			}
+			return true
+		})
+	}
+	if !unconditionalRequireFound {
+		t.Fatalf("startBackend must unconditionally set DSH_SORA_REQUIRE_TURBO_HELPER=1 outside any if-branch")
+	}
+	if !extraEnvWired {
+		t.Fatalf("startBackend must wire ExtraEnv into harness.Options")
 	}
 }

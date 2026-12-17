@@ -32,6 +32,7 @@ import {
   MAX_BATCH_JOBS,
   isBatchArgsStrictlyReadonlyAndValid,
   runTurboBatch,
+  validateAndNormalizeBatch,
   type ExecAuthorizationDecision,
   type TurboBatchInput,
   type TurboBatchJobInput,
@@ -515,11 +516,14 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         throw new Error(`[${denial.info?.code ?? 'TURBO_DENIED'}] ${denial.reason}`)
       }
 
+      // Strictly validate rawArgs BEFORE any config override or helper.syncConfig (Important-05).
+      validateAndNormalizeBatch(rawArgs)
+
       const args = rawArgs as TurboBatchInput
       concurrencyPool.setLimit(cfg.maxParallel)
       const effectiveMaxParallel = Math.min(
         cfg.maxParallel,
-        typeof args.maxParallel === 'number' && Number.isFinite(args.maxParallel) ? Math.max(1, Math.round(args.maxParallel)) : cfg.maxParallel,
+        typeof args.maxParallel === 'number' ? Math.max(1, args.maxParallel) : cfg.maxParallel,
       )
 
       // Push any hot-updated cacheMaxMb/maxParallel into an already-running helper BEFORE dispatch.
@@ -590,6 +594,13 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
       const structuredBudget = Math.max(cfg.maxOutputBytes, 8192)
       const { results: boundedResults, structuredTruncated } = budgetStructuredResults(runRes.results, structuredBudget)
 
+      // Aggregate child truncation flags (data.truncated / stdoutTruncated / stderrTruncated) into top-level truncated (Important-04).
+      const anyChildTruncated = runRes.results.some((r) => {
+        const d = r.data
+        if (!d || typeof d !== 'object') return false
+        return Boolean(d.truncated || d.stdoutTruncated || d.stderrTruncated)
+      })
+
       return {
         ok: failedCount === 0 && !runRes.aborted,
         durationMs: Math.round(runRes.durationMs),
@@ -598,7 +609,7 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         succeededCount,
         failedCount,
         skippedCount,
-        truncated: budgeted.truncated,
+        truncated: budgeted.truncated || structuredTruncated || anyChildTruncated,
         structuredTruncated,
         compacted: budgeted.compacted,
         ...(budgeted.spillPath ? { spillPath: budgeted.spillPath } : {}),
@@ -681,36 +692,108 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
         signal: fusedSignal,
       })
 
-      // Include url, finalUrl, and title in the total output byte budget (R2-I12).
-      const maxTitleBytes = Math.min(256, Math.max(64, Math.floor(cfg.maxOutputBytes / 8)))
+      // Enforce strict total serialized JSON byte budget <= cfg.maxOutputBytes,
+      // accounting for JSON string escaping expansion (e.g. `"` -> `\"`) (R2-I12, Important-04).
+      const hardTotalBytes = cfg.maxOutputBytes
+      const maxTitleBytes = Math.min(256, Math.max(64, Math.floor(hardTotalBytes / 8)))
       const boundedTitle = truncateUtf8Bytes(res.title, maxTitleBytes)
       const boundedUrl = truncateUtf8Bytes(res.url, 1024)
       const boundedFinalUrl = truncateUtf8Bytes(res.finalUrl, 1024)
+      let titleText = boundedTitle.text
+      let urlText = boundedUrl.text
+      let finalUrlText = boundedFinalUrl.text
+      let wasTruncated = boundedTitle.truncated || boundedUrl.truncated || boundedFinalUrl.truncated
+
       const metaBytes =
-        Buffer.byteLength(boundedUrl.text, 'utf8') +
-        Buffer.byteLength(boundedFinalUrl.text, 'utf8') +
-        Buffer.byteLength(boundedTitle.text, 'utf8') +
+        Buffer.byteLength(urlText, 'utf8') +
+        Buffer.byteLength(finalUrlText, 'utf8') +
+        Buffer.byteLength(titleText, 'utf8') +
         256
-      const contentBudget = Math.max(512, cfg.maxOutputBytes - metaBytes)
+      const initialContentBudget = Math.max(256, hardTotalBytes - metaBytes)
 
       const budgeted = await finalizeBudgetedOutput(res.content, {
-        maxOutputBytes: contentBudget,
+        maxOutputBytes: initialContentBudget,
         label: 'turbo-fetch',
         spillManager,
       })
+      let contentText = budgeted.text
+      let spillPath = budgeted.spillPath
+      if (budgeted.truncated) wasTruncated = true
 
-      return {
-        url: boundedUrl.text,
-        finalUrl: boundedFinalUrl.text,
-        title: boundedTitle.text,
+      const buildFetchPayload = () => ({
+        url: urlText,
+        finalUrl: finalUrlText,
+        title: titleText,
         cacheHit: res.cacheHit,
         mode: res.mode,
         totalLines: res.totalLines,
         headingCount: res.headingCount,
-        truncated: budgeted.truncated || boundedTitle.truncated || boundedUrl.truncated || boundedFinalUrl.truncated,
-        ...(budgeted.spillPath ? { spillPath: budgeted.spillPath } : {}),
-        content: budgeted.text,
+        truncated: wasTruncated,
+        ...(spillPath ? { spillPath } : {}),
+        content: contentText,
+      })
+
+      let outPayload = buildFetchPayload()
+      if (Buffer.byteLength(JSON.stringify(outPayload), 'utf8') > hardTotalBytes) {
+        wasTruncated = true
+        if (!spillPath) {
+          spillPath = await spillManager.writeSpill('turbo-fetch', res.content)
+        }
+        // First ensure empty-content envelope fits by shrinking title/url if needed.
+        const emptyEnvelopeBytes = () =>
+          Buffer.byteLength(
+            JSON.stringify({
+              url: urlText,
+              finalUrl: finalUrlText,
+              title: titleText,
+              cacheHit: res.cacheHit,
+              mode: res.mode,
+              totalLines: res.totalLines,
+              headingCount: res.headingCount,
+              truncated: true,
+              ...(spillPath ? { spillPath } : {}),
+              content: '',
+            }),
+            'utf8',
+          )
+        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(titleText, 'utf8') > 32) {
+          titleText = truncateUtf8Bytes(titleText, Math.floor(Buffer.byteLength(titleText, 'utf8') / 2)).text
+        }
+        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(finalUrlText, 'utf8') > 64) {
+          finalUrlText = truncateUtf8Bytes(finalUrlText, Math.floor(Buffer.byteLength(finalUrlText, 'utf8') / 2)).text
+        }
+        while (emptyEnvelopeBytes() > hardTotalBytes && Buffer.byteLength(urlText, 'utf8') > 64) {
+          urlText = truncateUtf8Bytes(urlText, Math.floor(Buffer.byteLength(urlText, 'utf8') / 2)).text
+        }
+
+        // Binary-search exact UTF-8 byte cap for contentText so final JSON.stringify strictly <= hardTotalBytes!
+        const suffix = spillPath ? `\n[truncated; full: ${spillPath}]` : '\n[truncated]'
+        const candidateSource = res.content
+        const fitsWith = (text: string): boolean => {
+          contentText = text
+          return Buffer.byteLength(JSON.stringify(buildFetchPayload()), 'utf8') <= hardTotalBytes
+        }
+
+        let lo = 0
+        let hi = Buffer.byteLength(candidateSource, 'utf8')
+        let bestText = ''
+        const suffixFitsAlone = fitsWith(suffix)
+        while (lo <= hi) {
+          const mid = Math.floor((lo + hi) / 2)
+          const cut = truncateUtf8Bytes(candidateSource, mid).text
+          const candidate = suffixFitsAlone ? cut + suffix : cut
+          if (fitsWith(candidate)) {
+            bestText = candidate
+            lo = mid + 1
+          } else {
+            hi = mid - 1
+          }
+        }
+        contentText = bestText
+        outPayload = buildFetchPayload()
       }
+
+      return outPayload
     },
   })
 

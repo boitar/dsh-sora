@@ -80,8 +80,14 @@ async function assertOwnedPrivateDir(dirPath: string, expected?: DirIdentity | n
  * under `os.tmpdir()` with serialized exclusive creation, pre-write quota
  * reservation, TTL pruning, and race-free cleanup on `dispose()` (B06, R2-I05, R2-I12).
  */
+export interface PrivateSpillManagerOptions {
+  /** Optional mkdtemp hook for deterministic init+dispose race tests. */
+  readonly mkdtempImpl?: typeof mkdtemp
+}
+
 export class PrivateSpillManager {
   private readonly explicitDir: string | null
+  private readonly mkdtempImpl: typeof mkdtemp
   private ownedDir: string | null = null
   private pinnedId: DirIdentity | null = null
   private dirInitPromise: Promise<string> | null = null
@@ -89,8 +95,9 @@ export class PrivateSpillManager {
   private disposed = false
   private lastCleanupAt = 0
 
-  constructor(explicitDir?: string) {
+  constructor(explicitDir?: string, options?: PrivateSpillManagerOptions) {
     this.explicitDir = typeof explicitDir === 'string' && explicitDir.trim().length > 0 ? explicitDir : null
+    this.mkdtempImpl = options?.mkdtempImpl ?? mkdtemp
   }
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -116,7 +123,7 @@ export class PrivateSpillManager {
     }
     if (!this.dirInitPromise) {
       this.dirInitPromise = (async () => {
-        const created = await mkdtemp(join(tmpdir(), SPILL_DIR_PREFIX))
+        const created = await this.mkdtempImpl(join(tmpdir(), SPILL_DIR_PREFIX))
         const id = await assertOwnedPrivateDir(created)
         if (this.disposed) {
           await rm(created, { recursive: true, force: true }).catch(() => {})

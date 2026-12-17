@@ -123,6 +123,49 @@ func isExistingRegularWindowsFile(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// isWindowsDriveRelativePath reports paths like `C:foo.exe` or `C:` that are
+// relative to a per-drive current directory and therefore ambiguous across processes.
+func isWindowsDriveRelativePath(p string) bool {
+	return len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':' && (len(p) == 2 || (p[2] != '\\' && p[2] != '/'))
+}
+
+// isStrictWindowsAbsDir reports whether dir is an unambiguous absolute Windows
+// directory (`X:\...` or `\\server\share...`), rejecting `.`, `..`, relative
+// directories, drive-relative paths (`C:foo`), and root-relative `\foo` paths.
+func isStrictWindowsAbsDir(dir string) bool {
+	if len(dir) < 3 {
+		return false
+	}
+	if isASCIIAlpha(dir[0]) && dir[1] == ':' && (dir[2] == '\\' || dir[2] == '/') {
+		return true
+	}
+	if strings.HasPrefix(dir, `\\`) && len(dir) > 2 {
+		return true
+	}
+	return false
+}
+
+// isSafeWindowsPathExt validates a single PATHEXT entry: must start with '.',
+// have length 2..16, and contain only ASCII alphanumeric / '_' / '-' characters
+// (no path separators, colons, spaces, or wildcards).
+func isSafeWindowsPathExt(e string) bool {
+	if len(e) < 2 || len(e) > 16 || e[0] != '.' {
+		return false
+	}
+	for i := 1; i < len(e); i++ {
+		c := e[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func parseWindowsPathExts(env []string) []string {
 	raw := ""
 	for _, kv := range env {
@@ -135,15 +178,21 @@ func parseWindowsPathExts(env []string) []string {
 		raw = ".COM;.EXE;.BAT;.CMD"
 	}
 	var exts []string
+	seen := make(map[string]struct{})
 	for _, part := range strings.Split(raw, ";") {
 		e := strings.TrimSpace(part)
-		if e == "" {
+		if !isSafeWindowsPathExt(e) {
 			continue
 		}
-		if !strings.HasPrefix(e, ".") {
-			e = "." + e
+		upper := strings.ToUpper(e)
+		if _, dup := seen[upper]; dup {
+			continue
 		}
+		seen[upper] = struct{}{}
 		exts = append(exts, e)
+	}
+	if len(exts) == 0 {
+		return []string{".COM", ".EXE", ".BAT", ".CMD"}
 	}
 	return exts
 }
@@ -164,23 +213,31 @@ func findExecutableCandidate(base string, exts []string) (string, bool) {
 }
 
 // resolveWindowsExecutable deterministically resolves program to an absolute
-// path before CreateProcessW (R2-B03):
+// path before CreateProcessW (R2-B03, Blocking-02):
+// - Rejects drive-relative paths like `C:foo.exe` fail-closed.
 // - Relative paths with separators (e.g. "./bin/foo.exe") resolve against verified `dirFinal`,
 //   NOT the helper's own current directory.
-// - Bare command names search ONLY the sanitized `env` PATH directories (never helper cwd).
+// - Bare command names search ONLY unambiguous absolute directories in sanitized `env` PATH
+//   (skipping `.`, `..`, empty, relative, and drive-relative PATH entries; NEVER calling filepath.Abs).
 func resolveWindowsExecutable(program, dirFinal string, env []string) (string, error) {
 	exts := parseWindowsPathExts(env)
 	normalized := filepath.FromSlash(program)
 
-	// Absolute path or drive-qualified path
-	if filepath.IsAbs(normalized) || (len(normalized) >= 2 && normalized[1] == ':') {
+	// Explicitly reject ambiguous Windows drive-relative paths (`C:foo.exe`, `C:`) (Blocking-02).
+	if isWindowsDriveRelativePath(normalized) {
+		return "", protoErr(CodeInvalidPath, "drive-relative executable path %q is disallowed on Windows", program)
+	}
+
+	// Reject root-relative paths like `\foo.exe` that depend on process current drive.
+	if strings.HasPrefix(normalized, `\`) && !strings.HasPrefix(normalized, `\\`) {
+		return "", protoErr(CodeInvalidPath, "drive-root-relative executable path %q is disallowed on Windows", program)
+	}
+
+	// Unambiguous absolute path (`X:\...` or `\\...`)
+	if isStrictWindowsAbsDir(normalized) || filepath.IsAbs(normalized) {
 		cleaned := filepath.Clean(normalized)
 		if found, ok := findExecutableCandidate(cleaned, exts); ok {
-			abs, err := filepath.Abs(found)
-			if err != nil {
-				return found, nil
-			}
-			return abs, nil
+			return found, nil
 		}
 		return "", protoErr(CodeExecFailed, "executable not found: %q", program)
 	}
@@ -194,7 +251,12 @@ func resolveWindowsExecutable(program, dirFinal string, env []string) (string, e
 		return "", protoErr(CodeExecFailed, "relative executable %q not found under %q", program, dirFinal)
 	}
 
-	// Bare command name -> search ONLY sanitized PATH directories from env (never helper cwd).
+	// Reject bare names containing ':' (e.g., ADS or malformed drive syntax).
+	if strings.ContainsRune(program, ':') {
+		return "", protoErr(CodeInvalidPath, "invalid executable name %q", program)
+	}
+
+	// Bare command name -> search ONLY strictly absolute directories in sanitized PATH (Blocking-02).
 	pathVal := ""
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
@@ -205,20 +267,23 @@ func resolveWindowsExecutable(program, dirFinal string, env []string) (string, e
 	if strings.TrimSpace(pathVal) == "" {
 		return "", protoErr(CodeExecFailed, "lookpath %q: sanitized PATH is empty", program)
 	}
-	for _, dir := range filepath.SplitList(pathVal) {
-		dir = strings.TrimSpace(dir)
-		if dir == "" {
+	for _, rawDir := range filepath.SplitList(pathVal) {
+		dir := strings.TrimSpace(rawDir)
+		dir = strings.Trim(dir, `"`)
+		if dir == "" || dir == "." || dir == ".." {
 			continue
 		}
-		absDir, err := filepath.Abs(dir)
-		if err != nil {
+		dir = filepath.FromSlash(dir)
+		if isWindowsDriveRelativePath(dir) || !isStrictWindowsAbsDir(dir) || !filepath.IsAbs(dir) {
+			// Skip relative / drive-relative / root-relative PATH entries (never fall back to helper cwd!).
 			continue
 		}
-		if found, ok := findExecutableCandidate(filepath.Join(absDir, normalized), exts); ok {
+		cleanedDir := filepath.Clean(dir)
+		if found, ok := findExecutableCandidate(filepath.Join(cleanedDir, normalized), exts); ok {
 			return found, nil
 		}
 	}
-	return "", protoErr(CodeExecFailed, "executable %q not found in sanitized PATH", program)
+	return "", protoErr(CodeExecFailed, "executable %q not found in sanitized absolute PATH", program)
 }
 
 // startPinnedExecProcess verifies workspaceRoot+subpath via os.OpenRoot, locks
@@ -536,12 +601,13 @@ func startPinnedExecProcess(
 	}
 
 	return &startedExecProcess{
-		cwd:       dirFinal,
-		stdoutR:   stdoutR,
-		stderrR:   stderrR,
-		wait:      state.wait,
-		terminate: state.terminate,
-		close:     state.close,
+		cwd:                  dirFinal,
+		stdoutR:              stdoutR,
+		stderrR:              stderrR,
+		wait:                 state.wait,
+		terminate:            state.terminate,
+		close:                state.close,
+		inspectJobMembership: state.isInJob,
 	}, nil
 }
 
@@ -554,6 +620,24 @@ type winExecState struct {
 	waitHandle windows.Handle
 	exitCode   int
 	waitErr    error
+}
+
+var procIsProcessInJob = windows.NewLazySystemDLL("kernel32.dll").NewProc("IsProcessInJob")
+
+func (s *winExecState) isInJob() (bool, error) {
+	s.mu.Lock()
+	proc := s.process
+	job := s.job
+	s.mu.Unlock()
+	if proc == 0 || job == 0 {
+		return false, nil
+	}
+	var result int32
+	r1, _, callErr := procIsProcessInJob.Call(uintptr(proc), uintptr(job), uintptr(unsafe.Pointer(&result)))
+	if r1 == 0 {
+		return false, callErr
+	}
+	return result != 0, nil
 }
 
 // wait owns waitHandle exclusively and closes it upon completion (R2-I03).
