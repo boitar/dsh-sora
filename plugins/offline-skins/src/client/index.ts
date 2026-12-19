@@ -162,6 +162,22 @@ function subscribeThemeSaving(listener: (saving: boolean) => void): () => void {
   }
 }
 
+type SyncFetchResult =
+  | { readonly ok: true; readonly promise: Promise<Response> }
+  | { readonly ok: false; readonly error: unknown }
+
+function invokeFetchSafely(input: string, init: RequestInit): SyncFetchResult {
+  try {
+    const res = fetch(input, init) as unknown
+    if (!res || typeof (res as PromiseLike<Response>).then !== 'function') {
+      return { ok: false, error: new TypeError('fetch did not return a Promise') }
+    }
+    return { ok: true, promise: res as Promise<Response> }
+  } catch (err) {
+    return { ok: false, error: err }
+  }
+}
+
 export function __resetOfflineSkinsSyncStateForTest(): void {
   sharedThemeMutationGen = 0
   sharedThemeRequestSeq = 0
@@ -2938,12 +2954,36 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             requestBody.customPalette = staged.customPalette
           }
 
-          const resp = await fetch(API_STATE_URL, {
+          const invoked = invokeFetchSafely(API_STATE_URL, {
             method: 'PUT',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify(requestBody),
           })
+          if (!invoked.ok) {
+            // Synchronous fetch invocation error (e.g. broken mock/runtime or non-thenable):
+            // report failure cleanly without latching sharedThemeOfflinePending.
+            if (reqThemeSeq !== sharedThemeRequestSeq) {
+              return false
+            }
+            setSaveStatus({ kind: 'error', message: t(locale, 'panel.saveFailed') })
+            if (
+              !options?.preserveDraftOnFailure &&
+              (options?.expectedDraftEditGen === undefined || options.expectedDraftEditGen === draftEditGenRef.current)
+            ) {
+              const revertedCore = resolveActiveCorePalette(savedStateRef.current, localThemesRef.current)
+              liveDraftRef.current = revertedCore
+              syncQuickAccentBase(revertedCore.appearance, revertedCore.bg)
+              if (typeof document !== 'undefined') {
+                applyStoredToDocument(document as unknown as DocumentLike, savedStateRef.current, localThemesRef.current, {
+                  syncMotion: false,
+                })
+              }
+            }
+            return false
+          }
+
+          const resp = await invoked.promise
 
           // Drop stale out-of-order responses whenever a newer theme mutation started.
           if (reqThemeSeq !== sharedThemeRequestSeq) {
@@ -3331,32 +3371,54 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       const reqBgSeq = ++sharedBgRequestSeq
       sharedBgMutationGen += 1
       const cur = savedStateRef.current
+      const prevBg = cur.background ?? null
       const next: StoredClientAppearance = {
         ...cur,
         background: targetBg,
         motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
-      setSavedState(next)
-      savedStateRef.current = next
-      writeStoredAppearance(next)
       if (typeof fetch !== 'function') {
+        setSavedState(next)
+        savedStateRef.current = next
+        writeStoredAppearance(next)
         sharedBgOfflinePending = true
         return
       }
+      const invoked = invokeFetchSafely(API_STATE_URL, {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          background: patch,
+        }),
+      })
+      if (!invoked.ok) {
+        // Synchronous fetch invocation error (e.g. TypeError or non-thenable return):
+        // do NOT latch sharedBgOfflinePending so subsequent GET 200 reconciles authoritative server state.
+        sharedBgMutationGen += 1
+        setBgError(t(locale, 'bg.errorUploadFailed'))
+        cancelPendingBgPreview()
+        bgRevisionRef.current = prevBg?.revision ?? null
+        setBgDraft(prevBg)
+        bgDraftRef.current = prevBg
+        if (typeof document !== 'undefined') {
+          applyCustomBackgroundToDocument(document as unknown as DocumentLike, prevBg)
+        }
+        return
+      }
+      setBgError(null)
+      setSavedState(next)
+      savedStateRef.current = next
+      writeStoredAppearance(next)
       sharedBgInFlight += 1
       void (async () => {
         try {
-          const resp = await fetch(API_STATE_URL, {
-            method: 'PUT',
-            credentials: 'same-origin',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              background: patch,
-            }),
-          })
+          const resp = await invoked.promise
           if (reqBgSeq !== sharedBgRequestSeq) return
           if (resp.ok) {
             sharedBgOfflinePending = false
+          } else {
+            setBgError(t(locale, 'bg.errorUploadFailed'))
           }
         } catch {
           if (reqBgSeq === sharedBgRequestSeq) {
@@ -3367,7 +3429,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           sharedBgInFlight = Math.max(0, sharedBgInFlight - 1)
         }
       })()
-    }, [])
+    }, [cancelPendingBgPreview, locale])
 
     const updateBgSlider = React.useCallback(
       (patch: Partial<Pick<ClientCustomBackground, 'opacity' | 'blurPx' | 'surfaceOpacity'>>) => {
@@ -3409,12 +3471,17 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         sharedBgInFlight += 1
         setBgUploading(true)
         try {
-          const resp = await fetch(API_BACKGROUND_URL, {
+          const invoked = invokeFetchSafely(API_BACKGROUND_URL, {
             method: 'PUT',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/octet-stream' },
             body: file,
           })
+          if (!invoked.ok) {
+            setBgError(t(locale, 'bg.errorUploadFailed'))
+            return
+          }
+          const resp = await invoked.promise
           if (reqBgSeq !== sharedBgRequestSeq) return
           if (resp.status === 413) {
             setBgError(t(locale, 'bg.errorTooLarge'))
@@ -3497,17 +3564,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       }
       sharedBgInFlight += 1
       try {
-        const resp = await fetch(API_BACKGROUND_URL, {
-          method: 'DELETE',
-          credentials: 'same-origin',
-        })
-        if (reqBgSeq !== sharedBgRequestSeq) return
-        if (resp.ok) {
-          sharedBgOfflinePending = false
-        } else {
-          // Server explicitly rejected DELETE (e.g. HTTP 403/5xx): do NOT lock offlinePending so
-          // subsequent panel reopen GET 200 reconciles authoritative server background cleanly.
-          sharedBgOfflinePending = false
+        const restoreClearedBg = () => {
           setBgError(t(locale, 'bg.errorClearFailed'))
           bgRevisionRef.current = prevBg?.revision ?? null
           const restored: StoredClientAppearance = {
@@ -3523,6 +3580,26 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           if (typeof document !== 'undefined') {
             applyCustomBackgroundToDocument(document as unknown as DocumentLike, prevBg)
           }
+        }
+        const invoked = invokeFetchSafely(API_BACKGROUND_URL, {
+          method: 'DELETE',
+          credentials: 'same-origin',
+        })
+        if (!invoked.ok) {
+          if (reqBgSeq !== sharedBgRequestSeq) return
+          sharedBgOfflinePending = false
+          restoreClearedBg()
+          return
+        }
+        const resp = await invoked.promise
+        if (reqBgSeq !== sharedBgRequestSeq) return
+        if (resp.ok) {
+          sharedBgOfflinePending = false
+        } else {
+          // Server explicitly rejected DELETE (e.g. HTTP 403/5xx): do NOT lock offlinePending so
+          // subsequent panel reopen GET 200 reconciles authoritative server background cleanly.
+          sharedBgOfflinePending = false
+          restoreClearedBg()
         }
       } catch {
         if (reqBgSeq === sharedBgRequestSeq) {
@@ -3925,12 +4002,17 @@ function createMotionPreferenceRow(ctx: OfflineSkinsClientContext) {
       sharedMotionSyncQueue = sharedMotionSyncQueue
         .then(async () => {
           try {
-            const resp = await fetch(API_STATE_URL, {
+            const invoked = invokeFetchSafely(API_STATE_URL, {
               method: 'PUT',
               credentials: 'same-origin',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ motion: committed }),
             })
+            if (!invoked.ok) {
+              // Synchronous fetch invocation error: do NOT permanently latch sharedMotionOfflinePending.
+              return
+            }
+            const resp = await invoked.promise
             if (!resp.ok) {
               if (reqSeq === sharedMotionRequestSeq) sharedMotionOfflinePending = true
               return

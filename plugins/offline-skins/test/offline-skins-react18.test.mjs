@@ -2838,26 +2838,61 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           window.requestAnimationFrame = origRaf
           window.cancelAnimationFrame = origCancelRaf
 
-          // B2 Exception Recovery (a): Synchronous fetch throw during background slider save MUST NOT leak sharedBgInFlight!
+          // B2 Exception Recovery (a): Synchronous fetch throw during background slider save MUST NOT
+          // latch sharedBgOfflinePending or leak sharedBgInFlight — WITHOUT any extra successful slider
+          // save, reopening Appearance with Host GET 200 (opacity 0.22) MUST directly restore UI slider,
+          // DOM CSS variable, and v2 localStorage cache to 0.22!
           window.fetch = () => {
             throw new TypeError('sync fetch boom')
           }
           const slider = document.querySelector('[data-bg-opacity-slider="true"]')
           setNativeValue(slider, '26')
           slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
-          await nextFrame()
-          // Restore normal fetch, commit a normal online slider save to clear offlinePending, then remount with server opacity 0.22 -> GET 200 MUST reconcile!
+          await waitFor(() => Boolean(document.querySelector('.dsh-os-bg-error')), 'E4 sync throw surfaces bg error')
+          const bgErrorShownOnSyncThrow = Boolean(document.querySelector('.dsh-os-bg-error'))
+
+          // Restore normal fetch, update server opacity directly to 0.22 (NO intermediate slider save!),
+          // unmount & remount -> GET /state 200 MUST immediately reconcile slider, DOM CSS var, and v2 storage!
           window.fetch = normalFetch
-          setNativeValue(slider, '34')
-          slider.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
-          await waitFor(() => hostState.background?.opacity === 0.34, 'E4 bg slider save succeeded after sync throw')
           hostState.background = { ...bgRev2, opacity: 0.22 }
           root.unmount()
           await nextFrame()
           root = window.ReactDOM.createRoot(document.getElementById('app'))
           root.render(window.React.createElement(AppearanceSection))
-          await waitFor(() => document.querySelector('[data-bg-opacity-slider="true"]')?.value === '22', 'E4 GET 200 reconciled after sync throw')
-          const opacityAfterSyncThrowRecovery = document.querySelector('[data-bg-opacity-slider="true"]').value
+          await waitFor(
+            () =>
+              document.querySelector('[data-bg-opacity-slider="true"]')?.value === '22' &&
+              document.documentElement.style.getPropertyValue('--dsh-custom-bg-opacity') === '0.22' &&
+              JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')?.background?.opacity === 0.22,
+            'E4 direct GET 200 recovery after sync fetch throw (without intermediate save)',
+          )
+          const directRecoveryAfterSyncThrow = {
+            sliderVal: document.querySelector('[data-bg-opacity-slider="true"]').value,
+            cssOpacity: document.documentElement.style.getPropertyValue('--dsh-custom-bg-opacity'),
+            storedOpacity: JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')?.background?.opacity ?? null,
+          }
+
+          // Also verify non-thenable fetch return does not latch sharedBgOfflinePending, AND normal retry save still works!
+          window.fetch = () => null
+          const sliderAfterReopen = document.querySelector('[data-bg-opacity-slider="true"]')
+          setNativeValue(sliderAfterReopen, '28')
+          sliderAfterReopen.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+          await waitFor(() => Boolean(document.querySelector('.dsh-os-bg-error')), 'E4 non-thenable fetch surfaces bg error')
+          window.fetch = normalFetch
+          hostState.background = { ...bgRev2, opacity: 0.19 }
+          root.unmount()
+          await nextFrame()
+          root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(() => document.querySelector('[data-bg-opacity-slider="true"]')?.value === '19', 'E4 direct GET 200 recovery after non-thenable fetch')
+          const opacityAfterNonThenableRecovery = document.querySelector('[data-bg-opacity-slider="true"]').value
+
+          // Confirm normal online slider save still persists cleanly after recovery
+          const sliderForRetry = document.querySelector('[data-bg-opacity-slider="true"]')
+          setNativeValue(sliderForRetry, '34')
+          sliderForRetry.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+          await waitFor(() => hostState.background?.opacity === 0.34, 'E4 normal slider save succeeded after recovery')
+          const hostOpacityAfterRetrySave = hostState.background?.opacity ?? null
 
           // B2 Exception Recovery (b): DELETE /background HTTP 403 MUST NOT stick sharedBgOfflinePending!
           deleteStatus = 403
@@ -2899,7 +2934,10 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           return {
             bgAfterHead404StaleRaf,
             bgImgAfterUploadStaleRaf,
-            opacityAfterSyncThrowRecovery,
+            bgErrorShownOnSyncThrow,
+            directRecoveryAfterSyncThrow,
+            opacityAfterNonThenableRecovery,
+            hostOpacityAfterRetrySave,
             opacityAfterDelete403Recovery,
             retryLocalMyPut,
             finalHostThemeId: hostState.activeThemeId,
@@ -2911,7 +2949,22 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           resE4.bgImgAfterUploadStaleRaf.includes('2222222222222222'),
           `R2-I2(b): upload-during-slider stale old-revision rAF must NOT overwrite rev2 URL (got ${resE4.bgImgAfterUploadStaleRaf})`,
         )
-        assert.equal(resE4.opacityAfterSyncThrowRecovery, '22', 'B2 recovery: sync fetch throw must not leak sharedBgInFlight')
+        assert.equal(resE4.bgErrorShownOnSyncThrow, true, 'B2 recovery: sync fetch throw must display perceptible bg error')
+        assert.deepEqual(
+          resE4.directRecoveryAfterSyncThrow,
+          { sliderVal: '22', cssOpacity: '0.22', storedOpacity: 0.22 },
+          'B2 recovery: reopening panel after sync fetch throw (with NO intermediate slider save) must recover slider, DOM CSS var, and v2 storage from Host GET 200',
+        )
+        assert.equal(
+          resE4.opacityAfterNonThenableRecovery,
+          '19',
+          'B2 recovery: non-thenable fetch return must not latch sharedBgOfflinePending or block GET 200 recovery',
+        )
+        assert.equal(
+          resE4.hostOpacityAfterRetrySave,
+          0.34,
+          'B2 recovery: subsequent normal online slider save must continue working after sync-throw recovery',
+        )
         assert.equal(resE4.opacityAfterDelete403Recovery, '16', 'B2 recovery: DELETE 403 must not permanently block GET 200 reconciliation')
         assert.equal(
           resE4.retryLocalMyPut.activeThemeId,
