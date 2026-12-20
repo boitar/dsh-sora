@@ -43,6 +43,7 @@ import {
   getSafeAutoEnvPath,
   isUncPath,
   readFileBounded,
+  resolveEffectiveDshHome,
   sanitizeAutoBaseDir,
   withPathLock,
   type ExpectedFileIdentity,
@@ -423,6 +424,95 @@ function redactUnsupportedTemplateDiagnostic(rawToken: string): string {
   return '${<unsupported>}'
 }
 
+/**
+ * Scan and redact shell command/arithmetic substitutions (`$((...))`, `$(...)`, and
+ * backticks `` `...` ``) with balanced nested parentheses and fail-closed unclosed
+ * handling so plaintext payloads inside shell substitutions are ALWAYS blocked and
+ * NEVER echoed in `unsupportedTemplates` or `preview` fields (B3).
+ */
+function redactCommandSubstitutions(value: string, tracker: SanitizeTracker): string {
+  if (!value.includes('$(') && !value.includes('`')) {
+    return value
+  }
+  let out = ''
+  let i = 0
+  const n = value.length
+  while (i < n) {
+    // 1. Arithmetic expansion `$((...))`
+    if (value[i] === '$' && value[i + 1] === '(' && value[i + 2] === '(') {
+      let depth = 2
+      let j = i + 3
+      while (j < n && depth > 0) {
+        const ch = value[j]
+        if (ch === '\\' && j + 1 < n) {
+          j += 2
+          continue
+        }
+        if (ch === '(') depth += 1
+        else if (ch === ')') depth -= 1
+        j += 1
+      }
+      tracker.unsupportedTemplates.add('$((<redacted>))')
+      out += '$((<redacted>))'
+      i = j
+      continue
+    }
+
+    // 2. Command substitution `$(...)` with balanced nested parentheses & quoted string handling
+    if (value[i] === '$' && value[i + 1] === '(') {
+      let depth = 1
+      let j = i + 2
+      let quote: "'" | '"' | null = null
+      while (j < n && depth > 0) {
+        const ch = value[j]
+        if (quote !== "'" && ch === '\\' && j + 1 < n) {
+          j += 2
+          continue
+        }
+        if (quote !== null) {
+          if (ch === quote) quote = null
+        } else if (ch === "'" || ch === '"') {
+          quote = ch
+        } else if (ch === '(') {
+          depth += 1
+        } else if (ch === ')') {
+          depth -= 1
+        }
+        j += 1
+      }
+      tracker.unsupportedTemplates.add('$(<redacted>)')
+      out += '$(<redacted>)'
+      i = j
+      continue
+    }
+
+    // 3. Backtick command substitution `` `...` ``
+    if (value[i] === '`') {
+      let j = i + 1
+      while (j < n) {
+        const ch = value[j]
+        if (ch === '\\' && j + 1 < n) {
+          j += 2
+          continue
+        }
+        if (ch === '`') {
+          j += 1
+          break
+        }
+        j += 1
+      }
+      tracker.unsupportedTemplates.add('`<redacted>`')
+      out += '`<redacted>`'
+      i = j
+      continue
+    }
+
+    out += value[i]
+    i += 1
+  }
+  return out
+}
+
 function resolveEnvTemplatesInString(
   value: string,
   fieldHint: string,
@@ -441,8 +531,12 @@ function resolveEnvTemplatesInString(
     return value
   }
 
+  // First strip & block any shell command/arithmetic substitutions (`$((...))`, `$(...)`, `` `...` ``)
+  // before `${...}` scanning so inner braces or payloads can never escape redaction (B3).
+  let out = redactCommandSubstitutions(value, tracker)
+
   // Handle `${env:VAR}` anywhere in string
-  let out = value.replace(ENV_TEMPLATE_RE, (_m, varName: string) => {
+  out = out.replace(ENV_TEMPLATE_RE, (_m, varName: string) => {
     const envVal = getEnvCaseInsensitive(tracker.hostEnv, varName)
     if (envVal) {
       const ref = allocateLocalRef(tracker, varName, envVal)
@@ -1489,7 +1583,7 @@ export class McpImportManager {
     const homeDir = options.homeDir ?? homedir()
     const safeHomeDir = sanitizeAutoBaseDir(homeDir)
     const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? (safeHomeDir ? join(safeHomeDir, '.dsh') : join(homedir(), '.dsh'))
+    const dshHome = resolveEffectiveDshHome({ dshHome: options.dshHome, homeDir, env })
     const warnings: McpScanWarning[] = []
 
     const configuredNames = new Set<string>()
@@ -1856,15 +1950,17 @@ export class McpImportManager {
 
       // 9. Persisted L3 custom sources from `$DSH_HOME/import.json` (both directories and single MCP `.json` files)
       let importCfg: Awaited<ReturnType<typeof loadImportConfig>> | undefined
-      try {
-        importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
-      } catch (err) {
-        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
-        warnings.push({
-          source: 'custom',
-          path: join(dshHome, 'import.json'),
-          message: err instanceof Error ? err.message : String(err),
-        })
+      if (dshHome) {
+        try {
+          importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
+        } catch (err) {
+          if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+          warnings.push({
+            source: 'custom',
+            path: join(dshHome, 'import.json'),
+            message: err instanceof Error ? err.message : String(err),
+          })
+        }
       }
       if (importCfg) {
         // Re-verify persisted `displayPath` so post-save symlink replacement on directories is always caught (B1).
@@ -2119,7 +2215,7 @@ export class McpImportManager {
     const scanId = randomUUID()
     this.scans.set(scanId, {
       createdAt: Date.now(),
-      dshHome: resolve(dshHome),
+      dshHome: dshHome ? resolve(dshHome) : '',
       items: itemsMap,
     })
 

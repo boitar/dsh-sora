@@ -1140,8 +1140,14 @@ func inspectRegularFileNoSymlink(targetPath string) error {
 	if cleaned == "" || cleaned == "." || hasControlChars(cleaned) {
 		return errors.New("selected file path is invalid")
 	}
-	// Check leaf with Lstat first so directories (e.g. folder.json), symlinks,
-	// and non-regular files (FIFO/socket/device) are immediately rejected.
+	// Strictly top-down: walk all ancestor directory components via Lstat FIRST
+	// BEFORE probing the leaf path, so a symlinked ancestor always fails with
+	// the exact same error regardless of whether the leaf exists.
+	if err := assertNoSymlinkAncestors(cleaned); err != nil {
+		return err
+	}
+	// Only after every ancestor directory is verified non-symlink, Lstat the leaf
+	// so directories (e.g. folder.json), symlinks, and non-regular files are rejected.
 	leafInfo, err := os.Lstat(cleaned)
 	if err != nil {
 		return errors.New("selected file is not accessible")
@@ -1151,11 +1157,6 @@ func inspectRegularFileNoSymlink(targetPath string) error {
 	}
 	if !leafInfo.Mode().IsRegular() {
 		return errors.New("selected path must be a regular file")
-	}
-	// Also walk ancestors without following user-controlled symlinks
-	// (allowing only macOS top-level /var, /tmp, /etc -> private/... aliases).
-	if err := assertNoSymlinkAncestors(cleaned); err != nil {
-		return err
 	}
 	return nil
 }

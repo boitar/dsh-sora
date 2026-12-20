@@ -217,7 +217,9 @@ export const dshProvider: SessionProvider = {
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
     const roots = await resolveDshRootEntries(ctx)
-    const activeRoot = ctx.customDir ? undefined : await canonicalComparePath(join(ctx.dshHome, 'sessions'))
+    const activeRoot = ctx.customDir || !ctx.dshHome
+      ? undefined
+      : await canonicalComparePath(join(ctx.dshHome, 'sessions'))
     let visited = 0
 
     // Prefer newest generation (e.g. session.v4.jsonl.zstd) when multiple generations coexist for the same sessionId.

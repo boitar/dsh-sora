@@ -13,6 +13,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { lstat, mkdir, open, opendir, readdir, readlink, realpath, stat } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -111,6 +112,38 @@ export function sanitizeAutoBaseDir(dirPath: string | undefined): string | undef
   } catch {
     return undefined
   }
+}
+
+/**
+ * Safely derive default `<homeDir>/.dsh` by validating `homeDir` via `sanitizeAutoBaseDir()`
+ * BEFORE calling `path.join(homeDir, '.dsh')`. Returns `null` when `homeDir` is invalid
+ * (UNC, `..`, control chars, empty) and NEVER falls back to an unvalidated `os.homedir()` (B2).
+ */
+export function resolveSafeDefaultDshHome(homeDir: string | undefined): string | null {
+  const safeHome = sanitizeAutoBaseDir(homeDir)
+  return safeHome ? join(safeHome, '.dsh') : null
+}
+
+/**
+ * Resolve effective `$DSH_HOME` across engine, MCP, skills, and plugin host entrypoints (B2):
+ * 1. Explicit `options.dshHome`: validated under `allowUnc: false, rejectTraversal: true` (returns `null` if invalid).
+ * 2. Environment `DSH_HOME`: if set (non-empty), validated strictly (returns `null` if invalid; never silently falls back).
+ * 3. Default `<homeDir>/.dsh`: derived via `resolveSafeDefaultDshHome(options.homeDir ?? homedir())`.
+ */
+export function resolveEffectiveDshHome(options: {
+  readonly dshHome?: string
+  readonly homeDir?: string
+  readonly env?: Readonly<Record<string, string | undefined>>
+} = {}): string | null {
+  if (options.dshHome !== undefined) {
+    return sanitizeAutoBaseDir(options.dshHome) ?? null
+  }
+  const rawEnvDshHome = getEnvCaseInsensitive(options.env, 'DSH_HOME')
+  if (rawEnvDshHome !== undefined) {
+    return sanitizeAutoBaseDir(rawEnvDshHome) ?? null
+  }
+  const candidateHome = options.homeDir !== undefined ? options.homeDir : homedir()
+  return resolveSafeDefaultDshHome(candidateHome)
 }
 
 export interface NormalizeUserPathOptions {
@@ -308,6 +341,112 @@ export async function runWithTimeoutAndAbort<T>(
   }
 }
 
+/**
+ * Race an in-flight I/O promise against an `AbortSignal` and/or wall-clock `deadlineAtMs`
+ * so blocked syscalls (`open`, `read`, `lstat`, `realpath`, `readdir`) reject immediately
+ * on cancellation or timeout without leaking unhandled rejections or file descriptors (I2).
+ */
+export async function raceWithAbortAndDeadline<T>(
+  workPromise: Promise<T>,
+  options?: {
+    readonly signal?: AbortSignal
+    readonly deadlineAtMs?: number
+    readonly label?: string
+    readonly onLateResolve?: (value: T) => void | Promise<void>
+  },
+): Promise<T> {
+  const signal = options?.signal
+  const deadlineAtMs = options?.deadlineAtMs
+  const label = options?.label ?? 'I/O operation'
+
+  const attachLateCleanup = (): void => {
+    workPromise.then(
+      (val) => {
+        if (options?.onLateResolve) {
+          Promise.resolve(options.onLateResolve(val)).catch(() => {})
+        }
+      },
+      () => {
+        // Swallow late rejection after abort/timeout.
+      },
+    )
+  }
+
+  if (signal?.aborted) {
+    attachLateCleanup()
+    throw new SecurityError('SCAN_ABORTED', `${label} cancelled`)
+  }
+  if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+    attachLateCleanup()
+    throw new SecurityError('NETWORK_TIMEOUT', `${label} timed out`)
+  }
+  if (!signal && deadlineAtMs === undefined) {
+    return await workPromise
+  }
+
+  let settled = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onAbort: (() => void) | undefined
+
+  return await new Promise<T>((resolvePromise, rejectPromise) => {
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        timer = undefined
+      }
+      if (onAbort && signal) {
+        signal.removeEventListener('abort', onAbort)
+        onAbort = undefined
+      }
+    }
+
+    workPromise.then(
+      (val) => {
+        if (settled) {
+          if (options?.onLateResolve) {
+            Promise.resolve(options.onLateResolve(val)).catch(() => {})
+          }
+          return
+        }
+        settled = true
+        cleanup()
+        resolvePromise(val)
+      },
+      (err) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        rejectPromise(err)
+      },
+    )
+
+    if (signal) {
+      onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        rejectPromise(new SecurityError('SCAN_ABORTED', `${label} cancelled`))
+      }
+      if (signal.aborted) {
+        onAbort()
+        return
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+
+    if (deadlineAtMs !== undefined) {
+      const remaining = Math.max(1, deadlineAtMs - Date.now())
+      timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        cleanup()
+        rejectPromise(new SecurityError('NETWORK_TIMEOUT', `${label} timed out`))
+      }, remaining)
+      if (typeof timer.unref === 'function') timer.unref()
+    }
+  })
+}
+
 const activePathLocks = new Map<string, Promise<unknown>>()
 const heldPathLocks = new AsyncLocalStorage<ReadonlySet<string>>()
 
@@ -471,6 +610,7 @@ export class SecurityError extends Error {
 async function assertSafeSubpathInternal(
   rootDir: string,
   candidatePath: string,
+  options?: ReadFileBoundedOptions,
 ): Promise<{ readonly safePath: string; readonly realRoot: string }> {
   if (typeof candidatePath !== 'string' || candidatePath.length === 0 || candidatePath.includes('\0')) {
     throw new SecurityError('INVALID_PATH', 'Path must be a non-empty string without NUL bytes')
@@ -478,6 +618,7 @@ async function assertSafeSubpathInternal(
   if (typeof rootDir !== 'string' || rootDir.length === 0 || rootDir.includes('\0')) {
     throw new SecurityError('INVALID_ROOT', 'Root directory must be a non-empty string without NUL bytes')
   }
+  checkBoundedReadBudget(options, candidatePath)
 
   const resolvedRoot = isUncPath(rootDir) ? rootDir : resolve(rootDir)
   const resolvedCandidate = (isUncPath(candidatePath) || isUncPath(resolvedRoot))
@@ -488,16 +629,33 @@ async function assertSafeSubpathInternal(
   // are handled accurately while still blocking both lexical traversal and symlink escapes.
   let realRoot: string
   try {
-    realRoot = await realpath(resolvedRoot)
-  } catch {
+    realRoot = await raceWithAbortAndDeadline(realpath(resolvedRoot), {
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+      label: `Resolve root (${resolvedRoot})`,
+    })
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      throw err
+    }
     realRoot = resolvedRoot
   }
+
+  // Re-check abort/deadline AFTER root realpath and BEFORE probing candidate realpath (I2).
+  checkBoundedReadBudget(options, resolvedCandidate)
 
   // If the candidate doesn't exist yet or is outside lexically, check realpath when present.
   let realCandidate: string
   try {
-    realCandidate = await realpath(resolvedCandidate)
-  } catch {
+    realCandidate = await raceWithAbortAndDeadline(realpath(resolvedCandidate), {
+      ...(options?.signal ? { signal: options.signal } : {}),
+      ...(options?.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+      label: `Resolve path (${resolvedCandidate})`,
+    })
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      throw err
+    }
     const lexRel = relative(resolvedRoot, resolvedCandidate)
     if (lexRel.startsWith('..') || isAbsolute(lexRel)) {
       throw new SecurityError('PATH_TRAVERSAL', `Refusing path outside allowed root: ${candidatePath}`)
@@ -999,7 +1157,7 @@ export async function readFileBounded(
   let safePath: string
   let realRoot: string | null = null
   if (allowedRoot) {
-    const checked = await assertSafeSubpathInternal(allowedRoot, filePath)
+    const checked = await assertSafeSubpathInternal(allowedRoot, filePath, options)
     safePath = checked.safePath
     realRoot = checked.realRoot
   } else {
@@ -1007,9 +1165,15 @@ export async function readFileBounded(
   }
   checkBoundedReadBudget(options, safePath)
 
+  const raceOpts = {
+    ...(options?.signal ? { signal: options.signal } : {}),
+    ...(options?.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+    label: `Read (${safePath})`,
+  }
+
   const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
   if (noFollowFlag === 0) {
-    const preLst = await lstat(safePath)
+    const preLst = await raceWithAbortAndDeadline(lstat(safePath), raceOpts)
     checkBoundedReadBudget(options, safePath)
     if (preLst.isSymbolicLink()) {
       throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
@@ -1021,8 +1185,14 @@ export async function readFileBounded(
 
   let fh: Awaited<ReturnType<typeof open>>
   try {
-    fh = await open(safePath, fsConstants.O_RDONLY | noFollowFlag)
+    fh = await raceWithAbortAndDeadline(open(safePath, fsConstants.O_RDONLY | noFollowFlag), {
+      ...raceOpts,
+      onLateResolve: (lateFh) => {
+        void lateFh.close().catch(() => {})
+      },
+    })
   } catch (err) {
+    if (err instanceof SecurityError) throw err
     const code = (err as NodeJS.ErrnoException)?.code
     if (code === 'ELOOP') {
       throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
@@ -1030,16 +1200,21 @@ export async function readFileBounded(
     throw err
   }
 
+  let pendingIo: Promise<unknown> | null = null
+  let abortedOrTimedOut = false
   try {
     checkBoundedReadBudget(options, safePath)
-    const st = await fh.stat({ bigint: true })
+    const statPromise = fh.stat({ bigint: true })
+    pendingIo = statPromise
+    const st = await raceWithAbortAndDeadline(statPromise, raceOpts)
+    pendingIo = null
     checkBoundedReadBudget(options, safePath)
     if (!st.isFile()) {
       throw new SecurityError('NOT_A_FILE', `Expected regular file: ${safePath}`)
     }
 
     if (realRoot !== null) {
-      const realParent = await realpath(dirname(safePath))
+      const realParent = await raceWithAbortAndDeadline(realpath(dirname(safePath)), raceOpts)
       checkBoundedReadBudget(options, safePath)
       const parentRel = relative(realRoot, realParent)
       if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
@@ -1047,7 +1222,7 @@ export async function readFileBounded(
       }
     }
 
-    const postLst = await lstat(safePath, { bigint: true })
+    const postLst = await raceWithAbortAndDeadline(lstat(safePath, { bigint: true }), raceOpts)
     checkBoundedReadBudget(options, safePath)
     if (postLst.isSymbolicLink()) {
       throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink file: ${safePath}`)
@@ -1075,7 +1250,10 @@ export async function readFileBounded(
       checkBoundedReadBudget(options, safePath)
       const toRead = Math.min(BOUNDED_READ_CHUNK_BYTES, maxBytes + 1 - totalRead)
       const chunk = Buffer.allocUnsafe(toRead)
-      const { bytesRead } = await fh.read(chunk, 0, toRead, null)
+      const readPromise = fh.read(chunk, 0, toRead, null)
+      pendingIo = readPromise
+      const { bytesRead } = await raceWithAbortAndDeadline(readPromise, raceOpts)
+      pendingIo = null
       checkBoundedReadBudget(options, safePath)
       if (bytesRead === 0) break
       totalRead += bytesRead
@@ -1088,8 +1266,23 @@ export async function readFileBounded(
       chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead))
     }
     return Buffer.concat(chunks, totalRead)
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      abortedOrTimedOut = true
+    }
+    throw err
   } finally {
-    await fh.close()
+    if (abortedOrTimedOut && pendingIo) {
+      // Do not block abort/timeout return on a wedged read/stat syscall; close once it settles (and attempt immediate close).
+      const latePending = pendingIo
+      void fh.close().catch(() => {})
+      void latePending.then(
+        () => fh.close().catch(() => {}),
+        () => fh.close().catch(() => {}),
+      )
+    } else {
+      await fh.close().catch(() => {})
+    }
   }
 }
 

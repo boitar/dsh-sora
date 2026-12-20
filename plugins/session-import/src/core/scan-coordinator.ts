@@ -1033,7 +1033,9 @@ export async function runCoordinatedScan(
 
   const checkAborted = (): boolean => Boolean(runtime.signal?.aborted || runtime.isAborted?.())
 
-  runtime.cache.bindDshHome(request.dshHome)
+  if (request.dshHome) {
+    runtime.cache.bindDshHome(request.dshHome)
+  }
   emitProgress('preparing', 0, 0, 0, undefined, true)
 
   const warnings: ScanWarning[] = []
@@ -1289,7 +1291,7 @@ export async function runCoordinatedScan(
     )
   }
 
-  const activeDshRoot = request.customDir
+  const activeDshRoot = request.customDir || !request.dshHome
     ? undefined
     : await canonicalComparePath(join(request.dshHome, 'sessions'))
 

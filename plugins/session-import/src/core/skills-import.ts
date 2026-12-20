@@ -31,10 +31,11 @@ import {
   SecurityError,
   assertSafeScanRoot,
   ensureSafeWriteTarget,
-  getEnvCaseInsensitive,
   getSafeAutoEnvPath,
   normalizeUserPath,
+  raceWithAbortAndDeadline,
   readFileBounded,
+  resolveEffectiveDshHome,
   runWithTimeoutAndAbort,
   sanitizeAutoBaseDir,
   withPathLock,
@@ -517,9 +518,14 @@ async function measureSkillDirSafe(
       throw new SecurityError('NETWORK_TIMEOUT', 'Skill scan timed out')
     }
   }
+  const raceOpts = (label: string) => ({
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+    label,
+  })
   try {
     checkBudget()
-    const srcLst = await lstat(srcDir)
+    const srcLst = await raceWithAbortAndDeadline(lstat(srcDir), raceOpts(`Inspect skill dir (${srcDir})`))
     checkBudget()
     if (srcLst.isSymbolicLink() || !srcLst.isDirectory()) {
       return { ok: false, fileCount: 0, totalBytes: 0, error: 'symlink_or_not_dir' }
@@ -529,7 +535,10 @@ async function measureSkillDirSafe(
       if (depth > MAX_SKILL_DEPTH) {
         throw new SecurityError('SKILL_DEPTH_LIMIT', `Skill exceeds max depth ${MAX_SKILL_DEPTH}`)
       }
-      const entries = await readdir(dir, { withFileTypes: true })
+      const entries = await raceWithAbortAndDeadline(
+        readdir(dir, { withFileTypes: true }),
+        raceOpts(`Read skill dir (${dir})`),
+      )
       checkBudget()
       for (const entry of entries) {
         checkBudget()
@@ -537,7 +546,7 @@ async function measureSkillDirSafe(
           throw new SecurityError('UNSAFE_FILENAME', `Unsafe filename: ${entry.name}`)
         }
         const full = join(dir, entry.name)
-        const lst = await lstat(full)
+        const lst = await raceWithAbortAndDeadline(lstat(full), raceOpts(`Inspect skill entry (${full})`))
         checkBudget()
         if (lst.isSymbolicLink()) {
           throw new SecurityError('SYMLINK_ESCAPE', `Contains symlink: ${entry.name}`)
@@ -637,7 +646,7 @@ export class SkillImportManager {
     const homeDir = options.homeDir ?? homedir()
     const safeHomeDir = sanitizeAutoBaseDir(homeDir)
     const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? (safeHomeDir ? join(safeHomeDir, '.dsh') : join(homedir(), '.dsh'))
+    const dshHome = resolveEffectiveDshHome({ dshHome: options.dshHome, homeDir, env })
     const warnings: SkillScanWarning[] = []
     const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
     const scanDeadlineAt = Date.now() + (
@@ -652,15 +661,27 @@ export class SkillImportManager {
       }
     }
 
-    const targetSkillsDir = join(dshHome, 'skills')
+    const targetSkillsDir = dshHome ? join(dshHome, 'skills') : null
     const existingTargetNames = new Set<string>()
-    try {
-      const existingEntries = await readdir(targetSkillsDir, { withFileTypes: true })
-      for (const e of existingEntries) {
-        if (e.isDirectory()) existingTargetNames.add(e.name.toLowerCase())
+    if (targetSkillsDir) {
+      try {
+        const existingEntries = await raceWithAbortAndDeadline(
+          readdir(targetSkillsDir, { withFileTypes: true }),
+          {
+            ...(options.signal ? { signal: options.signal } : {}),
+            deadlineAtMs: scanDeadlineAt,
+            label: `Read target skills dir (${targetSkillsDir})`,
+          },
+        )
+        for (const e of existingEntries) {
+          if (e.isDirectory()) existingTargetNames.add(e.name.toLowerCase())
+        }
+      } catch (err) {
+        if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+          throw err
+        }
+        // Target skills dir may not exist yet.
       }
-    } catch {
-      // Target skills dir may not exist yet.
     }
 
     // Native `~/.agents/skills` and `$DSH_AGENTS_HOME/skills` roots (already natively loaded by DSH)
@@ -678,11 +699,12 @@ export class SkillImportManager {
 
     const rootsToScan: Array<{ source: SkillSourceId; dir: string; isNativeAgents: boolean; allowUnc: boolean }> = []
     const seenRootKeys = new Set<string>()
+    const targetSkillsKey = targetSkillsDir ? normalizePathForCompare(resolve(targetSkillsDir)) : null
     const addRoot = (source: SkillSourceId, dir: string, isNativeAgents = false, allowUnc = false) => {
       const k = normalizePathForCompare(dir)
       if (seenRootKeys.has(k)) return
       // Never scan target `$DSH_HOME/skills` as an import source.
-      if (k === normalizePathForCompare(resolve(targetSkillsDir))) return
+      if (targetSkillsKey !== null && k === targetSkillsKey) return
       seenRootKeys.add(k)
       rootsToScan.push({ source, dir, isNativeAgents, allowUnc })
     }
@@ -775,15 +797,17 @@ export class SkillImportManager {
 
       // Include enabled L3 custom directories from `$DSH_HOME/import.json` (re-verifying `displayPath` against symlinks, B1)
       let importCfg: Awaited<ReturnType<typeof loadImportConfig>> | undefined
-      try {
-        importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
-      } catch (err) {
-        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
-        warnings.push({
-          source: 'custom',
-          path: join(dshHome, 'import.json'),
-          message: err instanceof Error ? err.message : String(err),
-        })
+      if (dshHome) {
+        try {
+          importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
+        } catch (err) {
+          if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+          warnings.push({
+            source: 'custom',
+            path: join(dshHome, 'import.json'),
+            message: err instanceof Error ? err.message : String(err),
+          })
+        }
       }
       if (importCfg) {
         const enabledSaved = await dedupExistingRealDirs(
@@ -1073,7 +1097,7 @@ export class SkillImportManager {
     const scanId = randomUUID()
     this.scans.set(scanId, {
       createdAt: Date.now(),
-      dshHome: resolve(dshHome),
+      dshHome: dshHome ? resolve(dshHome) : '',
       items: itemsMap,
     })
 

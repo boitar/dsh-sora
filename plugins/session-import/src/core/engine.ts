@@ -38,7 +38,7 @@ import { ScanAbortedError, ScanWorkerHost } from './scan-worker-host.ts'
 import {
   assertSafeScanRoot,
   DEFAULT_MAX_FILE_BYTES,
-  getEnvCaseInsensitive,
+  resolveEffectiveDshHome,
   SecurityError,
   withPathLock,
 } from './security.ts'
@@ -281,7 +281,7 @@ export class SessionImportEngine {
   ): Promise<ScanResult> {
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
+    const dshHome = resolveEffectiveDshHome({ dshHome: options.dshHome, homeDir, env })
     const platform = options.platform ?? process.platform
     const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
     this.lastMaxFileBytes = maxFileBytes
@@ -321,24 +321,26 @@ export class SessionImportEngine {
     } else {
       // L3: Persisted saved directories (enabled -> scan roots; disabled -> L4 suppression blocklist)
       let disabledKeys = new Set<string>()
-      try {
-        const savedFile = await loadSavedDirs(dshHome)
-        const partitioned = partitionSavedDirs(savedFile.dirs)
-        sharedExtraRoots = partitioned.enabledPaths
-        disabledKeys = partitioned.disabledKeys
-        // Only record unverified L3 roots here for custom non-builtin providers;
-        // built-in coordinated scans verify every L3 root before recording it (B1).
-        if (!this.usesBuiltInProviders) {
-          for (const p of partitioned.enabledPaths) {
-            recordDiscoveredRoot({ source: 'all', path: p, layer: 'L3' })
+      if (dshHome) {
+        try {
+          const savedFile = await loadSavedDirs(dshHome)
+          const partitioned = partitionSavedDirs(savedFile.dirs)
+          sharedExtraRoots = partitioned.enabledPaths
+          disabledKeys = partitioned.disabledKeys
+          // Only record unverified L3 roots here for custom non-builtin providers;
+          // built-in coordinated scans verify every L3 root before recording it (B1).
+          if (!this.usesBuiltInProviders) {
+            for (const p of partitioned.enabledPaths) {
+              recordDiscoveredRoot({ source: 'all', path: p, layer: 'L3' })
+            }
           }
+        } catch (err) {
+          warnings.push({
+            source: activeSourceIds[0] ?? 'codex',
+            path: join(dshHome, 'import.json'),
+            message: err instanceof Error ? err.message : String(err),
+          })
         }
-      } catch (err) {
-        warnings.push({
-          source: activeSourceIds[0] ?? 'codex',
-          path: join(dshHome, 'import.json'),
-          message: err instanceof Error ? err.message : String(err),
-        })
       }
 
       // L4: O(1) fixed-anchor probing on validated non-system Windows fixed drives (1.5s budget per drive)
@@ -372,10 +374,12 @@ export class SessionImportEngine {
       throw new ScanAbortedError()
     }
 
-    const [index, existingTargetIds] = await Promise.all([
-      loadDedupIndex(dshHome),
-      listExistingTargetSessionIds(dshHome),
-    ])
+    const [index, existingTargetIds]: [Awaited<ReturnType<typeof loadDedupIndex>>, Set<string>] = dshHome
+      ? await Promise.all([
+          loadDedupIndex(dshHome),
+          listExistingTargetSessionIds(dshHome),
+        ])
+      : [{ schemaVersion: 1, entries: {} }, new Set<string>()]
 
     let rawDescriptors: ScannedSessionDescriptor[] = []
     let cacheHits = 0
@@ -390,7 +394,7 @@ export class SessionImportEngine {
       const coordRequest: CoordinatedScanRequest = {
         scanId,
         homeDir,
-        dshHome,
+        dshHome: dshHome ?? '',
         env: plainEnv,
         platform,
         sources: activeSourceIds,
@@ -422,7 +426,7 @@ export class SessionImportEngine {
       const ctx: ProviderScanContext = {
         activeSessionIds: existingTargetIds,
         homeDir,
-        dshHome,
+        dshHome: dshHome ?? '',
         env,
         platform,
         ...(safeCustomDir ? { customDir: safeCustomDir } : {}),

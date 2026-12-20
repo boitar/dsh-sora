@@ -14,7 +14,6 @@ import { randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import { chmod, lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { DuplicateScanIdError, ScanAbortedError, ScanSnapshotError, SessionImportEngine } from './core/engine.ts'
 import { sanitizeNonSystemFixedDrives } from './core/discovery.ts'
@@ -45,6 +44,7 @@ import {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_MCP_CONFIG_BYTES,
   readFileBounded,
+  resolveEffectiveDshHome,
   resolveExplicitScanRoot,
   SecurityError,
   type ExpectedFileIdentity,
@@ -529,7 +529,13 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   const engine = new SessionImportEngine()
   const skillManager = new SkillImportManager()
   const mcpImportManager = new McpImportManager()
-  const dshHome = config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')
+  const dshHome = resolveEffectiveDshHome({ dshHome: config.dshHome, env: process.env })
+  const requireDshHome = (): string => {
+    if (!dshHome) {
+      throw new SecurityError('INVALID_ROOT', 'Refusing invalid or unsafe DSH_HOME directory')
+    }
+    return dshHome
+  }
   const compression = config.compression ?? 'zstd'
   const maxFileBytes = config.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES
   const bodyReadTimeoutMs = config.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
@@ -832,7 +838,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
 
     try {
       const result = await engine.scan({
-        dshHome,
+        dshHome: dshHome ?? '',
         hasSession: sourceCtx ? buildHostPersistence(sourceCtx)?.hasSession : undefined,
         maxFileBytes,
         existingWorkspaces,
@@ -932,6 +938,16 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   const handleGetSavedDirs = async () => {
+    if (!dshHome) {
+      return {
+        ok: true,
+        schemaVersion: 1 as const,
+        revision: 0,
+        dirs: [],
+        sources: [],
+        preferences: {},
+      }
+    }
     const cfg = await loadImportConfig(dshHome)
     const dirs = cfg.sources
       .filter((s) => s.kind === 'directory')
@@ -970,7 +986,9 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         checked.dev !== undefined && checked.ino !== undefined
           ? { dev: checked.dev, ino: checked.ino }
           : undefined
-      const buf = await readFileBounded(checked.canonicalPath, DEFAULT_MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
+      const buf = await readFileBounded(checked.canonicalPath, DEFAULT_MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity, {
+        ...(signal ? { signal } : {}),
+      })
       let parsed: unknown
       try {
         parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
@@ -1008,7 +1026,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         await validateCustomSourcePath(rawPath, kind, signal)
       }
       const enabled = body.enabled !== false
-      const { config: updated, entry } = await upsertCustomSource(dshHome, {
+      const { config: updated, entry } = await upsertCustomSource(requireDshHome(), {
         path: rawPath,
         kind,
         enabled,
@@ -1027,7 +1045,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
     if (action === 'remove-source') {
       const explicitKind = body.kind === 'mcp-file' || body.kind === 'directory' ? kind : undefined
-      const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, explicitKind, {
+      const { config: updated, removed } = await removeCustomSource(requireDshHome(), rawPath, explicitKind, {
         ...(signal ? { signal } : {}),
       })
       return {
@@ -1042,7 +1060,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
     if (action === 'toggle-source') {
       const enabled = body.enabled !== false
-      const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, {
+      const updated = await setCustomSourceEnabled(requireDshHome(), rawPath, enabled, {
         kind,
         ...(label ? { label } : {}),
         ...(signal ? { signal } : {}),
@@ -1060,7 +1078,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       const rawPrefs = body.preferences && typeof body.preferences === 'object' && !Array.isArray(body.preferences)
         ? (body.preferences as Partial<ImportUserPreferences>)
         : {}
-      const updated = await updateImportPreferences(dshHome, rawPrefs, {
+      const updated = await updateImportPreferences(requireDshHome(), rawPrefs, {
         ...(signal ? { signal } : {}),
       })
       return {
@@ -1087,7 +1105,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   const handleSkillsScan = async (body: Record<string, unknown>, signal?: AbortSignal) => {
     const customDir = extractOptionalRawPath(body.customDir)
     const res = await skillManager.scan({
-      dshHome,
+      dshHome: dshHome ?? '',
       ...(customDir ? { customDir } : {}),
       ...(signal ? { signal } : {}),
     })
@@ -1115,7 +1133,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         ...(targetName ? { targetName } : {}),
       })
     }
-    const res = await skillManager.importSkills({ dshHome, scanId, selections })
+    const res = await skillManager.importSkills({ dshHome: requireDshHome(), scanId, selections })
     return { ok: true, ...res }
   }
 
@@ -1123,7 +1141,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const customDir = extractOptionalRawPath(body.customDir)
     const customFile = extractOptionalRawPath(body.customFile)
     const res = await mcpImportManager.scan({
-      dshHome,
+      dshHome: dshHome ?? '',
       hostServices: resolveMcpHostServices(sourceCtx),
       ...(customDir ? { customDir } : {}),
       ...(customFile ? { customFile } : {}),
@@ -1158,7 +1176,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       })
     }
     const res = await mcpImportManager.importServers({
-      dshHome,
+      dshHome: requireDshHome(),
       scanId,
       selections,
       hostServices: resolveMcpHostServices(sourceCtx),
@@ -1171,7 +1189,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     if (!serverName) throw new HttpBodyError(400, 'Missing serverName')
     const enableOnSuccess = body.enableOnSuccess === true
     return await mcpImportManager.probeServer({
-      dshHome,
+      dshHome: requireDshHome(),
       serverName,
       enableOnSuccess,
       hostServices: resolveMcpHostServices(sourceCtx),
@@ -1179,13 +1197,14 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   const handleMutateSavedDirs = async (body: Record<string, unknown>, signal?: AbortSignal) => {
+    const targetDshHome = requireDshHome()
     const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'add'
     const rawPath = typeof body.path === 'string' ? body.path : ''
     const label = typeof body.label === 'string' ? body.label : undefined
     const kind: CustomSourceKind = body.kind === 'mcp-file' ? 'mcp-file' : 'directory'
     if (kind === 'mcp-file') {
       if (action === 'remove' || action === 'delete') {
-        const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, 'mcp-file', {
+        const { config: updated, removed } = await removeCustomSource(targetDshHome, rawPath, 'mcp-file', {
           ...(signal ? { signal } : {}),
         })
         return {
@@ -1198,7 +1217,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       }
       if (action === 'toggle' || action === 'set-enabled') {
         const enabled = body.enabled !== false
-        const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, {
+        const updated = await setCustomSourceEnabled(targetDshHome, rawPath, enabled, {
           kind: 'mcp-file',
           ...(label ? { label } : {}),
           ...(signal ? { signal } : {}),
@@ -1212,7 +1231,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       }
       if (action === 'add' || action === 'upsert') {
         const enabled = body.enabled !== false
-        const { config: updated, entry } = await upsertCustomSource(dshHome, {
+        const { config: updated, entry } = await upsertCustomSource(targetDshHome, {
           path: rawPath,
           kind: 'mcp-file',
           enabled,
@@ -1230,31 +1249,32 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
     }
     if (action === 'remove' || action === 'delete') {
-      const updated = await removeSavedDir(dshHome, rawPath, signal)
-      const cfg = await loadImportConfig(dshHome)
+      const updated = await removeSavedDir(targetDshHome, rawPath, signal)
+      const cfg = await loadImportConfig(targetDshHome)
       return { ok: true, revision: cfg.revision, dirs: updated.dirs, sources: cfg.sources }
     }
     if (action === 'toggle' || action === 'set-enabled') {
       const enabled = body.enabled !== false
-      const updated = await setSavedDirEnabled(dshHome, rawPath, enabled, label, signal)
-      const cfg = await loadImportConfig(dshHome)
+      const updated = await setSavedDirEnabled(targetDshHome, rawPath, enabled, label, signal)
+      const cfg = await loadImportConfig(targetDshHome)
       return { ok: true, revision: cfg.revision, dirs: updated.dirs, sources: cfg.sources }
     }
     if (action === 'add' || action === 'upsert') {
       const enabled = body.enabled !== false
-      const updated = await upsertSavedDir(dshHome, {
+      const updated = await upsertSavedDir(targetDshHome, {
         path: rawPath,
         enabled,
         ...(label ? { label } : {}),
         ...(signal ? { signal } : {}),
       })
-      const cfg = await loadImportConfig(dshHome)
+      const cfg = await loadImportConfig(targetDshHome)
       return { ok: true, revision: cfg.revision, dirs: updated.dirs, sources: cfg.sources }
     }
     throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
   }
 
   const handleImport = async (body: Record<string, unknown>, sourceCtx: CordisHostContext) => {
+    const targetDshHome = requireDshHome()
     const keys = Array.isArray(body.keys)
       ? body.keys.filter((k): k is string => typeof k === 'string')
       : undefined
@@ -1263,7 +1283,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       : undefined
     const hostPersistence = buildHostPersistence(sourceCtx)
     const result = await engine.importSessions({
-      dshHome,
+      dshHome: targetDshHome,
       compression,
       ...(scanId ? { scanId } : {}),
       ...(keys ? { keys } : {}),
@@ -1333,7 +1353,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const settleTargets = [...resolvedTargets.values()]
     let settledCount = 0
     if (settleTargets.length > 0 || activeIds.length > 0) {
-      settledCount = await persistSettleTargetsToTaskSidebarState(dshHome, settleTargets, activeIds)
+      settledCount = await persistSettleTargetsToTaskSidebarState(targetDshHome, settleTargets, activeIds)
     }
 
     return {
@@ -1387,15 +1407,27 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           const body = await readJsonBody(req, MAX_API_BODY_BYTES, bodyReadTimeoutMs)
           const runWithClientAbort = async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
             const reqAbort = new AbortController()
-            const onResClose = (): void => {
+            const onDisconnect = (): void => {
               if (!res.writableEnded) reqAbort.abort()
             }
-            if (typeof res.on === 'function') res.on('close', onResClose)
+            const onReqAborted = (): void => {
+              reqAbort.abort()
+            }
+            if (typeof res.on === 'function') res.on('close', onDisconnect)
+            if (typeof req.on === 'function') req.on('aborted', onReqAborted)
+            const sock = req.socket
+            if (sock && typeof sock.on === 'function') sock.on('close', onDisconnect)
             try {
               return await fn(reqAbort.signal)
             } finally {
-              if (typeof res.off === 'function') res.off('close', onResClose)
-              else if (typeof res.removeListener === 'function') res.removeListener('close', onResClose)
+              if (typeof res.off === 'function') res.off('close', onDisconnect)
+              else if (typeof res.removeListener === 'function') res.removeListener('close', onDisconnect)
+              if (typeof req.off === 'function') req.off('aborted', onReqAborted)
+              else if (typeof req.removeListener === 'function') req.removeListener('aborted', onReqAborted)
+              if (sock) {
+                if (typeof sock.off === 'function') sock.off('close', onDisconnect)
+                else if (typeof sock.removeListener === 'function') sock.removeListener('close', onDisconnect)
+              }
             }
           }
           if (pathname === API_SCAN_PATH) {

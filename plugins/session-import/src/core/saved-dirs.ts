@@ -303,10 +303,137 @@ async function readLockTokenIdentity(
   }
 }
 
+async function createExclusiveLockFile(
+  lockPath: string,
+  token: string,
+): Promise<{ readonly dev: bigint; readonly ino: bigint }> {
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+  const fh = await open(lockPath, flags, 0o600)
+  try {
+    const now = Date.now()
+    await fh.writeFile(JSON.stringify({ token, pid: process.pid, createdAt: now, heartbeatAt: now }), 'utf8')
+    if (process.platform !== 'win32') {
+      await fh.chmod(0o600)
+    }
+    await fh.sync()
+    const st = await fh.stat({ bigint: true })
+    return { dev: st.dev, ino: st.ino }
+  } finally {
+    await fh.close()
+  }
+}
+
+/**
+ * Atomically reclaim a stale main lock under a dedicated `O_CREAT | O_EXCL | O_NOFOLLOW`
+ * reclaim mutex (`<lockPath>.reclaim`) and immediately install the caller's brand-new main
+ * lock inside the same critical section.
+ *
+ * Eliminates the classic two-worker stale-lock TOCTOU where W1 & W2 both observe the same
+ * stale lock, W1 unlinks + acquires a fresh lock, and W2 executes a delayed `unlink(lockPath)`
+ * that deletes W1's live lock (I4).
+ */
+async function tryAtomicReclaimStaleLock(
+  lockPath: string,
+  callerToken: string,
+  staleDev: bigint,
+  staleIno: bigint,
+  staleMs: number,
+): Promise<{ readonly acquired: true; readonly dev: bigint; readonly ino: bigint } | { readonly acquired: false }> {
+  const reclaimPath = `${lockPath}.reclaim`
+  const reclaimToken = `reclaim:${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`
+  let reclaimIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null
+
+  try {
+    reclaimIdentity = await createExclusiveLockFile(reclaimPath, reclaimToken)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    if (code === 'ELOOP') {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink reclaim lock file: ${reclaimPath}`)
+    }
+    if (code !== 'EEXIST') {
+      return { acquired: false }
+    }
+    // Another worker is actively reclaiming right now; only clear reclaimPath if IT is a stale regular file.
+    try {
+      const rLst = await lstat(reclaimPath, { bigint: true })
+      if (rLst.isSymbolicLink()) {
+        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink reclaim lock file: ${reclaimPath}`)
+      }
+      if (rLst.isFile() && Date.now() - Number(rLst.mtimeMs) > staleMs) {
+        try {
+          await unlink(reclaimPath)
+        } catch {
+          // Another worker beat us or un-unlinkable; fall back to outer backoff & deadline.
+        }
+      }
+    } catch (statErr) {
+      if (statErr instanceof SecurityError) throw statErr
+    }
+    return { acquired: false }
+  }
+
+  try {
+    // Re-verify inside the `.reclaim` critical section that the main lock is STILL the exact
+    // same `(staleDev, staleIno)` regular file and STILL stale before unlinking!
+    let curLst
+    try {
+      curLst = await lstat(lockPath, { bigint: true })
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        // Main lock was just released; try installing our new lock immediately while holding `.reclaim`.
+        try {
+          const created = await createExclusiveLockFile(lockPath, callerToken)
+          return { acquired: true, dev: created.dev, ino: created.ino }
+        } catch {
+          return { acquired: false }
+        }
+      }
+      return { acquired: false }
+    }
+    if (curLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
+    }
+    if (
+      !curLst.isFile()
+      || curLst.dev !== staleDev
+      || curLst.ino !== staleIno
+      || Date.now() - Number(curLst.mtimeMs) <= staleMs
+    ) {
+      // Another worker already replaced the lock with a fresh one or refreshed its heartbeat — NEVER unlink!
+      return { acquired: false }
+    }
+
+    try {
+      await unlink(lockPath)
+    } catch {
+      return { acquired: false }
+    }
+
+    // Immediately create our new main lock while STILL holding `.reclaim` so no peer can unlink it.
+    try {
+      const created = await createExclusiveLockFile(lockPath, callerToken)
+      return { acquired: true, dev: created.dev, ino: created.ino }
+    } catch {
+      return { acquired: false }
+    }
+  } finally {
+    if (reclaimIdentity) {
+      try {
+        if (await readLockTokenIdentity(reclaimPath, reclaimToken, reclaimIdentity.dev, reclaimIdentity.ino)) {
+          await unlink(reclaimPath)
+        }
+      } catch {
+        // Already removed or not owned
+      }
+    }
+  }
+}
+
 /**
  * Cross-Worker / cross-process exclusive file lock using `O_CREAT | O_EXCL | O_NOFOLLOW`
  * with:
  * - Active heartbeat refreshing lock `mtime` so slow writers are never misclassified stale (I4)
+ * - Atomic `.reclaim` mutex preventing concurrent stale-lock reclaimers from unlinking a fresh lock (I4)
  * - Token + `(dev, ino)` ownership verification before release & before atomic publish (I4)
  * - Strict deadline & backoff enforcement even if stale entry is an un-unlinkable directory (I4)
  */
@@ -318,7 +445,6 @@ async function withCrossProcessFileLock<T>(
   throwIfAborted(options.signal, 'Import config write')
   const lockPath = await ensureSafeWriteTarget(dshHome, importConfigLockFilePath(dshHome))
   const token = `${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`
-  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
   const timeoutMs = Math.max(50, options.timeoutMs ?? CROSS_PROCESS_LOCK_TIMEOUT_MS)
   const staleMs = Math.max(100, options.staleMs ?? CROSS_PROCESS_LOCK_STALE_MS)
   const heartbeatMs = Math.max(25, options.heartbeatMs ?? Math.min(2_000, Math.floor(staleMs / 3)))
@@ -332,20 +458,9 @@ async function withCrossProcessFileLock<T>(
   while (!acquired) {
     throwIfAborted(options.signal, 'Import config lock acquisition')
     try {
-      const fh = await open(lockPath, flags, 0o600)
-      try {
-        const now = Date.now()
-        await fh.writeFile(JSON.stringify({ token, pid: process.pid, createdAt: now, heartbeatAt: now }), 'utf8')
-        if (process.platform !== 'win32') {
-          await fh.chmod(0o600)
-        }
-        await fh.sync()
-        const st = await fh.stat({ bigint: true })
-        lockDev = st.dev
-        lockIno = st.ino
-      } finally {
-        await fh.close()
-      }
+      const created = await createExclusiveLockFile(lockPath, token)
+      lockDev = created.dev
+      lockIno = created.ino
       acquired = true
       break
     } catch (err) {
@@ -357,30 +472,31 @@ async function withCrossProcessFileLock<T>(
         throw err
       }
       // Inspect existing lock entry; NEVER busy-loop or skip deadline if entry is a directory or un-unlinkable.
-      let recoveredStaleFile = false
+      let retryImmediately = false
       try {
-        const lst = await lstat(lockPath)
+        const lst = await lstat(lockPath, { bigint: true })
         if (lst.isSymbolicLink()) {
           throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
         }
-        if (lst.isFile() && Date.now() - lst.mtimeMs > staleMs) {
-          try {
-            await unlink(lockPath)
-            recoveredStaleFile = true
-          } catch {
-            recoveredStaleFile = false
+        if (lst.isFile() && Date.now() - Number(lst.mtimeMs) > staleMs) {
+          const reclaimed = await tryAtomicReclaimStaleLock(lockPath, token, lst.dev, lst.ino, staleMs)
+          if (reclaimed.acquired) {
+            lockDev = reclaimed.dev
+            lockIno = reclaimed.ino
+            acquired = true
+            break
           }
         }
       } catch (statErr) {
         if (statErr instanceof SecurityError) throw statErr
         if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-          recoveredStaleFile = true
+          retryImmediately = true
         }
       }
       if (Date.now() >= deadline) {
         throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
       }
-      if (recoveredStaleFile) {
+      if (retryImmediately) {
         continue
       }
       attempt += 1
@@ -480,6 +596,70 @@ async function canonicalizeCustomSourcePath(
   }
 }
 
+async function neutralizeTamperedConfigPublish(
+  safePath: string,
+  tamperedDev: bigint,
+  tamperedIno: bigint,
+  previousValidBytes: Buffer | null,
+): Promise<void> {
+  // If a verified valid `import.json` existed prior to the tampered publish, restore it atomically
+  // with strict 0o600 permissions; otherwise unlink the forged file so a subsequent GET can NEVER
+  // adopt forged data or stay shadowed over a genuine legacy `session-import-dirs.json` (I3).
+  if (previousValidBytes !== null) {
+    const restoreTmp = `${safePath}.restore-${process.pid}-${randomBytes(6).toString('hex')}`
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+    let rfh: Awaited<ReturnType<typeof open>> | null = null
+    let restored = false
+    try {
+      rfh = await open(restoreTmp, flags, 0o600)
+      await rfh.writeFile(previousValidBytes)
+      if (process.platform !== 'win32') {
+        await rfh.chmod(0o600)
+      }
+      await rfh.sync()
+      const rStat = await rfh.stat({ bigint: true })
+      if (process.platform === 'win32') {
+        await rfh.close()
+        rfh = null
+      }
+      await rename(restoreTmp, safePath)
+      restored = true
+      const checkLst = await lstat(safePath, { bigint: true })
+      if (
+        !checkLst.isSymbolicLink()
+        && checkLst.isFile()
+        && checkLst.dev === rStat.dev
+        && checkLst.ino === rStat.ino
+        && (process.platform === 'win32' || (Number(checkLst.mode) & 0o777) === 0o600)
+      ) {
+        return
+      }
+    } catch {
+      // Fall through to strict unlink cleanup below
+    } finally {
+      if (rfh) {
+        try { await rfh.close() } catch { /* ignore */ }
+      }
+      if (!restored) {
+        try { await unlink(restoreTmp) } catch { /* ignore */ }
+      }
+    }
+  }
+
+  try {
+    const curLst = await lstat(safePath, { bigint: true })
+    if (
+      curLst.isSymbolicLink()
+      || (curLst.dev === tamperedDev && curLst.ino === tamperedIno)
+      || (process.platform !== 'win32' && (Number(curLst.mode) & 0o077) !== 0)
+    ) {
+      await unlink(safePath)
+    }
+  } catch {
+    // Ignore ENOENT / cleanup failure; caller still throws CONFIG_INTEGRITY_VIOLATION.
+  }
+}
+
 async function writeImportConfigAtomic(
   dshHome: string,
   data: ImportConfigFile,
@@ -506,6 +686,7 @@ async function writeImportConfigAtomic(
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
   let fh: Awaited<ReturnType<typeof open>> | null = null
   let renamed = false
+  let previousValidBytes: Buffer | null = null
   try {
     throwIfAborted(signal, 'Write import configuration')
     fh = await open(tmpPath, flags, 0o600)
@@ -548,6 +729,13 @@ async function writeImportConfigAtomic(
       if (targetLst.isSymbolicLink() || !targetLst.isFile()) {
         throw new SecurityError('SYMLINK_ESCAPE', 'Refusing to overwrite symlink or non-regular import configuration')
       }
+      // Snapshot the prior verified `import.json` bytes so we can cleanly restore it if a
+      // pre-rename tamper is detected immediately after `rename` (I3).
+      if (process.platform === 'win32' || (targetLst.mode & 0o077) === 0) {
+        previousValidBytes = await readFileBounded(safePath, MAX_IMPORT_CONFIG_BYTES, undefined, undefined, {
+          ...(signal ? { signal } : {}),
+        })
+      }
     } catch (targetErr) {
       if (targetErr instanceof SecurityError) throw targetErr
       if ((targetErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw targetErr
@@ -582,6 +770,7 @@ async function writeImportConfigAtomic(
 
     // Post-rename verification while `fh` is still open on POSIX closes the pre-rename swap window (I3):
     // if `tmpPath` was replaced with a forged file (e.g. 0o644) right before `rename`, `(dev, ino)` or mode mismatches!
+    // Immediately neutralize/restore the tampered target so a subsequent GET can NEVER adopt forged data.
     const publishedLst = await lstat(safePath, { bigint: true })
     if (
       publishedLst.isSymbolicLink()
@@ -590,6 +779,7 @@ async function writeImportConfigAtomic(
       || publishedLst.ino !== handleStat.ino
       || (process.platform !== 'win32' && (Number(publishedLst.mode) & 0o777) !== 0o600)
     ) {
+      await neutralizeTamperedConfigPublish(safePath, publishedLst.dev, publishedLst.ino, previousValidBytes)
       throw new SecurityError(
         'CONFIG_INTEGRITY_VIOLATION',
         'Published import configuration failed post-rename identity or permission verification',
@@ -667,6 +857,14 @@ async function readImportConfigFileStrict(filePath: string): Promise<ImportConfi
   const obj = parsed as Partial<ImportConfigFile> & { dirs?: unknown }
   if (obj.schemaVersion !== 1 || (!Array.isArray(obj.sources) && !Array.isArray(obj.dirs))) {
     throw new SecurityError('IMPORT_CONFIG_CORRUPT', 'Import configuration has unsupported schemaVersion or missing sources list')
+  }
+  // Defense-in-depth on POSIX: refuse to adopt a structurally valid `import.json` whose
+  // permissions grant group/other access (e.g. forged 0o644 replacement, I3).
+  if (process.platform !== 'win32' && (lst.mode & 0o077) !== 0) {
+    throw new SecurityError(
+      'CONFIG_INTEGRITY_VIOLATION',
+      'Refusing import configuration with insecure permissions (expected 0o600)',
+    )
   }
   const sources = parseSourceEntries(Array.isArray(obj.sources) ? obj.sources : obj.dirs)
   const preferences = sanitizePreferences(obj.preferences)
@@ -757,6 +955,7 @@ async function loadImportConfigUnlocked(
     readonly persistMigration: boolean
     readonly signal?: AbortSignal
     readonly verifyLockOwned?: () => Promise<boolean>
+    readonly onBeforeRename?: (tmpPath: string, targetPath: string) => Promise<void>
   },
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Load import configuration')
@@ -780,12 +979,20 @@ async function loadImportConfigUnlocked(
           ...(options.signal ? { signal: options.signal } : {}),
           expectedRevision: 0,
           ...(options.verifyLockOwned ? { verifyLockOwned: options.verifyLockOwned } : {}),
+          ...(options.onBeforeRename ? { onBeforeRename: options.onBeforeRename } : {}),
         })
       } catch (err) {
-        if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'IMPORT_CONFIG_TOO_LARGE')) {
+        // NEVER swallow SecurityError (CONFIG_INTEGRITY_VIOLATION, SYMLINK_ESCAPE, SCAN_ABORTED,
+        // IMPORT_CONFIG_TOO_LARGE, etc.) during migration (I3).
+        if (err instanceof SecurityError) {
           throw err
         }
-        // Non-fatal if dshHome is read-only during a pure scan; still return migrated entries in memory.
+        const code = (err as NodeJS.ErrnoException | null)?.code
+        if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+          // Non-fatal if dshHome is read-only during a pure scan; still return migrated entries in memory.
+          return migrated
+        }
+        throw err
       }
     }
     return migrated
@@ -797,7 +1004,11 @@ async function loadImportConfigUnlocked(
 /** Load `$DSH_HOME/import.json`, automatically migrating legacy `$DSH_HOME/session-import-dirs.json` if needed. */
 export async function loadImportConfig(
   dshHome: string,
-  options: { readonly signal?: AbortSignal; readonly lockOptions?: CrossProcessLockOptions } = {},
+  options: {
+    readonly signal?: AbortSignal
+    readonly lockOptions?: CrossProcessLockOptions
+    readonly onBeforeRename?: (tmpPath: string, targetPath: string) => Promise<void>
+  } = {},
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
@@ -819,12 +1030,16 @@ export async function loadImportConfig(
             persistMigration: true,
             verifyLockOwned,
             ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.onBeforeRename ? { onBeforeRename: options.onBeforeRename } : {}),
           }),
         { ...options.lockOptions, ...(options.signal ? { signal: options.signal } : {}) },
       )
     } catch (err) {
+      if (err instanceof SecurityError) {
+        throw err
+      }
       // If dshHome is read-only so lock file cannot be created, fall back to read-only in-memory migration
-      // while NEVER swallowing corruption/size/abort errors.
+      // while NEVER swallowing corruption/size/integrity/abort errors.
       const code = (err as NodeJS.ErrnoException | null)?.code
       if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
         return await loadImportConfigUnlocked(dshHome, { persistMigration: false, ...(options.signal ? { signal: options.signal } : {}) })

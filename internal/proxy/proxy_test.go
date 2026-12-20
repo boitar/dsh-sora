@@ -1185,9 +1185,25 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 		mu.Lock()
 		fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return filepath.Join(symAnc, "nested.json"), nil }
 		mu.Unlock()
-		symAncResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+		symAncResp, symAncBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
 		if symAncResp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("symlink-ancestor .json status = %d, want 400", symAncResp.StatusCode)
+			t.Fatalf("symlink-ancestor existing .json status = %d, want 400", symAncResp.StatusCode)
+		}
+		if symAncBody["error"] != "selected path must not traverse a symbolic link directory" {
+			t.Fatalf("symlink-ancestor existing .json error = %v, want symlink directory error", symAncBody["error"])
+		}
+
+		// Strictly top-down check: a non-existent leaf under a symlinked ancestor MUST return
+		// the exact same symlink-ancestor error without probing leaf existence.
+		mu.Lock()
+		fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return filepath.Join(symAnc, "does-not-exist.json"), nil }
+		mu.Unlock()
+		symAncMissingResp, symAncMissingBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+		if symAncMissingResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("symlink-ancestor missing .json status = %d, want 400", symAncMissingResp.StatusCode)
+		}
+		if symAncMissingBody["error"] != symAncBody["error"] {
+			t.Fatalf("symlink-ancestor error mismatch: existing=%v missing=%v", symAncBody["error"], symAncMissingBody["error"])
 		}
 
 		// 10. R2-02: native picker returning sibling filename with trailing newline (`data.JSON\n`)
