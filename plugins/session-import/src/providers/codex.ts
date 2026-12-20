@@ -17,6 +17,7 @@ import {
 import {
   getSafeAutoEnvPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
 import { normalizePathForCompare } from '../core/workspace-match.ts'
@@ -270,19 +271,24 @@ async function resolveCodexRootEntries(ctx: ProviderScanContext): Promise<Resolv
     return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const candidates: string[] = []
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
   const envCodexHome = getSafeAutoEnvPath(ctx.env, 'CODEX_HOME')
   if (envCodexHome) {
     candidates.push(join(envCodexHome, 'sessions'))
     candidates.push(join(envCodexHome, 'archived_sessions'))
-    const envHints = await readCodexConfigDirHints(join(envCodexHome, 'config.toml'), ctx.homeDir)
-    candidates.push(...envHints)
+    if (safeHomeDir) {
+      const envHints = await readCodexConfigDirHints(join(envCodexHome, 'config.toml'), safeHomeDir)
+      candidates.push(...envHints)
+    }
   }
 
-  const defaultCodexHome = join(ctx.homeDir, '.codex')
-  candidates.push(join(defaultCodexHome, 'sessions'))
-  candidates.push(join(defaultCodexHome, 'archived_sessions'))
-  const defaultHints = await readCodexConfigDirHints(join(defaultCodexHome, 'config.toml'), ctx.homeDir)
-  candidates.push(...defaultHints)
+  if (safeHomeDir) {
+    const defaultCodexHome = join(safeHomeDir, '.codex')
+    candidates.push(join(defaultCodexHome, 'sessions'))
+    candidates.push(join(defaultCodexHome, 'archived_sessions'))
+    const defaultHints = await readCodexConfigDirHints(join(defaultCodexHome, 'config.toml'), safeHomeDir)
+    candidates.push(...defaultHints)
+  }
 
   if (ctx.extraRootsBySource?.codex) candidates.push(...ctx.extraRootsBySource.codex)
 

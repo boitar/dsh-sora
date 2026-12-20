@@ -1451,7 +1451,17 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           if (err instanceof SecurityError) {
             const secStatus = err.code === 'IMPORT_CONFIG_TOO_LARGE'
               ? 413
-              : (err.code === 'IMPORT_CONFIG_UNREADABLE' || err.code === 'IMPORT_CONFIG_CORRUPT' ? 500 : 400)
+              : err.code === 'IMPORT_CONFIG_CONFLICT'
+                ? 409
+                : err.code === 'IMPORT_CONFIG_LOCK_TIMEOUT'
+                  ? 503
+                  : (
+                      err.code === 'IMPORT_CONFIG_UNREADABLE'
+                      || err.code === 'IMPORT_CONFIG_CORRUPT'
+                      || err.code === 'CONFIG_INTEGRITY_VIOLATION'
+                    )
+                    ? 500
+                    : 400
             sendJson(res, secStatus, { ok: false, code: err.code, error: err.message })
             return
           }
@@ -1577,7 +1587,17 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           if (err instanceof SecurityError) {
             const secStatus = err.code === 'IMPORT_CONFIG_TOO_LARGE'
               ? 413
-              : (err.code === 'IMPORT_CONFIG_UNREADABLE' || err.code === 'IMPORT_CONFIG_CORRUPT' ? 500 : 400)
+              : err.code === 'IMPORT_CONFIG_CONFLICT'
+                ? 409
+                : err.code === 'IMPORT_CONFIG_LOCK_TIMEOUT'
+                  ? 503
+                  : (
+                      err.code === 'IMPORT_CONFIG_UNREADABLE'
+                      || err.code === 'IMPORT_CONFIG_CORRUPT'
+                      || err.code === 'CONFIG_INTEGRITY_VIOLATION'
+                    )
+                    ? 500
+                    : 400
             return {
               status: secStatus,
               body: {

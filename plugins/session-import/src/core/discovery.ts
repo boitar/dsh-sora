@@ -20,6 +20,7 @@ import {
   getEnvCaseInsensitive,
   normalizeUserPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
 } from './security.ts'
 import type { SavedDirEntry } from './saved-dirs.ts'
 import type { ImportSourceId } from './types.ts'
@@ -65,7 +66,12 @@ export async function resolveSafeConfigPointer(
   const trimmed = rawPath.trim()
   if (trimmed.length === 0) return undefined
   if (trimmed.split(/[/\\]/).includes('..')) return undefined
-  const expanded = expandTildePath(trimmed, homeDir)
+  let expanded = trimmed
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    const safeHome = sanitizeAutoBaseDir(homeDir)
+    if (!safeHome) return undefined
+    expanded = expandTildePath(trimmed, safeHome)
+  }
   try {
     // Reject UNC, Win32 device paths, bare drives, and `..` traversal BEFORE any filesystem syscall.
     const cleaned = normalizeUserPath(expanded, { allowUnc: false, rejectTraversal: true })
@@ -82,13 +88,32 @@ export async function resolveSafeConfigPointer(
   }
 }
 
-/** Safely read a UTF-8 config file (< 1 MiB) using `O_NOFOLLOW` + `(dev, ino)` checks. */
+/**
+ * Safely read a UTF-8 L2 config file (< 1 MiB) after verifying every ancestor and
+ * leaf component is non-symlink & non-UNC (`allowUnc: false`, `rejectTraversal: true`)
+ * plus `O_NOFOLLOW` + `(dev, ino)` identity binding (B1 + B2 + I2).
+ */
 export async function readBoundedConfigText(
   filePath: string,
   maxBytes: number = MAX_CONFIG_FILE_BYTES,
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number; readonly deadlineAtMs?: number } = {},
 ): Promise<string | undefined> {
   try {
-    const buf = await readFileBounded(filePath, maxBytes)
+    const verified = await assertNoSymlinkComponents(filePath, {
+      allowUnc: false,
+      rejectTraversal: true,
+      expect: 'file',
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+    })
+    const expectedIdentity = verified.dev !== undefined && verified.ino !== undefined
+      ? { dev: verified.dev, ino: verified.ino }
+      : undefined
+    const buf = await readFileBounded(verified.canonicalPath, maxBytes, undefined, expectedIdentity, {
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+    })
     return buf.toString('utf8')
   } catch {
     return undefined

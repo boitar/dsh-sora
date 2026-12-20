@@ -1069,8 +1069,11 @@ func (s *Server) serveNativePicker(
 			writeJSONError(w, http.StatusInternalServerError, out.err.Error())
 			return
 		}
-		selected := strings.TrimSpace(out.path)
-		if selected == "" {
+		// Inspect raw picker path BEFORE any whitespace trimming so a filename
+		// carrying control characters (e.g. `data.JSON\n`) is rejected with 400
+		// instead of silently redirecting to a sibling `data.JSON` (R2-02).
+		rawSelected := out.path
+		if rawSelected == "" {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":        true,
 				"cancelled": true,
@@ -1079,8 +1082,16 @@ func (s *Server) serveNativePicker(
 			})
 			return
 		}
+		if hasControlChars(rawSelected) {
+			writeJSONError(w, http.StatusBadRequest, "selected path must not contain control characters")
+			return
+		}
+		if strings.TrimSpace(rawSelected) == "" {
+			writeJSONError(w, http.StatusBadRequest, "selected path is invalid")
+			return
+		}
 		if len(allowedExts) > 0 {
-			if err := validatePickedRegularFile(r.Context(), selected, allowedExts); err != nil {
+			if err := validatePickedRegularFile(r.Context(), rawSelected, allowedExts); err != nil {
 				if r.Context().Err() != nil {
 					return
 				}
@@ -1092,7 +1103,7 @@ func (s *Server) serveNativePicker(
 			"ok":        true,
 			"cancelled": false,
 			"canceled":  false,
-			"path":      selected,
+			"path":      rawSelected,
 		})
 	}
 }
@@ -1122,8 +1133,11 @@ func validatePickedRegularFile(ctx context.Context, selected string, allowedExts
 }
 
 func inspectRegularFileNoSymlink(targetPath string) error {
-	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
-	if cleaned == "" || cleaned == "." || strings.ContainsRune(cleaned, 0) {
+	if targetPath == "" || hasControlChars(targetPath) {
+		return errors.New("selected file path is invalid")
+	}
+	cleaned := filepath.Clean(targetPath)
+	if cleaned == "" || cleaned == "." || hasControlChars(cleaned) {
 		return errors.New("selected file path is invalid")
 	}
 	// Check leaf with Lstat first so directories (e.g. folder.json), symlinks,
@@ -1254,20 +1268,30 @@ func decodeStrictStringObject(r io.Reader, maxBytes int64, allowedKeys map[strin
 	return out, nil
 }
 
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func validatePickerTitle(title string) error {
 	if utf8.RuneCountInString(title) > maxPickerTitleRunes {
 		return errors.New("picker title exceeds maximum length")
 	}
-	for _, r := range title {
-		if r < 0x20 || r == 0x7f {
-			return errors.New("picker title must not contain control characters")
-		}
+	if hasControlChars(title) {
+		return errors.New("picker title must not contain control characters")
 	}
 	return nil
 }
 
-func matchesAllowedExtension(path string, allowedExts []string) bool {
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(strings.TrimSpace(path))), ".")
+func matchesAllowedExtension(rawPath string, allowedExts []string) bool {
+	if rawPath == "" || hasControlChars(rawPath) {
+		return false
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(rawPath)), ".")
 	if ext == "" {
 		return false
 	}

@@ -20,7 +20,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { lstat, open, realpath, rename, unlink } from 'node:fs/promises'
+import { lstat, open, realpath, rename, unlink, utimes } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { formatSafeJsonParseError } from './parsers.ts'
 import {
@@ -252,32 +252,97 @@ async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+export interface CrossProcessLockOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly staleMs?: number
+  readonly heartbeatMs?: number
+}
+
+export interface ConfigWriteHookOptions {
+  /** Test-only hook invoked after final pre-rename identity checks and immediately before `rename`. */
+  readonly onBeforeRename?: (tmpPath: string, targetPath: string) => Promise<void>
+}
+
+class ConfigWriteConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ConfigWriteConflictError'
+  }
+}
+
+async function readLockTokenIdentity(
+  lockPath: string,
+  expectedToken: string,
+  expectedDev: bigint,
+  expectedIno: bigint,
+): Promise<boolean> {
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+  let fh: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fh = await open(lockPath, fsConstants.O_RDONLY | noFollowFlag)
+    const st = await fh.stat({ bigint: true })
+    if (!st.isFile() || st.dev !== expectedDev || st.ino !== expectedIno || st.size > 4096n) {
+      return false
+    }
+    const buf = Buffer.allocUnsafe(Number(st.size))
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
+    const raw = buf.subarray(0, bytesRead).toString('utf8').trim()
+    try {
+      const parsed = JSON.parse(raw) as { token?: unknown }
+      return parsed?.token === expectedToken
+    } catch {
+      return raw === expectedToken
+    }
+  } catch {
+    return false
+  } finally {
+    if (fh) {
+      try { await fh.close() } catch { /* ignore */ }
+    }
+  }
+}
+
 /**
  * Cross-Worker / cross-process exclusive file lock using `O_CREAT | O_EXCL | O_NOFOLLOW`
- * with stale lock recovery and jittered backoff retry (I4).
+ * with:
+ * - Active heartbeat refreshing lock `mtime` so slow writers are never misclassified stale (I4)
+ * - Token + `(dev, ino)` ownership verification before release & before atomic publish (I4)
+ * - Strict deadline & backoff enforcement even if stale entry is an un-unlinkable directory (I4)
  */
 async function withCrossProcessFileLock<T>(
   dshHome: string,
-  fn: () => Promise<T>,
-  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+  fn: (verifyLockOwned: () => Promise<boolean>) => Promise<T>,
+  options: CrossProcessLockOptions = {},
 ): Promise<T> {
   throwIfAborted(options.signal, 'Import config write')
   const lockPath = await ensureSafeWriteTarget(dshHome, importConfigLockFilePath(dshHome))
   const token = `${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
-  const deadline = Date.now() + Math.max(100, options.timeoutMs ?? CROSS_PROCESS_LOCK_TIMEOUT_MS)
+  const timeoutMs = Math.max(50, options.timeoutMs ?? CROSS_PROCESS_LOCK_TIMEOUT_MS)
+  const staleMs = Math.max(100, options.staleMs ?? CROSS_PROCESS_LOCK_STALE_MS)
+  const heartbeatMs = Math.max(25, options.heartbeatMs ?? Math.min(2_000, Math.floor(staleMs / 3)))
+  const deadline = Date.now() + timeoutMs
 
   let acquired = false
+  let lockDev = 0n
+  let lockIno = 0n
   let attempt = 0
+
   while (!acquired) {
     throwIfAborted(options.signal, 'Import config lock acquisition')
     try {
       const fh = await open(lockPath, flags, 0o600)
       try {
-        await fh.writeFile(token, 'utf8')
+        const now = Date.now()
+        await fh.writeFile(JSON.stringify({ token, pid: process.pid, createdAt: now, heartbeatAt: now }), 'utf8')
         if (process.platform !== 'win32') {
           await fh.chmod(0o600)
         }
+        await fh.sync()
+        const st = await fh.stat({ bigint: true })
+        lockDev = st.dev
+        lockIno = st.ino
       } finally {
         await fh.close()
       }
@@ -291,41 +356,73 @@ async function withCrossProcessFileLock<T>(
       if (code !== 'EEXIST') {
         throw err
       }
-      // Check for symlink or stale lock file left behind by a crashed process
+      // Inspect existing lock entry; NEVER busy-loop or skip deadline if entry is a directory or un-unlinkable.
+      let recoveredStaleFile = false
       try {
         const lst = await lstat(lockPath)
         if (lst.isSymbolicLink()) {
           throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
         }
-        if (Date.now() - lst.mtimeMs > CROSS_PROCESS_LOCK_STALE_MS) {
-          try { await unlink(lockPath) } catch { /* race with another worker */ }
-          continue
+        if (lst.isFile() && Date.now() - lst.mtimeMs > staleMs) {
+          try {
+            await unlink(lockPath)
+            recoveredStaleFile = true
+          } catch {
+            recoveredStaleFile = false
+          }
         }
       } catch (statErr) {
         if (statErr instanceof SecurityError) throw statErr
         if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-          continue
+          recoveredStaleFile = true
         }
       }
       if (Date.now() >= deadline) {
         throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
       }
+      if (recoveredStaleFile) {
+        continue
+      }
       attempt += 1
-      const backoff = Math.min(80, 8 + attempt * 4 + Math.floor(Math.random() * 12))
+      const remaining = Math.max(1, deadline - Date.now())
+      const backoff = Math.min(remaining, Math.min(80, 8 + attempt * 4 + Math.floor(Math.random() * 12)))
       await sleepWithAbort(backoff, options.signal)
     }
   }
 
+  const verifyLockOwned = async (): Promise<boolean> =>
+    await readLockTokenIdentity(lockPath, token, lockDev, lockIno)
+
+  let heartbeatBusy = false
+  const heartbeatTimer = setInterval(() => {
+    if (heartbeatBusy) return
+    heartbeatBusy = true
+    void (async () => {
+      try {
+        const lst = await lstat(lockPath, { bigint: true })
+        if (!lst.isSymbolicLink() && lst.isFile() && lst.dev === lockDev && lst.ino === lockIno) {
+          const nowDate = new Date()
+          await utimes(lockPath, nowDate, nowDate)
+        }
+      } catch {
+        // Best-effort heartbeat; ownership check before publish handles lost lock cleanly.
+      } finally {
+        heartbeatBusy = false
+      }
+    })()
+  }, heartbeatMs)
+  if (typeof heartbeatTimer.unref === 'function') heartbeatTimer.unref()
+
   try {
-    return await fn()
+    return await fn(verifyLockOwned)
   } finally {
+    clearInterval(heartbeatTimer)
     try {
-      const lst = await lstat(lockPath)
-      if (!lst.isSymbolicLink() && lst.isFile()) {
+      if (await verifyLockOwned()) {
         await unlink(lockPath)
       }
     } catch {
-      // Already removed or inaccessible
+      // Already removed or no longer owned by us
     }
   }
 }
@@ -386,8 +483,14 @@ async function canonicalizeCustomSourcePath(
 async function writeImportConfigAtomic(
   dshHome: string,
   data: ImportConfigFile,
-  signal?: AbortSignal,
+  options: {
+    readonly signal?: AbortSignal
+    readonly expectedRevision?: number
+    readonly verifyLockOwned?: () => Promise<boolean>
+    readonly onBeforeRename?: (tmpPath: string, targetPath: string) => Promise<void>
+  } = {},
 ): Promise<void> {
+  const signal = options.signal
   throwIfAborted(signal, 'Write import configuration')
   const payload = `${JSON.stringify(data, null, 2)}\n`
   const payloadBytes = Buffer.byteLength(payload, 'utf8')
@@ -402,6 +505,7 @@ async function writeImportConfigAtomic(
   const tmpPath = `${safePath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
   let fh: Awaited<ReturnType<typeof open>> | null = null
+  let renamed = false
   try {
     throwIfAborted(signal, 'Write import configuration')
     fh = await open(tmpPath, flags, 0o600)
@@ -412,15 +516,27 @@ async function writeImportConfigAtomic(
     }
     await fh.sync()
     const handleStat = await fh.stat({ bigint: true })
-    await fh.close()
-    fh = null
+
+    // On POSIX, keep `fh` open across `rename` + post-rename verification so the kernel pins
+    // `(handleStat.dev, handleStat.ino)` and no replacement file can ever reuse that inode (I3).
+    // On Windows, close before `rename` because renaming an open handle fails with EPERM/EBUSY.
+    if (process.platform === 'win32') {
+      await fh.close()
+      fh = null
+    }
 
     // Aborted signal must never commit the staged file to disk (I2).
     throwIfAborted(signal, 'Write import configuration')
 
     // Re-verify tmp file identity `(dev, ino)` plus non-symlink parent & target before atomic rename (I3).
     const tmpLst = await lstat(tmpPath, { bigint: true })
-    if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || tmpLst.dev !== handleStat.dev || tmpLst.ino !== handleStat.ino) {
+    if (
+      tmpLst.isSymbolicLink()
+      || !tmpLst.isFile()
+      || tmpLst.dev !== handleStat.dev
+      || tmpLst.ino !== handleStat.ino
+      || (process.platform !== 'win32' && (Number(tmpLst.mode) & 0o777) !== 0o600)
+    ) {
       throw new SecurityError('SYMLINK_ESCAPE', 'Temporary import config file identity changed before rename')
     }
     const parentLst = await lstat(dirname(safePath))
@@ -437,13 +553,57 @@ async function writeImportConfigAtomic(
       if ((targetErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw targetErr
     }
 
+    // CAS ownership + revision check right before publish prevents a slow writer from clobbering a newer commit (I4).
+    if (options.verifyLockOwned) {
+      const stillOwned = await options.verifyLockOwned()
+      if (!stillOwned) {
+        throw new ConfigWriteConflictError('Import configuration lock ownership lost before rename')
+      }
+    }
+    if (options.expectedRevision !== undefined) {
+      const onDisk = await readImportConfigFileStrict(safePath)
+      const diskRev = onDisk ? onDisk.revision : 0
+      if (diskRev !== options.expectedRevision) {
+        throw new ConfigWriteConflictError(
+          `Import configuration revision changed before publish (expected ${options.expectedRevision}, found ${diskRev})`,
+        )
+      }
+    }
+
+    if (options.onBeforeRename) {
+      await options.onBeforeRename(tmpPath, safePath)
+    }
+
+    // Final synchronous abort check immediately adjacent to `rename` (I2).
+    throwIfAborted(signal, 'Write import configuration')
+
     await rename(tmpPath, safePath)
+    renamed = true
+
+    // Post-rename verification while `fh` is still open on POSIX closes the pre-rename swap window (I3):
+    // if `tmpPath` was replaced with a forged file (e.g. 0o644) right before `rename`, `(dev, ino)` or mode mismatches!
+    const publishedLst = await lstat(safePath, { bigint: true })
+    if (
+      publishedLst.isSymbolicLink()
+      || !publishedLst.isFile()
+      || publishedLst.dev !== handleStat.dev
+      || publishedLst.ino !== handleStat.ino
+      || (process.platform !== 'win32' && (Number(publishedLst.mode) & 0o777) !== 0o600)
+    ) {
+      throw new SecurityError(
+        'CONFIG_INTEGRITY_VIOLATION',
+        'Published import configuration failed post-rename identity or permission verification',
+      )
+    }
   } catch (err) {
+    if (!renamed) {
+      try { await unlink(tmpPath) } catch { /* ignore */ }
+    }
+    throw err
+  } finally {
     if (fh) {
       try { await fh.close() } catch { /* ignore */ }
     }
-    try { await unlink(tmpPath) } catch { /* ignore */ }
-    throw err
   }
 }
 
@@ -593,7 +753,11 @@ async function fileExistsStrict(filePath: string): Promise<boolean> {
  */
 async function loadImportConfigUnlocked(
   dshHome: string,
-  options: { readonly persistMigration: boolean; readonly signal?: AbortSignal },
+  options: {
+    readonly persistMigration: boolean
+    readonly signal?: AbortSignal
+    readonly verifyLockOwned?: () => Promise<boolean>
+  },
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
@@ -612,7 +776,11 @@ async function loadImportConfigUnlocked(
     }
     if (options.persistMigration) {
       try {
-        await writeImportConfigAtomic(dshHome, migrated, options.signal)
+        await writeImportConfigAtomic(dshHome, migrated, {
+          ...(options.signal ? { signal: options.signal } : {}),
+          expectedRevision: 0,
+          ...(options.verifyLockOwned ? { verifyLockOwned: options.verifyLockOwned } : {}),
+        })
       } catch (err) {
         if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'IMPORT_CONFIG_TOO_LARGE')) {
           throw err
@@ -629,7 +797,7 @@ async function loadImportConfigUnlocked(
 /** Load `$DSH_HOME/import.json`, automatically migrating legacy `$DSH_HOME/session-import-dirs.json` if needed. */
 export async function loadImportConfig(
   dshHome: string,
-  options: { readonly signal?: AbortSignal } = {},
+  options: { readonly signal?: AbortSignal; readonly lockOptions?: CrossProcessLockOptions } = {},
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
@@ -646,8 +814,13 @@ export async function loadImportConfig(
     try {
       return await withCrossProcessFileLock(
         dshHome,
-        () => loadImportConfigUnlocked(dshHome, { persistMigration: true, ...(options.signal ? { signal: options.signal } : {}) }),
-        options,
+        (verifyLockOwned) =>
+          loadImportConfigUnlocked(dshHome, {
+            persistMigration: true,
+            verifyLockOwned,
+            ...(options.signal ? { signal: options.signal } : {}),
+          }),
+        { ...options.lockOptions, ...(options.signal ? { signal: options.signal } : {}) },
       )
     } catch (err) {
       // If dshHome is read-only so lock file cannot be created, fall back to read-only in-memory migration
@@ -664,33 +837,61 @@ export async function loadImportConfig(
 export async function updateImportConfigLocked(
   dshHome: string,
   mutator: (current: ImportConfigFile) => ImportConfigFile | Promise<ImportConfigFile>,
-  options: { readonly signal?: AbortSignal } = {},
+  options: {
+    readonly signal?: AbortSignal
+    readonly lockOptions?: CrossProcessLockOptions
+    readonly onBeforeRename?: (tmpPath: string, targetPath: string) => Promise<void>
+  } = {},
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Update import configuration')
   const lockKey = `import-config:${resolve(importConfigFilePath(dshHome))}`
-  return await withPathLock(lockKey, async () =>
-    await withCrossProcessFileLock(
-      dshHome,
-      async () => {
-        throwIfAborted(options.signal, 'Update import configuration')
-        const current = await loadImportConfigUnlocked(dshHome, {
-          persistMigration: false,
-          ...(options.signal ? { signal: options.signal } : {}),
-        })
-        const next = await mutator(current)
-        throwIfAborted(options.signal, 'Update import configuration')
-        const normalized: ImportConfigFile = {
-          schemaVersion: 1,
-          revision: Math.max(current.revision, sanitizeRevision(next.revision)) + 1,
-          sources: next.sources.slice(0, MAX_CUSTOM_SOURCES),
-          preferences: sanitizePreferences(next.preferences),
+  const MAX_CAS_RETRIES = 6
+  return await withPathLock(lockKey, async () => {
+    for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
+      throwIfAborted(options.signal, 'Update import configuration')
+      try {
+        return await withCrossProcessFileLock(
+          dshHome,
+          async (verifyLockOwned) => {
+            throwIfAborted(options.signal, 'Update import configuration')
+            const configPath = importConfigFilePath(dshHome)
+            const diskBefore = await readImportConfigFileStrict(configPath)
+            const expectedDiskRevision = diskBefore ? diskBefore.revision : 0
+            const current = diskBefore ?? (await loadImportConfigUnlocked(dshHome, {
+              persistMigration: false,
+              ...(options.signal ? { signal: options.signal } : {}),
+            }))
+            const next = await mutator(current)
+            throwIfAborted(options.signal, 'Update import configuration')
+            const normalized: ImportConfigFile = {
+              schemaVersion: 1,
+              revision: Math.max(current.revision, sanitizeRevision(next.revision)) + 1,
+              sources: next.sources.slice(0, MAX_CUSTOM_SOURCES),
+              preferences: sanitizePreferences(next.preferences),
+            }
+            await writeImportConfigAtomic(dshHome, normalized, {
+              ...(options.signal ? { signal: options.signal } : {}),
+              expectedRevision: expectedDiskRevision,
+              verifyLockOwned,
+              ...(options.onBeforeRename ? { onBeforeRename: options.onBeforeRename } : {}),
+            })
+            return normalized
+          },
+          { ...options.lockOptions, ...(options.signal ? { signal: options.signal } : {}) },
+        )
+      } catch (err) {
+        if (err instanceof ConfigWriteConflictError && attempt + 1 < MAX_CAS_RETRIES) {
+          await sleepWithAbort(10 + Math.floor(Math.random() * 15), options.signal)
+          continue
         }
-        await writeImportConfigAtomic(dshHome, normalized, options.signal)
-        return normalized
-      },
-      options,
-    ),
-  )
+        if (err instanceof ConfigWriteConflictError) {
+          throw new SecurityError('IMPORT_CONFIG_CONFLICT', err.message)
+        }
+        throw err
+      }
+    }
+    throw new SecurityError('IMPORT_CONFIG_CONFLICT', 'Exceeded retry budget while updating import configuration')
+  })
 }
 
 export async function upsertCustomSource(

@@ -36,6 +36,7 @@ import {
   normalizeUserPath,
   readFileBounded,
   runWithTimeoutAndAbort,
+  sanitizeAutoBaseDir,
   withPathLock,
 } from './security.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
@@ -504,25 +505,40 @@ export async function copyDirSafely(
 
 async function measureSkillDirSafe(
   srcDir: string,
+  options: { readonly signal?: AbortSignal; readonly deadlineAtMs?: number } = {},
 ): Promise<{ readonly ok: boolean; readonly fileCount: number; readonly totalBytes: number; readonly error?: string }> {
   let fileCount = 0
   let totalBytes = 0
+  const checkBudget = (): void => {
+    if (options.signal?.aborted) {
+      throw new SecurityError('SCAN_ABORTED', 'Skill scan cancelled')
+    }
+    if (options.deadlineAtMs !== undefined && Date.now() >= options.deadlineAtMs) {
+      throw new SecurityError('NETWORK_TIMEOUT', 'Skill scan timed out')
+    }
+  }
   try {
+    checkBudget()
     const srcLst = await lstat(srcDir)
+    checkBudget()
     if (srcLst.isSymbolicLink() || !srcLst.isDirectory()) {
       return { ok: false, fileCount: 0, totalBytes: 0, error: 'symlink_or_not_dir' }
     }
     const visit = async (dir: string, depth: number): Promise<void> => {
+      checkBudget()
       if (depth > MAX_SKILL_DEPTH) {
         throw new SecurityError('SKILL_DEPTH_LIMIT', `Skill exceeds max depth ${MAX_SKILL_DEPTH}`)
       }
       const entries = await readdir(dir, { withFileTypes: true })
+      checkBudget()
       for (const entry of entries) {
+        checkBudget()
         if (!isSafePathEntryName(entry.name)) {
           throw new SecurityError('UNSAFE_FILENAME', `Unsafe filename: ${entry.name}`)
         }
         const full = join(dir, entry.name)
         const lst = await lstat(full)
+        checkBudget()
         if (lst.isSymbolicLink()) {
           throw new SecurityError('SYMLINK_ESCAPE', `Contains symlink: ${entry.name}`)
         }
@@ -551,6 +567,9 @@ async function measureSkillDirSafe(
     await visit(srcDir, 0)
     return { ok: true, fileCount, totalBytes }
   } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      throw err
+    }
     return {
       ok: false,
       fileCount,
@@ -616,8 +635,9 @@ export class SkillImportManager {
     checkAborted()
 
     const homeDir = options.homeDir ?? homedir()
+    const safeHomeDir = sanitizeAutoBaseDir(homeDir)
     const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
+    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? (safeHomeDir ? join(safeHomeDir, '.dsh') : join(homedir(), '.dsh'))
     const warnings: SkillScanWarning[] = []
     const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
     const scanDeadlineAt = Date.now() + (
@@ -625,6 +645,12 @@ export class SkillImportManager {
         ? Math.max(options.networkProbeTimeoutMs, 1)
         : DEFAULT_WALK_DEADLINE_MS
     )
+    const checkBudget = (): void => {
+      checkAborted()
+      if (Date.now() >= scanDeadlineAt) {
+        throw new SecurityError('NETWORK_TIMEOUT', 'Skill scan exceeded timeout budget')
+      }
+    }
 
     const targetSkillsDir = join(dshHome, 'skills')
     const existingTargetNames = new Set<string>()
@@ -638,7 +664,7 @@ export class SkillImportManager {
     }
 
     // Native `~/.agents/skills` and `$DSH_AGENTS_HOME/skills` roots (already natively loaded by DSH)
-    const nativeAgentsCandidates: string[] = [join(homeDir, '.agents', 'skills')]
+    const nativeAgentsCandidates: string[] = safeHomeDir ? [join(safeHomeDir, '.agents', 'skills')] : []
     const dshAgentsHome = getSafeAutoEnvPath(env, 'DSH_AGENTS_HOME')
     if (dshAgentsHome) nativeAgentsCandidates.push(join(dshAgentsHome, 'skills'))
     const nativeAgentsRoots = await dedupExistingRealDirs(nativeAgentsCandidates, {
@@ -687,32 +713,32 @@ export class SkillImportManager {
           source: 'claude-code',
           candidates: [
             ...(claudeCfgEnv ? [join(claudeCfgEnv, 'skills')] : []),
-            join(homeDir, '.claude', 'skills'),
+            ...(safeHomeDir ? [join(safeHomeDir, '.claude', 'skills')] : []),
           ],
         },
         {
           source: 'codex',
           candidates: [
             ...(codexHomeEnv ? [join(codexHomeEnv, 'skills')] : []),
-            join(homeDir, '.codex', 'skills'),
+            ...(safeHomeDir ? [join(safeHomeDir, '.codex', 'skills')] : []),
           ],
         },
         {
           source: 'cursor',
-          candidates: [join(homeDir, '.cursor', 'skills')],
+          candidates: safeHomeDir ? [join(safeHomeDir, '.cursor', 'skills')] : [],
         },
         {
           source: 'opencode',
           candidates: [
             ...(xdgCfgEnv ? [join(xdgCfgEnv, 'opencode', 'skills')] : []),
-            join(homeDir, '.config', 'opencode', 'skills'),
+            ...(safeHomeDir ? [join(safeHomeDir, '.config', 'opencode', 'skills')] : []),
           ],
         },
         {
           source: 'pi',
           candidates: [
             ...(piAgentEnv ? [join(piAgentEnv, 'skills')] : []),
-            join(homeDir, '.pi', 'agent', 'skills'),
+            ...(safeHomeDir ? [join(safeHomeDir, '.pi', 'agent', 'skills')] : []),
           ],
         },
         {
@@ -720,14 +746,18 @@ export class SkillImportManager {
           candidates: [
             ...(ompAgentEnv ? [join(ompAgentEnv, 'skills')] : []),
             ...(ompCfgEnv ? [join(ompCfgEnv, 'agent', 'skills')] : []),
-            join(homeDir, '.omp', 'agent', 'skills'),
-            join(homeDir, '.omp', 'managed-skills'),
-            ...(await listOmpProfileDirs(join(homeDir, '.omp'))).map((p) => join(p, 'agent', 'skills')),
+            ...(safeHomeDir
+              ? [
+                  join(safeHomeDir, '.omp', 'agent', 'skills'),
+                  join(safeHomeDir, '.omp', 'managed-skills'),
+                  ...(await listOmpProfileDirs(join(safeHomeDir, '.omp'))).map((p) => join(p, 'agent', 'skills')),
+                ]
+              : []),
           ],
         },
         {
           source: 'antigravity',
-          candidates: [join(homeDir, '.gemini', 'antigravity', 'skills')],
+          candidates: safeHomeDir ? [join(safeHomeDir, '.gemini', 'antigravity', 'skills')] : [],
         },
       ]
 
@@ -795,7 +825,7 @@ export class SkillImportManager {
       skillDir: string,
       isNativeAgents: boolean,
     ): Promise<void> => {
-      checkAborted()
+      checkBudget()
       const dirKey = normalizePathForCompare(skillDir)
       if (seenSkillDirs.has(dirKey)) return
       seenSkillDirs.add(dirKey)
@@ -803,16 +833,25 @@ export class SkillImportManager {
       const skillMdPath = join(skillDir, 'SKILL.md')
       let mdBuf: Buffer
       try {
-        mdBuf = await readFileBounded(skillMdPath, MAX_SKILL_SINGLE_FILE_BYTES, skillDir)
-      } catch {
+        mdBuf = await readFileBounded(skillMdPath, MAX_SKILL_SINGLE_FILE_BYTES, skillDir, undefined, {
+          ...(options.signal ? { signal: options.signal } : {}),
+          deadlineAtMs: scanDeadlineAt,
+        })
+      } catch (err) {
+        if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+          throw err
+        }
         return
       }
-      checkAborted()
+      checkBudget()
 
       const fallbackDirName = basename(skillDir)
       const norm = normalizeSkillFrontmatter(mdBuf.toString('utf8'), fallbackDirName)
-      const measured = await measureSkillDirSafe(skillDir)
-      checkAborted()
+      const measured = await measureSkillDirSafe(skillDir, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        deadlineAtMs: scanDeadlineAt,
+      })
+      checkBudget()
 
       const itemId = `sk-${createHash('sha256').update(`${source}:${dirKey}`).digest('hex').slice(0, 14)}`
       let status: SkillItemStatus
@@ -863,8 +902,16 @@ export class SkillImportManager {
       })
     }
 
+    let skillScanTimedOut = false
     for (const root of rootsToScan) {
       checkAborted()
+      if (skillScanTimedOut || Date.now() >= scanDeadlineAt) {
+        if (!skillScanTimedOut) {
+          warnings.push({ source: root.source, path: root.dir, message: 'Skill scan exceeded timeout budget' })
+          skillScanTimedOut = true
+        }
+        break
+      }
       // Check if root itself is a skill directory containing SKILL.md
       try {
         const directMd = await runWithTimeoutAndAbort(
@@ -882,6 +929,11 @@ export class SkillImportManager {
         }
       } catch (err) {
         if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          warnings.push({ source: root.source, path: root.dir, message: err.message })
+          skillScanTimedOut = true
+          break
+        }
         // Not a direct skill dir; enumerate children
       }
 
@@ -903,23 +955,60 @@ export class SkillImportManager {
           path: root.dir,
           message: err instanceof Error ? err.message : String(err),
         })
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          skillScanTimedOut = true
+          break
+        }
         continue
       }
 
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
         checkAborted()
+        if (Date.now() >= scanDeadlineAt) {
+          warnings.push({ source: root.source, path: root.dir, message: 'Skill scan exceeded timeout budget' })
+          skillScanTimedOut = true
+          break
+        }
         if (entry.name.startsWith('.') || !isSafePathEntryName(entry.name)) continue
         const childPath = join(root.dir, entry.name)
         try {
-          const lst = await lstat(childPath)
+          const lst = await runWithTimeoutAndAbort(
+            async () => await lstat(childPath),
+            {
+              timeoutMs: probeTimeoutMs,
+              deadlineAtMs: scanDeadlineAt,
+              ...(options.signal ? { signal: options.signal } : {}),
+              label: `Inspect skill entry (${childPath})`,
+            },
+          )
+          checkBudget()
           if (lst.isSymbolicLink() || !lst.isDirectory()) continue
-          const realChild = normalizeUserPath(await realpath(childPath), {
+          const realRaw = await runWithTimeoutAndAbort(
+            async () => await realpath(childPath),
+            {
+              timeoutMs: probeTimeoutMs,
+              deadlineAtMs: scanDeadlineAt,
+              ...(options.signal ? { signal: options.signal } : {}),
+              label: `Resolve skill entry (${childPath})`,
+            },
+          )
+          checkBudget()
+          const realChild = normalizeUserPath(realRaw, {
             allowUnc: root.allowUnc,
             rejectTraversal: true,
           })
           await inspectSkillDirectory(root.source, realChild, root.isNativeAgents)
         } catch (err) {
           if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+          if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+            warnings.push({
+              source: root.source,
+              path: childPath,
+              message: err.message,
+            })
+            skillScanTimedOut = true
+            break
+          }
           continue
         }
       }

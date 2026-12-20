@@ -394,7 +394,7 @@ export class SessionImportEngine {
         env: plainEnv,
         platform,
         sources: activeSourceIds,
-        ...(safeCustomDir ? { customDir: safeCustomDir } : {}),
+        ...(safeCustomDir ? { customDir: safeCustomDir, customDirAlreadyVerified: true } : {}),
         extraRootsBySource,
         sharedExtraRoots,
         activeSessionIds: [...existingTargetIds],

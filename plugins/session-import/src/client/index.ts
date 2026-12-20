@@ -1564,6 +1564,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const presetEpochRef = React.useRef<number>(0)
     const settlePresetRef = React.useRef<SettlePresetId>('7d')
     const [undoError, setUndoError] = React.useState<string | null>(null)
+    const sourcesHydratedRef = React.useRef<boolean>(false)
+    const dirtyPrefKeysRef = React.useRef<Set<keyof ImportUserPreferences>>(new Set())
 
     const getFetch = (): typeof fetch | undefined =>
       (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
@@ -1670,47 +1672,68 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         readonly dirs?: SavedDirEntry[]
         readonly preferences?: ImportUserPreferences
       },
-      options: { readonly applyPreferences?: boolean } = {},
+      options: { readonly applyPreferences?: boolean; readonly isInitialHydration?: boolean } = {},
     ) => {
       if (!mountedRef.current) return
-      if (typeof data.revision === 'number' && Number.isFinite(data.revision)) {
-        if (data.revision < configRevisionRef.current) return
-        configRevisionRef.current = data.revision
+      const incomingRev = typeof data.revision === 'number' && Number.isFinite(data.revision)
+        ? data.revision
+        : undefined
+      const isStaleRevision = incomingRev !== undefined && incomingRev < configRevisionRef.current
+
+      // Separate `sources` hydration from local dirty `preferences` (R2-01):
+      // - Never roll back `configRevisionRef` on an older revision;
+      // - If initial GET arrives AFTER a preference POST (rev 5 < rev 6) while `sources`
+      //   have not yet been hydrated, still hydrate `sources` so the list never ends up empty;
+      // - Never overwrite any preference field the user has already edited locally (`dirtyPrefKeysRef`).
+      if (!isStaleRevision && incomingRev !== undefined) {
+        configRevisionRef.current = incomingRev
       }
-      if (Array.isArray(data.sources)) {
-        setCustomSources(data.sources)
-        setSavedDirs(toSavedDirEntries(data.sources))
-      } else if (Array.isArray(data.dirs)) {
-        setSavedDirs(data.dirs)
-        setCustomSources(
-          data.dirs.map((d) => ({
-            id: `dir-${d.path}`,
-            kind: d.kind === 'mcp-file' ? 'mcp-file' : 'directory',
-            displayPath: d.displayPath ?? d.path,
-            canonicalPath: d.canonicalPath ?? d.path,
-            path: d.path,
-            addedAt: d.addedAt,
-            ...(d.label ? { label: d.label } : {}),
-            enabled: d.enabled,
-            ...(d.isNetworkPath ? { isNetworkPath: true } : {}),
-          })),
-        )
+
+      const shouldApplySources = !isStaleRevision || (Boolean(options.isInitialHydration) && !sourcesHydratedRef.current)
+      if (shouldApplySources) {
+        if (Array.isArray(data.sources)) {
+          sourcesHydratedRef.current = true
+          setCustomSources(data.sources)
+          setSavedDirs(toSavedDirEntries(data.sources))
+        } else if (Array.isArray(data.dirs)) {
+          sourcesHydratedRef.current = true
+          setSavedDirs(data.dirs)
+          setCustomSources(
+            data.dirs.map((d) => ({
+              id: `dir-${d.path}`,
+              kind: d.kind === 'mcp-file' ? 'mcp-file' : 'directory',
+              displayPath: d.displayPath ?? d.path,
+              canonicalPath: d.canonicalPath ?? d.path,
+              path: d.path,
+              addedAt: d.addedAt,
+              ...(d.label ? { label: d.label } : {}),
+              enabled: d.enabled,
+              ...(d.isNetworkPath ? { isNetworkPath: true } : {}),
+            })),
+          )
+        }
       }
+
       if (options.applyPreferences && data.preferences && typeof data.preferences === 'object') {
         const p = data.preferences
-        if (p.settlePreset) {
+        const dirty = dirtyPrefKeysRef.current
+        if (p.settlePreset && !dirty.has('settlePreset')) {
           settlePresetRef.current = p.settlePreset
           setSettlePreset(p.settlePreset)
         }
-        if (typeof p.customSettleDays === 'number' && Number.isFinite(p.customSettleDays)) {
+        if (typeof p.customSettleDays === 'number' && Number.isFinite(p.customSettleDays) && !dirty.has('customSettleDays')) {
           setCustomDaysValue(p.customSettleDays)
           setCustomDaysInput(String(p.customSettleDays))
         }
-        if (p.sessionViewMode === 'grouped' || p.sessionViewMode === 'flat') {
+        if ((p.sessionViewMode === 'grouped' || p.sessionViewMode === 'flat') && !dirty.has('sessionViewMode')) {
           setViewMode(p.sessionViewMode)
         }
-        if (p.skillConflictAction) setSkillDefaultConflict(p.skillConflictAction)
-        if (p.mcpConflictAction) setMcpDefaultConflict(p.mcpConflictAction)
+        if (p.skillConflictAction && !dirty.has('skillConflictAction')) {
+          setSkillDefaultConflict(p.skillConflictAction)
+        }
+        if (p.mcpConflictAction && !dirty.has('mcpConflictAction')) {
+          setMcpDefaultConflict(p.mcpConflictAction)
+        }
       }
     }
 
@@ -1733,8 +1756,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
             preferences?: ImportUserPreferences
           }
           if (data?.ok) {
-            if (typeof data.revision !== 'number' && configRevisionRef.current !== startRevision) return
-            applyConfigPayload(data, { applyPreferences: true })
+            if (typeof data.revision !== 'number' && configRevisionRef.current !== startRevision && sourcesHydratedRef.current) return
+            applyConfigPayload(data, { applyPreferences: true, isInitialHydration: true })
             return
           }
         }
@@ -1752,8 +1775,8 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           sources?: CustomSourceEntry[]
         }
         if (fbData?.ok) {
-          if (typeof fbData.revision !== 'number' && configRevisionRef.current !== startRevision) return
-          applyConfigPayload(fbData)
+          if (typeof fbData.revision !== 'number' && configRevisionRef.current !== startRevision && sourcesHydratedRef.current) return
+          applyConfigPayload(fbData, { isInitialHydration: true })
         }
       } catch {
         // Non-fatal
@@ -1761,6 +1784,11 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     }
 
     const persistPreferences = (patch: Partial<ImportUserPreferences>) => {
+      // Mark all locally mutated preference keys dirty immediately so an in-flight
+      // initial GET can NEVER roll back user choices (R2-01).
+      for (const key of Object.keys(patch) as Array<keyof ImportUserPreferences>) {
+        dirtyPrefKeysRef.current.add(key)
+      }
       const fetchFn = getFetch()
       if (!fetchFn) return
       void enqueueConfigMutation(async () => {
@@ -1772,9 +1800,16 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
             body: JSON.stringify({ action: 'update-preferences', preferences: patch }),
           })
           if (!resp.ok) return
-          const data = (await resp.json().catch(() => null)) as { ok?: boolean; revision?: number } | null
-          if (data?.ok && typeof data.revision === 'number' && data.revision > configRevisionRef.current) {
-            configRevisionRef.current = data.revision
+          const data = (await resp.json().catch(() => null)) as {
+            ok?: boolean
+            revision?: number
+            sources?: CustomSourceEntry[]
+            dirs?: SavedDirEntry[]
+            preferences?: ImportUserPreferences
+          } | null
+          if (data?.ok) {
+            // Apply authoritative `sources` + advance revision without clobbering local preferences (R2-01).
+            applyConfigPayload(data, { applyPreferences: false })
           }
         } catch {
           // Non-fatal
@@ -2508,11 +2543,13 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
 
     const selectSettlePreset = (preset: SettlePresetId) => {
       // Cancel pending custom-days debounce & bump preset epoch immediately so a stale
-      // timer can never overwrite the newly selected preset (I8).
+      // timer can never overwrite the newly selected preset (I8), and mark `settlePreset`
+      // locally dirty immediately so a late initial GET cannot revert it (R2-01).
       clearTimeout(daysTimer.current)
       daysTimer.current = undefined
       presetEpochRef.current += 1
       settlePresetRef.current = preset
+      dirtyPrefKeysRef.current.add('settlePreset')
       setDaysPending(false)
       setSettlePreset(preset)
       if (preset !== 'custom') {

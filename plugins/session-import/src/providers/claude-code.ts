@@ -17,6 +17,7 @@ import {
 import {
   getSafeAutoEnvPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
 import { isCrossPlatformAbsolutePath, normalizePathForCompare, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
@@ -276,10 +277,13 @@ async function resolveClaudeRootEntries(ctx: ProviderScanContext): Promise<Resol
   const xdgConfig = getSafeAutoEnvPath(ctx.env, 'XDG_CONFIG_HOME')
   if (xdgConfig) candidates.push(join(xdgConfig, 'claude', 'projects'))
 
-  candidates.push(join(ctx.homeDir, '.claude', 'projects'))
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  if (safeHomeDir) {
+    candidates.push(join(safeHomeDir, '.claude', 'projects'))
 
-  const claudeHints = await readClaudeJsonProjectHints(join(ctx.homeDir, '.claude.json'), ctx.homeDir)
-  candidates.push(...claudeHints)
+    const claudeHints = await readClaudeJsonProjectHints(join(safeHomeDir, '.claude.json'), safeHomeDir)
+    candidates.push(...claudeHints)
+  }
 
   if (ctx.extraRootsBySource?.['claude-code']) candidates.push(...ctx.extraRootsBySource['claude-code'])
 

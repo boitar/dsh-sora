@@ -162,11 +162,19 @@ export class DesktopShellBridge {
           error: data?.error ?? `HTTP ${resp.status}`,
         }
       }
-      const selectedPath = typeof data.path === 'string' ? data.path.trim() : ''
+      const rawPath = typeof data.path === 'string' ? data.path : ''
+      if (rawPath.length > 0 && /[\x00-\x1f\x7f]/.test(rawPath)) {
+        return {
+          supported: true,
+          canceled: false,
+          error: 'Selected path must not contain control characters',
+        }
+      }
+      const trimmedDir = rawPath.trim()
       return {
         supported: true,
-        canceled: Boolean(data.cancelled || data.canceled || !selectedPath),
-        ...(selectedPath ? { path: selectedPath } : {}),
+        canceled: Boolean(data.cancelled || data.canceled || !trimmedDir),
+        ...(trimmedDir ? { path: trimmedDir } : {}),
       }
     } catch (err) {
       return {
@@ -212,11 +220,19 @@ export class DesktopShellBridge {
           error: data?.error ?? `HTTP ${resp.status}`,
         }
       }
-      const selectedPath = typeof data.path === 'string' ? data.path.trim() : ''
+      const rawPath = typeof data.path === 'string' ? data.path : ''
+      if (rawPath.length > 0 && /[\x00-\x1f\x7f]/.test(rawPath)) {
+        return {
+          supported: true,
+          canceled: false,
+          error: 'Selected path must not contain control characters',
+        }
+      }
+      const hasPath = rawPath.trim().length > 0
       return {
         supported: true,
-        canceled: Boolean(data.cancelled || data.canceled || !selectedPath),
-        ...(selectedPath ? { path: selectedPath } : {}),
+        canceled: Boolean(data.cancelled || data.canceled || !hasPath),
+        ...(hasPath ? { path: rawPath } : {}),
       }
     } catch (err) {
       return {

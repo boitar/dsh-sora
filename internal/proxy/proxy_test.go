@@ -1189,5 +1189,32 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 		if symAncResp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("symlink-ancestor .json status = %d, want 400", symAncResp.StatusCode)
 		}
+
+		// 10. R2-02: native picker returning sibling filename with trailing newline (`data.JSON\n`)
+		// MUST be rejected with 400 rather than TrimSpace-redirected to `data.JSON`!
+		cleanSibling := filepath.Join(fixtureDir, "data.JSON")
+		newlineSibling := filepath.Join(fixtureDir, "data.JSON\n")
+		if err := os.WriteFile(cleanSibling, []byte(`{"ok":true}`), 0o600); err != nil {
+			t.Fatalf("write cleanSibling: %v", err)
+		}
+		if err := os.WriteFile(newlineSibling, []byte(`{"evil":true}`), 0o600); err != nil {
+			t.Fatalf("write newlineSibling: %v", err)
+		}
+		mu.Lock()
+		fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return newlineSibling, nil }
+		mu.Unlock()
+		nlFileResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+		if nlFileResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("data.JSON\\n sibling status = %d, want 400", nlFileResp.StatusCode)
+		}
+
+		// pick-directory must also reject control chars before any trimming
+		mu.Lock()
+		dirHandler = func(ctx context.Context, title string) (string, error) { return fixtureDir + "\n", nil }
+		mu.Unlock()
+		nlDirResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-directory", `{"title":"Pick"}`, true, true)
+		if nlDirResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("directory with trailing newline status = %d, want 400", nlDirResp.StatusCode)
+		}
 	}
 }

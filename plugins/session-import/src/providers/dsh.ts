@@ -17,6 +17,7 @@ import {
 import {
   decompressZstdBounded,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
 import { normalizePathForCompare } from '../core/workspace-match.ts'
@@ -176,17 +177,28 @@ async function resolveDshRootEntries(ctx: ProviderScanContext): Promise<Resolved
     const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
     return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
-  const candidates: string[] = [join(ctx.dshHome, 'sessions')]
+  const safeDshHome = sanitizeAutoBaseDir(ctx.dshHome)
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  const candidates: string[] = []
+  if (safeDshHome) {
+    candidates.push(join(safeDshHome, 'sessions'))
+  }
 
   // When ctx.dshHome differs from ~/.dsh (e.g. custom data dir or portable profile),
   // automatically include ~/.dsh/sessions as a read-only historical candidate source.
-  const defaultDshHome = join(ctx.homeDir, '.dsh')
-  const [curNorm, defNorm] = await Promise.all([
-    canonicalComparePath(ctx.dshHome),
-    canonicalComparePath(defaultDshHome),
-  ])
-  if (curNorm !== defNorm) {
-    candidates.push(join(defaultDshHome, 'sessions'))
+  if (safeHomeDir) {
+    const defaultDshHome = join(safeHomeDir, '.dsh')
+    if (!safeDshHome) {
+      candidates.push(join(defaultDshHome, 'sessions'))
+    } else {
+      const [curNorm, defNorm] = await Promise.all([
+        canonicalComparePath(safeDshHome),
+        canonicalComparePath(defaultDshHome),
+      ])
+      if (curNorm !== defNorm) {
+        candidates.push(join(defaultDshHome, 'sessions'))
+      }
+    }
   }
 
   if (ctx.extraRootsBySource?.dsh) candidates.push(...ctx.extraRootsBySource.dsh)

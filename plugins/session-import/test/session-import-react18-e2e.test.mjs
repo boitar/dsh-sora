@@ -1389,4 +1389,160 @@ describe('Session Import v3 Real React 18 + Playwright Chromium E2E', { skip: !H
       await rm(fixture.tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('verifies M3-R2 R2-01 in real Chromium: initial GET (rev 5, 2 sources, 30d) vs preference POST (rev 6, 3d) yields 2 sources + 3d in BOTH response orderings', async () => {
+    const fixture = prepareRealSessionImportFixture()
+    const { chromium } = await import(pathToFileURL(PW_ENTRY).href)
+    let browser = null
+
+    const runScenario = async (order) => {
+      let server = null
+      const initialSources = [
+        { id: 'src-r2-1', kind: 'directory', displayPath: '/tmp/r2-src-1', canonicalPath: '/tmp/r2-src-1', path: '/tmp/r2-src-1', addedAt: 1, enabled: true },
+        { id: 'src-r2-2', kind: 'directory', displayPath: '/tmp/r2-src-2', canonicalPath: '/tmp/r2-src-2', path: '/tmp/r2-src-2', addedAt: 2, enabled: true },
+      ]
+      let releaseGet = null
+      let getArrivedResolve = null
+      const getArrived = new Promise((r) => { getArrivedResolve = r })
+      let releasePost = null
+      let postArrivedResolve = null
+      const postArrived = new Promise((r) => { postArrivedResolve = r })
+
+      try {
+        const [reactCode, reactDomCode, clientBundleCode] = await Promise.all([
+          readFile(fixture.reactUmd, 'utf8'),
+          readFile(fixture.reactDomUmd, 'utf8'),
+          readFile(fixture.clientBundle, 'utf8'),
+        ])
+
+        const readJsonBody = async (req) => {
+          const chunks = []
+          for await (const ch of req) chunks.push(ch)
+          return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+        }
+
+        server = http.createServer(async (req, res) => {
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+          const send = (status, data) => {
+            if (res.writableEnded) return
+            res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify(data))
+          }
+          if (url.pathname === '/harness.html') {
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+            res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body><div id="app"></div></body></html>')
+            return
+          }
+          if (url.pathname === '/__dsh_sora/api/bridge-config') {
+            send(200, { ok: true, csrfToken: 'csrf-r2', capabilities: { pickDirectory: true, pickFile: true }, fixedDrives: [] })
+            return
+          }
+          if (url.pathname === '/api/dsh-sora/session-import/config') {
+            if (req.method === 'GET') {
+              getArrivedResolve()
+              await new Promise((r) => { releaseGet = r })
+              send(200, {
+                ok: true,
+                schemaVersion: 1,
+                revision: 5,
+                sources: initialSources,
+                dirs: initialSources,
+                preferences: { settlePreset: '30d' },
+              })
+              return
+            }
+            const body = await readJsonBody(req)
+            postArrivedResolve()
+            await new Promise((r) => { releasePost = r })
+            send(200, {
+              ok: true,
+              schemaVersion: 1,
+              revision: 6,
+              sources: initialSources,
+              dirs: initialSources,
+              preferences: { settlePreset: body.preferences?.settlePreset ?? '3d' },
+            })
+            return
+          }
+          send(404, { ok: false, error: 'not found' })
+        })
+
+        await new Promise((r) => server.listen(0, '127.0.0.1', r))
+        const baseUrl = `http://127.0.0.1:${server.address().port}`
+        const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+        const page = await context.newPage()
+        const pageErrors = []
+        page.on('pageerror', (e) => pageErrors.push(e.message))
+
+        await page.goto(`${baseUrl}/harness.html`, { waitUntil: 'domcontentloaded' })
+        await page.addScriptTag({ content: reactCode })
+        await page.addScriptTag({ content: reactDomCode })
+        await page.evaluate((bundleSrc) => {
+          const React = window.React
+          const ReactDOM = window.ReactDOM
+          window.__dshRequire = (id) => {
+            if (id === 'react') return React
+            throw new Error('Unexpected require: ' + id)
+          }
+          let loadedMod = null
+          window.__ModuleLoader__ = { load(mod) { loadedMod = mod.factory(window.__dshRequire) } }
+          new Function(bundleSrc)()
+          let Panel = null
+          loadedMod.apply({
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+            slots: {
+              inject(_n, f) { f() },
+              register(spec, comp) { if (spec.name === 'settings.section') Panel = comp },
+            },
+            sessions: { refresh: async () => {} },
+            workspaces: { refresh: async () => {} },
+          })
+          const root = ReactDOM.createRoot(document.getElementById('app'))
+          window.__TEST_ROOT__ = root
+          root.render(React.createElement(Panel))
+        }, clientBundleCode)
+
+        await page.waitForSelector('[data-settle-preset="3d"]')
+        await getArrived
+
+        // User selects `3d` BEFORE initial GET (rev 5, 30d) resolves!
+        await page.click('[data-settle-preset="3d"]')
+        await postArrived
+
+        if (order === 'post-first') {
+          releasePost()
+          await page.waitForSelector('[data-custom-source-row="/tmp/r2-src-1"]')
+          releaseGet()
+        } else {
+          releaseGet()
+          await page.waitForSelector('[data-custom-source-row="/tmp/r2-src-1"]')
+          assert.equal(await page.getAttribute('[data-settle-preset="3d"]', 'data-active'), 'true', 'GET arriving before POST must not revert user-selected 3d to 30d')
+          releasePost()
+        }
+
+        await page.waitForTimeout(80)
+        assert.equal(await page.locator('[data-custom-source-row]').count(), 2, `[${order}] must render both custom sources`)
+        assert.equal(await page.getAttribute('[data-settle-preset="3d"]', 'data-active'), 'true', `[${order}] must keep 3d active`)
+        assert.equal(await page.getAttribute('[data-settle-preset="30d"]', 'data-active'), null, `[${order}] must not revert to 30d`)
+
+        await page.evaluate(() => { window.__TEST_ROOT__.unmount() })
+        await context.close()
+        assert.deepEqual(pageErrors, [], `[${order}] unexpected page errors: ${pageErrors.join('; ')}`)
+      } finally {
+        if (server) {
+          server.closeAllConnections?.()
+          await new Promise((r) => server.close(r))
+        }
+      }
+    }
+
+    try {
+      browser = await chromium.launch({ headless: true })
+      await runScenario('post-first')
+      await runScenario('get-first')
+    } finally {
+      if (browser) await browser.close()
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -22,6 +22,7 @@ import {
 import {
   getSafeAutoEnvPath,
   isValidSqliteFile,
+  sanitizeAutoBaseDir,
   SecurityError,
   verifySqliteFileForRead,
   walkFilesSafelyWithMeta,
@@ -119,7 +120,10 @@ async function resolveOpenCodeRootEntries(ctx: ProviderScanContext): Promise<Res
   const xdgData = getSafeAutoEnvPath(ctx.env, 'XDG_DATA_HOME')
   if (xdgData) directFiles.push(join(xdgData, 'opencode', 'opencode.db'))
 
-  directFiles.push(join(ctx.homeDir, '.local', 'share', 'opencode', 'opencode.db'))
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  if (safeHomeDir) {
+    directFiles.push(join(safeHomeDir, '.local', 'share', 'opencode', 'opencode.db'))
+  }
 
   const localAppData = getSafeAutoEnvPath(ctx.env, 'LOCALAPPDATA')
   if (localAppData) directFiles.push(join(localAppData, 'opencode', 'opencode.db'))

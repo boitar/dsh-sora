@@ -116,6 +116,7 @@ export interface CoordinatedScanRequest {
   readonly platform: NodeJS.Platform
   readonly sources: readonly ImportSourceId[]
   readonly customDir?: string
+  readonly customDirAlreadyVerified?: boolean
   readonly extraRootsBySource: Readonly<Partial<Record<ImportSourceId, readonly string[]>>>
   readonly sharedExtraRoots: readonly string[]
   readonly activeSessionIds: readonly string[]
@@ -1069,18 +1070,23 @@ export async function runCoordinatedScan(
   const directSqliteFiles = new Map<string, { readonly path: string; readonly sources: Set<ImportSourceId> }>()
 
   if (request.customDir) {
-    const explicitDirs = await dedupExistingRealDirs([request.customDir], {
-      allowUnc: true,
-      ...(runtime.signal ? { signal: runtime.signal } : {}),
-      ...(request.networkProbeTimeoutMs !== undefined ? { timeoutMs: request.networkProbeTimeoutMs } : {}),
-      onError: (rawPath, err) => {
-        warnings.push({
-          source: request.sources[0] ?? 'codex',
-          path: rawPath,
-          message: err instanceof Error ? err.message : String(err),
-        })
-      },
-    })
+    let explicitDirs: string[]
+    if (request.customDirAlreadyVerified) {
+      explicitDirs = [normalizeUserPath(request.customDir, { allowUnc: true, rejectTraversal: true })]
+    } else {
+      explicitDirs = await dedupExistingRealDirs([request.customDir], {
+        allowUnc: true,
+        ...(runtime.signal ? { signal: runtime.signal } : {}),
+        ...(request.networkProbeTimeoutMs !== undefined ? { timeoutMs: request.networkProbeTimeoutMs } : {}),
+        onError: (rawPath, err) => {
+          warnings.push({
+            source: request.sources[0] ?? 'codex',
+            path: rawPath,
+            message: err instanceof Error ? err.message : String(err),
+          })
+        },
+      })
+    }
     for (const r of explicitDirs) {
       for (const src of request.sources) {
         recordDiscoveredRoot({ source: src, path: r, layer: 'custom' })
@@ -1194,6 +1200,7 @@ export async function runCoordinatedScan(
 
       const walked = await walkDirectoryTreeShared(rootDir, predicate, {
         ...(allowUnc ? { allowUnc: true } : {}),
+        rootAlreadyVerified: true,
         ...(request.walkMaxFiles !== undefined ? { maxFiles: request.walkMaxFiles } : {}),
         ...(request.walkDeadlineMs !== undefined ? { deadlineMs: request.walkDeadlineMs } : {}),
         ...(request.networkProbeTimeoutMs !== undefined ? { probeTimeoutMs: request.networkProbeTimeoutMs } : {}),

@@ -20,6 +20,7 @@ import {
 import {
   getSafeAutoEnvPath,
   isValidSqliteFile,
+  sanitizeAutoBaseDir,
   SecurityError,
   verifySqliteFileForRead,
   walkFilesSafelyWithMeta,
@@ -75,12 +76,15 @@ async function resolvePiDesktopRootEntries(ctx: ProviderScanContext): Promise<Re
   const explicit = getSafeAutoEnvPath(ctx.env, 'PI_DESKTOP_DB')
   if (explicit) directFiles.push(explicit)
 
-  const dirCandidates: string[] = [
-    join(ctx.homeDir, '.pi', 'desktop'),
-    join(ctx.homeDir, 'Library', 'Application Support', 'pi-desktop'),
-    join(ctx.homeDir, 'Library', 'Application Support', 'PI-Desktop'),
-    join(ctx.homeDir, '.local', 'share', 'pi-desktop'),
-  ]
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  const dirCandidates: string[] = safeHomeDir
+    ? [
+        join(safeHomeDir, '.pi', 'desktop'),
+        join(safeHomeDir, 'Library', 'Application Support', 'pi-desktop'),
+        join(safeHomeDir, 'Library', 'Application Support', 'PI-Desktop'),
+        join(safeHomeDir, '.local', 'share', 'pi-desktop'),
+      ]
+    : []
   const piDesktopDir = getSafeAutoEnvPath(ctx.env, 'PI_DESKTOP_DIR')
   if (piDesktopDir) dirCandidates.push(piDesktopDir)
   const piDesktopDataDir = getSafeAutoEnvPath(ctx.env, 'PI_DESKTOP_DATA_DIR')

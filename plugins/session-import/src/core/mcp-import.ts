@@ -43,8 +43,10 @@ import {
   getSafeAutoEnvPath,
   isUncPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   withPathLock,
   type ExpectedFileIdentity,
+  type ReadFileBoundedOptions,
 } from './security.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
 
@@ -400,6 +402,27 @@ function allocateLocalRef(tracker: SanitizeTracker, fieldKey: string, secretValu
   throw new Error(`Exceeded credential ref allocations for ${base}`)
 }
 
+function redactUnsupportedTemplateDiagnostic(rawToken: string): string {
+  // Never echo raw default values, command substitutions, or arbitrary template payloads (B3).
+  const envDefaultMatch = /^\$\{env:([A-Za-z_][A-Za-z0-9_]*)(?::[-+?=?]|[-+?=?]).*\}$/.exec(rawToken)
+  if (envDefaultMatch) {
+    return `\${env:${envDefaultMatch[1]!}:-<redacted>}`
+  }
+  const bareDefaultMatch = /^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[-+?=?]|[-+?=?]).*\}$/.exec(rawToken)
+  if (bareDefaultMatch) {
+    return `\${${bareDefaultMatch[1]!}:-<redacted>}`
+  }
+  const simpleVarMatch = /^\$\{([A-Za-z_][A-Za-z0-9_.-]{1,40})\}$/.exec(rawToken)
+  if (simpleVarMatch) {
+    return `\${${simpleVarMatch[1]!}}`
+  }
+  const prefixMatch = /^\$\{([A-Za-z_][A-Za-z0-9_]{0,24}):/.exec(rawToken)
+  if (prefixMatch) {
+    return `\${${prefixMatch[1]!}:<redacted>}`
+  }
+  return '${<unsupported>}'
+}
+
 function resolveEnvTemplatesInString(
   value: string,
   fieldHint: string,
@@ -429,13 +452,16 @@ function resolveEnvTemplatesInString(
     return `\${env:${varName}}`
   })
 
-  // Detect any remaining non-credential `${...}` placeholder (e.g. `${workspaceFolder}`)
-  for (const m of out.matchAll(TEMPLATE_SUSPECT_RE)) {
-    const token = m[0]
-    if (!TEMPLATE_TOKEN_EXACT_RE.test(token) && !/^\$\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(token)) {
-      tracker.unsupportedTemplates.add(token)
+  // Detect and redact any remaining non-credential `${...}` placeholder (e.g. `${env:TOKEN:-secret}`, `${workspaceFolder}`)
+  // so neither `unsupportedTemplates` nor preview strings can ever echo default values or raw payloads (B3).
+  out = out.replace(TEMPLATE_SUSPECT_RE, (token) => {
+    if (TEMPLATE_TOKEN_EXACT_RE.test(token) || /^\$\{env:[A-Za-z_][A-Za-z0-9_]*\}$/.test(token)) {
+      return token
     }
-  }
+    const safeDiag = redactUnsupportedTemplateDiagnostic(token)
+    tracker.unsupportedTemplates.add(safeDiag)
+    return safeDiag
+  })
   void fieldHint
   return out
 }
@@ -1229,14 +1255,24 @@ function parseGenericMcpServerMap(
 async function readExistingConfigFile(
   filePath: string,
   expectedIdentity?: ExpectedFileIdentity,
+  readOptions?: ReadFileBoundedOptions,
 ): Promise<string | undefined> {
   try {
+    if (readOptions?.signal?.aborted) {
+      throw new SecurityError('SCAN_ABORTED', `Read cancelled: ${filePath}`)
+    }
+    if (readOptions?.deadlineAtMs !== undefined && Date.now() >= readOptions.deadlineAtMs) {
+      throw new SecurityError('NETWORK_TIMEOUT', `Read timed out: ${filePath}`)
+    }
     const abs = isUncPath(filePath) ? filePath : resolve(filePath)
     const lst = await lstat(abs)
     if (lst.isSymbolicLink() || !lst.isFile()) return undefined
-    const buf = await readFileBounded(abs, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
+    const buf = await readFileBounded(abs, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity, readOptions)
     return buf.toString('utf8')
-  } catch {
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      throw err
+    }
     return undefined
   }
 }
@@ -1451,8 +1487,9 @@ export class McpImportManager {
     checkAborted()
 
     const homeDir = options.homeDir ?? homedir()
+    const safeHomeDir = sanitizeAutoBaseDir(homeDir)
     const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
+    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? (safeHomeDir ? join(safeHomeDir, '.dsh') : join(homedir(), '.dsh'))
     const warnings: McpScanWarning[] = []
 
     const configuredNames = new Set<string>()
@@ -1539,7 +1576,21 @@ export class McpImportManager {
       seenConfigFiles.add(key)
 
       checkAborted()
-      const text = await readExistingConfigFile(realFile, inspected.identity)
+      const readOpts: ReadFileBoundedOptions = {
+        ...(options.signal ? { signal: options.signal } : {}),
+        deadlineAtMs: scanDeadlineAt,
+      }
+      let text: string | undefined
+      try {
+        text = await readExistingConfigFile(realFile, inspected.identity, readOpts)
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          warnings.push({ source, path: realFile, message: err.message })
+          return
+        }
+        return
+      }
       checkAborted()
       if (!text) return
       try {
@@ -1570,7 +1621,21 @@ export class McpImportManager {
       seenConfigFiles.add(key)
 
       checkAborted()
-      const text = await readExistingConfigFile(realFile, inspected.identity)
+      const readOpts: ReadFileBoundedOptions = {
+        ...(options.signal ? { signal: options.signal } : {}),
+        deadlineAtMs: scanDeadlineAt,
+      }
+      let text: string | undefined
+      try {
+        text = await readExistingConfigFile(realFile, inspected.identity, readOpts)
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          warnings.push({ source, path: realFile, message: err.message })
+          return
+        }
+        return
+      }
       checkAborted()
       if (!text) return
       try {
@@ -1669,7 +1734,10 @@ export class McpImportManager {
         safeFile.dev !== undefined && safeFile.ino !== undefined
           ? { dev: safeFile.dev, ino: safeFile.ino }
           : undefined
-      const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
+      const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        deadlineAtMs: scanDeadlineAt,
+      })
       checkAborted()
       let parsed: unknown
       try {
@@ -1709,7 +1777,9 @@ export class McpImportManager {
       ], true)
     } else {
       // 1. Claude Code
-      await loadJsonConfig('claude-code', join(homeDir, '.claude.json'), extractClaudeJson)
+      if (safeHomeDir) {
+        await loadJsonConfig('claude-code', join(safeHomeDir, '.claude.json'), extractClaudeJson)
+      }
       const claudeCfgDir = getSafeAutoEnvPath(env, 'CLAUDE_CONFIG_DIR')
       if (claudeCfgDir) {
         await loadJsonConfig('claude-code', join(claudeCfgDir, '.claude.json'), extractClaudeJson)
@@ -1718,10 +1788,14 @@ export class McpImportManager {
       // 2. Codex
       const codexHome = getSafeAutoEnvPath(env, 'CODEX_HOME')
       if (codexHome) await loadTomlConfig('codex', join(codexHome, 'config.toml'), extractCodexToml)
-      await loadTomlConfig('codex', join(homeDir, '.codex', 'config.toml'), extractCodexToml)
+      if (safeHomeDir) {
+        await loadTomlConfig('codex', join(safeHomeDir, '.codex', 'config.toml'), extractCodexToml)
+      }
 
       // 3. Cursor
-      await loadJsonConfig('cursor', join(homeDir, '.cursor', 'mcp.json'), extractPiStyleMcpJson('cursor'))
+      if (safeHomeDir) {
+        await loadJsonConfig('cursor', join(safeHomeDir, '.cursor', 'mcp.json'), extractPiStyleMcpJson('cursor'))
+      }
 
       // 4. OpenCode
       const ocCfgDir = getSafeAutoEnvPath(env, 'OPENCODE_CONFIG_DIR')
@@ -1729,7 +1803,7 @@ export class McpImportManager {
       const ocDirs = [
         ...(ocCfgDir ? [ocCfgDir] : []),
         ...(xdgCfgHome ? [join(xdgCfgHome, 'opencode')] : []),
-        join(homeDir, '.config', 'opencode'),
+        ...(safeHomeDir ? [join(safeHomeDir, '.config', 'opencode')] : []),
       ]
       for (const dir of ocDirs) {
         await loadJsonConfig('opencode', join(dir, 'opencode.json'), extractOpenCodeMcp)
@@ -1740,15 +1814,21 @@ export class McpImportManager {
       // 5. Pi
       const piAgentDir = getSafeAutoEnvPath(env, 'PI_CODING_AGENT_DIR')
       if (piAgentDir) await loadJsonConfig('pi', join(piAgentDir, 'mcp.json'), extractPiStyleMcpJson('pi'))
-      await loadJsonConfig('pi', join(homeDir, '.pi', 'agent', 'mcp.json'), extractPiStyleMcpJson('pi'))
+      if (safeHomeDir) {
+        await loadJsonConfig('pi', join(safeHomeDir, '.pi', 'agent', 'mcp.json'), extractPiStyleMcpJson('pi'))
+      }
 
       // 6. Pi Desktop
       const appDataDir = getSafeAutoEnvPath(env, 'APPDATA')
       const localAppDataDir = getSafeAutoEnvPath(env, 'LOCALAPPDATA')
       const piDesktopDirs = [
-        join(homeDir, '.pi', 'desktop'),
-        join(homeDir, 'Library', 'Application Support', 'pi-desktop'),
-        join(homeDir, 'Library', 'Application Support', 'PI-Desktop'),
+        ...(safeHomeDir
+          ? [
+              join(safeHomeDir, '.pi', 'desktop'),
+              join(safeHomeDir, 'Library', 'Application Support', 'pi-desktop'),
+              join(safeHomeDir, 'Library', 'Application Support', 'PI-Desktop'),
+            ]
+          : []),
         ...(appDataDir ? [join(appDataDir, 'pi-desktop')] : []),
         ...(localAppDataDir ? [join(localAppDataDir, 'pi-desktop')] : []),
       ]
@@ -1761,14 +1841,18 @@ export class McpImportManager {
       if (ompAgentDir) await loadJsonConfig('omp', join(ompAgentDir, 'mcp.json'), extractPiStyleMcpJson('omp'))
       const ompCfgDir = getSafeAutoEnvPath(env, 'OMP_CONFIG_DIR')
       if (ompCfgDir) await loadJsonConfig('omp', join(ompCfgDir, 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
-      await loadJsonConfig('omp', join(homeDir, '.omp', 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
-      for (const profDir of await listOmpProfileDirs(join(homeDir, '.omp'))) {
-        await loadJsonConfig('omp', join(profDir, 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
+      if (safeHomeDir) {
+        await loadJsonConfig('omp', join(safeHomeDir, '.omp', 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
+        for (const profDir of await listOmpProfileDirs(join(safeHomeDir, '.omp'))) {
+          await loadJsonConfig('omp', join(profDir, 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
+        }
       }
 
       // 8. Antigravity
-      await loadJsonConfig('antigravity', join(homeDir, '.gemini', 'config', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
-      await loadJsonConfig('antigravity', join(homeDir, '.gemini', 'antigravity', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
+      if (safeHomeDir) {
+        await loadJsonConfig('antigravity', join(safeHomeDir, '.gemini', 'config', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
+        await loadJsonConfig('antigravity', join(safeHomeDir, '.gemini', 'antigravity', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
+      }
 
       // 9. Persisted L3 custom sources from `$DSH_HOME/import.json` (both directories and single MCP `.json` files)
       let importCfg: Awaited<ReturnType<typeof loadImportConfig>> | undefined
@@ -1837,7 +1921,10 @@ export class McpImportManager {
               safeFile.dev !== undefined && safeFile.ino !== undefined
                 ? { dev: safeFile.dev, ino: safeFile.ino }
                 : undefined
-            const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
+            const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity, {
+              ...(options.signal ? { signal: options.signal } : {}),
+              deadlineAtMs: scanDeadlineAt,
+            })
             checkAborted()
             let parsed: unknown
             try {

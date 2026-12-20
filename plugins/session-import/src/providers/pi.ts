@@ -17,6 +17,7 @@ import {
 import {
   getSafeAutoEnvPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
 import { isCrossPlatformAbsolutePath, normalizePathForCompare, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
@@ -266,17 +267,22 @@ async function resolvePiRootEntries(ctx: ProviderScanContext): Promise<ResolvedP
   const envSessionDir = getSafeAutoEnvPath(ctx.env, 'PI_CODING_AGENT_SESSION_DIR')
   if (envSessionDir) candidates.push(envSessionDir)
 
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
   const envAgentDir = getSafeAutoEnvPath(ctx.env, 'PI_CODING_AGENT_DIR')
   if (envAgentDir) {
     candidates.push(join(envAgentDir, 'sessions'))
-    const fromEnvSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), ctx.homeDir)
-    if (fromEnvSettings) candidates.push(fromEnvSettings)
+    if (safeHomeDir) {
+      const fromEnvSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), safeHomeDir)
+      if (fromEnvSettings) candidates.push(fromEnvSettings)
+    }
   }
 
-  const defaultAgentDir = join(ctx.homeDir, '.pi', 'agent')
-  const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), ctx.homeDir)
-  if (fromDefaultSettings) candidates.push(fromDefaultSettings)
-  candidates.push(join(defaultAgentDir, 'sessions'))
+  if (safeHomeDir) {
+    const defaultAgentDir = join(safeHomeDir, '.pi', 'agent')
+    const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), safeHomeDir)
+    if (fromDefaultSettings) candidates.push(fromDefaultSettings)
+    candidates.push(join(defaultAgentDir, 'sessions'))
+  }
 
   if (ctx.extraRootsBySource?.pi) candidates.push(...ctx.extraRootsBySource.pi)
 
