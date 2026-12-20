@@ -21,6 +21,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import {
   derivePaletteTokens,
   validateCorePalette,
+  validatePaletteContrast,
   type CorePalette,
   type DerivedPaletteTokens,
 } from './color-engine.ts'
@@ -350,6 +351,13 @@ export async function scanLocalJsonThemes(
         continue
       }
 
+      const tokens = derivePaletteTokens(validated.palette)
+      const contrastCheck = validatePaletteContrast(tokens)
+      if (!contrastCheck.ok) {
+        recordSkipped(name, contrastCheck.error)
+        continue
+      }
+
       const candidateId =
         typeof obj.id === 'string' && SKIN_ID_RE.test(obj.id.trim())
           ? obj.id.trim().toLowerCase()
@@ -367,7 +375,6 @@ export async function scanLocalJsonThemes(
           ? obj.name.trim().slice(0, 64)
           : basename(name, extname(name))
 
-      const tokens = derivePaletteTokens(validated.palette)
       themes.push({
         id,
         name: displayName,
