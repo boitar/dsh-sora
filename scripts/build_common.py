@@ -1747,8 +1747,11 @@ _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR = (
     'E===null?null:i.createElement("span",{className:"dsh-artifact__toolnote"},E))}'
 )
 
+_DSH_ARTIFACT_CLIENT_LEGACY_MARKER = "/* dsh-sora-artifact-card-and-event */"
+_DSH_ARTIFACT_CLIENT_MARKER = "/* dsh-sora-artifact-card-and-event-v2 */"
+
 _DSH_ARTIFACT_CLIENT_TOOLVIEW_REPLACEMENT = (
-    "function se(y){/* dsh-sora-artifact-card-and-event */"
+    f"function se(y){{{_DSH_ARTIFACT_CLIENT_MARKER}"
     'let A=typeof y.t=="function"?y.t:f=>f,D=ue(y.block),rawArgs=Ue(y.block),z=At[D.command],'
     'T=A("row.openTitle",{name:D.name}),Q=typeof y.revealArtifact=="function"||typeof y.showArtifact=="function",'
     "le=i.useRef(!D.settled),ve=i.useRef(!1),evSent=i.useRef(!1);"
@@ -1785,12 +1788,48 @@ _DSH_ARTIFACT_CLIENT_TOOLVIEW_REPLACEMENT = (
     'E===null?null:i.createElement("span",{className:"dsh-artifact__toolnote"},E))}'
 )
 
-_DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR = "i.useEffect(()=>{Tt()},[Tt]);"
-_DSH_ARTIFACT_CLIENT_LIST_EFFECT_REPLACEMENT = (
+_DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR = (
+    'Tt=i.useCallback(async()=>{let Oe=await d(y,"listArtifacts",Q?{sessionId:Q}:{});'
+    'if(!Oe.ok){lt(T("error.detail",Oe.error));return}'
+    've(Oe.value.artifacts??[]),E(Oe.value.root??""),de(Oe.value.palette??null),lt(null)},[T,Q]);'
     "i.useEffect(()=>{Tt()},[Tt]);"
+)
+_DSH_ARTIFACT_CLIENT_LIST_EFFECT_REPLACEMENT = (
+    'dsSeq=i.useRef(0),Tt=i.useCallback(async()=>{let seq=++dsSeq.current;try{'
+    'let Oe=await d(y,"listArtifacts",Q?{sessionId:Q}:{});if(seq!==dsSeq.current)return;'
+    'if(!Oe.ok){ve([]);lt(T("error.detail",Oe.error));return}'
+    've(Oe.value.artifacts??[]),E(Oe.value.root??""),de(Oe.value.palette??null),lt(null)'
+    '}catch(err){if(seq!==dsSeq.current)return;ve([]);'
+    'lt(T("error.detail",{message:err instanceof Error?err.message:String(err)}))}},[T,Q]);'
+    "i.useEffect(()=>{pe(null);ve([]);lt(null);Tt()},[Tt]);"
     'i.useEffect(()=>{if(typeof window=="undefined")return;let onCh=()=>{Tt()};'
     'window.addEventListener("dsh-artifact:changed",onCh);'
     'return()=>{window.removeEventListener("dsh-artifact:changed",onCh)}},[Tt]);'
+)
+
+_DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_ANCHOR = (
+    "i.useEffect(()=>{ei!==null&&qo.current!==ei.seq&&(qo.current=ei.seq,Qe(ei.seq),fn(ei.path))},[ei,fn]);"
+)
+_DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_REPLACEMENT = (
+    "i.useEffect(()=>{if(ei!==null&&qo.current!==ei.seq){qo.current=ei.seq;"
+    'if(typeof ei.path=="string"&&ei.path!==""){Qe(ei.seq),fn(ei.path)}'
+    "else{pe(null),Qn(!1),Z(null),xe(!1),q(!1),lt(null),Tt()}}},[ei,fn,Tt]);"
+)
+
+_DSH_ARTIFACT_CLIENT_RIGHTBAR_TAB_ANCHOR = (
+    'de=pe=>{let Ct=(typeof pe.useTabInfo=="function"?pe.useTabInfo():null)?.tab?.navigation,'
+    'xn=Ct?.params,lt=typeof xn?.path=="string"?xn.path:null;'
+    'return i.createElement(T,{t:typeof pe.t=="function"?pe.t:un=>un,scope:"global",'
+    'focus:lt===null?null:{path:lt,seq:Ct.revision??0}})},'
+)
+_DSH_ARTIFACT_CLIENT_RIGHTBAR_TAB_REPLACEMENT = (
+    'de=pe=>{let Ct=(typeof pe.useTabInfo=="function"?pe.useTabInfo():null)?.tab?.navigation,'
+    'xn=Ct?.params,lt=typeof xn?.path=="string"&&xn.path!==""?xn.path:null,'
+    'sid=typeof pe.sessionId=="string"&&pe.sessionId!==""?pe.sessionId:'
+    '(typeof le?.mounted?.getSnapshot=="function"?le.mounted.getSnapshot():null);'
+    'return i.createElement(T,{key:sid??"__global__",t:typeof pe.t=="function"?pe.t:un=>un,'
+    'scope:sid?"session":"global",sessionId:sid??void 0,openLibrary:Q,'
+    'focus:lt===null?(Ct&&typeof Ct.revision=="number"?{path:null,seq:Ct.revision}:null):{path:lt,seq:Ct.revision??0}})},'
 )
 
 _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR = (
@@ -1815,10 +1854,12 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
          `React.createElement` card (zero `dangerouslySetInnerHTML`) with title, format
          badge, and explicit "Preview in sidebar" button; dispatch `dsh-artifact:changed`
          on `write`/`delete` settlement and auto-refresh artifact list with `useEffect`
-         cleanup; add bilingual empty-state prompt example hint.
+         cleanup; add bilingual empty-state prompt example hint; render the current
+         session's artifact list view when the rightbar `kind: "artifact"` tab opens
+         without `params.path` (clicking any item previews it; empty state guides clearly).
 
     Idempotent; raises FileNotFoundError if any required file is missing and RuntimeError
-    if any upstream anchor cannot be found.
+    if any upstream anchor cannot be found or a marker/body is corrupted.
     """
     index_js = pkg_dir / "lib" / "index.js"
     text_js = pkg_dir / "lib" / "text.js"
@@ -1830,15 +1871,25 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
     # 1. Patch lib/index.js
     idx_raw = index_js.read_text(encoding="utf-8")
     idx_patched = False
-    if "/* dsh-sora-artifact-reactive-and-division */" not in idx_raw:
+    if not _check_idempotent_marker(
+        idx_raw,
+        "/* dsh-sora-artifact-reactive-and-division */",
+        str(index_js),
+        required_snippets=(
+            "/* dsh-sora-artifact-reactive-skill */",
+            'name: "artifact-genui-division", order: 9910',
+            'ctx.inject(["systemPrompt"], mountPrompt)',
+            'ctx.inject(["skills"], mountSkill)',
+        ),
+    ):
         norm = idx_raw.replace("\r\n", "\n")
-        if _DSH_ARTIFACT_PROMPT_ANCHOR not in norm:
+        if norm.count(_DSH_ARTIFACT_PROMPT_ANCHOR) != 1:
             raise RuntimeError(
-                f"Failed to patch dsh-artifact lib/index.js ({index_js}): registerPromptSection anchor not found"
+                f"Failed to patch dsh-artifact lib/index.js ({index_js}): registerPromptSection anchor not found uniquely"
             )
-        if _DSH_ARTIFACT_SKILL_ANCHOR not in norm:
+        if norm.count(_DSH_ARTIFACT_SKILL_ANCHOR) != 1:
             raise RuntimeError(
-                f"Failed to patch dsh-artifact lib/index.js ({index_js}): registerSkill anchor not found"
+                f"Failed to patch dsh-artifact lib/index.js ({index_js}): registerSkill anchor not found uniquely"
             )
         norm = norm.replace(_DSH_ARTIFACT_PROMPT_ANCHOR, _DSH_ARTIFACT_PROMPT_REPLACEMENT, 1)
         norm = norm.replace(_DSH_ARTIFACT_SKILL_ANCHOR, _DSH_ARTIFACT_SKILL_REPLACEMENT, 1)
@@ -1848,32 +1899,59 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
     # 2. Patch lib/text.js (remove Google Fonts external link guidance)
     txt_raw = text_js.read_text(encoding="utf-8")
     txt_patched = False
-    if _DSH_ARTIFACT_TEXT_FONTS_REPLACEMENT not in txt_raw:
-        if _DSH_ARTIFACT_TEXT_FONTS_ANCHOR not in txt_raw:
+    if not _check_idempotent_marker(
+        txt_raw,
+        _DSH_ARTIFACT_TEXT_FONTS_REPLACEMENT,
+        str(text_js),
+        required_snippets=("pure offline local system font stack",),
+    ):
+        if txt_raw.count(_DSH_ARTIFACT_TEXT_FONTS_ANCHOR) != 1:
             raise RuntimeError(
-                f"Failed to patch dsh-artifact lib/text.js ({text_js}): Google Fonts slidesGuide anchor not found"
+                f"Failed to patch dsh-artifact lib/text.js ({text_js}): Google Fonts slidesGuide anchor not found uniquely"
             )
         patched_txt = txt_raw.replace(_DSH_ARTIFACT_TEXT_FONTS_ANCHOR, _DSH_ARTIFACT_TEXT_FONTS_REPLACEMENT, 1)
         text_js.write_text(patched_txt, encoding="utf-8")
         txt_patched = True
 
-    # 3. Patch lib/client.js (explicit Artifact card, real-time refresh listener, empty-state example)
+    # 3. Patch lib/client.js (Artifact card, live refresh, empty example, rightbar session list)
     cli_raw = client_js.read_text(encoding="utf-8")
+    if _DSH_ARTIFACT_CLIENT_LEGACY_MARKER in cli_raw:
+        raise RuntimeError(
+            f"Stale pre-patched dsh-artifact client detected ({_DSH_ARTIFACT_CLIENT_LEGACY_MARKER}) in {client_js}; "
+            f"reinstall clean upstream dsh-artifact before applying {_DSH_ARTIFACT_CLIENT_MARKER}."
+        )
     cli_patched = False
-    if "/* dsh-sora-artifact-card-and-event */" not in cli_raw:
+    if not _check_idempotent_marker(
+        cli_raw,
+        _DSH_ARTIFACT_CLIENT_MARKER,
+        str(client_js),
+        required_snippets=(
+            'data-artifact-card":"true"',
+            'dsh-artifact:changed',
+            'dsh-artifact__emptyexample',
+            'scope:sid?"session":"global"',
+            'key:sid??"__global__"',
+            'dsSeq=i.useRef(0)',
+            'openLibrary:Q',
+        ),
+    ):
         replacements: tuple[tuple[str, str, str], ...] = (
             ("zh-locale", _DSH_ARTIFACT_CLIENT_ZH_ANCHOR, _DSH_ARTIFACT_CLIENT_ZH_REPLACEMENT),
             ("en-locale", _DSH_ARTIFACT_CLIENT_EN_ANCHOR, _DSH_ARTIFACT_CLIENT_EN_REPLACEMENT),
             ("card-css", _DSH_ARTIFACT_CLIENT_CSS_ANCHOR, _DSH_ARTIFACT_CLIENT_CSS_REPLACEMENT),
             ("toolview-card", _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR, _DSH_ARTIFACT_CLIENT_TOOLVIEW_REPLACEMENT),
             ("list-refresh-effect", _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR, _DSH_ARTIFACT_CLIENT_LIST_EFFECT_REPLACEMENT),
+            ("focus-reset-effect", _DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_ANCHOR, _DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_REPLACEMENT),
+            ("rightbar-session-tab", _DSH_ARTIFACT_CLIENT_RIGHTBAR_TAB_ANCHOR, _DSH_ARTIFACT_CLIENT_RIGHTBAR_TAB_REPLACEMENT),
             ("empty-example", _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR, _DSH_ARTIFACT_CLIENT_EMPTY_REPLACEMENT),
         )
         patched_cli = cli_raw
         for label, old, new in replacements:
-            if old not in patched_cli:
+            occ = patched_cli.count(old)
+            if occ != 1:
                 raise RuntimeError(
-                    f"Failed to patch dsh-artifact lib/client.js ({client_js}): {label} anchor not found"
+                    f"Failed to patch dsh-artifact lib/client.js ({client_js}): "
+                    f"expected 1 {label} anchor match, found {occ}"
                 )
             patched_cli = patched_cli.replace(old, new, 1)
         client_js.write_text(patched_cli, encoding="utf-8")
@@ -1886,6 +1964,8 @@ def patch_dsh_artifact(pkg_dir: Path) -> dict[str, bool]:
     }
 
 
+_SIDEBAR_PANEL_PREFS_MARKER = "/* dsh-sora-sidebar-panel-prefs-v4 */"
+
 _SIDEBAR_PANEL_PINS_ANCHOR = (
     "const FIXED_PANEL_ID=`plugins`;const NO_PANELS=[];"
     "function createPanelPins(){"
@@ -1897,8 +1977,9 @@ _SIDEBAR_PANEL_PINS_ANCHOR = (
 )
 
 _SIDEBAR_PANEL_PINS_REPLACEMENT = (
-    "/* dsh-sora-sidebar-panel-prefs-v3 */"
+    f"{_SIDEBAR_PANEL_PREFS_MARKER}"
     "const SIDEBAR_PREFS_STORAGE_KEY=`dsh-sora.sidebar-panels.v1`;"
+    "const MAX_PINNED_PANELS=4;"
     "const NO_PANELS=[];"
     "function normalizeSidebarIdList(raw){"
     "if(!Array.isArray(raw))return[];"
@@ -1921,7 +2002,15 @@ _SIDEBAR_PANEL_PINS_REPLACEMENT = (
     "if(!Array.isArray(order)||order.length===0)return list;"
     "const rank=new Map();for(let i=0;i<order.length;i++)rank.set(order[i],i);"
     "return list.map((item,idx)=>({item,pos:rank.has(item.id)?rank.get(item.id):1e9+idx})).sort((a,b)=>a.pos-b.pos).map(entry=>entry.item)}"
-    "function createPanelPins(){"
+    "function computeVisiblePinnedIds(orderedPanels,unpinned){"
+    "const unpinnedSet=new Set(Array.isArray(unpinned)?unpinned:[]);"
+    "const out=[];"
+    "if(!Array.isArray(orderedPanels))return out;"
+    "for(let i=0;i<orderedPanels.length;i++){"
+    "const item=orderedPanels[i];const pid=typeof item===`string`?item:item?.id;"
+    "if(typeof pid===`string`&&pid.length>0&&!unpinnedSet.has(pid)){out.push(pid);if(out.length>=MAX_PINNED_PANELS)break}}"
+    "return out}"
+    "function createPanelPins(getPanels){"
     "const store=(0,_deepseek_ai_dsh_client_store.createSnapshotStore)(readSidebarPrefs());"
     "const commit=nextRaw=>{const next=normalizeSidebarPrefs(nextRaw);const prev=store.getSnapshot();if(sameSidebarPrefs(prev,next))return;store.set(next);writeSidebarPrefs(next)};"
     "const syncFromStorage=()=>{const next=readSidebarPrefs();const prev=store.getSnapshot();if(!sameSidebarPrefs(prev,next))store.set(next)};"
@@ -1929,14 +2018,35 @@ _SIDEBAR_PANEL_PINS_REPLACEMENT = (
     "const onStorage=ev=>{if(!ev||ev.key===null||ev.key===SIDEBAR_PREFS_STORAGE_KEY)syncFromStorage()};"
     "window.addEventListener(`storage`,onStorage);"
     "return()=>{window.removeEventListener(`storage`,onStorage)}};"
+    "const getVisiblePinnedIds=()=>{const prev=store.getSnapshot();const live=typeof getPanels===`function`?getPanels():[];return computeVisiblePinnedIds(sortSidebarPanels(live,prev.order),prev.unpinned)};"
     "return{"
     "prefsStore:{getSnapshot:()=>store.getSnapshot(),subscribe:listener=>store.subscribe(listener)},"
     "unpinned:{getSnapshot:()=>store.getSnapshot().unpinned,subscribe:listener=>store.subscribe(listener)},"
-    "setPinned:(id,pinned)=>{if(typeof id!==`string`||id.length===0)return;const prev=store.getSnapshot();const isUnpinned=prev.unpinned.includes(id);if(Boolean(pinned)!==isUnpinned)return;commit({...prev,unpinned:pinned?prev.unpinned.filter(entry=>entry!==id):[...prev.unpinned,id]})},"
+    "getVisiblePinnedIds,"
+    "setPinned:(id,pinned)=>{if(typeof id!==`string`||id.length===0)return;"
+    "const prev=store.getSnapshot();"
+    "const live=typeof getPanels===`function`?getPanels():[];"
+    "const ordered=sortSidebarPanels(live,prev.order);"
+    "const orderedIds=ordered.map(entry=>entry.id);"
+    "if(!orderedIds.includes(id)){const isUnpinned=prev.unpinned.includes(id);if(Boolean(pinned)!==isUnpinned)return;"
+    "commit({...prev,unpinned:pinned?prev.unpinned.filter(entry=>entry!==id):[...prev.unpinned,id]});return}"
+    "const currentVisible=computeVisiblePinnedIds(ordered,prev.unpinned);"
+    "const currentlyPinned=currentVisible.includes(id);"
+    "if(Boolean(pinned)===currentlyPinned)return;"
+    "let nextVisible;"
+    "if(pinned){nextVisible=currentVisible.length>=MAX_PINNED_PANELS?[id,...currentVisible.slice(0,MAX_PINNED_PANELS-1)]:[...currentVisible,id]}"
+    "else{nextVisible=currentVisible.filter(entry=>entry!==id)}"
+    "const nextVisibleSet=new Set(nextVisible);"
+    "const nextUnpinned=[];const seenUnpinned=new Set();"
+    "for(let i=0;i<prev.unpinned.length;i++){const u=prev.unpinned[i];if(!orderedIds.includes(u)&&u!==id&&!seenUnpinned.has(u)){seenUnpinned.add(u);nextUnpinned.push(u)}}"
+    "for(let i=0;i<orderedIds.length;i++){const pid=orderedIds[i];if(!nextVisibleSet.has(pid)&&!seenUnpinned.has(pid)){seenUnpinned.add(pid);nextUnpinned.push(pid)}}"
+    "const nextOrder=[...nextVisible,...orderedIds.filter(pid=>!nextVisibleSet.has(pid))];"
+    "commit({...prev,unpinned:nextUnpinned,order:nextOrder})},"
     "setOrder:order=>{if(!Array.isArray(order))return;const prev=store.getSnapshot();commit({...prev,order})},"
     "setNavCollapsed:collapsed=>{const prev=store.getSnapshot();commit({...prev,navCollapsed:Boolean(collapsed)})},"
     "reset:()=>{commit({unpinned:[],order:[],navCollapsed:false})},"
     "attachStorageListener}}"
+    "function MoreDotsIcon(){return(0,react_jsx_runtime.jsxs)(`svg`,{width:15,height:15,viewBox:`0 0 16 16`,fill:`none`,stroke:`currentColor`,strokeWidth:`1.55`,strokeLinecap:`round`,strokeLinejoin:`round`,\"aria-hidden\":`true`,children:[(0,react_jsx_runtime.jsx)(`circle`,{cx:3.5,cy:8,r:.85,fill:`currentColor`}),(0,react_jsx_runtime.jsx)(`circle`,{cx:8,cy:8,r:.85,fill:`currentColor`}),(0,react_jsx_runtime.jsx)(`circle`,{cx:12.5,cy:8,r:.85,fill:`currentColor`})]})}"
     "function WhisperChevronDivider({collapsed,onToggle,label}){"
     "const pathRef=(0,react.useRef)(null);"
     "const yRef=(0,react.useRef)(collapsed?10.25:3.75);"
@@ -1969,11 +2079,27 @@ _SIDEBAR_PANEL_PINS_REPLACEMENT = (
     "return(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-sora-whisper-wrap`,children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:`dsh-sora-whisper-btn`,\"data-sidebar-nav-collapse\":`true`,\"aria-expanded\":!collapsed,\"aria-label\":label,title:label,onClick:onToggle,children:[(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-sora-whisper-line`,\"aria-hidden\":`true`}),(0,react_jsx_runtime.jsx)(`svg`,{className:`dsh-sora-whisper-svg`,width:16,height:14,viewBox:`0 0 16 14`,fill:`none`,\"aria-hidden\":`true`,children:(0,react_jsx_runtime.jsx)(`path`,{ref:pathRef,d:`M 0 7 L 8 `+yRef.current.toFixed(2)+` L 16 7`,stroke:`currentColor`,strokeWidth:`1.25`,strokeLinecap:`round`,strokeLinejoin:`round`})}),(0,react_jsx_runtime.jsx)(`span`,{className:`dsh-sora-whisper-line`,\"aria-hidden\":`true`})]})})}"
 )
 
+_SIDEBAR_SCROLL_AREA_CSS_ANCHOR = (
+    ".hHd-Xa_scrollArea{grid-template-columns:4px minmax(0, 1fr) calc(var(--dsh-sidebar-inline-padding) - 2px);"
+    "min-height:0;margin-left:-4px;margin-right:calc(2px - var(--dsh-sidebar-inline-padding));flex:1;"
+    "grid-template-rows:8px max-content 2px max-content;align-content:start;display:grid;overflow:hidden auto}"
+)
+
+_SIDEBAR_SCROLL_AREA_CSS_REPLACEMENT = (
+    ".hHd-Xa_scrollArea{grid-template-columns:4px minmax(0, 1fr) calc(var(--dsh-sidebar-inline-padding) - 2px);"
+    "min-height:0;margin-left:-4px;margin-right:calc(2px - var(--dsh-sidebar-inline-padding));flex:1;"
+    "grid-template-rows:4px max-content 2px minmax(0, 1fr);align-content:stretch;display:grid;overflow:hidden}"
+)
+
+_SIDEBAR_MORE_MENU_CSS_ANCHOR = ".hHd-Xa_moreMenu{width:288px;max-width:calc(100vw - 24px)}"
+_SIDEBAR_MORE_MENU_CSS_REPLACEMENT = ".hHd-Xa_moreMenu{width:300px;max-width:calc(100vw - 24px)}"
+
 _SIDEBAR_CSS_ANCHOR = (
     ".hHd-Xa_panelList{flex-direction:column;flex:none;grid-area:2/2;gap:2px;margin-bottom:8px;display:flex}"
 )
 
 _SIDEBAR_CSS_REPLACEMENT = (
+    ".hHd-Xa_panelList{flex-direction:column;flex:none;gap:2px;margin-bottom:4px;display:flex}"
     ".dsh-sora-nav-block{grid-area:2/2;display:flex;flex-direction:column;min-width:0}"
     "[data-windows-titlebar] .hHd-Xa_collapsed .dsh-sora-nav-block{display:none}"
     ".dsh-sora-nav-collapse{display:grid;grid-template-rows:1fr;margin-top:0;"
@@ -1983,18 +2109,102 @@ _SIDEBAR_CSS_REPLACEMENT = (
     "transition:opacity 180ms cubic-bezier(.2,.8,.2,1),transform 180ms cubic-bezier(.2,.8,.2,1)}"
     ".dsh-sora-nav-collapse[data-collapsed=true] .dsh-sora-nav-collapse-inner{"
     "opacity:0;transform:translateY(-4px);pointer-events:none}"
-    ".dsh-sora-whisper-wrap{padding:2px 12px 3px;flex:none}"
-    ".dsh-sora-whisper-btn{appearance:none;background:0 0;border:none;padding:0;margin:0;width:100%;height:14px;"
-    "display:flex;align-items:center;justify-content:center;cursor:pointer;color:currentColor;opacity:.28;"
+    ".hHd-Xa_panelList.dsh-sora-capsule-bar{flex-direction:row;flex-wrap:nowrap;align-items:center;flex:none;gap:4px;margin-bottom:1px;padding:0 3px;display:flex;min-width:0}"
+    ".hHd-Xa_panelEntry.dsh-sora-capsule-entry{flex:1 1 0;min-width:0;border-inline:0;display:flex}"
+    ".hHd-Xa_panelRow.dsh-sora-capsule-btn{flex:1 1 0;width:auto;min-width:0;min-height:28px;height:28px;padding:0 5px;gap:4px;border-inline:0;"
+    "border-radius:8px;justify-content:center;align-items:center;font-size:12px;line-height:18px;"
+    "border:.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16));"
+    "background:color-mix(in srgb,var(--dsw-alias-label-primary,#18181b) 3.5%,transparent);"
+    "color:var(--dsw-alias-label-secondary,#52525b);transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}"
+    ".hHd-Xa_panelRow.dsh-sora-capsule-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}"
+    ".hHd-Xa_panelRow.dsh-sora-capsule-btn.dsh-sora-capsule-active{background:var(--dsw-specific-sidebar-nav-item-active,var(--dsw-alias-interactive-bg-hover));"
+    "border-color:color-mix(in srgb,var(--dsw-alias-label-primary,#18181b) 18%,transparent);"
+    "color:var(--dsw-alias-label-primary);font-weight:520}"
+    ".dsh-sora-capsule-title{font-size:12px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}"
+    ".dsh-sora-more-anchor{flex:none;display:inline-flex}"
+    ".hHd-Xa_panelRow.dsh-sora-more-btn{width:28px;min-width:28px;height:28px;min-height:28px;padding:0;border-inline:0;border-radius:8px;"
+    "justify-content:center;align-items:center;flex:none;color:var(--dsw-alias-label-secondary)}"
+    ".hHd-Xa_panelRow.dsh-sora-more-btn:hover,.hHd-Xa_panelRow.dsh-sora-more-btn[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}"
+    ".hHd-Xa_collapsed .hHd-Xa_panelList.dsh-sora-capsule-bar{flex-direction:column;padding:0;gap:12px;margin-bottom:12px}"
+    ".hHd-Xa_collapsed .hHd-Xa_panelEntry.dsh-sora-capsule-entry{flex:none;width:auto}"
+    ".dsh-sora-whisper-wrap{padding:0 12px 1px;flex:none}"
+    ".dsh-sora-whisper-btn{appearance:none;background:0 0;border:none;padding:0;margin:0;width:100%;height:10px;"
+    "display:flex;align-items:center;justify-content:center;cursor:pointer;color:currentColor;opacity:.24;"
     "transition:opacity 160ms cubic-bezier(.2,.8,.2,1)}"
-    ".dsh-sora-whisper-btn:hover,.dsh-sora-whisper-btn:focus-visible{opacity:.85}"
+    ".dsh-sora-whisper-btn:hover,.dsh-sora-whisper-btn:focus-visible{opacity:.8}"
     ".dsh-sora-whisper-btn:focus-visible{outline:var(--dsw-focus-ring-width,2px) solid "
     "var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:1px;border-radius:3px}"
-    ".dsh-sora-whisper-line{flex:1;height:1.25px;background:currentColor;border-radius:1px}"
+    ".dsh-sora-whisper-line{flex:1;height:1px;background:currentColor;border-radius:1px}"
     ".dsh-sora-whisper-svg{flex:none;display:block;overflow:visible}"
-    "@media (prefers-reduced-motion:reduce){.dsh-sora-nav-collapse,.dsh-sora-nav-collapse-inner,.dsh-sora-whisper-btn{transition:none}}"
-    "html[data-motion=off] .dsh-sora-nav-collapse,html[data-motion=off] .dsh-sora-nav-collapse-inner,html[data-motion=off] .dsh-sora-whisper-btn{transition:none}"
-    ".hHd-Xa_panelList{flex-direction:column;flex:none;gap:2px;margin-bottom:4px;display:flex}"
+    "@media (prefers-reduced-motion:reduce){.dsh-sora-nav-collapse,.dsh-sora-nav-collapse-inner,.dsh-sora-whisper-btn,.dsh-sora-capsule-btn{transition:none}}"
+    "html[data-motion=off] .dsh-sora-nav-collapse,html[data-motion=off] .dsh-sora-nav-collapse-inner,"
+    "html[data-motion=off] .dsh-sora-whisper-btn,html[data-motion=off] .dsh-sora-capsule-btn,"
+    "html[data-motion=off] .dsh-sora-more-btn{transition:none !important;animation:none !important}"
+)
+
+_SIDEBAR_PANEL_ROW_ANCHOR = (
+    "function PanelRow({id,label,wide,unpinLabel,unpinTooltip,canUnpin,usePanelInfo,selectPanel,setPinned,"
+    "trackEntryClick,renderFactorySlot}){const active=usePanelInfo(info=>info.activePanelId===id);"
+    "return(0,react_jsx_runtime.jsxs)(`div`,{className:clsx(SidebarRoot_module_css_default.panelEntry,"
+    "wide&&SidebarRoot_module_css_default.panelEntryWide,active&&SidebarRoot_module_css_default.panelEntryActive),"
+    "children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label,delayMs:500,disabled:wide,"
+    "children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:SidebarRoot_module_css_default.panelRow,"
+    "\"aria-label\":label,\"aria-current\":active?`page`:void 0,onClick:()=>{const entry=officialEntry(id);"
+    "if(entry!==void 0)trackEntryClick({menu_name:entry,position:`sidebar`});selectPanel(id)},children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:SidebarRoot_module_css_default.panelGlyph,\"aria-hidden\":`true`,"
+    "children:renderFactorySlot(`sidebar.panel.icon`,{id,size:wide?16:18,active})}),wide&&(0,react_jsx_runtime.jsx)(`span`,"
+    "{className:clsx(SidebarRoot_module_css_default.panelTitle,SidebarRoot_module_css_default.wide),children:label})]})}),"
+    "wide&&canUnpin&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label:unpinTooltip,"
+    "side:`bottom`,align:`end`,delayMs:500,portal:true,children:(0,react_jsx_runtime.jsx)(`button`,{type:`button`,"
+    "className:SidebarRoot_module_css_default.panelUnpin,\"aria-label\":unpinLabel,onClick:event=>{"
+    "(0,_deepseek_ai_dsh_client_ui_primitives.focusWithoutRing)(event.currentTarget.closest(`nav`).querySelector(`button[aria-haspopup=\"menu\"]`));"
+    "setPinned(id,false)},children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconPinFillRegular,{size:14})})})]})}"
+)
+
+_SIDEBAR_PANEL_ROW_REPLACEMENT = (
+    "function PanelRow({id,label,wide,unpinLabel,unpinTooltip,canUnpin,usePanelInfo,selectPanel,setPinned,"
+    "trackEntryClick,renderFactorySlot}){const active=usePanelInfo(info=>info.activePanelId===id);"
+    "return(0,react_jsx_runtime.jsx)(`div`,{className:clsx(SidebarRoot_module_css_default.panelEntry,"
+    "wide&&`dsh-sora-capsule-entry`,!wide&&active&&SidebarRoot_module_css_default.panelEntryActive),"
+    "children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label,delayMs:400,"
+    "children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,"
+    "className:clsx(SidebarRoot_module_css_default.panelRow,wide&&`dsh-sora-capsule-btn`,wide&&active&&`dsh-sora-capsule-active`),"
+    "\"data-sidebar-panel-capsule\":id,\"aria-label\":label,title:label,\"aria-current\":active?`page`:void 0,"
+    "onContextMenu:wide&&canUnpin?event=>{event.preventDefault();event.stopPropagation();setPinned(id,false)}:void 0,"
+    "onClick:()=>{const entry=officialEntry(id);"
+    "if(entry!==void 0)trackEntryClick({menu_name:entry,position:`sidebar`});selectPanel(id)},children:["
+    "(0,react_jsx_runtime.jsx)(`span`,{className:SidebarRoot_module_css_default.panelGlyph,\"aria-hidden\":`true`,"
+    "children:renderFactorySlot(`sidebar.panel.icon`,{id,size:wide?14:18,active})}),wide&&(0,react_jsx_runtime.jsx)(`span`,"
+    "{className:`dsh-sora-capsule-title`,children:label})]})})})}"
+)
+
+_SIDEBAR_PANEL_MORE_ANCHOR = (
+    "function PanelMoreMenu({wide,label,entries,onOpen,onPinnedChange,trackEntryClick,renderSlot}){"
+    "const[open,setOpen]=(0,react.useState)(false);const onDismiss=()=>{setOpen(false)};"
+    "return(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Menu,{open,onClose:onDismiss,portal:true,autoFocus:true,"
+    "className:SidebarRoot_module_css_default.moreAnchor,listClassName:SidebarRoot_module_css_default.moreMenu,"
+    "anchor:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label,delayMs:500,disabled:wide,"
+    "children:(0,react_jsx_runtime.jsxs)(`button`,{type:`button`,className:SidebarRoot_module_css_default.panelRow,"
+    "\"aria-label\":label,\"aria-haspopup\":`menu`,\"aria-expanded\":open,onClick:()=>{trackEntryClick({menu_name:`more`,position:`sidebar`});"
+    "setOpen(value=>!value)},children:[(0,react_jsx_runtime.jsx)(`span`,{className:SidebarRoot_module_css_default.panelGlyph,"
+    "\"aria-hidden\":`true`,children:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconAppsAddOutlineRegular,{size:wide?16:18})}),"
+    "wide&&(0,react_jsx_runtime.jsx)(`span`,{className:clsx(SidebarRoot_module_css_default.panelTitle,SidebarRoot_module_css_default.wide),"
+    "children:label})]})}),children:renderSlot(`sidebar.panellist.actions`,{entries,onOpen,onPinnedChange,onDismiss})})}"
+)
+
+_SIDEBAR_PANEL_MORE_REPLACEMENT = (
+    "function PanelMoreMenu({wide,label,entries,onOpen,onPinnedChange,trackEntryClick,renderSlot}){"
+    "const[open,setOpen]=(0,react.useState)(false);const onDismiss=()=>{setOpen(false)};"
+    "return(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Menu,{open,onClose:onDismiss,portal:true,autoFocus:true,"
+    "className:wide?`dsh-sora-more-anchor`:SidebarRoot_module_css_default.moreAnchor,listClassName:SidebarRoot_module_css_default.moreMenu,"
+    "anchor:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Tooltip,{label,delayMs:400,"
+    "children:(0,react_jsx_runtime.jsx)(`button`,{type:`button`,"
+    "className:clsx(SidebarRoot_module_css_default.panelRow,wide&&`dsh-sora-more-btn`),"
+    "\"data-sidebar-more-trigger\":`true`,\"aria-label\":label,title:label,\"aria-haspopup\":`menu`,\"aria-expanded\":open,"
+    "onClick:()=>{trackEntryClick({menu_name:`more`,position:`sidebar`});setOpen(value=>!value)},"
+    "children:(0,react_jsx_runtime.jsx)(`span`,{className:SidebarRoot_module_css_default.panelGlyph,\"aria-hidden\":`true`,"
+    "children:wide?(0,react_jsx_runtime.jsx)(MoreDotsIcon,{}):(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconAppsAddOutlineRegular,{size:18})})})}),"
+    "children:renderSlot(`sidebar.panellist.actions`,{entries,onOpen,onPinnedChange,onDismiss})})}"
 )
 
 _SIDEBAR_ROOT_PROPS_ANCHOR = (
@@ -2009,6 +2219,8 @@ _SIDEBAR_ROOT_PROPS_REPLACEMENT = (
     "t,renderSlot,renderFactorySlot}){const panels=usePanels(snapshot=>snapshot);const unpinned=useEntryPins(ids=>ids);"
     "const panelPrefs=usePanelPrefs?usePanelPrefs(snapshot=>snapshot):{unpinned,order:[],navCollapsed:false};"
     "const orderedPanels=(0,react.useMemo)(()=>sortSidebarPanels(panels,panelPrefs.order),[panels,panelPrefs.order]);"
+    "const visiblePinnedIds=(0,react.useMemo)(()=>computeVisiblePinnedIds(orderedPanels,panelPrefs.unpinned),[orderedPanels,panelPrefs.unpinned]);"
+    "const visiblePinnedSet=(0,react.useMemo)(()=>new Set(visiblePinnedIds),[visiblePinnedIds]);"
     "const navCollapsed=Boolean(panelPrefs.navCollapsed);const navInnerRef=(0,react.useRef)(null);"
 )
 
@@ -2039,12 +2251,13 @@ _SIDEBAR_NAV_RENDER_REPLACEMENT = (
     "(0,react_jsx_runtime.jsx)(`div`,{className:`dsh-sora-nav-collapse`,\"data-collapsed\":wide&&navCollapsed?`true`:`false`,"
     "children:(0,react_jsx_runtime.jsx)(`div`,{ref:navInnerRef,className:`dsh-sora-nav-collapse-inner`,"
     "\"aria-hidden\":wide&&navCollapsed?`true`:void 0,children:(0,react_jsx_runtime.jsxs)(`nav`,"
-    "{className:SidebarRoot_module_css_default.panelList,\"aria-label\":t(`panels.label`),children:["
-    "orderedPanels.filter(({id})=>!hasEntryActions||!unpinned.includes(id)).map(({id,label})=>"
+    "{className:clsx(SidebarRoot_module_css_default.panelList,`dsh-sora-capsule-bar`),\"data-sidebar-capsule-bar\":`true`,"
+    "\"aria-label\":t(`panels.label`),children:["
+    "orderedPanels.filter(({id})=>visiblePinnedSet.has(id)).map(({id,label})=>"
     "(0,react_jsx_runtime.jsx)(PanelRow,{id,label,wide,unpinLabel:t(`panels.unpin`,{name:label}),"
     "unpinTooltip:t(`panels.unpinTooltip`),canUnpin:hasEntryActions,setPinned,usePanelInfo,selectPanel,"
     "trackEntryClick,renderFactorySlot},id)),hasEntryActions&&(0,react_jsx_runtime.jsx)(PanelMoreMenu,{wide,"
-    "label:t(`panels.more`),entries:orderedPanels.map(({id,label})=>({id,label,pinned:!unpinned.includes(id),"
+    "label:t(`panels.more`),entries:orderedPanels.map(({id,label})=>({id,label,pinned:visiblePinnedSet.has(id),"
     "active:id===activePanelId})),onOpen:id=>{const entry=officialEntry(id);"
     "if(entry!==void 0)trackEntryClick({menu_name:entry,position:`sidebar_more`});"
     "const panel=orderedPanels.find(candidate=>candidate.id===id);if(panel!==void 0)selectPanel(panel.id)},"
@@ -2074,13 +2287,15 @@ _SIDEBAR_APPLY_ANCHOR = (
 )
 
 _SIDEBAR_APPLY_REPLACEMENT = (
-    "const panelPins=createPanelPins();"
+    "const panelPins=createPanelPins(()=>panels.getSnapshot());"
     "ctx.effect(()=>panelPins.attachStorageListener(),`ui-sidebar: panel prefs storage sync`);"
     "const sidebarPanelPrefsService={"
+    "maxPinned:MAX_PINNED_PANELS,"
     "getSnapshot:()=>panelPins.prefsStore.getSnapshot(),"
     "subscribe:listener=>panelPins.prefsStore.subscribe(listener),"
     "getPanels:()=>panels.getSnapshot(),"
     "subscribePanels:listener=>panels.subscribe(listener),"
+    "getVisiblePinnedIds:()=>panelPins.getVisiblePinnedIds(),"
     "setPinned:(id,pinned)=>{panelPins.setPinned(id,pinned)},"
     "setOrder:order=>{panelPins.setOrder(order)},"
     "setNavCollapsed:collapsed=>{panelPins.setNavCollapsed(collapsed)},"
@@ -2106,23 +2321,22 @@ _SIDEBAR_APPLY_REPLACEMENT = (
 
 def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
     """
-    Patch `@deepseek-ai/dsh-client-ui-sidebar/lib/client.js` (the runtime module
-    loaded by DSH's client module loader; upstream `src/` is type-reference only):
+    Patch `@deepseek-ai/dsh-client-ui-sidebar/lib/client.js`:
       1. Persist `{ unpinned, order, navCollapsed }` in `localStorage` under
-         `dsh-sora.sidebar-panels.v1` with try/catch fallback and cross-tab
-         `storage` event sync cleaned up on plugin dispose.
-      2. Lift the `FIXED_PANEL_ID = 'plugins'` lock so every `sidebar.panellist`
-         entry (including `plugins`) can be unpinned and re-pinned.
-      3. Sort rendered panels stably by custom `order`, appending unknown entries
-         in their upstream order.
-      4. Add smooth CSS Grid collapse + Plan C Whisper Chevron Line divider
-         below the top nav and above Workspaces, with rAF chevron morph,
-         `prefers-reduced-motion`, `aria-hidden` + `inert`, and bilingual labels.
-      5. Expose shared `sidebarPanelPrefs` via `ctx.provide` / `ctx.reflect.provide`
-         and `globalThis.__DSH_SORA_SIDEBAR_PREFS__` with dispose cleanup.
+         `dsh-sora.sidebar-panels.v1` with cross-tab `storage` sync.
+      2. Render top navigation as a single-row capsule bar (max 4 visible pinned
+         capsules + right-end `⋯` trigger with enlarged 28x28 hit area & `300px`
+         MoreMenu popover), sharing a single `computeVisiblePinnedIds` calculation
+         so 5th+ entries always land cleanly in `MoreMenu` and never vanish.
+      3. Enforce FIFO replace-last eviction when pinning a new entry while 4 slots
+         are already full (original 4th slot returns to `MoreMenu`).
+      4. Upgrade `.hHd-Xa_scrollArea` to `minmax(0, 1fr)` for the workspace region
+         so T3 dual-scroll + bottom fixed dock sits cleanly above the host footer.
+      5. Expose `sidebarPanelPrefs` (`getVisiblePinnedIds`, `maxPinned: 4`, etc.)
+         via `ctx.provide` / `ctx.reflect.provide` and `globalThis.__DSH_SORA_SIDEBAR_PREFS__`.
 
     Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
-    RuntimeError if any upstream anchor is absent.
+    RuntimeError if any upstream anchor is absent or legacy/corrupted markers exist.
     """
     client_js = pkg_dir / "lib" / "client.js"
     if not client_js.is_file():
@@ -2130,6 +2344,7 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
 
     raw = client_js.read_text(encoding="utf-8")
     for legacy_marker in (
+        "/* dsh-sora-sidebar-panel-prefs-v3 */",
         "/* dsh-sora-sidebar-panel-prefs-v2 */",
         "/* dsh-sora-sidebar-panel-prefs */",
     ):
@@ -2137,15 +2352,19 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
             raise RuntimeError(
                 f"Stale pre-patched dsh-client-ui-sidebar runtime detected ({legacy_marker}) in {client_js}; "
                 "rebuild or reinstall a clean upstream @deepseek-ai/dsh-client-ui-sidebar runtime before applying "
-                "/* dsh-sora-sidebar-panel-prefs-v3 */."
+                f"{_SIDEBAR_PANEL_PREFS_MARKER}."
             )
 
     if _check_idempotent_marker(
         raw,
-        "/* dsh-sora-sidebar-panel-prefs-v3 */",
+        _SIDEBAR_PANEL_PREFS_MARKER,
         str(client_js),
         required_snippets=(
-            "WhisperChevronDivider",
+            "MAX_PINNED_PANELS=4",
+            "computeVisiblePinnedIds",
+            "width:300px",
+            "dsh-sora-capsule-bar",
+            "getVisiblePinnedIds",
             "dsh-sora:motion-pref",
             "__DSH_SORA_SIDEBAR_PREFS__",
             "dsh-sora.sidebar-panels.v1",
@@ -2155,7 +2374,11 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
 
     replacements: tuple[tuple[str, str, str], ...] = (
         ("panel-pins-store", _SIDEBAR_PANEL_PINS_ANCHOR, _SIDEBAR_PANEL_PINS_REPLACEMENT),
+        ("sidebar-scroll-area-css", _SIDEBAR_SCROLL_AREA_CSS_ANCHOR, _SIDEBAR_SCROLL_AREA_CSS_REPLACEMENT),
+        ("sidebar-more-menu-css", _SIDEBAR_MORE_MENU_CSS_ANCHOR, _SIDEBAR_MORE_MENU_CSS_REPLACEMENT),
         ("sidebar-collapse-css", _SIDEBAR_CSS_ANCHOR, _SIDEBAR_CSS_REPLACEMENT),
+        ("sidebar-panel-row", _SIDEBAR_PANEL_ROW_ANCHOR, _SIDEBAR_PANEL_ROW_REPLACEMENT),
+        ("sidebar-panel-more", _SIDEBAR_PANEL_MORE_ANCHOR, _SIDEBAR_PANEL_MORE_REPLACEMENT),
         ("sidebar-root-props", _SIDEBAR_ROOT_PROPS_ANCHOR, _SIDEBAR_ROOT_PROPS_REPLACEMENT),
         ("sidebar-wide-inert", _SIDEBAR_WIDE_ANCHOR, _SIDEBAR_WIDE_REPLACEMENT),
         ("sidebar-nav-render", _SIDEBAR_NAV_RENDER_ANCHOR, _SIDEBAR_NAV_RENDER_REPLACEMENT),
@@ -2178,18 +2401,32 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
     return {"clientJsPatched": True}
 
 
-
+_ENTRY_CUSTOM_LEGACY_MARKER = "/* dsh-sora-entry-customization-visible-pin */"
+_ENTRY_CUSTOM_MARKER = "/* dsh-sora-entry-customization-visible-pin-v2 */"
 
 _ENTRY_CUSTOM_CSS_ANCHOR = (
     ".T3y5qq_sidebarEntry .T3y5qq_activeMark{opacity:0;pointer-events:none;position:absolute;top:50%;right:9px;transform:translateY(-50%)}"
 )
 _ENTRY_CUSTOM_CSS_REPLACEMENT = (
     ".T3y5qq_sidebarEntry .T3y5qq_activeMark{opacity:0;pointer-events:none;position:absolute;top:50%;right:32px;transform:translateY(-50%)}"
+    "html[data-motion=off] .T3y5qq_pinAnchor{transition:none !important}"
 )
 
 _ENTRY_CUSTOM_HOVER_CSS_ANCHOR = ".T3y5qq_pinAnchor{opacity:0}"
 _ENTRY_CUSTOM_HOVER_CSS_REPLACEMENT = (
     ".T3y5qq_pinAnchor{opacity:.45;transition:opacity 140ms ease}.T3y5qq_pinAnchor:focus-within{opacity:1}"
+)
+
+_ENTRY_CUSTOM_FILTER_ANCHOR = (
+    "const moreEntries=region===`sidebar`?entries.filter(entry=>!entry.pinned):region===`conversation`?entries:[];"
+)
+_ENTRY_CUSTOM_FILTER_REPLACEMENT = (
+    f"{_ENTRY_CUSTOM_MARKER}"
+    "const visiblePinnedList=region===`sidebar`&&typeof globalThis.__DSH_SORA_SIDEBAR_PREFS__?.getVisiblePinnedIds===`function`"
+    "?globalThis.__DSH_SORA_SIDEBAR_PREFS__.getVisiblePinnedIds():null;"
+    "const visiblePinnedSet=Array.isArray(visiblePinnedList)?new Set(visiblePinnedList):null;"
+    "const moreEntries=region===`sidebar`?entries.filter(entry=>visiblePinnedSet!==null?!visiblePinnedSet.has(entry.id):!entry.pinned):"
+    "region===`conversation`?entries:[];"
 )
 
 _ENTRY_CUSTOM_ROW_ANCHOR = (
@@ -2198,7 +2435,6 @@ _ENTRY_CUSTOM_ROW_ANCHOR = (
     "children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton,"
 )
 _ENTRY_CUSTOM_ROW_REPLACEMENT = (
-    "/* dsh-sora-entry-customization-visible-pin */"
     "moreEntries.map(entry=>(0,react_jsx_runtime.jsxs)(`div`,{"
     "className:region===`sidebar`?EntryMenu_module_css_default.sidebarEntry:void 0,"
     "onContextMenu:region===`sidebar`?event=>{event.preventDefault();event.stopPropagation();onDismiss();onPinnedChange(entry.id,!entry.pinned)}:void 0,"
@@ -2214,6 +2450,13 @@ _ENTRY_CUSTOM_PIN_BTN_REPLACEMENT = (
     "title:t(`pinTooltip`),onClick:()=>{onDismiss();onPinnedChange(entry.id,true)},"
 )
 
+_ENTRY_CUSTOM_CREATE_PLUGIN_ANCHOR = (
+    ",(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.MenuItemButton,"
+    "{icon:(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconPlusOutlineRegular,{size:16}),"
+    "separatorBefore:!browsable&&moreEntries.length>0,onSelect:()=>{onDismiss();createPlugin()},children:t(`create`)})"
+)
+_ENTRY_CUSTOM_CREATE_PLUGIN_REPLACEMENT = ",null"
+
 _ENTRY_CUSTOM_EN_ANCHOR = '"pinTooltip":`Pin to left sidebar`,'
 _ENTRY_CUSTOM_EN_REPLACEMENT = '"pinTooltip":`Pin to sidebar`,'
 _ENTRY_CUSTOM_ZH_ANCHOR = '"pinTooltip":`固定到左侧栏`,'
@@ -2223,15 +2466,16 @@ _ENTRY_CUSTOM_ZH_REPLACEMENT = '"pinTooltip":`置顶到左侧栏`,'
 def patch_entry_customization_visible_pin(pkg_dir: Path) -> dict[str, bool]:
     """
     Patch `@deepseek-ai/dsh-client-ui-entry-customization/lib/client.js`:
-      1. Keep `.pinAnchor` visibly discoverable at `opacity: 0.45` (brightening to
-         `1` on hover/focus) instead of hidden `opacity: 0`, and shift `.activeMark`
-         left of the pin anchor so active unpinned entries never overlap.
-      2. Add native `title` attribute (`置顶到左侧栏` / `Pin to sidebar`) on the pin button.
-      3. Add `onContextMenu` on each sidebar More-menu entry to toggle pinned state
-         directly back into the left sidebar.
+      1. Synchronize sidebar `moreEntries` filtering with the shared `visiblePinnedIds`
+         set from `__DSH_SORA_SIDEBAR_PREFS__` (falling back to `!entry.pinned`) so
+         overflowing 5th+ entries are guaranteed to appear in `MoreMenu`.
+      2. Hide the online-guiding `createPlugin` menu item in offline builds while
+         keeping `browsePlugins`, right-click pin/unpin, and keyboard traversal intact.
+      3. Keep `.pinAnchor` visibly discoverable at `opacity: 0.45` (brightening to
+         `1` on hover/focus-within) with native `title` and `html[data-motion=off]` support.
 
     Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
-    RuntimeError if any upstream anchor is absent.
+    RuntimeError if any upstream anchor is absent or legacy/corrupted markers exist.
     """
     client_js = pkg_dir / "lib" / "client.js"
     if not client_js.is_file():
@@ -2240,24 +2484,324 @@ def patch_entry_customization_visible_pin(pkg_dir: Path) -> dict[str, bool]:
         )
 
     raw = client_js.read_text(encoding="utf-8")
-    if "/* dsh-sora-entry-customization-visible-pin */" in raw:
+    if _ENTRY_CUSTOM_LEGACY_MARKER in raw:
+        raise RuntimeError(
+            f"Stale pre-patched dsh-client-ui-entry-customization runtime detected ({_ENTRY_CUSTOM_LEGACY_MARKER}) "
+            f"in {client_js}; reinstall clean upstream package before applying {_ENTRY_CUSTOM_MARKER}."
+        )
+
+    if _check_idempotent_marker(
+        raw,
+        _ENTRY_CUSTOM_MARKER,
+        str(client_js),
+        required_snippets=(
+            "getVisiblePinnedIds",
+            "visiblePinnedSet",
+            "onContextMenu:region===`sidebar`",
+            "title:t(`pinTooltip`)",
+            "html[data-motion=off] .T3y5qq_pinAnchor",
+        ),
+    ):
         return {"clientJsPatched": False}
 
     replacements: tuple[tuple[str, str, str], ...] = (
         ("active-mark-offset", _ENTRY_CUSTOM_CSS_ANCHOR, _ENTRY_CUSTOM_CSS_REPLACEMENT),
         ("visible-pin-css", _ENTRY_CUSTOM_HOVER_CSS_ANCHOR, _ENTRY_CUSTOM_HOVER_CSS_REPLACEMENT),
+        ("visible-pinned-filter", _ENTRY_CUSTOM_FILTER_ANCHOR, _ENTRY_CUSTOM_FILTER_REPLACEMENT),
         ("row-context-menu", _ENTRY_CUSTOM_ROW_ANCHOR, _ENTRY_CUSTOM_ROW_REPLACEMENT),
         ("pin-button-title", _ENTRY_CUSTOM_PIN_BTN_ANCHOR, _ENTRY_CUSTOM_PIN_BTN_REPLACEMENT),
+        ("hide-create-plugin", _ENTRY_CUSTOM_CREATE_PLUGIN_ANCHOR, _ENTRY_CUSTOM_CREATE_PLUGIN_REPLACEMENT),
         ("en-pin-tooltip", _ENTRY_CUSTOM_EN_ANCHOR, _ENTRY_CUSTOM_EN_REPLACEMENT),
         ("zh-pin-tooltip", _ENTRY_CUSTOM_ZH_ANCHOR, _ENTRY_CUSTOM_ZH_REPLACEMENT),
     )
 
     patched = raw
     for label, old, new in replacements:
-        if old not in patched:
+        occ = patched.count(old)
+        if occ != 1:
             raise RuntimeError(
                 f"Failed to patch dsh-client-ui-entry-customization lib/client.js ({client_js}): "
-                f"{label} anchor not found"
+                f"expected 1 {label} anchor match, found {occ}"
+            )
+        patched = patched.replace(old, new, 1)
+
+    client_js.write_text(patched, encoding="utf-8")
+    return {"clientJsPatched": True}
+
+
+_LAYOUT_THREE_COL_MARKER = "/* dsh-sora-layout-three-col-360-v1 */"
+
+_LAYOUT_CONSTANTS_ANCHOR = "const RIGHTBAR_MAX_RATIO=.7;const RIGHTBAR_DEFAULT_RATIO=.45;"
+_LAYOUT_CONSTANTS_REPLACEMENT = (
+    f"{_LAYOUT_THREE_COL_MARKER}"
+    "const SIDEBAR_DEFAULT_WIDTH=272;const RIGHTBAR_DEFAULT_WIDTH=360;"
+    "const RIGHTBAR_MAX_RATIO=.7;const RIGHTBAR_DEFAULT_RATIO=.45;"
+)
+
+_LAYOUT_REDUCED_MOTION_ANCHOR = (
+    "@media (prefers-reduced-motion:reduce){.pI_x6G_frame[data-animating]{transition:none}}"
+)
+_LAYOUT_REDUCED_MOTION_REPLACEMENT = (
+    "@media (prefers-reduced-motion:reduce){.pI_x6G_frame[data-animating]{transition:none}}"
+    "html[data-motion=off] .pI_x6G_frame[data-animating],"
+    "html[data-motion=off] .pI_x6G_frame[data-animating] .pI_x6G_handle,"
+    "html[data-motion=off] .pI_x6G_frame[data-sidebar-drawer] .pI_x6G_sidebarCol,"
+    "html[data-motion=off] .pI_x6G_drawerMask{transition:none !important}"
+)
+
+_LAYOUT_PREFS_ANCHOR = (
+    "const sidebarPreference=sidebarCollapsed?0:layoutInfo.sidebar===0?280:layoutInfo.sidebar;"
+    "const rightbarPreference=layoutInfo.rightbar??viewport*.45;"
+)
+_LAYOUT_PREFS_REPLACEMENT = (
+    "const sidebarPreference=sidebarCollapsed?0:layoutInfo.sidebar===0?SIDEBAR_DEFAULT_WIDTH:layoutInfo.sidebar;"
+    "const rightbarPreference=layoutInfo.rightbar??RIGHTBAR_DEFAULT_WIDTH;"
+)
+
+_LAYOUT_DRAWER_WIDTH_ANCHOR = (
+    "const sidebarWidth=drawer?Math.min(layoutInfo.sidebar||280,Math.max(0,viewport-48)):cols.sidebar;"
+)
+_LAYOUT_DRAWER_WIDTH_REPLACEMENT = (
+    "const sidebarWidth=drawer?Math.min(layoutInfo.sidebar||SIDEBAR_DEFAULT_WIDTH,Math.max(0,viewport-48)):cols.sidebar;"
+)
+
+_LAYOUT_RIGHTBAR_HANDLE_ANCHOR = (
+    "layoutInfo.rightbarShown&&!layoutInfo.rightbarFullscreen&&normal.rightbar>0&&(0,react_jsx_runtime.jsx)(DragHandle,{side:`rightbar`"
+)
+_LAYOUT_RIGHTBAR_HANDLE_REPLACEMENT = (
+    "layoutInfo.rightbarShown&&layoutInfo.rightbarTrack&&!layoutInfo.rightbarFullscreen&&normal.rightbar>0&&(0,react_jsx_runtime.jsx)(DragHandle,{side:`rightbar`"
+)
+
+_LAYOUT_STORE_INIT_ANCHOR = "layoutInfo:{sidebar:280,viewportWidth:window.innerWidth"
+_LAYOUT_STORE_INIT_REPLACEMENT = "layoutInfo:{sidebar:SIDEBAR_DEFAULT_WIDTH,viewportWidth:window.innerWidth"
+
+_LAYOUT_STORE_TOGGLE_ANCHOR = "else d.layoutInfo.sidebar=d.layoutInfo.sidebar===0?280:0"
+_LAYOUT_STORE_TOGGLE_REPLACEMENT = "else d.layoutInfo.sidebar=d.layoutInfo.sidebar===0?SIDEBAR_DEFAULT_WIDTH:0"
+
+_LAYOUT_STORE_OPEN_ANCHOR = (
+    "d.layoutInfo.rightbar??=Math.max(300,Math.round(d.layoutInfo.viewportWidth*RIGHTBAR_DEFAULT_RATIO));"
+)
+_LAYOUT_STORE_OPEN_REPLACEMENT = (
+    "d.layoutInfo.rightbar??=clampWidth(RIGHTBAR_DEFAULT_WIDTH,RIGHTBAR_MIN,Math.max(RIGHTBAR_MIN,d.layoutInfo.viewportWidth*RIGHTBAR_MAX_RATIO));"
+)
+
+
+def patch_layout_three_column_360px(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-layout/lib/client.js`:
+      1. Change default left sidebar width from `280` to `272`.
+      2. Change default rightbar width from `viewport * 0.45` to fixed `360px`
+         (clamped to `[300, viewport * 0.7]`), preserving user manual drag-resize
+         and narrow-screen clamping.
+      3. Gate rightbar `DragHandle` on `layoutInfo.rightbarTrack` so narrow
+         `<1100px` edge-overlay mode (`track: false`) never leaves a dangling
+         grid divider handle over center content.
+      4. Honor `html[data-motion=off]` with zero layout transitions.
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
+    RuntimeError if any anchor is missing or corrupted.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-client-ui-layout client bundle missing: {client_js}")
+
+    raw = client_js.read_text(encoding="utf-8")
+    if _check_idempotent_marker(
+        raw,
+        _LAYOUT_THREE_COL_MARKER,
+        str(client_js),
+        required_snippets=(
+            "SIDEBAR_DEFAULT_WIDTH=272",
+            "RIGHTBAR_DEFAULT_WIDTH=360",
+            "layoutInfo.rightbar??RIGHTBAR_DEFAULT_WIDTH",
+            "layoutInfo.rightbarTrack&&!layoutInfo.rightbarFullscreen",
+            "html[data-motion=off] .pI_x6G_frame[data-animating]",
+        ),
+    ):
+        return {"clientJsPatched": False}
+
+    replacements: tuple[tuple[str, str, str], ...] = (
+        ("layout-constants", _LAYOUT_CONSTANTS_ANCHOR, _LAYOUT_CONSTANTS_REPLACEMENT),
+        ("layout-reduced-motion", _LAYOUT_REDUCED_MOTION_ANCHOR, _LAYOUT_REDUCED_MOTION_REPLACEMENT),
+        ("layout-prefs", _LAYOUT_PREFS_ANCHOR, _LAYOUT_PREFS_REPLACEMENT),
+        ("layout-drawer-width", _LAYOUT_DRAWER_WIDTH_ANCHOR, _LAYOUT_DRAWER_WIDTH_REPLACEMENT),
+        ("layout-rightbar-handle", _LAYOUT_RIGHTBAR_HANDLE_ANCHOR, _LAYOUT_RIGHTBAR_HANDLE_REPLACEMENT),
+        ("layout-store-init", _LAYOUT_STORE_INIT_ANCHOR, _LAYOUT_STORE_INIT_REPLACEMENT),
+        ("layout-store-toggle", _LAYOUT_STORE_TOGGLE_ANCHOR, _LAYOUT_STORE_TOGGLE_REPLACEMENT),
+        ("layout-store-open", _LAYOUT_STORE_OPEN_ANCHOR, _LAYOUT_STORE_OPEN_REPLACEMENT),
+    )
+
+    patched = raw
+    for label, old, new in replacements:
+        occ = patched.count(old)
+        if occ != 1:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-layout lib/client.js ({client_js}): "
+                f"expected 1 {label} anchor match, found {occ}"
+            )
+        patched = patched.replace(old, new, 1)
+
+    client_js.write_text(patched, encoding="utf-8")
+    return {"clientJsPatched": True}
+
+
+_SIDEBAR_RIGHT_OVERLAY_MARKER = "/* dsh-sora-sidebar-right-overlay-v1 */"
+
+_SIDEBAR_RIGHT_CSS_ANCHOR = (
+    ".P3OORG_panel[data-sidebar-right-panel=fullscreen]{--dsh-dockkit-dock-layer:40}"
+)
+_SIDEBAR_RIGHT_CSS_REPLACEMENT = (
+    ".P3OORG_panel[data-sidebar-right-panel=fullscreen]{--dsh-dockkit-dock-layer:40}"
+    ".P3OORG_panel[data-sidebar-right-panel=overlay]{--dsh-dockkit-dock-layer:35}"
+    ".P3OORG_panel[data-sidebar-right-panel=overlay][data-sidebar-right-open] [data-dockkit-host=dock]{"
+    "border-left:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.22));"
+    "box-shadow:-2px 0 10px rgba(0,0,0,.08)}"
+    "html[data-motion=off] .P3OORG_panel [data-dockkit-host=dock],"
+    "html[data-motion=off] .P3OORG_panel [data-dockkit-empty],"
+    "html[data-motion=off] .P3OORG_panel [data-dockkit-divider],"
+    "html[data-motion=off] .P3OORG_panel[data-sidebar-right-open] [data-dockkit-host=dock],"
+    "html[data-motion=off] .P3OORG_panel[data-sidebar-right-open] [data-dockkit-empty],"
+    "html[data-motion=off] .P3OORG_panel[data-sidebar-right-open] [data-dockkit-divider]{transition:none !important}"
+)
+
+_SIDEBAR_RIGHT_PANEL_DESTRUCT_ANCHOR = (
+    "function SidebarPanel(panel){const{sessionId,surface,actions,t,openTab,width,reportRoom,fullscreen,panelRef}=panel;"
+)
+_SIDEBAR_RIGHT_PANEL_DESTRUCT_REPLACEMENT = (
+    f"{_SIDEBAR_RIGHT_OVERLAY_MARKER}"
+    "function SidebarPanel(panel){const{sessionId,surface,actions,t,openTab,width,reportRoom,fullscreen,overlay,panelRef}=panel;"
+)
+
+_SIDEBAR_RIGHT_PANEL_STYLE_ANCHOR = (
+    'style:{width:fullscreen?`100vw`:width,"--dsh-sidebar-width":fullscreen?`100vw`:`${width}px`},'
+    '"data-sidebar-right-session":sessionId,"data-sidebar-right-panel":fullscreen?`fullscreen`:`push`,'
+)
+_SIDEBAR_RIGHT_PANEL_STYLE_REPLACEMENT = (
+    'style:{width:fullscreen?`100vw`:overlay?`min(360px, 100vw)`:width,'
+    '"--dsh-sidebar-width":fullscreen?`100vw`:overlay?`min(360px, 100vw)`:`${width}px`},'
+    '"data-sidebar-right-session":sessionId,"data-sidebar-right-panel":fullscreen?`fullscreen`:overlay?`overlay`:`push`,'
+)
+
+_SIDEBAR_RIGHT_SEAT_MODE_ANCHOR = (
+    "const autoFullscreen=viewportWidth<768;"
+    "const fullscreen=autoFullscreen||surface?.layout.mode===`fullscreen`;"
+    "const panelRef=(0,react.useRef)(null);"
+    "const reportRoom=(0,react.useCallback)(fits=>{measureRoom(paneId=>fits.get(paneId)?.row!==false)},[measureRoom]);"
+    "const track=shown&&!autoFullscreen;"
+    "(0,react.useEffect)(()=>{if(active&&surface===void 0)actions.open(sessionId)},[actions,sessionId,surface,active]);"
+    "(0,react.useLayoutEffect)(()=>{if(shown&&!fullscreen&&!canShow)actions.setExpanded(sessionId,false)},[actions,sessionId,shown,fullscreen,canShow]);"
+)
+_SIDEBAR_RIGHT_SEAT_MODE_REPLACEMENT = (
+    "const autoFullscreen=viewportWidth<768;"
+    "const fullscreen=autoFullscreen||surface?.layout.mode===`fullscreen`;"
+    "const overlay=!fullscreen&&viewportWidth<1100;"
+    "const panelRef=(0,react.useRef)(null);"
+    "const reportRoom=(0,react.useCallback)(fits=>{measureRoom(paneId=>fits.get(paneId)?.row!==false)},[measureRoom]);"
+    "const track=shown&&!autoFullscreen&&!overlay;"
+    "(0,react.useEffect)(()=>{if(active&&surface===void 0)actions.open(sessionId)},[actions,sessionId,surface,active]);"
+    "(0,react.useLayoutEffect)(()=>{if(shown&&!fullscreen&&!overlay&&!canShow)actions.setExpanded(sessionId,false)},[actions,sessionId,shown,fullscreen,overlay,canShow]);"
+)
+
+_SIDEBAR_RIGHT_SEAT_RENDER_ANCHOR = (
+    "occurrence,fullscreen,autoFullscreen,reportRoom,active,retainTab,shortcuts,splitPane,toggleFullscreen,width,panelRef})}"
+)
+_SIDEBAR_RIGHT_SEAT_RENDER_REPLACEMENT = (
+    "occurrence,fullscreen,autoFullscreen,overlay,reportRoom,active,retainTab,shortcuts,splitPane,toggleFullscreen,width,panelRef})}"
+)
+
+_SIDEBAR_RIGHT_CONTROLLER_ANCHOR = (
+    "const inventory=new SidebarTabInventory;const flashes=new Map;"
+    "const controller=new SidebarRightController(tabs,pin,host,{adopted,rooms,onScreen,openTabs:inventory.source,flashes});"
+    "return{controller,forget:sessionId=>{inventory.remove(sessionId);rooms.delete(sessionId);flashes.delete(sessionId)},"
+    "show:sessionId=>{if(onScreen.getSnapshot()!==sessionId)onScreen.set(sessionId)},"
+    "measure:(sessionId,canSplitPane)=>{rooms.set(sessionId,canSplitPane)},"
+    "adopt(sessionId,store){adopted.get(sessionId)?.unsubscribe();"
+    "const sync=()=>{const surface=store.getSnapshot().bySession[sessionId];"
+    "inventory.update(sessionId,Object.values(surface?.layout.tabs??{}));"
+    "if(surface!==void 0)controller.tabDomain.sync(sessionId,surface.layout)};"
+    "const adoption={store,unsubscribe:store.subscribe(sync)};adopted.set(sessionId,adoption);sync();"
+    "return()=>{adoption.unsubscribe();if(adopted.get(sessionId)===adoption)adopted.delete(sessionId)}}}}"
+)
+_SIDEBAR_RIGHT_CONTROLLER_REPLACEMENT = (
+    "const inventory=new SidebarTabInventory;const flashes=new Map;"
+    "const presentation=(0,_deepseek_ai_dsh_client_store.createSnapshotStore)({sessionId:void 0,expanded:false,activeKind:void 0});"
+    "const controller=new SidebarRightController(tabs,pin,host,{adopted,rooms,onScreen,openTabs:inventory.source,flashes});"
+    "controller.presentation=presentation;"
+    "const publishPresentation=()=>{const sid=onScreen.getSnapshot();"
+    "const surface=sid===void 0?void 0:adopted.get(sid)?.store.getSnapshot().bySession[sid];"
+    "const layout=surface?.layout;const expanded=Boolean(layout?.expanded);let activeKind;"
+    "if(layout!==void 0){const pane=layout.nodes[layout.activePaneId];"
+    "const activeTabId=pane?.kind===`pane`?pane.activeTabId:void 0;"
+    "if(activeTabId!==void 0)activeKind=layout.tabs[activeTabId]?.kind}"
+    "const prev=presentation.getSnapshot();"
+    "if(prev.sessionId!==sid||prev.expanded!==expanded||prev.activeKind!==activeKind)"
+    "presentation.set({sessionId:sid,expanded,activeKind})};"
+    "return{controller,forget:sessionId=>{inventory.remove(sessionId);rooms.delete(sessionId);flashes.delete(sessionId);publishPresentation()},"
+    "show:sessionId=>{if(onScreen.getSnapshot()!==sessionId)onScreen.set(sessionId);publishPresentation()},"
+    "measure:(sessionId,canSplitPane)=>{rooms.set(sessionId,canSplitPane)},"
+    "adopt(sessionId,store){adopted.get(sessionId)?.unsubscribe();"
+    "const sync=()=>{const surface=store.getSnapshot().bySession[sessionId];"
+    "inventory.update(sessionId,Object.values(surface?.layout.tabs??{}));"
+    "if(surface!==void 0)controller.tabDomain.sync(sessionId,surface.layout);publishPresentation()};"
+    "const adoption={store,unsubscribe:store.subscribe(sync)};adopted.set(sessionId,adoption);sync();"
+    "return()=>{adoption.unsubscribe();if(adopted.get(sessionId)===adoption)adopted.delete(sessionId);publishPresentation()}}}}"
+)
+
+
+def patch_sidebar_right_overlay_mode(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-sidebar-right/lib/client.js`:
+      1. Introduce an independent `overlay` mode for `768px <= viewportWidth < 1100px`:
+         `track: false` (never squeezes center conversation width) and width
+         `min(360px, 100vw)` pinned to the right edge (`data-sidebar-right-panel="overlay"`).
+         Keep `< 768px` fullscreen and `>= 1100px` docked `push` Grid track untouched.
+      2. Exempt `overlay` mode from the grid-track `canShow` auto-collapse guard so
+         narrow screens keep the edge overlay open reliably.
+      3. Expose a reactive `controller.presentation` snapshot store
+         (`{ sessionId, expanded, activeKind }`) so header toggle buttons track
+         live expanded/active tab state instantaneously.
+      4. Honor `html[data-motion=off]` with zero slide transitions.
+
+    Idempotent; raises FileNotFoundError if `lib/client.js` is missing and
+    RuntimeError if any anchor is missing or corrupted.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-client-ui-sidebar-right client bundle missing: {client_js}"
+        )
+
+    raw = client_js.read_text(encoding="utf-8")
+    if _check_idempotent_marker(
+        raw,
+        _SIDEBAR_RIGHT_OVERLAY_MARKER,
+        str(client_js),
+        required_snippets=(
+            "const overlay=!fullscreen&&viewportWidth<1100;",
+            "min(360px, 100vw)",
+            "data-sidebar-right-panel=overlay",
+            "controller.presentation=presentation;",
+            "const track=shown&&!autoFullscreen&&!overlay;",
+        ),
+    ):
+        return {"clientJsPatched": False}
+
+    replacements: tuple[tuple[str, str, str], ...] = (
+        ("sidebar-right-overlay-css", _SIDEBAR_RIGHT_CSS_ANCHOR, _SIDEBAR_RIGHT_CSS_REPLACEMENT),
+        ("sidebar-right-panel-destruct", _SIDEBAR_RIGHT_PANEL_DESTRUCT_ANCHOR, _SIDEBAR_RIGHT_PANEL_DESTRUCT_REPLACEMENT),
+        ("sidebar-right-panel-style", _SIDEBAR_RIGHT_PANEL_STYLE_ANCHOR, _SIDEBAR_RIGHT_PANEL_STYLE_REPLACEMENT),
+        ("sidebar-right-seat-mode", _SIDEBAR_RIGHT_SEAT_MODE_ANCHOR, _SIDEBAR_RIGHT_SEAT_MODE_REPLACEMENT),
+        ("sidebar-right-seat-render", _SIDEBAR_RIGHT_SEAT_RENDER_ANCHOR, _SIDEBAR_RIGHT_SEAT_RENDER_REPLACEMENT),
+        ("sidebar-right-controller-presentation", _SIDEBAR_RIGHT_CONTROLLER_ANCHOR, _SIDEBAR_RIGHT_CONTROLLER_REPLACEMENT),
+    )
+
+    patched = raw
+    for label, old, new in replacements:
+        occ = patched.count(old)
+        if occ != 1:
+            raise RuntimeError(
+                f"Failed to patch dsh-client-ui-sidebar-right lib/client.js ({client_js}): "
+                f"expected 1 {label} anchor match, found {occ}"
             )
         patched = patched.replace(old, new, 1)
 

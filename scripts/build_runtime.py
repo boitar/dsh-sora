@@ -58,6 +58,7 @@ from build_common import (
     patch_dsh_artifact,
     patch_dsh_mneme_memory_dir,
     patch_entry_customization_visible_pin,
+    patch_layout_three_column_360px,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
     patch_primitives_animated_rows_motion,
@@ -68,6 +69,7 @@ from build_common import (
     patch_settings_general_version_label,
     patch_settings_models_default_reasoning,
     patch_sidebar_panel_prefs,
+    patch_sidebar_right_overlay_mode,
     patch_ui_plugin_manager_offline,
     patch_web_frontend_animated_rows_motion,
     patch_web_frontend_boot_motion,
@@ -1125,6 +1127,21 @@ def build_runtime_package_json(
     }
 
 
+def verify_patched_js_dirs(
+    host_node: Path,
+    pkg_dirs: list[Path] | tuple[Path, ...],
+    rel_paths: tuple[str, ...] | list[str],
+) -> list[Path]:
+    """Run `node --check` on every relative JS file across every matched package directory."""
+    checked: list[Path] = []
+    for pkg_dir in pkg_dirs:
+        for rel in rel_paths:
+            target = pkg_dir / rel
+            subprocess.run([str(host_node), "--check", str(target)], check=True)
+            checked.append(target)
+    return checked
+
+
 def build_runtime(
     *,
     repo_dir: Path,
@@ -1330,7 +1347,7 @@ def build_runtime(
     settings_models_default_reasoning_results = [
         patch_settings_models_default_reasoning(p) for p in ui_models_dirs
     ]
-    subprocess.run([str(host_node), "--check", str(ui_models_dirs[0] / "lib" / "client.js")], check=True)
+    verify_patched_js_dirs(host_node, ui_models_dirs, ("lib/client.js",))
 
     session_ctrl_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-api-session-controller") if (p / "lib" / "index.js").is_file()
@@ -1338,7 +1355,7 @@ def build_runtime(
     if not session_ctrl_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-api-session-controller/lib/index.js")
     session_fork_patch_results = [patch_session_fork_reasoning_effort(p) for p in session_ctrl_dirs]
-    subprocess.run([str(host_node), "--check", str(session_ctrl_dirs[0] / "lib" / "index.js")], check=True)
+    verify_patched_js_dirs(host_node, session_ctrl_dirs, ("lib/index.js",))
 
     ui_conv_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-conversation") if (p / "lib" / "client.js").is_file()
@@ -1347,7 +1364,7 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-conversation/lib/client.js")
     preview_patch_results = [patch_remove_preview_badge(p) for p in ui_conv_dirs]
     context_meter_patch_results = [patch_context_meter_display_mode(p) for p in ui_conv_dirs]
-    subprocess.run([str(host_node), "--check", str(ui_conv_dirs[0] / "lib" / "client.js")], check=True)
+    verify_patched_js_dirs(host_node, ui_conv_dirs, ("lib/client.js",))
 
     ui_general_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-settings-general") if (p / "lib" / "client.js").is_file()
@@ -1355,8 +1372,25 @@ def build_runtime(
     if not ui_general_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-settings-general/lib/client.js")
     version_label_patch_results = [patch_settings_general_version_label(p) for p in ui_general_dirs]
+    verify_patched_js_dirs(host_node, ui_general_dirs, ("lib/client.js",))
 
     brand_title_patch_results = patch_brand_document_title(dsh_nm, brand_name=overlay_brand_name)
+
+    ui_layout_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-layout") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_layout_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-layout/lib/client.js")
+    layout_three_col_patch_results = [patch_layout_three_column_360px(p) for p in ui_layout_dirs]
+    verify_patched_js_dirs(host_node, ui_layout_dirs, ("lib/client.js",))
+
+    ui_sidebar_right_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-sidebar-right") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_sidebar_right_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-sidebar-right/lib/client.js")
+    sidebar_right_overlay_patch_results = [patch_sidebar_right_overlay_mode(p) for p in ui_sidebar_right_dirs]
+    verify_patched_js_dirs(host_node, ui_sidebar_right_dirs, ("lib/client.js",))
 
     ui_sidebar_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-sidebar") if (p / "lib" / "client.js").is_file()
@@ -1364,7 +1398,7 @@ def build_runtime(
     if not ui_sidebar_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-sidebar/lib/client.js")
     sidebar_prefs_patch_results = [patch_sidebar_panel_prefs(p) for p in ui_sidebar_dirs]
-    subprocess.run([str(host_node), "--check", str(ui_sidebar_dirs[0] / "lib" / "client.js")], check=True)
+    verify_patched_js_dirs(host_node, ui_sidebar_dirs, ("lib/client.js",))
 
     ui_entry_custom_dirs = [
         p
@@ -1376,7 +1410,7 @@ def build_runtime(
             "Installed runtime is missing @deepseek-ai/dsh-client-ui-entry-customization/lib/client.js"
         )
     entry_custom_patch_results = [patch_entry_customization_visible_pin(p) for p in ui_entry_custom_dirs]
-    subprocess.run([str(host_node), "--check", str(ui_entry_custom_dirs[0] / "lib" / "client.js")], check=True)
+    verify_patched_js_dirs(host_node, ui_entry_custom_dirs, ("lib/client.js",))
 
     ui_primitives_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-primitives") if (p / "lib" / "index.js").is_file()
@@ -1385,7 +1419,7 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-primitives/lib/index.js")
     primitives_line_numbers_results = [patch_primitives_fence_line_numbers(p) for p in ui_primitives_dirs]
     primitives_animated_rows_results = [patch_primitives_animated_rows_motion(p) for p in ui_primitives_dirs]
-    subprocess.run([str(host_node), "--check", str(ui_primitives_dirs[0] / "lib" / "index.js")], check=True)
+    verify_patched_js_dirs(host_node, ui_primitives_dirs, ("lib/index.js",))
 
     web_frontend_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-web-frontend") if (p / "dist" / "assets").is_dir()
@@ -1468,12 +1502,10 @@ def build_runtime(
     for mneme_dir in mneme_dirs:
         mneme_patch_results.append(patch_dsh_mneme_memory_dir(mneme_dir))
     if mneme_dirs:
-        subprocess.run([str(host_node), "--check", str(mneme_dirs[0] / "lib" / "paths.js")], check=True)
+        verify_patched_js_dirs(host_node, mneme_dirs, ("lib/paths.js",))
     if artifact_dirs:
+        verify_patched_js_dirs(host_node, artifact_dirs, ("lib/index.js", "lib/text.js", "lib/client.js"))
         primary_art = artifact_dirs[0]
-        subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "index.js")], check=True)
-        subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "text.js")], check=True)
-        subprocess.run([str(host_node), "--check", str(primary_art / "lib" / "client.js")], check=True)
         verify_art_script = (
             f"import * as textMod from {json.dumps((primary_art / 'lib' / 'text.js').as_uri())};"
             "import { readFileSync } from 'node:fs';"
@@ -1552,6 +1584,8 @@ def build_runtime(
         "contextMeterDisplayMode": context_meter_patch_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
         "brandDocumentTitle": brand_title_patch_results,
+        "layoutThreeColumn360px": layout_three_col_patch_results,
+        "sidebarRightOverlayMode": sidebar_right_overlay_patch_results,
         "sidebarPanelPrefs": sidebar_prefs_patch_results,
         "entryCustomizationVisiblePin": entry_custom_patch_results,
         "primitivesFenceLineNumbers": primitives_line_numbers_results,

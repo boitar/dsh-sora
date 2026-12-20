@@ -1,0 +1,1454 @@
+/**
+ * Real React 18.3.1 + real Playwright Chromium + ALL 5 REAL PATCHED UPSTREAM
+ * v0.2.2-rc.5 / 0.8.1 client runtimes Milestone 2 end-to-end verification suite.
+ *
+ * Unlike mocked UI harnesses, this test boots the real pre-bundled DSH frontend
+ * static modules (`dsh-web-frontend@0.2.2-rc.5`: React 18, ReactDOM, Cordis,
+ * Zod, Store, Slots, Primitives, Dockkit + real upstream CSS), mounts the real
+ * `dsh-client-ui-renderer` (`SlotRegistry` + `uiRenderer`) and
+ * `dsh-client-ui-context-menu`, and loads & executes ALL 5 real patched upstream
+ * client runtimes plus both real compiled M2 built-in plugins inside Chromium:
+ *
+ *   1. `@deepseek-ai/dsh-client-ui-layout` (patched by `patch_layout_three_column_360px`)
+ *   2. `@deepseek-ai/dsh-client-ui-sidebar-right` (patched by `patch_sidebar_right_overlay_mode`)
+ *   3. `@deepseek-ai/dsh-client-ui-sidebar` (patched by `patch_sidebar_panel_prefs`)
+ *   4. `@deepseek-ai/dsh-client-ui-entry-customization` (patched by `patch_entry_customization_visible_pin`)
+ *   5. `dsh-artifact` (patched by `patch_dsh_artifact`)
+ *   6. `@dsh-sora/dsh-task-sidebar` (compiled classic client bundle)
+ *   7. `@dsh-sora/dsh-prompt-stash` (compiled classic client bundle)
+ *
+ * Verifies end-to-end inside Chromium:
+ * - Real `layout` 272px left / 360px right defaults & DragHandle resizing/clamping;
+ * - Real `sidebar-right` at 1440x900 (`push`, 360px track, `elementFromPoint` zero
+ *   occlusion on Composer send & code copy), 1024x768 (`overlay`, `track: false`,
+ *   360px edge overlay NOT 100vw), 640x800 (`fullscreen`, 100vw), and real
+ *   `controller.presentation` driving `HeaderPanelButtons`;
+ * - Real `sidebar` + `entry-customization` 4-capsule cap, FIFO replace-last into
+ *   300px `MoreMenu`, offline hiding of `createPlugin`, and 100% sync with
+ *   `SidebarNavSettingsSection`;
+ * - Real `dsh-artifact` session list without `params.path`, click-into-preview,
+ *   reset back to list via `focus: { path: null }`, real session switching with
+ *   out-of-order RPC protection (zero stale list/preview), empty state, and RPC
+ *   error state;
+ * - Real `TaskSidebarBrowser` T3 3-row dock, `FleetOverviewPage` (`405 -> POST`),
+ *   `html[data-motion="off"]`, and SSR safety.
+ */
+
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { readdir, readFile, rm } from 'node:fs/promises'
+import http from 'node:http'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { describe, it } from 'node:test'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = resolve(__dirname, '..', '..', '..')
+const CACHE_ROOT = join(homedir(), '.cache', 'dsh-sora')
+const PW_ENTRY = join(CACHE_ROOT, 'pw-runner', 'node_modules', 'playwright', 'index.mjs')
+const NPM_CACHE = join(CACHE_ROOT, 'npm', '_cacache')
+
+const HAS_REAL_BROWSER_ENV = existsSync(PW_ENTRY) && existsSync(join(NPM_CACHE, 'index-v5'))
+
+/**
+ * Extract real cached upstream packages (`dsh-web-frontend`, `dsh-client-ui-renderer`,
+ * `dsh-client-ui-context-menu`, and all 5 M2 patched packages), apply all 5 M2
+ * `build_common.py` patches with strict first-apply/idempotency/syntax checks, and
+ * compile real DSH classic client bundles for `task-sidebar` and `prompt-stash`.
+ */
+function prepareRealUpstreamM2Fixture() {
+  const py = `
+import base64, json, pathlib, subprocess, sys, tarfile, tempfile
+
+repo = pathlib.Path(sys.argv[1])
+npm_cache = pathlib.Path(sys.argv[2])
+node_bin = pathlib.Path(sys.argv[3])
+out = pathlib.Path(tempfile.mkdtemp(prefix="dsh-sora-m2-real-e2e-"))
+
+sys.path.insert(0, str(repo / "scripts"))
+from build_common import (
+    patch_dsh_artifact,
+    patch_entry_customization_visible_pin,
+    patch_layout_three_column_360px,
+    patch_sidebar_panel_prefs,
+    patch_sidebar_right_overlay_mode,
+)
+from build_runtime import compile_and_install_builtin_plugin
+
+# 1. Compile real DSH classic client bundles for M2 built-in plugins
+nm = out / "node_modules"
+compile_and_install_builtin_plugin(repo / "plugins" / "task-sidebar", nm, node_bin)
+compile_and_install_builtin_plugin(repo / "plugins" / "prompt-stash", nm, node_bin)
+ts_bundle = nm / "@dsh-sora" / "dsh-task-sidebar" / "lib" / "client.js"
+ps_bundle = nm / "@dsh-sora" / "dsh-prompt-stash" / "lib" / "client.js"
+
+# 2. Extract exact pinned upstream v0.2.2-rc.5 & dsh-artifact 0.8.1 tarballs
+wanted = {
+    "web-frontend": ("dsh-web-frontend-0.2.2-rc.5.tgz",),
+    "renderer": ("dsh-client-ui-renderer-0.2.2-rc.5.tgz",),
+    "context-menu": ("dsh-client-ui-context-menu-0.2.2-rc.5.tgz",),
+    "layout": ("dsh-client-ui-layout-0.2.2-rc.5.tgz",),
+    "sidebar-right": ("dsh-client-ui-sidebar-right-0.2.2-rc.5.tgz",),
+    "sidebar": ("dsh-client-ui-sidebar-0.2.2-rc.5.tgz",),
+    "entry-custom": ("dsh-client-ui-entry-customization-0.2.2-rc.5.tgz",),
+    "artifact": ("dsh-artifact-0.8.1.tgz",),
+}
+found = {}
+for idx_file in (npm_cache / "index-v5").rglob("*"):
+    if not idx_file.is_file():
+        continue
+    try:
+        text = idx_file.read_text("utf-8", errors="ignore")
+    except Exception:
+        continue
+    for line in text.splitlines():
+        if "\\t" not in line:
+            continue
+        _, payload = line.split("\\t", 1)
+        try:
+            entry = json.loads(payload)
+        except Exception:
+            continue
+        key = entry.get("key", "")
+        sri = entry.get("integrity", "")
+        if not sri.startswith("sha512-"):
+            continue
+        for label, tokens in wanted.items():
+            if label in found:
+                continue
+            if all(tok in key for tok in tokens):
+                found[label] = sri
+
+missing = [k for k in wanted if k not in found]
+if missing:
+    raise RuntimeError(f"Missing cached npm tarballs: {missing}")
+
+content_root = npm_cache / "content-v2" / "sha512"
+paths = {}
+for label, sri in found.items():
+    hx = base64.b64decode(sri.split("sha512-", 1)[1]).hex()
+    blob = content_root / hx[:2] / hx[2:4] / hx[4:]
+    dest = out / label
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(blob, "r:gz") as tf:
+        tf.extractall(dest, filter="data")
+    paths[label] = dest / "package"
+
+# 3. Apply ALL 5 M2 patches to real upstream packages & assert first=True / second=False / node --check
+assert patch_layout_three_column_360px(paths["layout"]) == {"clientJsPatched": True}
+assert patch_layout_three_column_360px(paths["layout"]) == {"clientJsPatched": False}
+
+assert patch_sidebar_right_overlay_mode(paths["sidebar-right"]) == {"clientJsPatched": True}
+assert patch_sidebar_right_overlay_mode(paths["sidebar-right"]) == {"clientJsPatched": False}
+
+assert patch_dsh_artifact(paths["artifact"]) == {
+    "indexJsPatched": True,
+    "textJsPatched": True,
+    "clientJsPatched": True,
+}
+assert patch_dsh_artifact(paths["artifact"]) == {
+    "indexJsPatched": False,
+    "textJsPatched": False,
+    "clientJsPatched": False,
+}
+
+assert patch_sidebar_panel_prefs(paths["sidebar"]) == {"clientJsPatched": True}
+assert patch_sidebar_panel_prefs(paths["sidebar"]) == {"clientJsPatched": False}
+
+assert patch_entry_customization_visible_pin(paths["entry-custom"]) == {"clientJsPatched": True}
+assert patch_entry_customization_visible_pin(paths["entry-custom"]) == {"clientJsPatched": False}
+
+for js_path in [
+    paths["layout"] / "lib" / "client.js",
+    paths["sidebar-right"] / "lib" / "client.js",
+    paths["sidebar"] / "lib" / "client.js",
+    paths["entry-custom"] / "lib" / "client.js",
+    paths["artifact"] / "lib" / "index.js",
+    paths["artifact"] / "lib" / "text.js",
+    paths["artifact"] / "lib" / "client.js",
+    ts_bundle,
+    ps_bundle,
+]:
+    subprocess.run([str(node_bin), "--check", str(js_path)], check=True)
+
+print(json.dumps({
+    "tmpDir": str(out),
+    "webFrontendDist": str(paths["web-frontend"] / "dist"),
+    "rendererClientJs": str(paths["renderer"] / "lib" / "client.js"),
+    "contextMenuClientJs": str(paths["context-menu"] / "lib" / "client.js"),
+    "layoutClientJs": str(paths["layout"] / "lib" / "client.js"),
+    "sidebarRightClientJs": str(paths["sidebar-right"] / "lib" / "client.js"),
+    "sidebarClientJs": str(paths["sidebar"] / "lib" / "client.js"),
+    "entryCustomClientJs": str(paths["entry-custom"] / "lib" / "client.js"),
+    "artifactClientJs": str(paths["artifact"] / "lib" / "client.js"),
+    "taskSidebarBundle": str(ts_bundle),
+    "promptStashBundle": str(ps_bundle),
+}))
+`
+  const stdout = execFileSync(
+    'python3',
+    ['-B', '-c', py, REPO_ROOT, NPM_CACHE, process.execPath],
+    { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } },
+  )
+  return JSON.parse(stdout.trim())
+}
+
+describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E', { skip: !HAS_REAL_BROWSER_ENV }, () => {
+  it('mounts and executes all 5 real patched upstream runtimes + both M2 plugins end-to-end in Chromium', async () => {
+    const fixture = prepareRealUpstreamM2Fixture()
+    const { chromium } = await import(pathToFileURL(PW_ENTRY).href)
+    let browser = null
+    let server = null
+
+    const stashedItems = []
+    let nextStashId = 1
+    const fleetPostRequests = []
+
+    try {
+      const assetsDir = join(fixture.webFrontendDist, 'assets')
+      const assetFiles = await readdir(assetsDir)
+      const indexJsName = assetFiles.find((f) => f.startsWith('index-') && f.endsWith('.js'))
+      const vendorCssName = assetFiles.find((f) => f.startsWith('vendor-') && f.endsWith('.css'))
+      const indexCssName = assetFiles.find((f) => f.startsWith('index-') && f.endsWith('.css'))
+      assert.ok(indexJsName && vendorCssName && indexCssName, 'expected real dsh-web-frontend dist assets')
+
+      const bundleSources = new Map([
+        ['/bundles/renderer.js', await readFile(fixture.rendererClientJs, 'utf8')],
+        ['/bundles/context-menu.js', await readFile(fixture.contextMenuClientJs, 'utf8')],
+        ['/bundles/layout.js', await readFile(fixture.layoutClientJs, 'utf8')],
+        ['/bundles/sidebar-right.js', await readFile(fixture.sidebarRightClientJs, 'utf8')],
+        ['/bundles/sidebar.js', await readFile(fixture.sidebarClientJs, 'utf8')],
+        ['/bundles/entry-custom.js', await readFile(fixture.entryCustomClientJs, 'utf8')],
+        ['/bundles/artifact.js', await readFile(fixture.artifactClientJs, 'utf8')],
+        ['/bundles/task-sidebar.js', await readFile(fixture.taskSidebarBundle, 'utf8')],
+        ['/bundles/prompt-stash.js', await readFile(fixture.promptStashBundle, 'utf8')],
+      ])
+
+      server = http.createServer(async (req, res) => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const readJsonBody = async () => {
+          const chunks = []
+          for await (const ch of req) chunks.push(ch)
+          return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+        }
+
+        if (url.pathname === '/harness.html') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          res.end(`<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="/assets/${vendorCssName}" />
+  <link rel="stylesheet" href="/assets/${indexCssName}" />
+  <style>
+    html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
+    .m2-conv-shell { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; background: var(--dsw-alias-bg-base, #fff); }
+    .m2-conv-header { height: 44px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); }
+    .m2-conv-body { flex: 1 1 auto; min-height: 0; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+    .m2-code-block { padding: 12px; border-radius: 8px; background: var(--dsw-alias-bg-layer-1, #f4f4f5); border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2)); display: flex; align-items: center; justify-content: space-between; }
+    .m2-composer { flex-shrink: 0; padding: 12px 16px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); display: flex; align-items: center; gap: 8px; }
+    .m2-composer-input { flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid rgba(128,128,128,0.28); border-radius: 8px; }
+  </style>
+  <script>
+    // Intercept real dsh-web-frontend staticModules without starting full WebSocket boot
+    window.__DSH_BOOT__ = { plugins: [] };
+    window.__DSH_STATIC_PROMISE__ = new Promise((resolve) => {
+      window.__resolveStaticModules = resolve;
+    });
+    window.__DSH_LOADED_MODULES__ = {};
+    window.__dshRequire = function(id) {
+      if (window.__DSH_STATIC__ && Object.prototype.hasOwnProperty.call(window.__DSH_STATIC__, id)) {
+        return window.__DSH_STATIC__[id];
+      }
+      if (Object.prototype.hasOwnProperty.call(window.__DSH_LOADED_MODULES__, id)) {
+        return window.__DSH_LOADED_MODULES__[id];
+      }
+      throw new Error('Unexpected module require: ' + id);
+    };
+    window.__ModuleLoader__ = {
+      create(opts) {
+        window.__DSH_STATIC__ = opts.staticModules;
+        window.__resolveStaticModules(opts.staticModules);
+        return {
+          manifest: { plugins: [] },
+          prefetch: () => Promise.resolve(),
+          entries: { start: () => Promise.resolve() },
+          importError: () => undefined,
+        };
+      },
+      load(mod) {
+        const exp = mod.factory(window.__dshRequire);
+        window.__DSH_LOADED_MODULES__[mod.id] = exp;
+      },
+    };
+  </script>
+  <script type="module" src="/assets/${indexJsName}"></script>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>`)
+          return
+        }
+
+        if (url.pathname.startsWith('/assets/')) {
+          const fname = url.pathname.slice('/assets/'.length)
+          if (fname.includes('/') || fname.includes('..')) {
+            res.writeHead(400)
+            res.end('bad asset')
+            return
+          }
+          const full = join(assetsDir, fname)
+          if (!existsSync(full)) {
+            res.writeHead(404)
+            res.end('missing asset')
+            return
+          }
+          const content = await readFile(full)
+          const ct = fname.endsWith('.js')
+            ? 'application/javascript; charset=utf-8'
+            : fname.endsWith('.css')
+              ? 'text/css; charset=utf-8'
+              : 'application/octet-stream'
+          res.writeHead(200, { 'content-type': ct })
+          res.end(content)
+          return
+        }
+
+        if (bundleSources.has(url.pathname)) {
+          res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8' })
+          res.end(bundleSources.get(url.pathname))
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/task-sidebar/state') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            version: 1,
+            revision: 1,
+            prefs: {
+              viewMode: 'status',
+              showWorking: true,
+              autoNext: true,
+              showArchivedInWorkspace: false,
+              projectFilter: [],
+              sortDirection: 'desc',
+            },
+            sessions: {
+              's-settled-1': { settledAt: new Date(Date.now() - 300_000).toISOString() },
+              's-settled-2': { settledAt: new Date(Date.now() - 310_000).toISOString() },
+              's-settled-3': { settledAt: new Date(Date.now() - 320_000).toISOString() },
+              's-settled-4': { settledAt: new Date(Date.now() - 330_000).toISOString() },
+              's-settled-5': { settledAt: new Date(Date.now() - 340_000).toISOString() },
+              's-settled-6': { settledAt: new Date(Date.now() - 350_000).toISOString() },
+              's-settled-7': { settledAt: new Date(Date.now() - 360_000).toISOString() },
+              's-settled-8': { settledAt: new Date(Date.now() - 370_000).toISOString() },
+              's-settled-9': { settledAt: new Date(Date.now() - 380_000).toISOString() },
+            },
+          }))
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/prompt-stash/items') {
+          if (req.method === 'GET') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true, items: stashedItems }))
+            return
+          }
+          if (req.method === 'POST') {
+            const body = await readJsonBody()
+            const item = {
+              id: `ps-${nextStashId++}`,
+              title: body.title || (body.text || 'Draft').slice(0, 32),
+              text: body.text || '',
+              draftSnapshot: body.draftSnapshot,
+              attachments: body.attachments || [],
+              createdAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+            }
+            stashedItems.unshift(item)
+            res.writeHead(201, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true, item }))
+            return
+          }
+        }
+
+        if (url.pathname === '/api/dsh-context/fleet') {
+          if (req.method === 'GET') {
+            res.writeHead(405, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'method not allowed' }))
+            return
+          }
+          if (req.method === 'POST') {
+            const body = await readJsonBody()
+            fleetPostRequests.push(body)
+            if (body.sessionId === 's-active-1') {
+              res.writeHead(200, { 'content-type': 'application/json' })
+              res.end(JSON.stringify({
+                ok: true,
+                value: {
+                  rootId: 's-active-1',
+                  familySize: 3,
+                  members: [
+                    { id: 'sub-1', name: 'Layout Worker', role: 'coder', phase: 'running' },
+                    { id: 'sub-2', name: 'QA Verifier', role: 'tester', phase: 'completed' },
+                  ],
+                },
+              }))
+              return
+            }
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: true, value: { rootId: body.sessionId, familySize: 1, members: [] } }))
+            return
+          }
+        }
+
+        res.writeHead(404)
+        res.end('Not found')
+      })
+
+      await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen))
+      const { port } = server.address()
+      const baseUrl = `http://127.0.0.1:${port}`
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+      const page = await context.newPage()
+
+      const pageErrors = []
+      const consoleErrors = []
+      page.on('pageerror', (err) => pageErrors.push(err.message))
+      page.on('console', (msg) => {
+        if (msg.type() === 'error' || msg.type() === 'warning') {
+          consoleErrors.push(`[${msg.type()}] ${msg.text()}`)
+        }
+      })
+
+      await page.goto(`${baseUrl}/harness.html`, { waitUntil: 'domcontentloaded' })
+      await page.waitForFunction(() => Boolean(window.__DSH_STATIC__))
+
+      // Load ALL 9 real client bundles via real __ModuleLoader__.load
+      for (const path of [
+        '/bundles/renderer.js',
+        '/bundles/context-menu.js',
+        '/bundles/layout.js',
+        '/bundles/sidebar-right.js',
+        '/bundles/sidebar.js',
+        '/bundles/entry-custom.js',
+        '/bundles/artifact.js',
+        '/bundles/task-sidebar.js',
+        '/bundles/prompt-stash.js',
+      ]) {
+        await page.addScriptTag({ url: `${baseUrl}${path}` })
+      }
+
+      // Boot real Cordis Context with all 5 real patched upstream runtimes + both real M2 plugins
+      await page.evaluate(async () => {
+        const S = window.__DSH_STATIC__
+        const M = window.__DSH_LOADED_MODULES__
+        const React = S.react
+        const { Context } = S['@deepseek-ai/cordis']
+        const { createSnapshotStore } = S['@deepseek-ai/dsh-client-store']
+
+        const ctx = new Context()
+
+        // 1. Real Locale service (zh active, supports nested dicts, revision & interpolation)
+        const dicts = new Map()
+        const localeListeners = new Set()
+        let localeRev = 0
+        const localeService = {
+          getSnapshot: () => ({ active: 'zh', locale: 'zh', revision: localeRev }),
+          current: () => 'zh',
+          locale: 'zh',
+          subscribe(fn) {
+            localeListeners.add(fn)
+            return () => localeListeners.delete(fn)
+          },
+          register(ns, langOrMap, maybeDict) {
+            if (!dicts.has(ns)) dicts.set(ns, { zh: {}, en: {} })
+            const bucket = dicts.get(ns)
+            if (typeof langOrMap === 'string' && maybeDict) {
+              Object.assign(bucket[langOrMap] ?? (bucket[langOrMap] = {}), maybeDict)
+            } else if (langOrMap && typeof langOrMap === 'object') {
+              for (const [lang, entries] of Object.entries(langOrMap)) {
+                Object.assign(bucket[lang] ?? (bucket[lang] = {}), entries)
+              }
+            }
+            localeRev += 1
+            localeListeners.forEach((f) => f())
+            return () => {}
+          },
+          bind(ns) {
+            return (key, params) => {
+              const bucket = dicts.get(ns)
+              let raw = bucket?.zh?.[key] ?? bucket?.en?.[key] ?? key
+              if (params && typeof raw === 'string') {
+                for (const [k, v] of Object.entries(params)) {
+                  raw = raw.replaceAll(`{${k}}`, String(v)).replaceAll(`{{${k}}}`, String(v))
+                }
+              }
+              return raw
+            }
+          },
+        }
+        ctx.reflect.provide('locale', localeService)
+
+        // 2. Minimal Theme, Shortcuts, Resources, PluginNavigation services
+        ctx.reflect.provide('theme', {
+          getTheme: () => ({
+            preference: 'light',
+            active: { id: 'light', colorScheme: 'light', tokens: {} },
+            fontSizes: { ui: 13, content: 14, code: 13, terminal: 13 },
+            fontFamilies: { ui: '', content: '', code: '', terminal: '' },
+          }),
+        })
+        const shortcutsCatalog = createSnapshotStore([])
+        ctx.reflect.provide('shortcuts', {
+          catalog: shortcutsCatalog,
+          register: () => () => {},
+          closeWindow: () => Promise.resolve(),
+        })
+        ctx.reflect.provide('resources', {
+          pin: () => () => {},
+        })
+        const pluginNavEvents = []
+        ctx.reflect.provide('pluginNavigation', {
+          openList: () => pluginNavEvents.push('openList'),
+          create: () => pluginNavEvents.push('create'),
+        })
+
+        // 3. Live Sessions, Status, Workspaces, uiWorkspace, uiConversation stores
+        const now = Date.now()
+        const sessionsListStore = createSnapshotStore({
+          ids: [
+            's-active-1', 's-active-2', 's-empty', 's-error',
+            's-working-1', 's-working-2',
+            's-settled-1', 's-settled-2', 's-settled-3', 's-settled-4',
+            's-settled-5', 's-settled-6', 's-settled-7', 's-settled-8', 's-settled-9',
+          ],
+          byId: {
+            's-active-1': { id: 's-active-1', title: 'Alpha Active Feature', updatedAt: now - 10_000, retainedBy: { mainView: 1 } },
+            's-active-2': { id: 's-active-2', title: 'Beta Design Review', updatedAt: now - 20_000, retainedBy: {} },
+            's-empty': { id: 's-empty', title: 'Gamma Empty Artifacts', updatedAt: now - 25_000, retainedBy: {} },
+            's-error': { id: 's-error', title: 'Omega Error Artifacts', updatedAt: now - 28_000, retainedBy: {} },
+            's-working-1': { id: 's-working-1', title: 'Delta Build Pipeline', updatedAt: now - 30_000, retainedBy: {} },
+            's-working-2': { id: 's-working-2', title: 'Epsilon Sync Task', updatedAt: now - 40_000, retainedBy: {} },
+            's-settled-1': { id: 's-settled-1', title: 'Delta Archived Release 1', updatedAt: now - 3_600_000, retainedBy: {} },
+            's-settled-2': { id: 's-settled-2', title: 'Settled Task 2', updatedAt: now - 3_700_000, retainedBy: {} },
+            's-settled-3': { id: 's-settled-3', title: 'Settled Task 3', updatedAt: now - 3_800_000, retainedBy: {} },
+            's-settled-4': { id: 's-settled-4', title: 'Settled Task 4', updatedAt: now - 3_900_000, retainedBy: {} },
+            's-settled-5': { id: 's-settled-5', title: 'Settled Task 5', updatedAt: now - 4_000_000, retainedBy: {} },
+            's-settled-6': { id: 's-settled-6', title: 'Settled Task 6', updatedAt: now - 4_100_000, retainedBy: {} },
+            's-settled-7': { id: 's-settled-7', title: 'Settled Task 7', updatedAt: now - 4_200_000, retainedBy: {} },
+            's-settled-8': { id: 's-settled-8', title: 'Settled Task 8', updatedAt: now - 4_300_000, retainedBy: {} },
+            's-settled-9': { id: 's-settled-9', title: 'Settled Task 9', updatedAt: now - 4_400_000, retainedBy: {} },
+          },
+          phase: 'ready',
+          projectionsBySession: {},
+        })
+        const statusStore = createSnapshotStore(new Map([
+          ['s-active-1', { running: false, pendingInteraction: null, completionUnread: false }],
+          ['s-active-2', { running: false, pendingInteraction: null, completionUnread: false }],
+          ['s-empty', { running: false, pendingInteraction: null, completionUnread: false }],
+          ['s-error', { running: false, pendingInteraction: null, completionUnread: false }],
+          ['s-working-1', { running: true, pendingInteraction: null, completionUnread: false }],
+          ['s-working-2', { running: true, pendingInteraction: null, completionUnread: false }],
+        ]))
+        const workspacesStore = createSnapshotStore({
+          items: [{
+            workspaceId: 'ws-1',
+            path: '/repo/dsh-sora',
+            title: 'dsh-sora',
+            sessionIds: sessionsListStore.getSnapshot().ids,
+          }],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+          phase: 'ready',
+        })
+        const allowStore = createSnapshotStore(true)
+        const heroBlankStore = createSnapshotStore(false)
+        const composerDraftStore = createSnapshotStore('')
+
+        // Per-session binding sources for real SlotRegistry session scope & real SidebarRight
+        const sessionBindingSources = new Map()
+        const getSessionBindingSource = (sid) => {
+          if (!sessionBindingSources.has(sid)) {
+            const perSessionStore = createSnapshotStore({ id: sid, blank: false, messageCount: 2 })
+            const perConvStore = createSnapshotStore({ phase: 'active', turnCount: 2 })
+            const b = createSnapshotStore({
+              key: sid,
+              ctx: {
+                effect(fn) {
+                  const clean = typeof fn === 'function' ? fn() : undefined
+                  return typeof clean === 'function' ? clean : () => {}
+                },
+              },
+              ready: true,
+              props: { sessionId: sid },
+              hooks: { session: perSessionStore, conversation: perConvStore },
+              keyedHooks: {},
+            })
+            b._perSessionStore = perSessionStore
+            b._perConvStore = perConvStore
+            sessionBindingSources.set(sid, b)
+          }
+          return sessionBindingSources.get(sid)
+        }
+
+        let currentSid = 's-active-1'
+        const currentBindingStore = createSnapshotStore(getSessionBindingSource(currentSid).getSnapshot())
+        const jumpLog = []
+
+        const sessionsService = {
+          store: sessionsListStore,
+          list: sessionsListStore,
+          retain(sessionId) {
+            return { sessionId, ready: Promise.resolve(), release() {} }
+          },
+          binding(sessionId) {
+            return { session: getSessionBindingSource(sessionId)._perSessionStore }
+          },
+          scope(sessionId) { return sessionId },
+        }
+        ctx.reflect.provide('sessions', sessionsService)
+
+        const uiSessionAdapter = {
+          current: currentBindingStore,
+          bindingSource(ref) {
+            if (!ref || !ref.sessionId) return currentBindingStore
+            return getSessionBindingSource(ref.sessionId)
+          },
+          renderArea: (_binding, props) => props.children,
+        }
+        ctx.reflect.provide('uiSession', { adapter: uiSessionAdapter })
+
+        const switchSession = (nextSid) => {
+          currentSid = nextSid
+          const prev = sessionsListStore.getSnapshot()
+          const nextById = {}
+          for (const [k, v] of Object.entries(prev.byId)) {
+            nextById[k] = { ...v, retainedBy: k === nextSid ? { mainView: 1 } : {} }
+          }
+          sessionsListStore.set({ ...prev, byId: nextById })
+          currentBindingStore.set(getSessionBindingSource(nextSid).getSnapshot())
+        }
+
+        ctx.reflect.provide('uiWorkspace', {
+          startSession: () => {},
+          openSession(sid) {
+            jumpLog.push(['openSession', sid])
+            switchSession(sid)
+          },
+          selectSession(sid) {
+            jumpLog.push(['openSession', sid])
+            switchSession(sid)
+          },
+        })
+        ctx.reflect.provide('uiConversation', {
+          binding(sid) {
+            return { activate(viewId) { jumpLog.push(['activate', sid, viewId]) } }
+          },
+        })
+
+        // 4. Real `remote` & `remote.artifact` RPC backing real patched `dsh-artifact`!
+        const artifactRpcCalls = []
+        let delayS1Gate = null
+        const artifactsBySession = {
+          's-active-1': [
+            { path: 'plan.md', title: 'Session 1 Plan', name: 'plan.md', kind: 'html', modified: now - 5_000 },
+            { path: 'report.html', title: 'Session 1 Report', name: 'report.html', kind: 'html', modified: now - 15_000 },
+          ],
+          's-active-2': [
+            { path: 's2-spec.md', title: 'Session 2 Spec', name: 's2-spec.md', kind: 'html', modified: now - 8_000 },
+          ],
+          's-empty': [],
+        }
+        const artifactContents = {
+          'plan.md': { path: 'plan.md', title: 'Session 1 Plan', kind: 'html', content: '<h1>Plan Content for Session 1</h1>' },
+          'report.html': { path: 'report.html', title: 'Session 1 Report', kind: 'html', content: '<h1>Report Content</h1>' },
+          's2-spec.md': { path: 's2-spec.md', title: 'Session 2 Spec', kind: 'html', content: '<h1>Session 2 Spec Body</h1>' },
+        }
+        const artifactRemote = {
+          async listArtifacts(req) {
+            const sid = req?.sessionId ?? '__global__'
+            artifactRpcCalls.push(['listArtifacts', sid])
+            if (sid === 's-active-1' && delayS1Gate) {
+              await delayS1Gate.promise
+            }
+            if (sid === 's-error') {
+              return { ok: false, error: { message: 'Artifact store RPC timeout' } }
+            }
+            return {
+              ok: true,
+              value: {
+                artifacts: artifactsBySession[sid] ?? [],
+                root: '/tmp/artifacts',
+                palette: null,
+              },
+            }
+          },
+          async readArtifact(req) {
+            artifactRpcCalls.push(['readArtifact', req?.path])
+            const found = artifactContents[req?.path]
+            if (!found) return { ok: false, error: { message: 'Not found' } }
+            return { ok: true, value: found }
+          },
+          async listArtifactVersions() {
+            return { ok: true, value: { versions: [] } }
+          },
+          async readArtifactVersion() {
+            return { ok: false, error: { message: 'No version' } }
+          },
+          async restoreArtifactVersion() {
+            return { ok: false, error: { message: 'No version' } }
+          },
+          async deleteArtifact() {
+            return { ok: true, value: {} }
+          },
+          async writeArtifact() {
+            return { ok: true, value: {} }
+          },
+        }
+        ctx.reflect.provide('remote.artifact', artifactRemote)
+        ctx.reflect.provide('remote', {
+          $mount: async () => async () => {},
+          $on: () => () => {},
+        })
+
+        // 5. Boot REAL `dsh-client-ui-renderer` (`slots` + `uiRenderer`) & install root hooks + `session` scope
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-renderer'])
+        await new Promise((r) => setTimeout(r, 20))
+        const slots = ctx.get('slots') ?? ctx.slots
+        if (!slots) throw new Error('slots service not ready after dsh-client-ui-renderer plugin; keys=' + Object.keys(M).join(','))
+        slots.installLocale(localeService)
+        slots.provideRoot({
+          hooks: {
+            sessions: sessionsListStore,
+            sessionStatus: statusStore,
+            workspaces: workspacesStore,
+          },
+          keyedHooks: {
+            remoteAccess: () => allowStore,
+          },
+        })
+        slots.installScope('session', uiSessionAdapter)
+
+        // 6. Boot REAL `dsh-client-ui-context-menu` & ALL 5 REAL PATCHED UPSTREAM RUNTIMES!
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-context-menu'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-layout'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-sidebar'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-entry-customization'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-sidebar-right'])
+        ctx.plugin(M['dsh-artifact'])
+        await new Promise((r) => setTimeout(r, 60))
+
+        // Register 2 additional realistic community rightbar tabs so all 4 header buttons are live
+        const srTabs = ctx.get('sidebarRightTabs')
+        if (!srTabs) throw new Error('sidebarRightTabs not provided; layout=' + Boolean(ctx.get('layout')) + ' contextMenus=' + Boolean(ctx.get('contextMenus')))
+        const regExtraTab = (kind, titleText) => {
+          srTabs.register({ id: kind, kind, priority: 'extension', title: () => titleText })
+          slots.inject('sidebar.right.pane.tab', () =>
+            slots.register({ name: 'sidebar.right.pane.tab', key: kind }, () =>
+              React.createElement('div', { 'data-real-tab-body': kind, style: { padding: '12px' } }, titleText),
+            ),
+          )
+        }
+        const disposeContextTab = srTabs.register({ id: 'dsh-context', kind: 'dsh-context', priority: 'extension', title: () => '上下文' })
+        slots.inject('sidebar.right.pane.tab', () =>
+          slots.register({ name: 'sidebar.right.pane.tab', key: 'dsh-context' }, () =>
+            React.createElement('div', { 'data-real-tab-body': 'dsh-context', style: { padding: '12px' } }, 'Context Panel'),
+          ),
+        )
+        const disposeMemoryTab = srTabs.register({ id: 'dsh-mneme:memory', kind: 'dsh-mneme:memory', priority: 'extension', title: () => '记忆' })
+        slots.inject('sidebar.right.pane.tab', () =>
+          slots.register({ name: 'sidebar.right.pane.tab', key: 'dsh-mneme:memory' }, () =>
+            React.createElement('div', { 'data-real-tab-body': 'dsh-mneme:memory', style: { padding: '12px' } }, 'Memory Panel'),
+          ),
+        )
+        void regExtraTab
+
+        // Register 3 extra sidebar.panellist entries alongside real `artifacts` (dsh-artifact) & `dsh-sora-fleet` (task-sidebar) = 5 total entries!
+        for (const extra of [
+          { id: 'memory', order: 20, label: '记忆库' },
+          { id: 'skills', order: 30, label: '技能' },
+          { id: 'plugins', order: 40, label: '插件' },
+        ]) {
+          slots.inject('sidebar.panellist', () =>
+            slots.register(
+              { name: 'sidebar.panellist', id: extra.id, order: extra.order, label: () => extra.label },
+              () => React.createElement('span', { 'aria-hidden': 'true' }, '•'),
+            ),
+          )
+          slots.inject('main', () =>
+            slots.register({ name: 'main', key: extra.id }, () =>
+              React.createElement('div', { 'data-global-page': extra.id, style: { padding: '20px' } }, extra.label),
+            ),
+          )
+        }
+
+        // Register minimal Conversation main view hosting the REAL `conversation.session.header.corner` & `conversation.input.overlay` slots
+        function useSub(store) {
+          const [, setT] = React.useState(0)
+          React.useEffect(() => store.subscribe(() => setT((n) => n + 1)), [store])
+          return store.getSnapshot()
+        }
+        function ConversationSurface({ sessionId, renderSlot }) {
+          const draft = useSub(composerDraftStore)
+          const heroBlank = useSub(heroBlankStore)
+          const activeSid = sessionId ?? useSub(currentBindingStore)?.key
+          return React.createElement(
+            'div',
+            { className: 'm2-conv-shell', 'data-conv-session': activeSid },
+            React.createElement(
+              'header',
+              { className: 'm2-conv-header' },
+              React.createElement('span', null, `Session: ${activeSid}`),
+              React.createElement(
+                'div',
+                { 'data-conversation-header-corner': '' },
+                renderSlot('conversation.session.header.corner', { hideChrome: heroBlank }),
+              ),
+            ),
+            React.createElement(
+              'div',
+              { className: 'm2-conv-body' },
+              React.createElement(
+                'div',
+                { className: 'm2-code-block' },
+                React.createElement('code', null, 'const answer = 42;'),
+                React.createElement('button', { type: 'button', id: 'code-copy-btn' }, '复制代码'),
+              ),
+            ),
+            React.createElement(
+              'div',
+              { className: 'm2-composer', 'data-composer-card': 'true' },
+              React.createElement('input', {
+                id: 'composer-input',
+                className: 'm2-composer-input',
+                value: draft,
+                onChange: (e) => composerDraftStore.set(e.target.value),
+              }),
+              React.createElement('button', { type: 'button', id: 'composer-send-btn' }, '发送'),
+              renderSlot('conversation.input.overlay', {
+                useInput: (sel) => sel({ draft, attachmentIds: [], phase: 'plain', occurrences: [] }),
+                inputActions: {
+                  setDraft(next) {
+                    composerDraftStore.set(typeof next === 'string' ? next : (next?.text ?? ''))
+                  },
+                  persistDraft() {},
+                },
+              }),
+            ),
+          )
+        }
+        slots.inject('main', () =>
+          slots.register(
+            {
+              name: 'main',
+              key: 'conversation',
+              scope: 'session',
+              children: {
+                'conversation.session.header.corner': { kind: 'single', scope: 'session' },
+                'conversation.input.overlay': { kind: 'list', scope: 'session' },
+              },
+            },
+            ConversationSurface,
+          ),
+        )
+
+        // Register a Settings panel hosting real `settings.section` (`SidebarNavSettingsSection`)
+        slots.inject('main', () =>
+          slots.register(
+            {
+              name: 'main',
+              key: 'nav-settings',
+              children: {
+                'settings.section': { kind: 'list', scope: 'root' },
+                'settings.section.icon': { kind: 'list', scope: 'root' },
+              },
+            },
+            ({ renderSlot }) =>
+              React.createElement('div', { style: { padding: '20px', overflowY: 'auto', height: '100%' } }, renderSlot('settings.section', {})),
+          ),
+        )
+
+        // 7. Boot BOTH REAL COMPILED M2 PLUGINS!
+        ctx.plugin(M['@dsh-sora/dsh-prompt-stash'])
+        ctx.plugin(M['@dsh-sora/dsh-task-sidebar'])
+
+        // Wait for async plugin startups (e.g. dsh-artifact async apply)
+        await new Promise((r) => setTimeout(r, 80))
+
+        // Mount REAL `uiRenderer` onto `#root`!
+        const unmount = ctx.get('uiRenderer').mount(document.getElementById('root'))
+
+        // Expose minimal live test driver hooks for Playwright assertions
+        let extraTabDisposers = [disposeContextTab, disposeMemoryTab]
+        window.__REAL_M2__ = {
+          ctx,
+          unmount,
+          setHeroBlank: (b) => heroBlankStore.set(b),
+          selectPanel: (id) => ctx.get('layout').selectPanel(id),
+          selectSession: (sid) => switchSession(sid),
+          setSessionRunning(sid, running) {
+            const prev = new Map(statusStore.getSnapshot())
+            prev.set(sid, { running, pendingInteraction: null, completionUnread: false })
+            statusStore.set(prev)
+          },
+          armSlowS1ArtifactList() {
+            delayS1Gate = Promise.withResolvers()
+          },
+          releaseSlowS1ArtifactList() {
+            delayS1Gate?.resolve()
+            delayS1Gate = null
+          },
+          getArtifactRpcCalls: () => artifactRpcCalls,
+          getJumpLog: () => jumpLog,
+          removeExtraTabs() {
+            for (const d of extraTabDisposers) { try { d() } catch {} }
+            extraTabDisposers = []
+          },
+        }
+      })
+
+      try {
+        await page.waitForSelector('[data-task-sidebar="true"]', { timeout: 6000 })
+      } catch (waitErr) {
+        const diag = await page.evaluate(() => ({
+          rootHtml: document.getElementById('root')?.innerHTML?.slice(0, 1500) ?? '',
+          slotsRoot: Boolean(window.__REAL_M2__?.ctx?.get('slots')?.entriesOfSlot?.('sidebar.workspaces')?.length),
+          sidebarEntries: window.__REAL_M2__?.ctx?.get('slots')?.entriesOfSlot?.('sidebar')?.length ?? -1,
+          rootEntries: window.__REAL_M2__?.ctx?.get('slots')?.entriesOfSlot?.('root')?.length ?? -1,
+        }))
+        throw new Error(`waitForSelector failed: ${waitErr.message}\ndiag=${JSON.stringify(diag)}\npageErrors=${JSON.stringify(pageErrors)}\nconsoleErrors=${JSON.stringify(consoleErrors)}`)
+      }
+      try {
+        await page.waitForSelector('[data-dsh-sora-header-panels="true"]', { timeout: 6000 })
+      } catch (waitErr) {
+        const diag = await page.evaluate(() => ({
+          cornerHtml: document.querySelector('[data-conversation-header-corner]')?.innerHTML ?? '<missing-corner>',
+          convHtml: document.querySelector('[data-conv-session]')?.innerHTML?.slice(0, 600) ?? '<missing-conv>',
+          mainHtml: document.querySelector('[data-main-panel]')?.innerHTML?.slice(0, 600) ?? '<missing-main>',
+          cornerEntries: window.__REAL_M2__.ctx.get('slots').entriesOfSlot('conversation.session.header.corner').map((e) => ({ prio: e.options.priority, loc: e.options.locale })),
+          tabsKeys: ['dsh-context', 'artifact', 'dsh-mneme:memory', 'prompt-stash'].map((k) => [k, Boolean(window.__REAL_M2__.ctx.get('sidebarRightTabs')?.get?.(k))]),
+        }))
+        throw new Error(`header panels missing: ${waitErr.message}\ndiag=${JSON.stringify(diag)}\npageErrors=${JSON.stringify(pageErrors)}\nconsoleErrors=${JSON.stringify(consoleErrors)}`)
+      }
+
+      // =========================================================================
+      // 1. Real patched `dsh-client-ui-layout` (272 | 1fr | 360) + DragHandle clamping
+      //    + real `TaskSidebarBrowser` y <= 240px + zero `dsh-ts-spin`
+      // =========================================================================
+      const initial1440 = await page.evaluate(() => {
+        const leftCol = document.querySelector('.pI_x6G_sidebarCol')
+        const firstTask = document.querySelector('[data-row-session-id]')
+        const headerBtns = [...document.querySelectorAll('[data-header-panel]')]
+        const dockTriggers = [...document.querySelectorAll('[data-dock-trigger]')].map((el) => ({
+          key: el.getAttribute('data-dock-trigger'),
+          text: el.textContent.trim(),
+          empty: el.getAttribute('data-empty'),
+          expanded: el.getAttribute('aria-expanded'),
+          height: el.getBoundingClientRect().height,
+        }))
+        const allStyles = [...document.querySelectorAll('style')].map((s) => s.textContent || '').join('\n')
+        return {
+          leftWidth: leftCol?.getBoundingClientRect().width ?? 0,
+          firstTaskTop: firstTask?.getBoundingClientRect().top ?? 9999,
+          headerBtnKinds: headerBtns.map((b) => b.getAttribute('data-header-panel')),
+          headerBtnWidths: headerBtns.map((b) => Math.round(b.getBoundingClientRect().width)),
+          dockTriggers,
+          hasSpinKeyframes: allStyles.includes('dsh-ts-spin'),
+        }
+      })
+
+      assert.equal(Math.round(initial1440.leftWidth), 272, 'real patched layout must default left sidebar to 272px')
+      if (initial1440.firstTaskTop > 240) {
+        const yDiag = await page.evaluate(() => {
+          const left = document.querySelector('.pI_x6G_sidebarCol')
+          const dump = (el, depth = 0) => {
+            if (!el || depth > 5) return []
+            const r = el.getBoundingClientRect()
+            const cs = getComputedStyle(el)
+            const cur = [`${'  '.repeat(depth)}<${el.tagName.toLowerCase()} class="${el.className}"> top=${Math.round(r.top)} h=${Math.round(r.height)} disp=${cs.display} flexDir=${cs.flexDirection}`]
+            for (const ch of el.children) cur.push(...dump(ch, depth + 1))
+            return cur
+          }
+          return dump(left).slice(0, 40)
+        })
+        assert.fail(`first task y=${initial1440.firstTaskTop}px > 240px!\n${yDiag.join('\n')}`)
+      }
+      assert.deepEqual(initial1440.headerBtnKinds, ['context', 'artifact', 'memory', 'prompt-stash'])
+      assert.deepEqual(initial1440.headerBtnWidths, [28, 28, 28, 28])
+      assert.equal(initial1440.hasSpinKeyframes, false, 'zero dsh-ts-spin permitted')
+      assert.deepEqual(initial1440.dockTriggers.map((d) => d.key), ['working', 'snoozed', 'settled'])
+      assert.ok(initial1440.dockTriggers[1].text.includes('暂缓') && !initial1440.dockTriggers[1].text.includes('已暂缓'))
+      assert.equal(initial1440.dockTriggers[1].empty, 'true')
+      for (const d of initial1440.dockTriggers) {
+        assert.equal(d.expanded, 'false')
+        assert.ok(d.height >= 30, `dock trigger ${d.key} height ${d.height}px must be >= 30px`)
+      }
+
+      // Open REAL Prompt Stash native rightbar tab via REAL HeaderPanelButtons -> REAL SidebarRightController
+      await page.click('[data-header-panel="prompt-stash"]')
+      try {
+        await page.waitForSelector('[data-prompt-stash-pane="true"]', { timeout: 4000 })
+      } catch (err) {
+        const diag = await page.evaluate(() => {
+          const sr = window.__REAL_M2__.ctx.get('sidebarRight')
+          return {
+            mounted: sr?.mounted?.getSnapshot?.(),
+            pres: sr?.presentation?.getSnapshot?.(),
+            openTabs: sr?.openTabs?.getSnapshot?.(),
+            rightHtml: document.querySelector('[data-rightbar-col]')?.innerHTML?.slice(0, 1000) ?? '<no-rightcol>',
+            tabEntries: window.__REAL_M2__.ctx.get('slots').entriesOfSlot('sidebar.right.pane.tab').map((e) => e.options.key),
+          }
+        })
+        throw new Error(`prompt-stash pane missing: ${err.message}\ndiag=${JSON.stringify(diag)}\npageErrors=${JSON.stringify(pageErrors)}\nconsoleErrors=${JSON.stringify(consoleErrors)}`)
+      }
+      await page.waitForSelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"]')
+
+      const push1440 = await page.evaluate(() => {
+        const panel = document.querySelector('[data-sidebar-right-panel]')
+        const rightCol = document.querySelector('[data-rightbar-col]')
+        const mainCol = document.querySelector('[data-main-panel]') || document.querySelector('.m2-conv-shell')
+        const sendBtn = document.getElementById('composer-send-btn')
+        const copyBtn = document.getElementById('code-copy-btn')
+        const sr = sendBtn.getBoundingClientRect()
+        const cr = copyBtn.getBoundingClientRect()
+        const hitSend = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2)
+        const hitCopy = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2)
+        const captureBtn = document.querySelector('[data-prompt-stash-capture]')
+        const emptyPrimaryBtns = document.querySelectorAll('[data-prompt-stash-empty] .dsh-ps-btn-primary')
+        const hdrBtn = document.querySelector('[data-header-panel="prompt-stash"]')
+        const rightHandle = document.querySelector('[data-side="rightbar"]')
+        return {
+          mode: panel.getAttribute('data-sidebar-right-panel'),
+          rightColWidth: Math.round(rightCol.getBoundingClientRect().width),
+          centerWidth: Math.round(mainCol.getBoundingClientRect().width),
+          sendReachable: hitSend === sendBtn || sendBtn.contains(hitSend),
+          copyReachable: hitCopy === copyBtn || copyBtn.contains(hitCopy),
+          captureDisabledWhenEmpty: captureBtn.disabled,
+          emptyPrimaryHighlightCount: emptyPrimaryBtns.length,
+          headerPressed: hdrBtn.getAttribute('aria-pressed'),
+          rightDragHandlePresent: Boolean(rightHandle),
+          presentation: window.__REAL_M2__.ctx.get('sidebarRight').presentation.getSnapshot(),
+        }
+      })
+
+      assert.equal(push1440.mode, 'push')
+      assert.equal(push1440.rightColWidth, 360, 'real patched layout must default rightbar to 360px')
+      assert.equal(push1440.centerWidth, 1440 - 272 - 360, 'center column must reflow to 808px beside 272/360 tracks')
+      assert.equal(push1440.sendReachable, true, 'Composer send button must have zero occlusion')
+      assert.equal(push1440.copyReachable, true, 'Code copy button must have zero occlusion')
+      assert.equal(push1440.captureDisabledWhenEmpty, true)
+      assert.equal(push1440.emptyPrimaryHighlightCount, 0)
+      assert.equal(push1440.headerPressed, 'true')
+      assert.equal(push1440.rightDragHandlePresent, true, 'real rightbar DragHandle must mount in push track mode')
+      assert.equal(push1440.presentation.expanded, true)
+      assert.equal(push1440.presentation.activeKind, 'prompt-stash')
+
+      // Verify real DragHandle drags rightbar width cleanly and clamps within bounds
+      const rightHandleBox = await page.evaluate(() => {
+        const rightH = document.querySelector('[data-side="rightbar"]')
+        const r = rightH.getBoundingClientRect()
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+      })
+      await page.mouse.move(rightHandleBox.x, rightHandleBox.y)
+      await page.mouse.down()
+      await page.mouse.move(rightHandleBox.x - 60, rightHandleBox.y, { steps: 4 })
+      await page.mouse.up()
+      const afterDragWidth = await page.evaluate(() => Math.round(document.querySelector('[data-rightbar-col]').getBoundingClientRect().width))
+      assert.ok(afterDragWidth >= 400 && afterDragWidth <= 440, `real DragHandle should resize rightbar from 360px to ~420px, got ${afterDragWidth}px`)
+      // Drag back to 360px
+      await page.mouse.move(rightHandleBox.x - 60, rightHandleBox.y)
+      await page.mouse.down()
+      await page.mouse.move(rightHandleBox.x, rightHandleBox.y, { steps: 4 })
+      await page.mouse.up()
+
+      // Capture draft in Prompt Stash -> dot appears on header button
+      await page.fill('#composer-input', 'Real runtime prompt stash test')
+      await page.waitForFunction(() => !document.querySelector('[data-prompt-stash-capture]').disabled)
+      await page.click('[data-prompt-stash-capture]')
+      await page.waitForSelector('[data-prompt-stash-card]')
+      await page.waitForSelector('[data-prompt-stash-dot="true"]')
+
+      // =========================================================================
+      // 2. Real patched `dsh-artifact`: session list without params.path,
+      //    click into preview, focus reset, real session switch + out-of-order RPC,
+      //    empty state, and RPC error state!
+      // =========================================================================
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForSelector('.dsh-artifact--list .dsh-artifact__row')
+
+      const artS1List = await page.evaluate(() => ({
+        heading: document.querySelector('.dsh-artifact__heading')?.textContent?.trim(),
+        rows: [...document.querySelectorAll('.dsh-artifact__rowtitle')].map((el) => el.textContent.trim()),
+        presentation: window.__REAL_M2__.ctx.get('sidebarRight').presentation.getSnapshot(),
+      }))
+      assert.deepEqual(artS1List.rows, ['Session 1 Plan', 'Session 1 Report'])
+      assert.equal(artS1List.presentation.activeKind, 'artifact')
+
+      // Click first artifact row -> enters real single-artifact preview!
+      await page.click('.dsh-artifact__row')
+      await page.waitForSelector('iframe.dsh-artifact__frame')
+      const previewHeading = await page.evaluate(() => document.querySelector('.dsh-artifact__heading')?.textContent?.trim())
+      assert.equal(previewHeading, 'Session 1 Plan')
+
+      // Click active Artifact header button -> closes rightbar; click again -> resets back to session artifact list!
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForFunction(() =>
+        !document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open="true"]'),
+      )
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForSelector('.dsh-artifact--list .dsh-artifact__row')
+      const backToListRows = await page.evaluate(() =>
+        [...document.querySelectorAll('.dsh-artifact__rowtitle')].map((el) => el.textContent.trim()),
+      )
+      assert.deepEqual(backToListRows, ['Session 1 Plan', 'Session 1 Report'], 're-opening Artifact from header must reset to session list')
+
+      // Real session switch with out-of-order slow RPC protection:
+      // Arm slow listArtifacts for s-active-1, trigger refresh, immediately switch to s-active-2, then release slow s-active-1!
+      await page.evaluate(() => {
+        window.__REAL_M2__.armSlowS1ArtifactList()
+        window.dispatchEvent(new CustomEvent('dsh-artifact:changed'))
+      })
+      await page.evaluate(() => window.__REAL_M2__.selectSession('s-active-2'))
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForFunction(() => {
+        const titles = [...document.querySelectorAll('.dsh-artifact__rowtitle')].map((el) => el.textContent.trim())
+        return titles.length === 1 && titles[0] === 'Session 2 Spec'
+      })
+      // Now let the stale slow s-active-1 listArtifacts response finish -> MUST NOT pollute s-active-2!
+      await page.evaluate(() => window.__REAL_M2__.releaseSlowS1ArtifactList())
+      await page.waitForTimeout(80)
+      const afterStaleS1 = await page.evaluate(() =>
+        [...document.querySelectorAll('.dsh-artifact__rowtitle')].map((el) => el.textContent.trim()),
+      )
+      assert.deepEqual(afterStaleS1, ['Session 2 Spec'], 'stale s-active-1 RPC must never pollute s-active-2 artifact list')
+
+      // Switch to empty session (`s-empty`) -> real empty state with example hint, 0 stale rows!
+      await page.evaluate(() => window.__REAL_M2__.selectSession('s-empty'))
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForSelector('.dsh-artifact__empty')
+      const emptyArtState = await page.evaluate(() => ({
+        rows: document.querySelectorAll('.dsh-artifact__row').length,
+        hasExample: Boolean(document.querySelector('.dsh-artifact__emptyexample')),
+      }))
+      assert.equal(emptyArtState.rows, 0, 'empty session must show 0 rows (no stale rows from previous session)')
+      assert.equal(emptyArtState.hasExample, true, 'empty state must show bilingual example hint')
+
+      // Switch to RPC-error session (`s-error`) -> real error banner, 0 stale rows!
+      await page.evaluate(() => window.__REAL_M2__.selectSession('s-error'))
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForSelector('.dsh-artifact__status')
+      const errArtState = await page.evaluate(() => ({
+        rows: document.querySelectorAll('.dsh-artifact__row').length,
+        statusText: document.querySelector('.dsh-artifact__status')?.textContent ?? '',
+      }))
+      assert.equal(errArtState.rows, 0, 'RPC error must clear stale artifact rows')
+      assert.ok(errArtState.statusText.includes('Artifact store RPC timeout'), `expected RPC error text, got: ${errArtState.statusText}`)
+
+      // Return to s-active-1 and close rightbar cleanly before viewport tests
+      await page.evaluate(() => window.__REAL_M2__.selectSession('s-active-1'))
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForFunction(() =>
+        !document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open="true"]'),
+      )
+
+      // =========================================================================
+      // 3. Real patched `dsh-client-ui-sidebar-right` at 1024x768 (<1100px overlay!)
+      //    and 640x800 (<768px fullscreen!)
+      // =========================================================================
+      await page.setViewportSize({ width: 1024, height: 768 })
+      await page.waitForFunction(() => window.innerWidth === 1024)
+      await page.click('[data-header-panel="prompt-stash"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-sidebar-right-panel="overlay"][data-sidebar-right-open="true"]'),
+      )
+
+      const overlay1024 = await page.evaluate(() => {
+        const panel = document.querySelector('[data-sidebar-right-panel="overlay"]')
+        const dock = panel.querySelector('[data-dockkit-host="dock"]')
+        const mainCol = document.querySelector('.m2-conv-shell')
+        const rightCol = document.querySelector('[data-rightbar-col]')
+        const dockRect = dock.getBoundingClientRect()
+        return {
+          mode: panel.getAttribute('data-sidebar-right-panel'),
+          dockWidth: Math.round(dockRect.width),
+          dockRight: Math.round(dockRect.right),
+          rightColWidth: Math.round(rightCol.getBoundingClientRect().width),
+          centerWidth: Math.round(mainCol.getBoundingClientRect().width),
+        }
+      })
+      assert.equal(overlay1024.mode, 'overlay', 'real sidebar-right at 1024x768 must enter overlay mode')
+      assert.equal(overlay1024.rightColWidth, 0, 'real layout Grid rightbar track must be 0 in overlay mode (track=false)')
+      assert.equal(overlay1024.dockWidth, 360, 'real overlay dock must be 360px wide, NOT 1024px 100vw fullscreen!')
+      assert.ok(Math.abs(overlay1024.dockRight - 1024) <= 2, `overlay must anchor to right edge 1024, got ${overlay1024.dockRight}`)
+      assert.equal(overlay1024.centerWidth, 1024 - 272, 'center width must NOT be squeezed in overlay mode')
+
+      // <768px -> real fullscreen mode spanning 100vw (640px)
+      await page.setViewportSize({ width: 640, height: 800 })
+      await page.waitForFunction(() =>
+        document.querySelector('[data-sidebar-right-panel="fullscreen"][data-sidebar-right-open="true"]'),
+      )
+      const full640 = await page.evaluate(() => {
+        const panel = document.querySelector('[data-sidebar-right-panel="fullscreen"]')
+        const dock = panel.querySelector('[data-dockkit-host="dock"]')
+        return {
+          mode: panel.getAttribute('data-sidebar-right-panel'),
+          dockWidth: Math.round(dock.getBoundingClientRect().width),
+        }
+      })
+      assert.equal(full640.mode, 'fullscreen', 'real sidebar-right at <768px must switch to fullscreen')
+      assert.equal(full640.dockWidth, 640, 'fullscreen dock must span 100vw (640px)')
+
+      // Restore 1440x900 and close rightbar
+      await page.setViewportSize({ width: 1440, height: 900 })
+      await page.waitForFunction(() =>
+        document.querySelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"]'),
+      )
+      await page.click('[data-header-panel="prompt-stash"]')
+      await page.waitForFunction(() =>
+        !document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open="true"]'),
+      )
+
+      // =========================================================================
+      // 4. Real patched `dsh-client-ui-sidebar` + `dsh-client-ui-entry-customization`:
+      //    4-capsule cap, 300px MoreMenu, FIFO replace-last, offline hide createPlugin, Settings sync
+      // =========================================================================
+      const initialCapsules = await page.evaluate(() => {
+        const bar = document.querySelector('[data-sidebar-capsule-bar="true"]')
+        const btns = [...bar.querySelectorAll('[data-sidebar-panel-capsule]')]
+        return {
+          ids: btns.map((b) => b.getAttribute('data-sidebar-panel-capsule')),
+          barHeight: Math.round(bar.getBoundingClientRect().height),
+          visiblePinned: window.__DSH_SORA_SIDEBAR_PREFS__.getVisiblePinnedIds(),
+        }
+      })
+      assert.equal(initialCapsules.ids.length, 4, 'real patched sidebar must display at most 4 top capsules')
+      assert.ok(initialCapsules.barHeight <= 36, `single-row 4-capsule bar height ${initialCapsules.barHeight}px must be <= 36px`)
+      assert.deepEqual(initialCapsules.ids, initialCapsules.visiblePinned)
+      assert.deepEqual(initialCapsules.ids, ['artifacts', 'dsh-sora-fleet', 'memory', 'skills'])
+
+      // Open real "..." MoreMenu -> verify width === 300px, 5th entry ('plugins') present, and `createPlugin` hidden!
+      await page.click('[data-sidebar-more-trigger="true"]')
+      await page.waitForSelector('.hHd-Xa_moreMenu')
+      const moreMenuState = await page.evaluate(() => {
+        const menu = document.querySelector('.hHd-Xa_moreMenu')
+        const text = menu.textContent || ''
+        const pinBtns = [...menu.querySelectorAll('.T3y5qq_pinButton')]
+        return {
+          width: Math.round(menu.getBoundingClientRect().width),
+          hasPluginsEntry: text.includes('插件'),
+          hasCreatePlugin: text.includes('创建插件') || text.includes('Create plugin'),
+          pinBtnCount: pinBtns.length,
+        }
+      })
+      assert.equal(moreMenuState.width, 300, 'real patched MoreMenu must be 300px wide')
+      assert.equal(moreMenuState.hasPluginsEntry, true, '5th entry must appear in real MoreMenu (never lost)')
+      assert.equal(moreMenuState.hasCreatePlugin, false, 'offline patch must hide createPlugin in real EntryMenuContent')
+      assert.equal(moreMenuState.pinBtnCount, 1)
+
+      // Click real pin button on 5th entry ('plugins') -> FIFO replaces 4th ('skills'), 'skills' moves into MoreMenu!
+      await page.click('.hHd-Xa_moreMenu .T3y5qq_pinButton')
+      await page.waitForFunction(() => {
+        const ids = [...document.querySelectorAll('[data-sidebar-panel-capsule]')].map((b) => b.getAttribute('data-sidebar-panel-capsule'))
+        return ids[0] === 'plugins'
+      })
+      const afterFifo = await page.evaluate(() => ({
+        capsuleIds: [...document.querySelectorAll('[data-sidebar-panel-capsule]')].map((b) => b.getAttribute('data-sidebar-panel-capsule')),
+        stored: JSON.parse(localStorage.getItem('dsh-sora.sidebar-panels.v1') || '{}'),
+      }))
+      assert.deepEqual(afterFifo.capsuleIds, ['plugins', 'artifacts', 'dsh-sora-fleet', 'memory'])
+      assert.ok(afterFifo.stored.unpinned.includes('skills'), 'evicted 4th entry must persist in unpinned')
+
+      // Re-open real MoreMenu -> evicted 4th ('skills') is now listed in MoreMenu!
+      await page.click('[data-sidebar-more-trigger="true"]')
+      await page.waitForSelector('.hHd-Xa_moreMenu')
+      const evictedInMore = await page.evaluate(() => (document.querySelector('.hHd-Xa_moreMenu')?.textContent || '').includes('技能'))
+      assert.equal(evictedInMore, true, 'evicted 4th entry must be visible in real MoreMenu')
+      await page.keyboard.press('Escape')
+
+      // Open real Settings page (`nav-settings`) -> SidebarNavSettingsSection matches 4/4 visiblePinnedIds & hides 4-panel header
+      await page.evaluate(() => window.__REAL_M2__.selectPanel('nav-settings'))
+      await page.waitForSelector('[data-dsh-sora-sidebar-nav-settings="true"]')
+      const settingsSync = await page.evaluate(() => ({
+        cap: document.querySelector('[data-nav-pinned-count]')?.getAttribute('data-nav-pinned-count'),
+        pinnedRows: [...document.querySelectorAll('[data-sidebar-nav-row]')]
+          .filter((r) => r.querySelector('[data-panel-pin-toggle]').getAttribute('aria-checked') === 'true')
+          .map((r) => r.getAttribute('data-sidebar-nav-row')),
+        headerHidden: !document.querySelector('[data-dsh-sora-header-panels="true"]'),
+      }))
+      assert.equal(settingsSync.cap, '4/4')
+      assert.deepEqual(settingsSync.pinnedRows, ['plugins', 'artifacts', 'dsh-sora-fleet', 'memory'])
+      assert.equal(settingsSync.headerHidden, true)
+      await page.evaluate(() => window.__REAL_M2__.selectPanel(null))
+      await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
+
+      // =========================================================================
+      // 5. Real `TaskSidebarBrowser` T3 dock (mutual exclusion 232px, search multi-expand,
+      //    anti-jump hold lock) + Hero hideChrome + progressive degradation + motion=off
+      // =========================================================================
+      await page.click('[data-dock-trigger="working"]')
+      await page.waitForSelector('[data-dock-list="working"]')
+      await page.click('[data-dock-trigger="settled"]')
+      await page.waitForSelector('[data-dock-list="settled"]')
+
+      const dockCheck = await page.evaluate(() => {
+        const list = document.querySelector('[data-dock-list="settled"]')
+        const cs = getComputedStyle(list)
+        return {
+          workingExp: document.querySelector('[data-dock-trigger="working"]').getAttribute('aria-expanded'),
+          settledExp: document.querySelector('[data-dock-trigger="settled"]').getAttribute('aria-expanded'),
+          maxHeight: cs.maxHeight,
+          overflowY: cs.overflowY,
+          overscroll: cs.overscrollBehaviorY || cs.overscrollBehavior,
+          height: list.getBoundingClientRect().height,
+        }
+      })
+      assert.equal(dockCheck.workingExp, 'false')
+      assert.equal(dockCheck.settledExp, 'true')
+      assert.equal(dockCheck.maxHeight, '232px')
+      assert.equal(dockCheck.overflowY, 'auto')
+      assert.equal(dockCheck.overscroll, 'contain')
+      assert.ok(dockCheck.height <= 232.5)
+
+      // Search multi-expand & restore on clear
+      await page.click('.dsh-ts-header-actions button[aria-label*="搜索"]')
+      await page.fill('.dsh-ts-search-input', 'Delta')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-dock-trigger="working"]')?.getAttribute('aria-expanded') === 'true'
+        && document.querySelector('[data-dock-trigger="settled"]')?.getAttribute('aria-expanded') === 'true',
+      )
+      await page.fill('.dsh-ts-search-input', '')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-dock-trigger="working"]')?.getAttribute('aria-expanded') === 'false'
+        && document.querySelector('[data-dock-trigger="settled"]')?.getAttribute('aria-expanded') === 'true',
+      )
+
+      // Anti-jump hold lock: currently selected s-active-1 becomes running -> stays in upper active until switching away
+      await page.evaluate(() => window.__REAL_M2__.setSessionRunning('s-active-1', true))
+      await page.waitForTimeout(60)
+      assert.equal(
+        await page.evaluate(() => document.querySelector('[data-row-session-id="s-active-1"]')?.getAttribute('data-row-section')),
+        'active',
+      )
+      await page.evaluate(() => window.__REAL_M2__.selectSession('s-active-2'))
+      await page.click('[data-dock-trigger="working"]')
+      await page.waitForSelector('[data-dock-list="working"] [data-row-session-id="s-active-1"]')
+
+      // Hero hideChrome + motion=off
+      await page.evaluate(() => window.__REAL_M2__.setHeroBlank(true))
+      await page.waitForFunction(() => !document.querySelector('[data-dsh-sora-header-panels="true"]'))
+      await page.evaluate(() => window.__REAL_M2__.setHeroBlank(false))
+      await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
+
+      const motionOff = await page.evaluate(() => {
+        document.documentElement.dataset.motion = 'off'
+        return {
+          hdr: getComputedStyle(document.querySelector('[data-header-panel="prompt-stash"]')).transitionDuration,
+          dock: getComputedStyle(document.querySelector('[data-dock-trigger="working"]')).transitionDuration,
+        }
+      })
+      assert.equal(motionOff.hdr, '0s')
+      assert.equal(motionOff.dock, '0s')
+
+      // =========================================================================
+      // 6. Real `FleetOverviewPage` via top capsule click (`dsh-sora-fleet`)
+      //    + Important #4 live sessionSignature refresh on title update
+      // =========================================================================
+      await page.click('[data-sidebar-panel-capsule="dsh-sora-fleet"]')
+      await page.waitForSelector('[data-fleet-session="s-active-1"]')
+      const fleetStats = await page.evaluate(() => ({
+        fleets: document.querySelector('[data-stat-fleets]').textContent,
+        members: document.querySelector('[data-stat-members]').textContent,
+        running: document.querySelector('[data-stat-running]').textContent,
+        completed: document.querySelector('[data-stat-completed]').textContent,
+        title: document.querySelector('[data-fleet-session="s-active-1"] .dsh-fleet-card-title')?.textContent?.trim(),
+      }))
+      assert.deepEqual(fleetStats, {
+        fleets: '1',
+        members: '2',
+        running: '1',
+        completed: '1',
+        title: 'Alpha Active Feature',
+      })
+      const postCountBeforeRename = fleetPostRequests.length
+      assert.ok(postCountBeforeRename >= 1)
+
+      // Important #4 live verification: renaming session title updates sessionSignature & re-fetches live
+      await page.evaluate(() => {
+        const s = window.__REAL_M2__.ctx.get('sessions').store
+        const prev = s.getSnapshot()
+        s.set({
+          ...prev,
+          byId: {
+            ...prev.byId,
+            's-active-1': { ...prev.byId['s-active-1'], title: 'Alpha Fleet Renamed' },
+          },
+        })
+      })
+      await page.waitForFunction(() =>
+        document.querySelector('[data-fleet-session="s-active-1"] .dsh-fleet-card-title')?.textContent?.trim() === 'Alpha Fleet Renamed',
+      )
+      assert.ok(fleetPostRequests.length > postCountBeforeRename, 'title change must trigger FleetOverview re-fetch via sessionSignature')
+
+      await page.click('[data-fleet-open="s-active-1"]')
+      await page.waitForSelector('[data-conv-session="s-active-1"]', { timeout: 3000 })
+      const jumpRes = await page.evaluate(() => ({
+        storedView: JSON.parse(localStorage.getItem('dsh.conversation.s-active-1') || '{}').view,
+        log: window.__REAL_M2__.getJumpLog(),
+      }))
+      assert.equal(jumpRes.storedView, 'fleet')
+      assert.ok(jumpRes.log.some(([op, sid, view]) => op === 'activate' && sid === 's-active-1' && view === 'fleet'))
+
+      // Progressive degradation when extra community tabs unregister
+      await page.evaluate(() => window.__REAL_M2__.removeExtraTabs())
+      await page.waitForFunction(() => document.querySelectorAll('[data-header-panel]').length === 2, null, { timeout: 3000 })
+      const remainingBtns = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-header-panel]')].map((el) => el.getAttribute('data-header-panel')),
+      )
+      assert.deepEqual(remainingBtns, ['artifact', 'prompt-stash'])
+
+      assert.deepEqual(pageErrors, [], `zero runtime page errors expected, got: ${pageErrors.join('; ')}`)
+    } finally {
+      if (browser) await browser.close()
+      if (server) await new Promise((r) => server.close(r))
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('runs SSR safety check with undefined window and document for both M2 client plugins', async () => {
+    const ssrScript = `
+      import assert from 'node:assert/strict';
+      import { apply as applyTaskSidebar, loadCollapseState, toggleDockSection, ActiveWorkingHoldTracker, resolveAvailableHeaderPanels, shouldHideHeaderPanels, computeFleetSessionSignature } from ${JSON.stringify(pathToFileURL(resolve(REPO_ROOT, 'plugins/task-sidebar/src/client/index.ts')).href)};
+      import { apply as applyPromptStash, hasLiveDraftContent, createPromptStashBridge } from ${JSON.stringify(pathToFileURL(resolve(REPO_ROOT, 'plugins/prompt-stash/src/client/index.ts')).href)};
+
+      assert.equal(typeof window, 'undefined');
+      assert.equal(typeof document, 'undefined');
+
+      const mockCtx = {
+        locale: { register: () => () => {}, getSnapshot: () => ({ active: 'zh' }) },
+        slots: { inject: (_n, f) => f(), register: () => () => {} },
+        effect: (fn) => fn(),
+      };
+      applyTaskSidebar(mockCtx);
+      applyPromptStash(mockCtx);
+
+      const st = loadCollapseState();
+      assert.deepEqual(st.sections, { working: true, snoozed: true, settled: true });
+      assert.equal(toggleDockSection(st, 'working').sections.working, false);
+      const tracker = new ActiveWorkingHoldTracker();
+      assert.equal(tracker.resolveHeldSessionIds(new Map([['a', 'active']]), 'a').size, 0);
+      assert.deepEqual(resolveAvailableHeaderPanels(undefined), []);
+      assert.equal(shouldHideHeaderPanels({ sessionId: 's1', hideChrome: true }), true);
+      assert.ok(computeFleetSessionSignature([{ id: 's1', title: 'T' }]).length > 0);
+      assert.equal(hasLiveDraftContent({ text: 'ok', references: [] }, []), true);
+      const b = createPromptStashBridge();
+      b.dispose();
+    `
+    execFileSync(process.execPath, ['--input-type=module', '-e', ssrScript], { stdio: 'pipe' })
+  })
+})

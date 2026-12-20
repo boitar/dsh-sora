@@ -23,12 +23,21 @@ export const TASK_SIDEBAR_CSS = `
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
+  height: 100%;
   min-height: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   color: var(--dsw-alias-label-primary, #18181b);
   font-size: 13px;
   line-height: 1.35;
   user-select: none;
   position: relative;
+}
+
+.dsh-ts-root *,
+.dsh-ts-root *::before,
+.dsh-ts-root *::after {
+  box-sizing: border-box;
 }
 
 .dsh-ts-tabular {
@@ -40,7 +49,7 @@ export const TASK_SIDEBAR_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 36px;
+  height: 32px;
   padding: 0 8px 0 var(--dsh-sidebar-row-padding, 12px);
   flex-shrink: 0;
 }
@@ -139,7 +148,7 @@ export const TASK_SIDEBAR_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 10px 6px 10px;
+  padding: 0 10px 4px 10px;
   flex-shrink: 0;
   position: relative;
 }
@@ -318,7 +327,83 @@ export const TASK_SIDEBAR_CSS = `
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 0 6px 12px 6px;
+  padding: 0 6px 8px 6px;
+}
+
+/* T3 bottom fixed 3-row sink dock (Working / Snoozed / Settled) */
+.dsh-ts-dock {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 6px 6px 6px;
+  border-top: 1px solid color-mix(in srgb, var(--dsw-alias-label-primary, #18181b) 8.5%, transparent);
+  background: var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1, transparent));
+}
+
+.dsh-ts-dock-group {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.dsh-ts-dock-trigger {
+  appearance: none;
+  width: 100%;
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #52525b);
+  font-size: 11.5px;
+  font-weight: 520;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 110ms ease, color 110ms ease, opacity 110ms ease;
+}
+
+.dsh-ts-dock-trigger:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.09));
+  color: var(--dsw-alias-label-primary, #18181b);
+}
+
+.dsh-ts-dock-trigger:focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #2b5ce6) 55%, transparent);
+  outline-offset: -1.5px;
+}
+
+.dsh-ts-dock-trigger[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--dsw-alias-label-primary, #18181b) 6.5%, transparent);
+  color: var(--dsw-alias-label-primary, #18181b);
+}
+
+.dsh-ts-dock-trigger[data-empty="true"] {
+  opacity: 0.48;
+  color: var(--dsw-alias-label-tertiary, #71717a);
+}
+
+.dsh-ts-dock-trigger[data-empty="true"]:hover {
+  opacity: 0.68;
+}
+
+.dsh-ts-dock-trigger-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.dsh-ts-dock-list {
+  max-height: 232px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 2px 0 4px 0;
 }
 
 .dsh-ts-section {
@@ -581,14 +666,6 @@ export const TASK_SIDEBAR_CSS = `
 .dsh-ts-status-chip[data-tone="running"] {
   color: var(--dsw-alias-state-success-primary, #16a34a);
   font-weight: 480;
-}
-
-.dsh-ts-status-spin {
-  animation: dsh-ts-spin 1.15s linear infinite;
-}
-
-@keyframes dsh-ts-spin {
-  to { transform: rotate(360deg); }
 }
 
 .dsh-ts-row-actions-overlay {
@@ -1103,17 +1180,26 @@ export const TASK_SIDEBAR_CSS = `
   gap: 2px;
 }
 
+html[data-motion="off"] .dsh-ts-root,
+html[data-motion="off"] .dsh-ts-root *,
+html[data-motion="off"] .dsh-ts-hover-card,
+html[data-motion="off"] .dsh-ts-rail,
+html[data-motion="off"] .dsh-ts-rail * {
+  transition: none !important;
+  animation: none !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dsh-ts-mode-btn,
   .dsh-ts-icon-btn,
   .dsh-ts-filter-pill,
   .dsh-ts-sort-btn,
+  .dsh-ts-dock-trigger,
   .dsh-ts-row,
   .dsh-ts-row-slot-default,
   .dsh-ts-row-actions-overlay {
     transition: none;
   }
-  .dsh-ts-status-spin,
   .dsh-ts-footer-progress {
     animation: none;
   }
