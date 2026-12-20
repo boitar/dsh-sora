@@ -2553,6 +2553,14 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     bgDraftRef.current = bgDraft
     const savedTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
     const peekCleanupRef = React.useRef<(() => void) | null>(null)
+    const isMountedRef = React.useRef(true)
+
+    React.useEffect(() => {
+      isMountedRef.current = true
+      return () => {
+        isMountedRef.current = false
+      }
+    }, [])
 
     const cancelPendingPreview = React.useCallback(() => {
       previewSeqRef.current += 1
@@ -2897,6 +2905,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
 
         const reqThemeSeq = ++sharedThemeRequestSeq
         sharedThemeMutationGen += 1
+        const expectedDraftEditGen = options?.expectedDraftEditGen ?? draftEditGenRef.current
         const capturedBgGen = sharedBgMutationGen
         const bgInFlightAtStart = sharedBgInFlight > 0
         const liveMotion = readMotionPreference(getLocalStorage(), STORAGE_KEY_V2)
@@ -2962,14 +2971,15 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           })
           if (!invoked.ok) {
             // Synchronous fetch invocation error (e.g. broken mock/runtime or non-thenable):
-            // report failure cleanly without latching sharedThemeOfflinePending.
-            if (reqThemeSeq !== sharedThemeRequestSeq) {
+            // report failure cleanly without latching sharedThemeOfflinePending, and skip
+            // stale UI/DOM rollback if a newer theme request started or this panel unmounted.
+            if (reqThemeSeq !== sharedThemeRequestSeq || !isMountedRef.current) {
               return false
             }
             setSaveStatus({ kind: 'error', message: t(locale, 'panel.saveFailed') })
             if (
               !options?.preserveDraftOnFailure &&
-              (options?.expectedDraftEditGen === undefined || options.expectedDraftEditGen === draftEditGenRef.current)
+              expectedDraftEditGen === draftEditGenRef.current
             ) {
               const revertedCore = resolveActiveCorePalette(savedStateRef.current, localThemesRef.current)
               liveDraftRef.current = revertedCore
@@ -2991,6 +3001,9 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           }
 
           if (!resp.ok) {
+            if (!isMountedRef.current) {
+              return false
+            }
             const msg =
               resp.status === 401 || resp.status === 403
                 ? t(locale, 'panel.saveForbidden')
@@ -3000,7 +3013,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             setSaveStatus({ kind: 'error', message: msg })
             if (
               !options?.preserveDraftOnFailure &&
-              (options?.expectedDraftEditGen === undefined || options.expectedDraftEditGen === draftEditGenRef.current)
+              expectedDraftEditGen === draftEditGenRef.current
             ) {
               const revertedCore = resolveActiveCorePalette(savedStateRef.current, localThemesRef.current)
               liveDraftRef.current = revertedCore
@@ -3384,6 +3397,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         sharedBgOfflinePending = true
         return
       }
+      sharedBgInFlight += 1
       const invoked = invokeFetchSafely(API_STATE_URL, {
         method: 'PUT',
         credentials: 'same-origin',
@@ -3395,7 +3409,12 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       if (!invoked.ok) {
         // Synchronous fetch invocation error (e.g. TypeError or non-thenable return):
         // do NOT latch sharedBgOfflinePending so subsequent GET 200 reconciles authoritative server state.
+        // Also guard against reentrant background writes (e.g. Clear/Upload) or unmount during fetch(...).
         sharedBgMutationGen += 1
+        sharedBgInFlight = Math.max(0, sharedBgInFlight - 1)
+        if (reqBgSeq !== sharedBgRequestSeq || !isMountedRef.current) {
+          return
+        }
         setBgError(t(locale, 'bg.errorUploadFailed'))
         cancelPendingBgPreview()
         bgRevisionRef.current = prevBg?.revision ?? null
@@ -3406,18 +3425,19 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         }
         return
       }
-      setBgError(null)
-      setSavedState(next)
-      savedStateRef.current = next
-      writeStoredAppearance(next)
-      sharedBgInFlight += 1
+      if (reqBgSeq === sharedBgRequestSeq && isMountedRef.current) {
+        setBgError(null)
+        setSavedState(next)
+        savedStateRef.current = next
+        writeStoredAppearance(next)
+      }
       void (async () => {
         try {
           const resp = await invoked.promise
           if (reqBgSeq !== sharedBgRequestSeq) return
           if (resp.ok) {
             sharedBgOfflinePending = false
-          } else {
+          } else if (isMountedRef.current) {
             setBgError(t(locale, 'bg.errorUploadFailed'))
           }
         } catch {
@@ -3478,21 +3498,23 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             body: file,
           })
           if (!invoked.ok) {
-            setBgError(t(locale, 'bg.errorUploadFailed'))
+            if (reqBgSeq === sharedBgRequestSeq && isMountedRef.current) {
+              setBgError(t(locale, 'bg.errorUploadFailed'))
+            }
             return
           }
           const resp = await invoked.promise
           if (reqBgSeq !== sharedBgRequestSeq) return
           if (resp.status === 413) {
-            setBgError(t(locale, 'bg.errorTooLarge'))
+            if (isMountedRef.current) setBgError(t(locale, 'bg.errorTooLarge'))
             return
           }
           if (resp.status === 415) {
-            setBgError(t(locale, 'bg.errorUnsupported'))
+            if (isMountedRef.current) setBgError(t(locale, 'bg.errorUnsupported'))
             return
           }
           if (!resp.ok) {
-            setBgError(t(locale, 'bg.errorUploadFailed'))
+            if (isMountedRef.current) setBgError(t(locale, 'bg.errorUploadFailed'))
             return
           }
           const updated = (await resp.json()) as {
@@ -3514,20 +3536,26 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: nextBg,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
           }
-          setSavedState(merged)
           savedStateRef.current = merged
-          setBgDraft(nextBg)
           bgDraftRef.current = nextBg
+          if (isMountedRef.current) {
+            setSavedState(merged)
+            setBgDraft(nextBg)
+          }
           writeStoredAppearance(merged)
           if (typeof document !== 'undefined') {
             applyCustomBackgroundToDocument(document as unknown as DocumentLike, nextBg)
           }
         } catch {
-          setBgError(t(locale, 'bg.errorUploadFailed'))
+          if (reqBgSeq === sharedBgRequestSeq && isMountedRef.current) {
+            setBgError(t(locale, 'bg.errorUploadFailed'))
+          }
         } finally {
           sharedBgMutationGen += 1
           sharedBgInFlight = Math.max(0, sharedBgInFlight - 1)
-          setBgUploading(false)
+          if (isMountedRef.current) {
+            setBgUploading(false)
+          }
         }
       },
       [cancelPendingBgPreview, locale],
@@ -3565,17 +3593,20 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
       sharedBgInFlight += 1
       try {
         const restoreClearedBg = () => {
-          setBgError(t(locale, 'bg.errorClearFailed'))
+          cancelPendingBgPreview()
           bgRevisionRef.current = prevBg?.revision ?? null
           const restored: StoredClientAppearance = {
             ...savedStateRef.current,
             background: prevBg,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
           }
-          setSavedState(restored)
           savedStateRef.current = restored
-          setBgDraft(prevBg)
           bgDraftRef.current = prevBg
+          if (isMountedRef.current) {
+            setBgError(t(locale, 'bg.errorClearFailed'))
+            setSavedState(restored)
+            setBgDraft(prevBg)
+          }
           writeStoredAppearance(restored)
           if (typeof document !== 'undefined') {
             applyCustomBackgroundToDocument(document as unknown as DocumentLike, prevBg)

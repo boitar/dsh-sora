@@ -2911,6 +2911,93 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           await waitFor(() => document.querySelector('[data-bg-opacity-slider="true"]')?.value === '16', 'E4 GET 200 reconciled after DELETE 403')
           const opacityAfterDelete403Recovery = document.querySelector('[data-bg-opacity-slider="true"]').value
 
+          // B2 Exception Recovery (c): Reentrant Clear Background inside a pure synchronous (non-async)
+          // window.fetch during background slider PUT /state, followed immediately by (1) sync throw TypeError
+          // and (2) sync return null. Stale slider failure branch MUST check reqBgSeq === sharedBgRequestSeq
+          // and MUST NOT resurrect the cleared background in DOM, slider UI, or v2 localStorage!
+          const runReentrantSyncClearProbe = async (revHex, mode) => {
+            const bgSpec = {
+              fileName: `custom-bg-${revHex}.png`,
+              mimeType: 'image/png',
+              revision: revHex,
+              opacity: 0.25,
+              blurPx: 0,
+              surfaceOpacity: 0.85,
+            }
+            hostState.background = structuredClone(bgSpec)
+            localStorage.setItem(
+              'dsh-sora:offline-skins:state:v2',
+              JSON.stringify({
+                version: 2,
+                activeThemeId: hostState.activeThemeId,
+                customPalette: hostState.customPalette,
+                background: bgSpec,
+                motion: 'standard',
+              }),
+            )
+            root.unmount()
+            await nextFrame()
+            root = window.ReactDOM.createRoot(document.getElementById('app'))
+            root.render(window.React.createElement(AppearanceSection))
+            await waitFor(
+              () =>
+                Boolean(document.querySelector('[data-bg-opacity-slider="true"]')) &&
+                Boolean(document.querySelector('[data-bg-clear="true"]')) &&
+                document.documentElement.style.getPropertyValue('--dsh-custom-bg-image').includes(revHex),
+              `E4 reentrant (${mode}) mounted with ${revHex}`,
+            )
+
+            let triggered = false
+            // Pure synchronous (non-async) window.fetch wrapper
+            window.fetch = function reentrantSyncFetch(url, init) {
+              const u = String(url)
+              const method = (init?.method ?? 'GET').toUpperCase()
+              if (!triggered && u.endsWith('/state') && method === 'PUT') {
+                triggered = true
+                window.fetch = normalFetch
+                const clearBtn = document.querySelector('[data-bg-clear="true"]')
+                if (clearBtn) clearBtn.click()
+                if (mode === 'throw') {
+                  throw new TypeError('reentrant sync fetch throw after clear')
+                }
+                return null
+              }
+              return normalFetch(url, init)
+            }
+
+            const s = document.querySelector('[data-bg-opacity-slider="true"]')
+            setNativeValue(s, mode === 'throw' ? '29' : '31')
+            s.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+
+            await waitFor(
+              () => triggered && hostState.background === null && !document.querySelector('[data-bg-opacity-slider="true"]'),
+              `E4 reentrant (${mode}) cleared bg settled`,
+            )
+            await nextFrame()
+            const afterClear = {
+              triggered,
+              cssBgImage: document.documentElement.style.getPropertyValue('--dsh-custom-bg-image'),
+              dataDshBg: document.documentElement.getAttribute('data-dsh-bg'),
+              sliderPresent: Boolean(document.querySelector('[data-bg-opacity-slider="true"]')),
+              storedBackground: JSON.parse(localStorage.getItem('dsh-sora:offline-skins:state:v2') ?? '{}')?.background ?? null,
+              bgErrorShown: Boolean(document.querySelector('.dsh-os-bg-error')),
+            }
+            // Remount once more to verify GET /state 200 stays clean and never resurrects cleared bg
+            root.unmount()
+            await nextFrame()
+            root = window.ReactDOM.createRoot(document.getElementById('app'))
+            root.render(window.React.createElement(AppearanceSection))
+            await nextFrame()
+            return {
+              ...afterClear,
+              cssBgImageAfterRemount: document.documentElement.style.getPropertyValue('--dsh-custom-bg-image'),
+              sliderPresentAfterRemount: Boolean(document.querySelector('[data-bg-opacity-slider="true"]')),
+            }
+          }
+
+          const reentrantClearThrow = await runReentrantSyncClearProbe('aaaaaaaaaaaaaaaa', 'throw')
+          const reentrantClearNull = await runReentrantSyncClearProbe('bbbbbbbbbbbbbbbb', 'null')
+
           // R2-I3: Offline click local-my card -> restore online -> click Save/Retry -> PUT body MUST preserve activeThemeId='local-my' (NOT 'custom')!
           await waitFor(() => Boolean(document.querySelector('[data-local-theme="local-my"]')), 'E4 local-my card rendered')
           offlineMode = true
@@ -2939,6 +3026,8 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             opacityAfterNonThenableRecovery,
             hostOpacityAfterRetrySave,
             opacityAfterDelete403Recovery,
+            reentrantClearThrow,
+            reentrantClearNull,
             retryLocalMyPut,
             finalHostThemeId: hostState.activeThemeId,
           }
@@ -2966,6 +3055,34 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           'B2 recovery: subsequent normal online slider save must continue working after sync-throw recovery',
         )
         assert.equal(resE4.opacityAfterDelete403Recovery, '16', 'B2 recovery: DELETE 403 must not permanently block GET 200 reconciliation')
+        assert.deepEqual(
+          resE4.reentrantClearThrow,
+          {
+            triggered: true,
+            cssBgImage: '',
+            dataDshBg: null,
+            sliderPresent: false,
+            storedBackground: null,
+            bgErrorShown: false,
+            cssBgImageAfterRemount: '',
+            sliderPresentAfterRemount: false,
+          },
+          'B2 recovery: reentrant Clear Background inside sync-throwing slider PUT fetch must NOT resurrect cleared bg in DOM/UI/storage',
+        )
+        assert.deepEqual(
+          resE4.reentrantClearNull,
+          {
+            triggered: true,
+            cssBgImage: '',
+            dataDshBg: null,
+            sliderPresent: false,
+            storedBackground: null,
+            bgErrorShown: false,
+            cssBgImageAfterRemount: '',
+            sliderPresentAfterRemount: false,
+          },
+          'B2 recovery: reentrant Clear Background inside null-returning sync slider PUT fetch must NOT resurrect cleared bg in DOM/UI/storage',
+        )
         assert.equal(
           resE4.retryLocalMyPut.activeThemeId,
           'local-my',
