@@ -24,13 +24,20 @@ import { lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from 'no
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { dedupExistingRealDirs, listOmpProfileDirs } from './discovery.ts'
-import { loadSavedDirs } from './saved-dirs.ts'
+import { loadImportConfig } from './saved-dirs.ts'
 import {
+  DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+  DEFAULT_WALK_DEADLINE_MS,
   SecurityError,
   assertSafeScanRoot,
   ensureSafeWriteTarget,
-  getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
+  normalizeUserPath,
+  raceWithAbortAndDeadline,
   readFileBounded,
+  resolveEffectiveDshHome,
+  runWithTimeoutAndAbort,
+  sanitizeAutoBaseDir,
   withPathLock,
 } from './security.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
@@ -58,6 +65,15 @@ export type SkillSourceId =
 export type SkillItemStatus = 'new' | 'conflict' | 'already_loaded' | 'invalid'
 export type SkillConflictAction = 'skip' | 'overwrite' | 'rename'
 
+export interface SkillSourceOccurrence {
+  readonly itemId: string
+  readonly source: SkillSourceId
+  readonly sourceDir: string
+  readonly status: SkillItemStatus
+  readonly fileCount: number
+  readonly totalBytes: number
+}
+
 export interface ScannedSkillItem {
   readonly itemId: string
   readonly source: SkillSourceId
@@ -70,6 +86,10 @@ export interface ScannedSkillItem {
   readonly migratedKeys: readonly string[]
   readonly fileCount: number
   readonly totalBytes: number
+  /** Number of scanned sources sharing this normalized `targetName` (`>= 1`). */
+  readonly duplicateCount: number
+  /** All occurrences sharing this `targetName`. */
+  readonly mergedSources: readonly SkillSourceOccurrence[]
 }
 
 export interface SkillScanWarning {
@@ -486,25 +506,48 @@ export async function copyDirSafely(
 
 async function measureSkillDirSafe(
   srcDir: string,
+  options: { readonly signal?: AbortSignal; readonly deadlineAtMs?: number } = {},
 ): Promise<{ readonly ok: boolean; readonly fileCount: number; readonly totalBytes: number; readonly error?: string }> {
   let fileCount = 0
   let totalBytes = 0
+  const checkBudget = (): void => {
+    if (options.signal?.aborted) {
+      throw new SecurityError('SCAN_ABORTED', 'Skill scan cancelled')
+    }
+    if (options.deadlineAtMs !== undefined && Date.now() >= options.deadlineAtMs) {
+      throw new SecurityError('NETWORK_TIMEOUT', 'Skill scan timed out')
+    }
+  }
+  const raceOpts = (label: string) => ({
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+    label,
+  })
   try {
-    const srcLst = await lstat(srcDir)
+    checkBudget()
+    const srcLst = await raceWithAbortAndDeadline(lstat(srcDir), raceOpts(`Inspect skill dir (${srcDir})`))
+    checkBudget()
     if (srcLst.isSymbolicLink() || !srcLst.isDirectory()) {
       return { ok: false, fileCount: 0, totalBytes: 0, error: 'symlink_or_not_dir' }
     }
     const visit = async (dir: string, depth: number): Promise<void> => {
+      checkBudget()
       if (depth > MAX_SKILL_DEPTH) {
         throw new SecurityError('SKILL_DEPTH_LIMIT', `Skill exceeds max depth ${MAX_SKILL_DEPTH}`)
       }
-      const entries = await readdir(dir, { withFileTypes: true })
+      const entries = await raceWithAbortAndDeadline(
+        readdir(dir, { withFileTypes: true }),
+        raceOpts(`Read skill dir (${dir})`),
+      )
+      checkBudget()
       for (const entry of entries) {
+        checkBudget()
         if (!isSafePathEntryName(entry.name)) {
           throw new SecurityError('UNSAFE_FILENAME', `Unsafe filename: ${entry.name}`)
         }
         const full = join(dir, entry.name)
-        const lst = await lstat(full)
+        const lst = await raceWithAbortAndDeadline(lstat(full), raceOpts(`Inspect skill entry (${full})`))
+        checkBudget()
         if (lst.isSymbolicLink()) {
           throw new SecurityError('SYMLINK_ESCAPE', `Contains symlink: ${entry.name}`)
         }
@@ -533,6 +576,9 @@ async function measureSkillDirSafe(
     await visit(srcDir, 0)
     return { ok: true, fileCount, totalBytes }
   } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      throw err
+    }
     return {
       ok: false,
       fileCount,
@@ -557,6 +603,8 @@ export interface ScanSkillsOptions {
   readonly homeDir?: string
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly customDir?: string
+  readonly signal?: AbortSignal
+  readonly networkProbeTimeoutMs?: number
 }
 
 export interface ImportSkillsOptions {
@@ -588,122 +636,208 @@ export class SkillImportManager {
 
   async scan(options: ScanSkillsOptions = {}): Promise<SkillScanResult> {
     this.pruneExpiredScans()
-    const homeDir = options.homeDir ?? homedir()
-    const env = options.env ?? process.env
-    const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
-    const warnings: SkillScanWarning[] = []
-
-    const targetSkillsDir = join(dshHome, 'skills')
-    const existingTargetNames = new Set<string>()
-    try {
-      const existingEntries = await readdir(targetSkillsDir, { withFileTypes: true })
-      for (const e of existingEntries) {
-        if (e.isDirectory()) existingTargetNames.add(e.name.toLowerCase())
+    const checkAborted = (): void => {
+      if (options.signal?.aborted) {
+        throw new SecurityError('SCAN_ABORTED', 'Skill scan cancelled')
       }
-    } catch {
-      // Target skills dir may not exist yet.
+    }
+    checkAborted()
+
+    const homeDir = options.homeDir ?? homedir()
+    const safeHomeDir = sanitizeAutoBaseDir(homeDir)
+    const env = options.env ?? process.env
+    const dshHome = resolveEffectiveDshHome({ dshHome: options.dshHome, homeDir, env })
+    const warnings: SkillScanWarning[] = []
+    const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+    const scanDeadlineAt = Date.now() + (
+      options.networkProbeTimeoutMs !== undefined
+        ? Math.max(options.networkProbeTimeoutMs, 1)
+        : DEFAULT_WALK_DEADLINE_MS
+    )
+    const checkBudget = (): void => {
+      checkAborted()
+      if (Date.now() >= scanDeadlineAt) {
+        throw new SecurityError('NETWORK_TIMEOUT', 'Skill scan exceeded timeout budget')
+      }
+    }
+
+    const targetSkillsDir = dshHome ? join(dshHome, 'skills') : null
+    const existingTargetNames = new Set<string>()
+    if (targetSkillsDir) {
+      try {
+        const existingEntries = await raceWithAbortAndDeadline(
+          readdir(targetSkillsDir, { withFileTypes: true }),
+          {
+            ...(options.signal ? { signal: options.signal } : {}),
+            deadlineAtMs: scanDeadlineAt,
+            label: `Read target skills dir (${targetSkillsDir})`,
+          },
+        )
+        for (const e of existingEntries) {
+          if (e.isDirectory()) existingTargetNames.add(e.name.toLowerCase())
+        }
+      } catch (err) {
+        if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+          throw err
+        }
+        // Target skills dir may not exist yet.
+      }
     }
 
     // Native `~/.agents/skills` and `$DSH_AGENTS_HOME/skills` roots (already natively loaded by DSH)
-    const nativeAgentsCandidates: string[] = [join(homeDir, '.agents', 'skills')]
-    const dshAgentsHome = getEnvCaseInsensitive(env, 'DSH_AGENTS_HOME')
+    const nativeAgentsCandidates: string[] = safeHomeDir ? [join(safeHomeDir, '.agents', 'skills')] : []
+    const dshAgentsHome = getSafeAutoEnvPath(env, 'DSH_AGENTS_HOME')
     if (dshAgentsHome) nativeAgentsCandidates.push(join(dshAgentsHome, 'skills'))
-    const nativeAgentsRoots = await dedupExistingRealDirs(nativeAgentsCandidates)
+    const nativeAgentsRoots = await dedupExistingRealDirs(nativeAgentsCandidates, {
+      allowUnc: false,
+      throwOnAbort: true,
+      timeoutMs: probeTimeoutMs,
+      deadlineAtMs: scanDeadlineAt,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
     const nativeSkillNames = new Set<string>()
 
-    const rootsToScan: Array<{ source: SkillSourceId; dir: string; isNativeAgents: boolean }> = []
+    const rootsToScan: Array<{ source: SkillSourceId; dir: string; isNativeAgents: boolean; allowUnc: boolean }> = []
     const seenRootKeys = new Set<string>()
-    const addRoot = (source: SkillSourceId, dir: string, isNativeAgents = false) => {
+    const targetSkillsKey = targetSkillsDir ? normalizePathForCompare(resolve(targetSkillsDir)) : null
+    const addRoot = (source: SkillSourceId, dir: string, isNativeAgents = false, allowUnc = false) => {
       const k = normalizePathForCompare(dir)
       if (seenRootKeys.has(k)) return
       // Never scan target `$DSH_HOME/skills` as an import source.
-      if (k === normalizePathForCompare(resolve(targetSkillsDir))) return
+      if (targetSkillsKey !== null && k === targetSkillsKey) return
       seenRootKeys.add(k)
-      rootsToScan.push({ source, dir, isNativeAgents })
+      rootsToScan.push({ source, dir, isNativeAgents, allowUnc })
     }
 
     // First register native ~/.agents/skills roots so we know which skills DSH already loads natively.
     for (const nr of nativeAgentsRoots) {
-      addRoot('agents-native', nr, true)
+      addRoot('agents-native', nr, true, false)
     }
 
     if (options.customDir) {
-      const safeCustom = await assertSafeScanRoot(options.customDir)
-      addRoot('custom', safeCustom, false)
+      const safeCustom = await assertSafeScanRoot(options.customDir, {
+        allowUnc: true,
+        rejectTraversal: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs: probeTimeoutMs,
+        deadlineAtMs: scanDeadlineAt,
+      })
+      addRoot('custom', safeCustom, false, true)
     } else {
+      const claudeCfgEnv = getSafeAutoEnvPath(env, 'CLAUDE_CONFIG_DIR')
+      const codexHomeEnv = getSafeAutoEnvPath(env, 'CODEX_HOME')
+      const xdgCfgEnv = getSafeAutoEnvPath(env, 'XDG_CONFIG_HOME')
+      const piAgentEnv = getSafeAutoEnvPath(env, 'PI_CODING_AGENT_DIR')
+      const ompAgentEnv = getSafeAutoEnvPath(env, 'OMP_AGENT_DIR')
+      const ompCfgEnv = getSafeAutoEnvPath(env, 'OMP_CONFIG_DIR')
       const sourceDefs: Array<{ source: SkillSourceId; candidates: string[] }> = [
         {
           source: 'claude-code',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR')!, 'skills')]
-              : []),
-            join(homeDir, '.claude', 'skills'),
+            ...(claudeCfgEnv ? [join(claudeCfgEnv, 'skills')] : []),
+            ...(safeHomeDir ? [join(safeHomeDir, '.claude', 'skills')] : []),
           ],
         },
         {
           source: 'codex',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'CODEX_HOME')
-              ? [join(getEnvCaseInsensitive(env, 'CODEX_HOME')!, 'skills')]
-              : []),
-            join(homeDir, '.codex', 'skills'),
+            ...(codexHomeEnv ? [join(codexHomeEnv, 'skills')] : []),
+            ...(safeHomeDir ? [join(safeHomeDir, '.codex', 'skills')] : []),
           ],
         },
         {
           source: 'cursor',
-          candidates: [join(homeDir, '.cursor', 'skills')],
+          candidates: safeHomeDir ? [join(safeHomeDir, '.cursor', 'skills')] : [],
         },
         {
           source: 'opencode',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'XDG_CONFIG_HOME')
-              ? [join(getEnvCaseInsensitive(env, 'XDG_CONFIG_HOME')!, 'opencode', 'skills')]
-              : []),
-            join(homeDir, '.config', 'opencode', 'skills'),
+            ...(xdgCfgEnv ? [join(xdgCfgEnv, 'opencode', 'skills')] : []),
+            ...(safeHomeDir ? [join(safeHomeDir, '.config', 'opencode', 'skills')] : []),
           ],
         },
         {
           source: 'pi',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'PI_CODING_AGENT_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'PI_CODING_AGENT_DIR')!, 'skills')]
-              : []),
-            join(homeDir, '.pi', 'agent', 'skills'),
+            ...(piAgentEnv ? [join(piAgentEnv, 'skills')] : []),
+            ...(safeHomeDir ? [join(safeHomeDir, '.pi', 'agent', 'skills')] : []),
           ],
         },
         {
           source: 'omp',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'OMP_AGENT_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'OMP_AGENT_DIR')!, 'skills')]
+            ...(ompAgentEnv ? [join(ompAgentEnv, 'skills')] : []),
+            ...(ompCfgEnv ? [join(ompCfgEnv, 'agent', 'skills')] : []),
+            ...(safeHomeDir
+              ? [
+                  join(safeHomeDir, '.omp', 'agent', 'skills'),
+                  join(safeHomeDir, '.omp', 'managed-skills'),
+                  ...(await listOmpProfileDirs(join(safeHomeDir, '.omp'))).map((p) => join(p, 'agent', 'skills')),
+                ]
               : []),
-            ...(getEnvCaseInsensitive(env, 'OMP_CONFIG_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'OMP_CONFIG_DIR')!, 'agent', 'skills')]
-              : []),
-            join(homeDir, '.omp', 'agent', 'skills'),
-            join(homeDir, '.omp', 'managed-skills'),
-            ...(await listOmpProfileDirs(join(homeDir, '.omp'))).map((p) => join(p, 'agent', 'skills')),
           ],
         },
         {
           source: 'antigravity',
-          candidates: [join(homeDir, '.gemini', 'antigravity', 'skills')],
+          candidates: safeHomeDir ? [join(safeHomeDir, '.gemini', 'antigravity', 'skills')] : [],
         },
       ]
 
       for (const def of sourceDefs) {
-        const dirs = await dedupExistingRealDirs(def.candidates)
-        for (const d of dirs) addRoot(def.source, d, false)
+        checkAborted()
+        const dirs = await dedupExistingRealDirs(def.candidates, {
+          allowUnc: false,
+          throwOnAbort: true,
+          timeoutMs: probeTimeoutMs,
+          deadlineAtMs: scanDeadlineAt,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        for (const d of dirs) addRoot(def.source, d, false, false)
       }
 
-      // Include enabled L3 saved directories
-      const saved = await loadSavedDirs(dshHome)
-      const enabledSaved = await dedupExistingRealDirs(saved.dirs.filter((d) => d.enabled).map((d) => d.path))
-      for (const sd of enabledSaved) {
-        addRoot('custom', sd, false)
-        const nested = await dedupExistingRealDirs([join(sd, 'skills')])
-        for (const nd of nested) addRoot('custom', nd, false)
+      // Include enabled L3 custom directories from `$DSH_HOME/import.json` (re-verifying `displayPath` against symlinks, B1)
+      let importCfg: Awaited<ReturnType<typeof loadImportConfig>> | undefined
+      if (dshHome) {
+        try {
+          importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
+        } catch (err) {
+          if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+          warnings.push({
+            source: 'custom',
+            path: join(dshHome, 'import.json'),
+            message: err instanceof Error ? err.message : String(err),
+          })
+        }
+      }
+      if (importCfg) {
+        const enabledSaved = await dedupExistingRealDirs(
+          importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.displayPath),
+          {
+            allowUnc: true,
+            throwOnAbort: true,
+            ...(options.signal ? { signal: options.signal } : {}),
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+            onError: (rawPath, err) => {
+              warnings.push({
+                source: 'custom',
+                path: rawPath,
+                message: err instanceof Error ? err.message : String(err),
+              })
+            },
+          },
+        )
+        for (const sd of enabledSaved) {
+          addRoot('custom', sd, false, true)
+          const nested = await dedupExistingRealDirs([join(sd, 'skills')], {
+            allowUnc: true,
+            throwOnAbort: true,
+            ...(options.signal ? { signal: options.signal } : {}),
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+          })
+          for (const nd of nested) addRoot('custom', nd, false, true)
+        }
       }
     }
 
@@ -715,6 +849,7 @@ export class SkillImportManager {
       skillDir: string,
       isNativeAgents: boolean,
     ): Promise<void> => {
+      checkBudget()
       const dirKey = normalizePathForCompare(skillDir)
       if (seenSkillDirs.has(dirKey)) return
       seenSkillDirs.add(dirKey)
@@ -722,14 +857,25 @@ export class SkillImportManager {
       const skillMdPath = join(skillDir, 'SKILL.md')
       let mdBuf: Buffer
       try {
-        mdBuf = await readFileBounded(skillMdPath, MAX_SKILL_SINGLE_FILE_BYTES, skillDir)
-      } catch {
+        mdBuf = await readFileBounded(skillMdPath, MAX_SKILL_SINGLE_FILE_BYTES, skillDir, undefined, {
+          ...(options.signal ? { signal: options.signal } : {}),
+          deadlineAtMs: scanDeadlineAt,
+        })
+      } catch (err) {
+        if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+          throw err
+        }
         return
       }
+      checkBudget()
 
       const fallbackDirName = basename(skillDir)
       const norm = normalizeSkillFrontmatter(mdBuf.toString('utf8'), fallbackDirName)
-      const measured = await measureSkillDirSafe(skillDir)
+      const measured = await measureSkillDirSafe(skillDir, {
+        ...(options.signal ? { signal: options.signal } : {}),
+        deadlineAtMs: scanDeadlineAt,
+      })
+      checkBudget()
 
       const itemId = `sk-${createHash('sha256').update(`${source}:${dirKey}`).digest('hex').slice(0, 14)}`
       let status: SkillItemStatus
@@ -752,72 +898,212 @@ export class SkillImportManager {
         status = 'new'
       }
 
+      const targetName = norm.targetName || normalizeSkillName(fallbackDirName)
+      const selfOccurrence: SkillSourceOccurrence = {
+        itemId,
+        source,
+        sourceDir: skillDir,
+        status,
+        fileCount: measured.fileCount,
+        totalBytes: measured.totalBytes,
+      }
+
       itemsMap.set(itemId, {
         itemId,
         source,
         sourceDir: skillDir,
         rawName: norm.rawName,
-        targetName: norm.targetName || normalizeSkillName(fallbackDirName),
+        targetName,
         description: norm.description,
         status,
         ...(invalidReason ? { invalidReason } : {}),
         migratedKeys: norm.migratedKeys,
         fileCount: measured.fileCount,
         totalBytes: measured.totalBytes,
+        duplicateCount: 1,
+        mergedSources: [selfOccurrence],
         ...(norm.normalizedContent ? { normalizedSkillMd: norm.normalizedContent } : {}),
       })
     }
 
+    let skillScanTimedOut = false
     for (const root of rootsToScan) {
+      checkAborted()
+      if (skillScanTimedOut || Date.now() >= scanDeadlineAt) {
+        if (!skillScanTimedOut) {
+          warnings.push({ source: root.source, path: root.dir, message: 'Skill scan exceeded timeout budget' })
+          skillScanTimedOut = true
+        }
+        break
+      }
       // Check if root itself is a skill directory containing SKILL.md
       try {
-        const directMd = await lstat(join(root.dir, 'SKILL.md'))
-        if (directMd.isFile()) {
+        const directMd = await runWithTimeoutAndAbort(
+          async () => await lstat(join(root.dir, 'SKILL.md')),
+          {
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Inspect skill root (${root.dir})`,
+          },
+        )
+        if (!directMd.isSymbolicLink() && directMd.isFile()) {
           await inspectSkillDirectory(root.source, root.dir, root.isNativeAgents)
           continue
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          warnings.push({ source: root.source, path: root.dir, message: err.message })
+          skillScanTimedOut = true
+          break
+        }
         // Not a direct skill dir; enumerate children
       }
 
       let entries
       try {
-        entries = await readdir(root.dir, { withFileTypes: true })
+        entries = await runWithTimeoutAndAbort(
+          async () => await readdir(root.dir, { withFileTypes: true }),
+          {
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Read skill root (${root.dir})`,
+          },
+        )
       } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
         warnings.push({
           source: root.source,
           path: root.dir,
           message: err instanceof Error ? err.message : String(err),
         })
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          skillScanTimedOut = true
+          break
+        }
         continue
       }
 
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        checkAborted()
+        if (Date.now() >= scanDeadlineAt) {
+          warnings.push({ source: root.source, path: root.dir, message: 'Skill scan exceeded timeout budget' })
+          skillScanTimedOut = true
+          break
+        }
         if (entry.name.startsWith('.') || !isSafePathEntryName(entry.name)) continue
         const childPath = join(root.dir, entry.name)
         try {
-          const lst = await lstat(childPath)
+          const lst = await runWithTimeoutAndAbort(
+            async () => await lstat(childPath),
+            {
+              timeoutMs: probeTimeoutMs,
+              deadlineAtMs: scanDeadlineAt,
+              ...(options.signal ? { signal: options.signal } : {}),
+              label: `Inspect skill entry (${childPath})`,
+            },
+          )
+          checkBudget()
           if (lst.isSymbolicLink() || !lst.isDirectory()) continue
-          const realChild = await realpath(childPath)
+          const realRaw = await runWithTimeoutAndAbort(
+            async () => await realpath(childPath),
+            {
+              timeoutMs: probeTimeoutMs,
+              deadlineAtMs: scanDeadlineAt,
+              ...(options.signal ? { signal: options.signal } : {}),
+              label: `Resolve skill entry (${childPath})`,
+            },
+          )
+          checkBudget()
+          const realChild = normalizeUserPath(realRaw, {
+            allowUnc: root.allowUnc,
+            rejectTraversal: true,
+          })
           await inspectSkillDirectory(root.source, realChild, root.isNativeAgents)
-        } catch {
+        } catch (err) {
+          if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+          if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+            warnings.push({
+              source: root.source,
+              path: childPath,
+              message: err.message,
+            })
+            skillScanTimedOut = true
+            break
+          }
           continue
         }
       }
     }
 
+    // Merge duplicate skills sharing the same valid `targetName` across sources (`×n`),
+    // keeping every raw `itemId` addressable in the server-side scan cache.
+    const statusRank: Readonly<Record<SkillItemStatus, number>> = {
+      already_loaded: 0,
+      new: 1,
+      conflict: 2,
+      invalid: 3,
+    }
+    const sourceRank: Readonly<Record<SkillSourceId, number>> = {
+      'agents-native': 0,
+      'claude-code': 1,
+      'codex': 2,
+      'cursor': 3,
+      'opencode': 4,
+      'pi': 5,
+      'omp': 6,
+      'antigravity': 7,
+      'custom': 8,
+    }
+
+    const groupedByKey = new Map<string, InternalSkillCandidate[]>()
+    for (const candidate of itemsMap.values()) {
+      const groupKey = candidate.targetName && SKILL_NAME_RE.test(candidate.targetName)
+        ? candidate.targetName
+        : `__invalid:${candidate.itemId}`
+      const list = groupedByKey.get(groupKey) ?? []
+      list.push(candidate)
+      groupedByKey.set(groupKey, list)
+    }
+
+    const mergedPublicItems: ScannedSkillItem[] = []
+    for (const group of groupedByKey.values()) {
+      group.sort((a, b) =>
+        (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9)
+        || (sourceRank[a.source] ?? 99) - (sourceRank[b.source] ?? 99)
+        || a.sourceDir.localeCompare(b.sourceDir),
+      )
+      const primary = group[0]!
+      const occurrences: SkillSourceOccurrence[] = group.map((g) => ({
+        itemId: g.itemId,
+        source: g.source,
+        sourceDir: g.sourceDir,
+        status: g.status,
+        fileCount: g.fileCount,
+        totalBytes: g.totalBytes,
+      }))
+      const updatedPrimary: InternalSkillCandidate = {
+        ...primary,
+        duplicateCount: occurrences.length,
+        mergedSources: occurrences,
+      }
+      itemsMap.set(primary.itemId, updatedPrimary)
+      const { normalizedSkillMd: _omit, ...pub } = updatedPrimary
+      mergedPublicItems.push(pub)
+    }
+
     const scanId = randomUUID()
     this.scans.set(scanId, {
       createdAt: Date.now(),
-      dshHome: resolve(dshHome),
+      dshHome: dshHome ? resolve(dshHome) : '',
       items: itemsMap,
     })
 
-    const publicItems: ScannedSkillItem[] = [...itemsMap.values()]
-      .map(({ normalizedSkillMd: _omit, ...pub }) => pub)
-      .sort((a, b) => a.targetName.localeCompare(b.targetName) || a.source.localeCompare(b.source))
+    mergedPublicItems.sort((a, b) => a.targetName.localeCompare(b.targetName) || a.source.localeCompare(b.source))
 
-    return { scanId, items: publicItems, warnings }
+    return { scanId, items: mergedPublicItems, warnings }
   }
 
   async importSkills(options: ImportSkillsOptions): Promise<SkillImportBatchResult> {

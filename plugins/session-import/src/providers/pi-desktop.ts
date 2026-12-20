@@ -14,16 +14,20 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   dedupExistingRealDirs,
   dedupExistingRealFiles,
+  mergeAutoAndExplicitDirs,
+  type ResolvedProviderRootEntry,
 } from '../core/discovery.ts'
 import {
-  getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   isValidSqliteFile,
+  sanitizeAutoBaseDir,
   SecurityError,
   verifySqliteFileForRead,
   walkFilesSafelyWithMeta,
   type ExpectedFileIdentity,
   type VerifiedSqliteFile,
 } from '../core/security.ts'
+import { normalizePathForCompare } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -49,67 +53,107 @@ function getColumnNames(db: DatabaseSync, table: string): Set<string> {
   return new Set(rows.map((r) => String(r.name ?? '')))
 }
 
-export async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolvePiDesktopRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const directFiles: string[] = []
-  const explicit = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DB')
+  const explicit = getSafeAutoEnvPath(ctx.env, 'PI_DESKTOP_DB')
   if (explicit) directFiles.push(explicit)
 
-  const dirCandidates: string[] = [
-    join(ctx.homeDir, '.pi', 'desktop'),
-    join(ctx.homeDir, 'Library', 'Application Support', 'pi-desktop'),
-    join(ctx.homeDir, 'Library', 'Application Support', 'PI-Desktop'),
-    join(ctx.homeDir, '.local', 'share', 'pi-desktop'),
-  ]
-  const piDesktopDir = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DIR')
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  const dirCandidates: string[] = safeHomeDir
+    ? [
+        join(safeHomeDir, '.pi', 'desktop'),
+        join(safeHomeDir, 'Library', 'Application Support', 'pi-desktop'),
+        join(safeHomeDir, 'Library', 'Application Support', 'PI-Desktop'),
+        join(safeHomeDir, '.local', 'share', 'pi-desktop'),
+      ]
+    : []
+  const piDesktopDir = getSafeAutoEnvPath(ctx.env, 'PI_DESKTOP_DIR')
   if (piDesktopDir) dirCandidates.push(piDesktopDir)
-  const piDesktopDataDir = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DATA_DIR')
+  const piDesktopDataDir = getSafeAutoEnvPath(ctx.env, 'PI_DESKTOP_DATA_DIR')
   if (piDesktopDataDir) dirCandidates.push(piDesktopDataDir)
-  const xdgData = getEnvCaseInsensitive(ctx.env, 'XDG_DATA_HOME')
+  const xdgData = getSafeAutoEnvPath(ctx.env, 'XDG_DATA_HOME')
   if (xdgData) dirCandidates.push(join(xdgData, 'pi-desktop'))
-  const appData = getEnvCaseInsensitive(ctx.env, 'APPDATA')
+  const appData = getSafeAutoEnvPath(ctx.env, 'APPDATA')
   if (appData) dirCandidates.push(join(appData, 'pi-desktop'))
-  const localAppData = getEnvCaseInsensitive(ctx.env, 'LOCALAPPDATA')
+  const localAppData = getSafeAutoEnvPath(ctx.env, 'LOCALAPPDATA')
   if (localAppData) dirCandidates.push(join(localAppData, 'pi-desktop'))
 
   if (ctx.extraRootsBySource?.['pi-desktop']) dirCandidates.push(...ctx.extraRootsBySource['pi-desktop'])
-  if (ctx.sharedExtraRoots) dirCandidates.push(...ctx.sharedExtraRoots)
 
-  const existingFiles = await dedupExistingRealFiles(directFiles)
-  const existingDirs = await dedupExistingRealDirs(dirCandidates)
-  return [...existingFiles, ...existingDirs]
+  const existingFiles = await dedupExistingRealFiles(directFiles, { ...probeOpts, allowUnc: false })
+  const existingDirs = await mergeAutoAndExplicitDirs(dirCandidates, ctx.sharedExtraRoots ?? [], probeOpts)
+  return [
+    ...existingFiles.map((p) => ({ path: p, allowUnc: false })),
+    ...existingDirs,
+  ]
+}
+
+export async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolvePiDesktopRootEntries(ctx)).map((r) => r.path)
 }
 
 async function resolveCandidateDbPaths(ctx: ProviderScanContext): Promise<string[]> {
-  const roots = await resolvePiDesktopRoots(ctx)
-  const directFiles: string[] = []
-  const walkedFiles: string[] = []
-  for (const r of roots) {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
+  const roots = await resolvePiDesktopRootEntries(ctx)
+  const autoFiles: string[] = []
+  const explicitFiles: string[] = []
+  for (const { path: r, allowUnc } of roots) {
     if (ctx.signal?.aborted) break
     const lower = r.toLowerCase()
     if (lower.endsWith('.db') || lower.endsWith('.sqlite') || lower.endsWith('.sqlite3')) {
-      directFiles.push(r)
+      if (allowUnc) explicitFiles.push(r)
+      else autoFiles.push(r)
       continue
     }
     const walked = await walkFilesSafelyWithMeta(
       r,
       (_full, name) => name.endsWith('.db') || name.endsWith('.sqlite') || name.endsWith('.sqlite3'),
       {
+        ...(allowUnc ? { allowUnc: true } : {}),
         ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
         ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
+        ...probeOpts,
       },
     )
     if (walked.truncated) ctx.onTruncated?.()
-    walkedFiles.push(...walked.files)
+    if (allowUnc) explicitFiles.push(...walked.files)
+    else autoFiles.push(...walked.files)
   }
 
-  return await dedupExistingRealFiles([...directFiles, ...walkedFiles])
+  const verifiedAuto = await dedupExistingRealFiles(autoFiles, { ...probeOpts, allowUnc: false })
+  const verifiedExplicit = explicitFiles.length > 0
+    ? await dedupExistingRealFiles(explicitFiles, { ...probeOpts, allowUnc: true })
+    : []
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const f of [...verifiedAuto, ...verifiedExplicit]) {
+    const k = normalizePathForCompare(f)
+    if (seen.has(k)) continue
+    seen.add(k)
+    merged.push(f)
+  }
+  return merged
 }
 
 function parseDesktopMessageRow(row: Record<string, unknown>): NormalizedMessage | undefined {

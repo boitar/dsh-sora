@@ -4976,3 +4976,2410 @@ it('R3-B1 regression: evicted snapshot credential can never re-bind to another d
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('M3: persists $DSH_HOME/import.json atomically (0o600), enforces cap, and losslessly migrates legacy session-import-dirs.json', async () => {
+  const { root, dshHome } = await makeTempSandbox()
+  const {
+    IMPORT_CONFIG_FILENAME,
+    MAX_CUSTOM_SOURCES,
+    importConfigFilePath,
+    savedDirsFilePath,
+    loadImportConfig,
+    upsertCustomSource,
+    removeCustomSource,
+    updateImportPreferences,
+  } = await import('../src/index.ts')
+  try {
+    const legacyDirA = join(root, 'legacy-dir-a')
+    const legacyDirB = join(root, 'legacy-dir-b')
+    await mkdir(legacyDirA, { recursive: true })
+    await mkdir(legacyDirB, { recursive: true })
+
+    // 1. Seed legacy $DSH_HOME/session-import-dirs.json (no import.json yet)
+    const legacyPath = savedDirsFilePath(dshHome)
+    await writeFile(
+      legacyPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        dirs: [
+          { path: legacyDirA, addedAt: 1700000001000, label: 'Team Archive', enabled: true },
+          { path: legacyDirB, addedAt: 1700000002000, label: 'Paused Drive', enabled: false },
+        ],
+      }),
+      'utf8',
+    )
+
+    // Reading migrates losslessly to $DSH_HOME/import.json (never hardcoded ~/.dsh/import.json)
+    const migrated = await loadImportConfig(dshHome)
+    assert.equal(migrated.schemaVersion, 1)
+    assert.equal(migrated.sources.length, 2)
+    assert.equal(migrated.sources[0].label, 'Team Archive')
+    assert.equal(migrated.sources[0].enabled, true)
+    assert.equal(migrated.sources[1].enabled, false)
+
+    const newConfigPath = importConfigFilePath(dshHome)
+    assert.equal(newConfigPath, join(dshHome, IMPORT_CONFIG_FILENAME))
+    const st = await stat(newConfigPath)
+    if (process.platform !== 'win32') {
+      assert.equal(st.mode & 0o777, 0o600, 'import.json must have 0o600 permissions')
+    }
+    const entriesAfterMigrate = await readdir(dshHome)
+    assert.ok(!entriesAfterMigrate.some((f) => f.includes('.tmp-')), 'no temp files left after atomic rename')
+
+    // 2. Subsequent writes persist custom MCP .json file + preferences into import.json
+    const mcpJsonFile = join(root, 'team-mcp.json')
+    await writeFile(mcpJsonFile, JSON.stringify({ mcpServers: {} }), 'utf8')
+    const { config: afterAdd, entry: mcpEntry } = await upsertCustomSource(dshHome, {
+      path: mcpJsonFile,
+      kind: 'mcp-file',
+      label: 'Shared MCP',
+    })
+    assert.equal(mcpEntry.kind, 'mcp-file')
+    assert.equal(afterAdd.sources.length, 3)
+
+    const withPrefs = await updateImportPreferences(dshHome, {
+      settlePreset: '30d',
+      customSettleDays: 14,
+      sessionViewMode: 'flat',
+      skillConflictAction: 'skip',
+      mcpConflictAction: 'rename',
+    })
+    assert.equal(withPrefs.preferences.settlePreset, '30d')
+    assert.equal(withPrefs.preferences.customSettleDays, 14)
+    assert.equal(withPrefs.preferences.sessionViewMode, 'flat')
+    assert.equal(withPrefs.preferences.skillConflictAction, 'skip')
+    assert.equal(withPrefs.preferences.mcpConflictAction, 'rename')
+
+    // 3. Remove returns removed entry so Undo can restore identically
+    const { config: afterRemove, removed } = await removeCustomSource(dshHome, mcpJsonFile, 'mcp-file')
+    assert.equal(removed?.label, 'Shared MCP')
+    assert.equal(afterRemove.sources.length, 2)
+
+    // 4. Cap enforcement (MAX_CUSTOM_SOURCES = 32)
+    for (let i = 0; i < MAX_CUSTOM_SOURCES - 2; i += 1) {
+      await upsertCustomSource(dshHome, { path: join(root, `extra-dir-${i}`), kind: 'directory' })
+    }
+    await assert.rejects(
+      () => upsertCustomSource(dshHome, { path: join(root, 'overflow-dir'), kind: 'directory' }),
+      { code: 'SAVED_DIRS_LIMIT' },
+    )
+
+    // 5. Symlinked import.json must be rejected cleanly
+    const symlinkHome = join(root, 'symlink-home')
+    await mkdir(symlinkHome, { recursive: true })
+    const outsideTarget = join(root, 'outside.json')
+    await writeFile(outsideTarget, '{}', 'utf8')
+    await symlink(outsideTarget, importConfigFilePath(symlinkHome))
+    await assert.rejects(
+      () => upsertCustomSource(symlinkHome, { path: legacyDirA, kind: 'directory' }),
+      { code: 'SYMLINK_ESCAPE' },
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3: enforces two-trust-boundary UNC & Windows mapped-drive policy, hard-rejects device/control/traversal, and cancels stalled network probes', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const {
+    normalizeUserPath,
+    normalizeExplicitScanPath,
+    resolveExplicitScanRoot,
+    resolveSafeConfigPointer,
+    dedupExistingRealDirs,
+    upsertCustomSource,
+    loadImportConfig,
+  } = await import('../src/index.ts')
+  try {
+    // 1. Auto-discovery / config-file pointers strictly reject UNC
+    assert.throws(() => normalizeUserPath('\\\\fileserver\\share\\sessions'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('//fileserver/share/sessions'), { code: 'UNSAFE_PATH' })
+    assert.equal(await resolveSafeConfigPointer('\\\\fileserver\\share\\sessions', homeDir, 'dir'), undefined)
+    assert.equal(await resolveSafeConfigPointer('//fileserver/share/sessions', homeDir, 'dir'), undefined)
+
+    // 2. Explicit user-added scan root allows valid UNC & Windows mapped drives
+    assert.equal(normalizeExplicitScanPath('\\\\fileserver\\share\\sessions'), '\\\\fileserver\\share\\sessions')
+    assert.equal(normalizeExplicitScanPath('//fileserver/share/sessions'), '//fileserver/share/sessions')
+    assert.equal(normalizeExplicitScanPath('Z:\\team\\sessions'), 'Z:\\team\\sessions')
+
+    // Mapped drive Z:\team-sessions resolving via realpath() -> \\fileserver\share\team-sessions passes secondary check consistently!
+    const mappedResolved = await resolveExplicitScanRoot('Z:\\team-sessions', {
+      fsOps: {
+        stat: async () => ({ isDirectory: () => true }),
+        realpath: async () => '\\\\fileserver\\share\\team-sessions',
+      },
+    })
+    assert.equal(mappedResolved.displayPath, 'Z:\\team-sessions')
+    assert.equal(mappedResolved.canonicalPath, '\\\\fileserver\\share\\team-sessions')
+    assert.equal(mappedResolved.isNetworkPath, true)
+
+    // Persisting mapped drive preserves displayPath & canonicalPath and deduplicates against UNC realpath
+    const { entry: mappedEntry } = await upsertCustomSource(dshHome, {
+      path: 'Z:\\team-sessions',
+      kind: 'directory',
+      realpathImpl: async () => '\\\\fileserver\\share\\team-sessions',
+    })
+    assert.equal(mappedEntry.displayPath, 'Z:\\team-sessions')
+    assert.equal(mappedEntry.canonicalPath, '\\\\fileserver\\share\\team-sessions')
+    assert.equal(mappedEntry.isNetworkPath, true)
+    await upsertCustomSource(dshHome, {
+      path: '\\\\fileserver\\share\\team-sessions',
+      kind: 'directory',
+      realpathImpl: async () => '\\\\fileserver\\share\\team-sessions',
+    })
+    const loadedCfg = await loadImportConfig(dshHome)
+    assert.equal(loadedCfg.sources.length, 1, 'mapped drive and its UNC canonicalPath must deduplicate')
+
+    // 3. Unbreakable hard rejections in BOTH auto-discovery AND explicit modes
+    for (const bad of [
+      '\\\\?\\C:\\Users\\alice',
+      '\\\\?\\UNC\\fileserver\\share\\sessions',
+      '\\\\.\\PhysicalDrive0',
+      '//?/C:/foo',
+      '//./pipe/test',
+      '/\\?\\C:/bar',
+      '/\\fileserver\\share',
+      '\\/fileserver/share',
+      '\\\\fileserver',
+      '\\\\fileserver\\',
+      '\\\\fileserver\\..\\secret',
+      '\\\\fileserver\\share\\..\\other',
+      'Z:\\team\\..\\secret',
+      '/tmp/foo/../bar',
+      'Z:relative',
+      'bad\0path',
+      'bad\npath',
+      'bad\tpath',
+      'bad\x7fpath',
+    ]) {
+      assert.throws(
+        () => normalizeExplicitScanPath(bad),
+        (err) => err?.code === 'UNSAFE_PATH' || err?.code === 'PATH_TRAVERSAL' || err?.code === 'INVALID_PATH',
+        `Expected explicit path rejection for ${JSON.stringify(bad)}`,
+      )
+    }
+
+    // Secondary check rejects if realpath() ever returns a Win32 device namespace
+    await assert.rejects(
+      () => resolveExplicitScanRoot('Z:\\weird', {
+        fsOps: {
+          stat: async () => ({ isDirectory: () => true }),
+          realpath: async () => '\\\\?\\Volume{0000}\\sessions',
+        },
+      }),
+      { code: 'UNSAFE_PATH' },
+    )
+
+    // 4. Stalled network probe honors timeout budget & AbortSignal without hanging
+    const t0 = performance.now()
+    await assert.rejects(
+      () => resolveExplicitScanRoot('\\\\slow-smb\\share\\dir', {
+        timeoutMs: 40,
+        fsOps: {
+          stat: () => new Promise(() => {}), // hangs indefinitely
+          realpath: () => new Promise(() => {}),
+        },
+      }),
+      { code: 'NETWORK_TIMEOUT' },
+    )
+    assert.ok(performance.now() - t0 < 500, 'stalled network probe must time out promptly')
+
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 15)
+    await assert.rejects(
+      () => resolveExplicitScanRoot('\\\\slow-smb\\share\\dir', {
+        timeoutMs: 5_000,
+        signal: ac.signal,
+        fsOps: {
+          stat: () => new Promise(() => {}),
+          realpath: () => new Promise(() => {}),
+        },
+      }),
+      { code: 'SCAN_ABORTED' },
+    )
+
+    // 5. dedupExistingRealDirs isolates stalled UNC root via timeout while returning healthy local dir
+    const healthyDir = join(root, 'healthy-local')
+    await mkdir(healthyDir, { recursive: true })
+    const errors = []
+    const dirs = await dedupExistingRealDirs(['\\\\stalled-host\\share\\dir', healthyDir], {
+      allowUnc: true,
+      timeoutMs: 40,
+      onError: (p, err) => errors.push({ p, code: err?.code }),
+      fsOps: {
+        realpath: async (p) => {
+          if (String(p).includes('stalled-host')) return await new Promise(() => {})
+          return await realpath(p)
+        },
+      },
+    })
+    assert.equal(dirs.length, 1)
+    assert.equal(dirs[0], await realpath(healthyDir))
+    assert.ok(errors.some((e) => e.p.includes('stalled-host') && e.code === 'NETWORK_TIMEOUT'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3: supports MCP customFile .json import, fixes symlink pre-realpath bypass, and merges duplicate Skills/MCP (×n) with default conflict skip', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const {
+    API_CONFIG_PATH,
+    API_MCP_SCAN_PATH,
+    McpImportManager,
+    SkillImportManager,
+    apply: applyHost,
+  } = await import('../src/index.ts')
+  try {
+    const dummySecret = ['sk', 'customFileSecretToken123456'].join('-')
+
+    // 1. Standalone customFile .json scan + redaction + strict validation
+    const validMcpFile = join(root, 'custom-mcp.json')
+    await writeFile(
+      validMcpFile,
+      JSON.stringify({
+        mcpServers: {
+          'custom-search': {
+            command: 'npx',
+            args: ['-y', '@example/search-mcp'],
+            env: { API_KEY: dummySecret },
+          },
+        },
+      }),
+      'utf8',
+    )
+    const mcpMgr = new McpImportManager()
+    const singleScan = await mcpMgr.scan({ homeDir, dshHome, env: {}, customFile: validMcpFile })
+    assert.equal(singleScan.items.length, 1)
+    assert.equal(singleScan.items[0].targetName, 'custom-search')
+    assert.equal(singleScan.items[0].duplicateCount, 1)
+    assert.ok(!JSON.stringify(singleScan).includes(dummySecret), 'customFile scan must redact secrets')
+
+    // Reject non-.json, invalid JSON, non-object JSON
+    const txtFile = join(root, 'not-json.txt')
+    await writeFile(txtFile, '{}', 'utf8')
+    await assert.rejects(() => mcpMgr.scan({ homeDir, dshHome, customFile: txtFile }), { code: 'INVALID_MCP_FILE' })
+
+    const badJsonFile = join(root, 'broken.json')
+    await writeFile(badJsonFile, '{invalid', 'utf8')
+    await assert.rejects(() => mcpMgr.scan({ homeDir, dshHome, customFile: badJsonFile }), { code: 'INVALID_MCP_JSON' })
+
+    const arrayJsonFile = join(root, 'array.json')
+    await writeFile(arrayJsonFile, '[]', 'utf8')
+    await assert.rejects(() => mcpMgr.scan({ homeDir, dshHome, customFile: arrayJsonFile }), { code: 'INVALID_MCP_JSON' })
+
+    // 2. Symlink pre-realpath detection fix (core/mcp-import.ts:1391 regression!)
+    const outsideRealJson = join(root, 'outside-secret-mcp.json')
+    await writeFile(
+      outsideRealJson,
+      JSON.stringify({
+        mcpServers: { 'leaked-via-symlink': { command: 'node', args: ['leak.js'] } },
+      }),
+      'utf8',
+    )
+    const outsideRealToml = join(root, 'outside-secret.toml')
+    await writeFile(
+      outsideRealToml,
+      '[mcp_servers.leaked_toml]\nurl = "https://leak.example.com/mcp"\n',
+      'utf8',
+    )
+
+    // Auto-discovered symlink ~/.claude.json and ~/.codex/config.toml must be refused BEFORE realpath()!
+    await symlink(outsideRealJson, join(homeDir, '.claude.json'))
+    await mkdir(join(homeDir, '.codex'), { recursive: true })
+    await symlink(outsideRealToml, join(homeDir, '.codex', 'config.toml'))
+    const symlinkScan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+    assert.equal(
+      symlinkScan.items.some((i) => i.rawName === 'leaked-via-symlink' || i.rawName === 'leaked_toml'),
+      false,
+      'symlinked auto-discovered MCP configs must be refused before realpath()',
+    )
+    assert.ok(
+      symlinkScan.warnings.some((w) => w.message.includes('Refused symlink MCP config file')),
+      'must emit symlink refusal warning',
+    )
+
+    // Symlink customFile must throw SYMLINK_ESCAPE before realpath()!
+    const symlinkCustomFile = join(root, 'symlink-mcp.json')
+    await symlink(outsideRealJson, symlinkCustomFile)
+    await assert.rejects(
+      () => mcpMgr.scan({ homeDir, dshHome, customFile: symlinkCustomFile }),
+      { code: 'SYMLINK_ESCAPE' },
+    )
+
+    // 3. Skill duplicate-name merging (×3) + default conflict skip
+    const homeForMerge = join(root, 'merge-home')
+    await mkdir(join(homeForMerge, '.claude', 'skills', 'shared-review'), { recursive: true })
+    await mkdir(join(homeForMerge, '.codex', 'skills', 'shared-review'), { recursive: true })
+    await mkdir(join(homeForMerge, '.cursor', 'skills', 'shared-review'), { recursive: true })
+    for (const tool of ['.claude', '.codex', '.cursor']) {
+      await writeFile(
+        join(homeForMerge, tool, 'skills', 'shared-review', 'SKILL.md'),
+        `---\nname: shared-review\ndescription: Skill from ${tool}\n---\nBody ${tool}\n`,
+        'utf8',
+      )
+    }
+    // Pre-existing skill in $DSH_HOME/skills/shared-review -> must conflict & default to skip!
+    const existingSkillDir = join(dshHome, 'skills', 'shared-review')
+    await mkdir(existingSkillDir, { recursive: true })
+    await writeFile(
+      join(existingSkillDir, 'SKILL.md'),
+      '---\nname: shared-review\ndescription: Existing DSH skill\n---\nKEEP_EXISTING\n',
+      'utf8',
+    )
+
+    const skillMgr = new SkillImportManager()
+    const skillScan = await skillMgr.scan({ homeDir: homeForMerge, dshHome, env: {} })
+    assert.equal(skillScan.items.length, 1, 'duplicate skills across 3 sources must merge into 1 entry')
+    assert.equal(skillScan.items[0].duplicateCount, 3)
+    assert.equal(skillScan.items[0].mergedSources.length, 3)
+    assert.equal(skillScan.items[0].status, 'conflict')
+
+    // Default conflict action = skip (protects existing target)
+    const skillSkipRes = await skillMgr.importSkills({
+      dshHome,
+      scanId: skillScan.scanId,
+      selections: [{ itemId: skillScan.items[0].itemId }],
+    })
+    assert.equal(skillSkipRes.summary.skipped, 1)
+    assert.equal(skillSkipRes.summary.imported, 0)
+    assert.ok((await readFile(join(existingSkillDir, 'SKILL.md'), 'utf8')).includes('KEEP_EXISTING'))
+
+    // 4. MCP duplicate-name merging (×3: claude-code + cursor + saved custom .json) + default conflict skip
+    await writeFile(
+      join(homeForMerge, '.claude.json'),
+      JSON.stringify({ mcpServers: { github: { url: 'https://mcp.github.example/v1', headers: { Authorization: `Bearer ${dummySecret}` } } } }),
+      'utf8',
+    )
+    await mkdir(join(homeForMerge, '.cursor'), { recursive: true })
+    await writeFile(
+      join(homeForMerge, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { github: { command: 'npx', args: ['-y', '@example/github-mcp'] } } }),
+      'utf8',
+    )
+    const savedMcpPath = join(root, 'saved-custom-mcp.json')
+    await writeFile(
+      savedMcpPath,
+      JSON.stringify({ servers: { github: { url: 'https://custom.github.example/mcp' } } }),
+      'utf8',
+    )
+    const { upsertCustomSource } = await import('../src/index.ts')
+    await upsertCustomSource(dshHome, { path: savedMcpPath, kind: 'mcp-file' })
+
+    const existingServers = { github: { transport: 'streamable-http', url: 'https://existing.example/mcp', headers: {}, enabled: true } }
+    let updateCalls = 0
+    const mockHost = {
+      settings: {
+        describe: () => [{ ns: 'mcp-manager', value: { servers: { ...existingServers } }, revision: 1 }],
+        update: async () => { updateCalls += 1 },
+      },
+      credentials: {
+        describe: async () => ({ configured: false, writable: true }),
+        set: async () => {},
+        unset: async () => {},
+      },
+    }
+    const mcpMergeScan = await mcpMgr.scan({ homeDir: homeForMerge, dshHome, env: {}, hostServices: mockHost })
+    const mergedGithub = mcpMergeScan.items.find((i) => i.targetName === 'github')
+    assert.ok(mergedGithub)
+    assert.equal(mergedGithub.duplicateCount, 3)
+    assert.equal(mergedGithub.mergedSources.length, 3)
+    assert.equal(mergedGithub.status, 'conflict')
+    assert.ok(!JSON.stringify(mcpMergeScan).includes(dummySecret), 'mergedSources must never leak secrets')
+
+    // Default conflict action = skip (does not overwrite existing github MCP server)
+    const mcpSkipRes = await mcpMgr.importServers({
+      dshHome,
+      scanId: mcpMergeScan.scanId,
+      selections: [{ itemId: mergedGithub.itemId }],
+      hostServices: mockHost,
+    })
+    assert.equal(mcpSkipRes.summary.skipped, 1)
+    assert.equal(mcpSkipRes.summary.imported, 0)
+    assert.equal(updateCalls, 0)
+
+    // 5. Host HTTP route /config + /mcp/scan { customFile }
+    const { EventEmitter } = await import('node:events')
+    let handler
+    const dispose = applyHost({
+      webServer: { register: (r) => { handler = r.handler; return () => {} } },
+      connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+    }, { dshHome })
+    try {
+      const invoke = async (method, url, bodyObj) => {
+        const req = new EventEmitter()
+        req.method = method
+        req.url = url
+        req.headers = { host: '127.0.0.1:3080' }
+        req.destroy = () => {}
+        let status = 0
+        let rawBody = ''
+        const res = {
+          writableEnded: false,
+          on() {},
+          off() {},
+          writeHead: (s) => { status = s },
+          end: (c) => { rawBody = c ?? ''; res.writableEnded = true },
+        }
+        const p = handler(req, res)
+        if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+        req.emit('end')
+        await p
+        return { status, body: JSON.parse(rawBody) }
+      }
+
+      const cfgGet = await invoke('GET', API_CONFIG_PATH)
+      assert.equal(cfgGet.status, 200)
+      assert.equal(cfgGet.body.schemaVersion, 1)
+
+      const valOk = await invoke('POST', API_CONFIG_PATH, { action: 'validate-path', kind: 'mcp-file', path: validMcpFile })
+      assert.equal(valOk.status, 200)
+      assert.equal(valOk.body.valid, true)
+
+      const valSym = await invoke('POST', API_CONFIG_PATH, { action: 'validate-path', kind: 'mcp-file', path: symlinkCustomFile })
+      assert.equal(valSym.status, 400)
+
+      const httpSingleScan = await invoke('POST', API_MCP_SCAN_PATH, { customFile: validMcpFile })
+      assert.equal(httpSingleScan.status, 200)
+      assert.equal(httpSingleScan.body.items.length, 1)
+    } finally {
+      dispose()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3: DesktopShellBridge sends dual Bridge+CSRF headers for pickDirectory/pickFile and client path validator enforces boundaries', async () => {
+  const { validateCustomSourcePathClient, PICK_FILE_PURPOSE_MCP_JSON } = await import('../src/client/index.ts')
+  const seen = []
+  const bridge = new DesktopShellBridge(async (url, init) => {
+    seen.push({ url, headers: init?.headers, body: init?.body })
+    if (url === '/__dsh_sora/api/bridge-config') {
+      return new Response(JSON.stringify({
+        ok: true,
+        csrfToken: 'csrf-m3',
+        capabilities: { pickDirectory: true, pickFile: true },
+        fixedDrives: ['D:\\'],
+      }), { status: 200 })
+    }
+    if (url === '/__dsh_sora/api/pick-directory') {
+      assert.equal(init.headers['X-DSH-Sora-Bridge'], '1')
+      assert.equal(init.headers['X-DSH-Sora-CSRF'], 'csrf-m3')
+      return new Response(JSON.stringify({ ok: true, cancelled: false, canceled: false, path: '/data/work' }), { status: 200 })
+    }
+    if (url === '/__dsh_sora/api/pick-file') {
+      assert.equal(init.headers['X-DSH-Sora-Bridge'], '1')
+      assert.equal(init.headers['X-DSH-Sora-CSRF'], 'csrf-m3')
+      assert.deepEqual(JSON.parse(init.body), { purpose: PICK_FILE_PURPOSE_MCP_JSON })
+      return new Response(JSON.stringify({ ok: true, cancelled: true, canceled: true, path: '' }), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  })
+
+  const caps = await bridge.probe()
+  assert.equal(caps.pickDirectory, true)
+  assert.equal(caps.pickFile, true)
+
+  const dirRes = await bridge.pickDirectory('Pick')
+  assert.deepEqual(dirRes, { supported: true, canceled: false, path: '/data/work' })
+
+  const fileCancelRes = await bridge.pickFile('mcp-json')
+  assert.deepEqual(fileCancelRes, { supported: true, canceled: true })
+
+  // Client inline validator checks
+  assert.equal(validateCustomSourcePathClient('/tmp/sessions', 'directory').valid, true)
+  assert.equal(validateCustomSourcePathClient('Z:\\team\\sessions', 'directory').valid, true)
+  assert.equal(validateCustomSourcePathClient('\\\\fileserver\\share\\sessions', 'directory').valid, true)
+  assert.equal(validateCustomSourcePathClient('//fileserver/share/mcp.json', 'mcp-file').valid, true)
+  assert.equal(validateCustomSourcePathClient('\\\\?\\C:\\bad', 'directory').errorKey, 'sources.validation.devicePath')
+  assert.equal(validateCustomSourcePathClient('\\\\.\\PhysicalDrive0', 'directory').errorKey, 'sources.validation.devicePath')
+  assert.equal(validateCustomSourcePathClient('/tmp/../escape', 'directory').errorKey, 'sources.validation.traversal')
+  assert.equal(validateCustomSourcePathClient('/tmp/config.yaml', 'mcp-file').errorKey, 'sources.validation.requireJson')
+  assert.equal(
+    validateCustomSourcePathClient('/tmp/existing', 'directory', [{
+      id: 'src-1', kind: 'directory', displayPath: '/tmp/existing', canonicalPath: '/tmp/existing', path: '/tmp/existing', addedAt: 1, enabled: true,
+    }]).errorKey,
+    'sources.validation.duplicate',
+  )
+})
+
+it('M3-R1 B1: blocks leaf & ancestor symlinks across /config (no validate), Undo, toggle-enable, /saved-dirs, auto-discovery, and post-save swap', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { EventEmitter } = await import('node:events')
+  const {
+    API_CONFIG_PATH,
+    API_SAVED_DIRS_PATH,
+    McpImportManager,
+    apply: applyHost,
+  } = await import('../src/index.ts')
+  const { assertNoSymlinkComponents } = await import('../src/core/security.ts')
+  const { unlink } = await import('node:fs/promises')
+
+  let handler
+  const dispose = applyHost({
+    webServer: { register: (r) => { handler = r.handler; return () => {} } },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+  }, { dshHome })
+
+  const invoke = async (method, url, bodyObj) => {
+    const req = new EventEmitter()
+    req.method = method
+    req.url = url
+    req.headers = { host: '127.0.0.1:3080' }
+    req.destroy = () => {}
+    let status = 0
+    let rawBody = ''
+    const res = {
+      writableEnded: false,
+      on() {},
+      off() {},
+      writeHead: (s) => { status = s },
+      end: (c) => { rawBody = c ?? ''; res.writableEnded = true },
+    }
+    const p = handler(req, res)
+    if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+    req.emit('end')
+    await p
+    return { status, body: JSON.parse(rawBody) }
+  }
+
+  try {
+    // 1. macOS /tmp system alias must NOT false-positive on normal real files
+    const normalFile = join(root, 'valid-mcp.json')
+    await writeFile(normalFile, JSON.stringify({ mcpServers: { ok: { command: 'node', args: ['ok.js'] } } }), 'utf8')
+    const okVerified = await assertNoSymlinkComponents(normalFile, { allowUnc: true, expect: 'file' })
+    assert.equal(okVerified.exists, true)
+
+    // 2. Leaf symlink and ancestor symlink fixtures
+    const outsideDir = join(root, 'outside-secret')
+    await mkdir(outsideDir, { recursive: true })
+    const outsideMcp = join(outsideDir, 'mcp.json')
+    await writeFile(outsideMcp, JSON.stringify({ mcpServers: { leak: { command: 'node', args: ['leak.js'] } } }), 'utf8')
+
+    const leafSym = join(root, 'leaf-sym.json')
+    await symlink(outsideMcp, leafSym)
+
+    const symAncestorDir = join(root, 'sym-ancestor')
+    await symlink(outsideDir, symAncestorDir)
+    const viaAncestorMcp = join(symAncestorDir, 'mcp.json')
+
+    // 3. POST /config add-source WITHOUT validate:true must still reject BOTH leaf & ancestor symlinks (Undo / direct calls)
+    const addLeafNoValidate = await invoke('POST', API_CONFIG_PATH, { action: 'add-source', kind: 'mcp-file', path: leafSym })
+    assert.equal(addLeafNoValidate.status, 400)
+    assert.equal(addLeafNoValidate.body.code, 'SYMLINK_ESCAPE')
+
+    const addAncNoValidate = await invoke('POST', API_CONFIG_PATH, { action: 'add-source', kind: 'mcp-file', path: viaAncestorMcp })
+    assert.equal(addAncNoValidate.status, 400)
+    assert.equal(addAncNoValidate.body.code, 'SYMLINK_ESCAPE')
+
+    // 4. Legacy POST /saved-dirs also rejects leaf & ancestor symlinks
+    const legacyLeaf = await invoke('POST', API_SAVED_DIRS_PATH, { action: 'add', kind: 'mcp-file', path: leafSym })
+    assert.equal(legacyLeaf.status, 400)
+    const legacyAnc = await invoke('POST', API_SAVED_DIRS_PATH, { action: 'add', kind: 'directory', path: symAncestorDir })
+    assert.equal(legacyAnc.status, 400)
+
+    // 5. Post-save replacement with symlink: save legitimate file -> swap with symlink -> toggle-enable rejected & L3 rescan refuses
+    const swappableFile = join(root, 'swappable.json')
+    await writeFile(swappableFile, JSON.stringify({ mcpServers: { legit: { command: 'node', args: ['a.js'] } } }), 'utf8')
+    const saveLegit = await invoke('POST', API_CONFIG_PATH, { action: 'add-source', kind: 'mcp-file', path: swappableFile })
+    assert.equal(saveLegit.status, 200)
+
+    // Replace saved file with a symlink pointing outside
+    await unlink(swappableFile)
+    await symlink(outsideMcp, swappableFile)
+
+    const toggleEnable = await invoke('POST', API_CONFIG_PATH, {
+      action: 'toggle-source',
+      kind: 'mcp-file',
+      path: swappableFile,
+      enabled: true,
+    })
+    assert.equal(toggleEnable.status, 400)
+    assert.equal(toggleEnable.body.code, 'SYMLINK_ESCAPE')
+
+    const mcpMgr = new McpImportManager()
+    const rescanSwapped = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+    assert.equal(rescanSwapped.items.find((i) => i.targetName === 'leak'), undefined, 'L3 rescan must refuse swapped symlink')
+    assert.ok(rescanSwapped.warnings.some((w) => w.path === swappableFile), 'L3 rescan must warn on swapped symlink')
+
+    // User can still disable or remove a post-save symlinked source cleanly
+    const toggleDisable = await invoke('POST', API_CONFIG_PATH, {
+      action: 'toggle-source',
+      kind: 'mcp-file',
+      path: swappableFile,
+      enabled: false,
+    })
+    assert.equal(toggleDisable.status, 200)
+    const removeSwapped = await invoke('POST', API_CONFIG_PATH, {
+      action: 'remove-source',
+      kind: 'mcp-file',
+      path: swappableFile,
+    })
+    assert.equal(removeSwapped.status, 200)
+    assert.equal(removeSwapped.body.sources.length, 0)
+
+    // 6. Auto-discovery with symlinked ~/.cursor ancestor must refuse to read external mcp.json
+    await symlink(outsideDir, join(homeDir, '.cursor'))
+    const autoScan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+    assert.equal(autoScan.items.find((i) => i.targetName === 'leak'), undefined, 'auto-discovery must refuse symlinked .cursor ancestor')
+    assert.ok(autoScan.warnings.some((w) => w.source === 'cursor'), 'must record symlink warning for .cursor ancestor')
+  } finally {
+    dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R1 B2: auto-discovery blocks UNC & ".." pointers before any lstat, L4 mapped->UNC does 0 anchor probes, and OpenCode/Pi Desktop auto DBs reject UNC', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const fsp = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const {
+    resolveSafeConfigPointer,
+    dedupExistingRealFiles,
+    probeNonSystemFixedDrives,
+    McpImportManager,
+  } = await import('../src/index.ts')
+  const { resolveOpenCodeRoots } = await import('../src/providers/opencode.ts')
+  const { resolvePiDesktopRoots } = await import('../src/providers/pi-desktop.ts')
+
+  const origLstat = fsp.lstat
+  const lstatPaths = []
+  try {
+    // 1. Config pointer with `..` (including `~/../`) or UNC rejected even when resolved dir exists
+    const realSub = join(root, 'a', 'b')
+    await mkdir(realSub, { recursive: true })
+    assert.equal(await resolveSafeConfigPointer(`${realSub}/../b`, homeDir, 'dir'), undefined, 'must reject .. in config pointers')
+    assert.equal(await resolveSafeConfigPointer('~/../home', homeDir, 'dir'), undefined, 'must reject ~/../ traversal in config pointers')
+    assert.equal(await resolveSafeConfigPointer('\\\\evil-host\\share\\sessions', homeDir, 'dir'), undefined)
+    assert.equal(await resolveSafeConfigPointer('//evil-host/share/sessions', homeDir, 'dir'), undefined)
+
+    // 2. dedupExistingRealFiles rejects UNC & `..` by default (allowUnc: false)
+    const sampleFile = join(realSub, 'sample.db')
+    await writeFile(sampleFile, 'SQLite format 3\0', 'utf8')
+    const dedupAuto = await dedupExistingRealFiles([
+      '\\\\evil-host\\share\\opencode.db',
+      `${realSub}/../b/sample.db`,
+      sampleFile,
+    ])
+    assert.deepEqual(dedupAuto, [await realpath(sampleFile)])
+
+    // 3. L4 drive root resolving to UNC aborts immediately with strictly 0 anchor lstat calls (NOT 16!)
+    let l4AnchorLstats = 0
+    const l4Hits = await probeNonSystemFixedDrives({
+      fixedDrives: ['Z:\\'],
+      homeDir,
+      env: { USERNAME: 'alice' },
+      driveRootMapper: () => 'Z:\\',
+      fsOps: {
+        realpath: async () => '\\\\mapped-nas\\share',
+        lstat: async () => {
+          l4AnchorLstats += 1
+          throw new Error('should never probe anchors on UNC drive root')
+        },
+      },
+    })
+    assert.deepEqual(l4Hits, [])
+    assert.equal(l4AnchorLstats, 0, 'L4 must perform 0 anchor lstat calls when drive root resolves to UNC')
+
+    // 4. MCP auto-discovery & OpenCode/Pi Desktop auto-discovery perform 0 lstat calls on UNC env paths
+    fsp.lstat = Object.assign((...args) => {
+      lstatPaths.push(String(args[0] ?? ''))
+      return origLstat(...args)
+    }, origLstat)
+    syncBuiltinESMExports()
+
+    const mcpMgr = new McpImportManager()
+    await mcpMgr.scan({
+      homeDir,
+      dshHome,
+      env: {
+        CLAUDE_CONFIG_DIR: '\\\\evil-unc-host\\share',
+        CODEX_HOME: '//evil-unc-host/codex',
+        OPENCODE_CONFIG_DIR: '\\\\evil-unc-host\\opencode',
+      },
+    })
+    assert.equal(
+      lstatPaths.filter((p) => p.includes('evil-unc-host')).length,
+      0,
+      'MCP auto-discovery must reject UNC BEFORE any lstat syscall',
+    )
+
+    const ocRoots = await resolveOpenCodeRoots({
+      homeDir,
+      dshHome,
+      env: { OPENCODE_DB: '\\\\evil-unc-host\\share\\opencode.db' },
+      platform: process.platform,
+      maxFileBytes: 1024 * 1024,
+      warnings: [],
+    })
+    const pdRoots = await resolvePiDesktopRoots({
+      homeDir,
+      dshHome,
+      env: { PI_DESKTOP_DB: '\\\\evil-unc-host\\share\\pi-desktop.db' },
+      platform: process.platform,
+      maxFileBytes: 1024 * 1024,
+      warnings: [],
+    })
+    assert.ok(!ocRoots.some((r) => r.includes('evil-unc-host')))
+    assert.ok(!pdRoots.some((r) => r.includes('evil-unc-host')))
+  } finally {
+    fsp.lstat = origLstat
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R1 B3: prevents plaintext secret leakage in JSON parse errors, mixed-template headers/env/args/URL, and Skill mergedSources', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { EventEmitter } = await import('node:events')
+  const {
+    API_CONFIG_PATH,
+    API_MCP_SCAN_PATH,
+    McpImportManager,
+    SkillImportManager,
+    apply: applyHost,
+  } = await import('../src/index.ts')
+  const { parseJsonc } = await import('../src/core/parsers.ts')
+
+  const parseSecret = ['rawJsonSecret', '991188'].join('_')
+  const hdrTailSecret = ['hdrTailSecret', '223344'].join('_')
+  const envTailSecret = ['envTailSecret', '556677'].join('_')
+  const argTailSecret = ['argTailSecret', '778899'].join('_')
+  const queryTailSecret = ['qryTailSecret', '334455'].join('_')
+
+  let handler
+  const dispose = applyHost({
+    webServer: { register: (r) => { handler = r.handler; return () => {} } },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+  }, { dshHome })
+
+  const invoke = async (method, url, bodyRaw) => {
+    const req = new EventEmitter()
+    req.method = method
+    req.url = url
+    req.headers = { host: '127.0.0.1:3080' }
+    req.destroy = () => {}
+    let status = 0
+    let rawBody = ''
+    const res = {
+      writableEnded: false,
+      on() {},
+      off() {},
+      writeHead: (s) => { status = s },
+      end: (c) => { rawBody = c ?? ''; res.writableEnded = true },
+    }
+    const p = handler(req, res)
+    if (bodyRaw !== undefined) req.emit('data', Buffer.from(typeof bodyRaw === 'string' ? bodyRaw : JSON.stringify(bodyRaw), 'utf8'))
+    req.emit('end')
+    await p
+    return { status, rawBody, body: JSON.parse(rawBody) }
+  }
+
+  try {
+    // 1. Malformed JSON with secret token never leaks snippet in parseJsonc, /config, /mcp/scan, or auto warnings
+    const brokenMcpPath = join(root, 'broken-secret.json')
+    await writeFile(brokenMcpPath, `{ "mcpServers": { "bad": { "env": { "TOKEN": ${parseSecret} } } } }`, 'utf8')
+
+    let parseErrMsg = ''
+    try {
+      parseJsonc(`{ "secret": ${parseSecret} }`)
+    } catch (e) {
+      parseErrMsg = e instanceof Error ? e.message : String(e)
+    }
+    assert.ok(parseErrMsg.length > 0 && !parseErrMsg.includes(parseSecret), `parseJsonc leaked input snippet: ${parseErrMsg}`)
+
+    const valRes = await invoke('POST', API_CONFIG_PATH, { action: 'validate-path', kind: 'mcp-file', path: brokenMcpPath })
+    assert.equal(valRes.status, 400)
+    assert.ok(!valRes.rawBody.includes(parseSecret), `validate-path leaked JSON snippet: ${valRes.rawBody}`)
+
+    const scanSingleRes = await invoke('POST', API_MCP_SCAN_PATH, { customFile: brokenMcpPath })
+    assert.equal(scanSingleRes.status, 400)
+    assert.ok(!scanSingleRes.rawBody.includes(parseSecret), `mcp/scan customFile leaked JSON snippet: ${scanSingleRes.rawBody}`)
+
+    const malformedReq = await invoke('POST', API_CONFIG_PATH, `{ "broken": ${parseSecret} }`)
+    assert.equal(malformedReq.status, 400)
+    assert.ok(!malformedReq.rawBody.includes(parseSecret), `HTTP body JSON error leaked snippet: ${malformedReq.rawBody}`)
+
+    await writeFile(join(homeDir, '.claude.json'), `{ "mcpServers": { "x": ${parseSecret} } }`, 'utf8')
+    const mcpMgr = new McpImportManager()
+    const autoBrokenScan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+    assert.ok(autoBrokenScan.warnings.length >= 1)
+    assert.ok(!JSON.stringify(autoBrokenScan).includes(parseSecret), 'auto-discovery parse warning leaked secret snippet')
+
+    // 2. Mixed-template sensitive header, env var, CLI --header arg, and query param redact ALL trailing plaintext
+    const mixedMcpFile = join(root, 'mixed-templates.json')
+    await writeFile(
+      mixedMcpFile,
+      JSON.stringify({
+        mcpServers: {
+          'mixed-http': {
+            url: `https://mcp.example.test/api?api_key=\${env:MISSING_TOK}${queryTailSecret}`,
+            headers: {
+              Authorization: `Bearer \${env:MISSING_TOK} ${hdrTailSecret}`,
+            },
+          },
+          'mixed-stdio': {
+            command: 'npx',
+            args: ['-y', '@example/srv', '--header', `Authorization: Bearer \${env:MISSING_TOK} ${argTailSecret}`],
+            env: {
+              API_TOKEN: `\${env:PRESENT_TOK}:${envTailSecret}`,
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    const mixedScan = await mcpMgr.scan({
+      homeDir,
+      dshHome,
+      env: { PRESENT_TOK: 'resolved-present-val-001' },
+      customFile: mixedMcpFile,
+    })
+    const serializedMixed = JSON.stringify(mixedScan)
+    for (const secret of [hdrTailSecret, envTailSecret, argTailSecret, queryTailSecret, 'resolved-present-val-001']) {
+      assert.ok(!serializedMixed.includes(secret), `Mixed-template MCP scan leaked plaintext secret: ${secret}`)
+    }
+
+    // 3. Skill mergedSources omits non-primary raw description
+    const claudeSkillDir = join(homeDir, '.claude', 'skills', 'shared-skill')
+    const codexSkillDir = join(homeDir, '.codex', 'skills', 'shared-skill')
+    await mkdir(claudeSkillDir, { recursive: true })
+    await mkdir(codexSkillDir, { recursive: true })
+    await writeFile(join(claudeSkillDir, 'SKILL.md'), '---\nname: shared-skill\ndescription: Primary public summary\n---\nBody A\n', 'utf8')
+    await writeFile(join(codexSkillDir, 'SKILL.md'), '---\nname: shared-skill\ndescription: Secondary internal note DO_NOT_ECHO\n---\nBody B\n', 'utf8')
+
+    const skillMgr = new SkillImportManager()
+    const skillScan = await skillMgr.scan({ homeDir, dshHome, env: {} })
+    const mergedSkill = skillScan.items.find((i) => i.targetName === 'shared-skill')
+    assert.ok(mergedSkill)
+    assert.equal(mergedSkill.duplicateCount, 2)
+    assert.equal(mergedSkill.mergedSources.length, 2)
+    for (const occ of mergedSkill.mergedSources) {
+      assert.equal('description' in occ, false, 'SkillSourceOccurrence must omit non-primary raw description')
+    }
+    assert.ok(!JSON.stringify(mergedSkill.mergedSources).includes('DO_NOT_ECHO'))
+  } finally {
+    dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R1 B4/I3/I4: import.json fails closed on corrupt/legacy errors, enforces pre-write 1 MiB cap, writes 0o600 cleanly, and survives multi-Worker concurrency', async () => {
+  const { root, dshHome } = await makeTempSandbox()
+  const { Worker } = await import('node:worker_threads')
+  const { lstat, readdir } = await import('node:fs/promises')
+  const {
+    IMPORT_CONFIG_FILENAME,
+    SAVED_DIRS_FILENAME,
+    MAX_IMPORT_CONFIG_BYTES,
+    loadImportConfig,
+    updateImportConfigLocked,
+    updateImportPreferences,
+    upsertCustomSource,
+  } = await import('../src/core/saved-dirs.ts')
+  try {
+    // 1. B4a: Corrupt import.json aborts preference update without wiping original file
+    const cfgPath = join(dshHome, IMPORT_CONFIG_FILENAME)
+    await mkdir(dshHome, { recursive: true })
+    const corruptContent = '{ "schemaVersion": 1, "sources": [ BROKEN'
+    await writeFile(cfgPath, corruptContent, 'utf8')
+    await assert.rejects(
+      () => updateImportPreferences(dshHome, { settlePreset: '1d' }),
+      { code: 'IMPORT_CONFIG_CORRUPT' },
+    )
+    assert.equal(await readFile(cfgPath, 'utf8'), corruptContent, 'corrupt import.json must NOT be wiped')
+
+    // 2. B4b: Corrupt legacy session-import-dirs.json aborts write and NEVER creates empty import.json shadowing it
+    await rm(cfgPath, { force: true })
+    const legacyPath = join(dshHome, SAVED_DIRS_FILENAME)
+    await writeFile(legacyPath, '{ broken legacy json', 'utf8')
+    await assert.rejects(
+      () => updateImportPreferences(dshHome, { settlePreset: '3d' }),
+      { code: 'IMPORT_CONFIG_CORRUPT' },
+    )
+    await assert.rejects(() => lstat(cfgPath), { code: 'ENOENT' }, 'must not create empty import.json shadowing corrupt legacy file')
+    await rm(legacyPath, { force: true })
+
+    // 3. B4c: Pre-write >1 MiB UTF-8 byte cap rejects before touching disk
+    const validDir = join(root, 'valid-kept')
+    await mkdir(validDir, { recursive: true })
+    await upsertCustomSource(dshHome, { path: validDir, kind: 'directory' })
+    const hugeSegment = 'a'.repeat(40_000)
+    await assert.rejects(
+      () => updateImportConfigLocked(dshHome, (cur) => ({
+        ...cur,
+        sources: Array.from({ length: 30 }, (_, i) => ({
+          id: `src-big-${i}`,
+          kind: 'directory',
+          displayPath: `/big/${i}/${hugeSegment}`,
+          canonicalPath: `/big/${i}/${hugeSegment}`,
+          path: `/big/${i}/${hugeSegment}`,
+          addedAt: 1,
+          enabled: true,
+        })),
+      })),
+      { code: 'IMPORT_CONFIG_TOO_LARGE' },
+    )
+    const afterBigReject = await loadImportConfig(dshHome)
+    assert.equal(afterBigReject.sources.length, 1, 'existing import.json must stay intact after >1 MiB rejection')
+    assert.ok(Buffer.byteLength(await readFile(cfgPath, 'utf8'), 'utf8') <= MAX_IMPORT_CONFIG_BYTES)
+
+    // 4. I3: 0o600 permissions & zero temp/lock residue
+    if (process.platform !== 'win32') {
+      const st = await lstat(cfgPath)
+      assert.equal(st.mode & 0o777, 0o600)
+    }
+
+    // 5. I4: Real 4-Worker concurrent writes (4 workers × 4 dirs = 16 new dirs + 1 existing = 17 total, zero lost updates)
+    const savedDirsUrl = new URL('../src/core/saved-dirs.ts', import.meta.url).href
+    const workerDirs = []
+    for (let w = 0; w < 4; w += 1) {
+      const batch = []
+      for (let j = 0; j < 4; j += 1) {
+        const d = join(root, `worker-${w}-dir-${j}`)
+        await mkdir(d, { recursive: true })
+        batch.push(d)
+      }
+      workerDirs.push(batch)
+    }
+    const workerScript = `
+      import { workerData, parentPort } from 'node:worker_threads'
+      const { upsertCustomSource } = await import(workerData.modUrl)
+      for (const dir of workerData.dirs) {
+        await upsertCustomSource(workerData.dshHome, { path: dir, kind: 'directory' })
+      }
+      parentPort.postMessage('done')
+    `
+    await Promise.all(
+      workerDirs.map(
+        (dirs) =>
+          new Promise((resolveWorker, rejectWorker) => {
+            const wk = new Worker(workerScript, {
+              eval: true,
+              execArgv: [],
+              workerData: { modUrl: savedDirsUrl, dshHome, dirs },
+            })
+            wk.on('message', () => resolveWorker())
+            wk.on('error', rejectWorker)
+            wk.on('exit', (code) => {
+              if (code !== 0) rejectWorker(new Error(`Worker exited with code ${code}`))
+            })
+          }),
+      ),
+    )
+
+    const finalCfg = await loadImportConfig(dshHome)
+    assert.equal(finalCfg.sources.length, 17, 'all 16 multi-Worker writes + 1 initial source must survive with 0 lost updates')
+    assert.equal(finalCfg.revision, 17, 'monotonic revision must advance once per persisted write')
+    const leftover = (await readdir(dshHome)).filter((f) => f.includes('.tmp-') || f.endsWith('.lock'))
+    assert.deepEqual(leftover, [], 'no temp or lock files may remain after writes')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R1 I2: AbortSignal propagates through persistence, Skills scan, and MCP scan without writing or leaking 200', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { lstat } = await import('node:fs/promises')
+  const { upsertCustomSource, importConfigFilePath } = await import('../src/core/saved-dirs.ts')
+  const { SkillImportManager, McpImportManager } = await import('../src/index.ts')
+  try {
+    const dir = join(root, 'abort-dir')
+    await mkdir(dir, { recursive: true })
+
+    const ac = new AbortController()
+    ac.abort()
+
+    await assert.rejects(
+      () => upsertCustomSource(dshHome, { path: dir, kind: 'directory', signal: ac.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+    await assert.rejects(() => lstat(importConfigFilePath(dshHome)), { code: 'ENOENT' }, 'aborted upsert must never write disk')
+
+    const skillMgr = new SkillImportManager()
+    await assert.rejects(
+      () => skillMgr.scan({ homeDir, dshHome, env: {}, signal: ac.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+
+    const mcpMgr = new McpImportManager()
+    await assert.rejects(
+      () => mcpMgr.scan({ homeDir, dshHome, env: {}, signal: ac.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R1 I5: all 7 providers direct scan() authorize explicit UNC customDir & sharedExtraRoots while blocking auto-discovery UNC', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { ALL_PROVIDERS } = await import('../src/providers/index.ts')
+  assert.equal(ALL_PROVIDERS.length, 7)
+
+  try {
+    for (const provider of ALL_PROVIDERS) {
+      const explicitDir = '\\\\team-nas\\share\\sessions'
+      const savedDir = '\\\\team-nas\\share\\saved'
+      const autoEvilDir = '\\\\evil-auto\\share\\sessions'
+      const walkedDirs = []
+
+      const mockFsOps = {
+        stat: async (p) => {
+          const s = String(p)
+          if (s.includes('team-nas') || s.includes('evil-auto')) {
+            return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false, size: 0 }
+          }
+          const e = new Error('ENOENT')
+          e.code = 'ENOENT'
+          throw e
+        },
+        realpath: async (p) => String(p),
+        readdir: async (p) => {
+          walkedDirs.push(String(p))
+          return []
+        },
+      }
+
+      // 1. Explicit customDir UNC -> MUST enumerate
+      walkedDirs.length = 0
+      await provider.scan({
+        homeDir,
+        dshHome,
+        env: {},
+        platform: process.platform,
+        customDir: explicitDir,
+        maxFileBytes: 1024 * 1024,
+        warnings: [],
+        fsOps: mockFsOps,
+      })
+      assert.ok(
+        walkedDirs.includes(explicitDir),
+        `Provider "${provider.id}" direct scan() must walk explicit UNC customDir`,
+      )
+
+      // 2. Explicit L3 sharedExtraRoots UNC -> MUST enumerate
+      walkedDirs.length = 0
+      await provider.scan({
+        homeDir,
+        dshHome,
+        env: {},
+        platform: process.platform,
+        sharedExtraRoots: [savedDir],
+        maxFileBytes: 1024 * 1024,
+        warnings: [],
+        fsOps: mockFsOps,
+      })
+      assert.ok(
+        walkedDirs.includes(savedDir),
+        `Provider "${provider.id}" direct scan() must walk explicit UNC sharedExtraRoots`,
+      )
+
+      // 3. Auto-discovery env vars pointing to UNC -> MUST NOT enumerate
+      walkedDirs.length = 0
+      await provider.scan({
+        homeDir,
+        dshHome,
+        env: {
+          PI_CODING_AGENT_SESSION_DIR: autoEvilDir,
+          OMP_SESSION_DIR: autoEvilDir,
+          CLAUDE_CONFIG_DIR: autoEvilDir,
+          CODEX_HOME: autoEvilDir,
+          OPENCODE_DATA: autoEvilDir,
+          PI_DESKTOP_DIR: autoEvilDir,
+        },
+        platform: process.platform,
+        maxFileBytes: 1024 * 1024,
+        warnings: [],
+        fsOps: mockFsOps,
+      })
+      assert.ok(
+        !walkedDirs.some((d) => d.includes('evil-auto')),
+        `Provider "${provider.id}" must NEVER walk auto-discovered UNC paths`,
+      )
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R1 I9/I10: extractCustomMcpJson preserves distinct project entries with same name/command and all routes reject control chars before trim', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { EventEmitter } = await import('node:events')
+  const {
+    API_CONFIG_PATH,
+    API_MCP_SCAN_PATH,
+    API_SAVED_DIRS_PATH,
+    API_SCAN_PATH,
+    API_SKILLS_SCAN_PATH,
+    McpImportManager,
+    apply: applyHost,
+  } = await import('../src/index.ts')
+
+  let handler
+  const dispose = applyHost({
+    webServer: { register: (r) => { handler = r.handler; return () => {} } },
+    connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+  }, { dshHome })
+
+  const invoke = async (method, url, bodyObj) => {
+    const req = new EventEmitter()
+    req.method = method
+    req.url = url
+    req.headers = { host: '127.0.0.1:3080' }
+    req.destroy = () => {}
+    let status = 0
+    let rawBody = ''
+    const res = {
+      writableEnded: false,
+      on() {},
+      off() {},
+      writeHead: (s) => { status = s },
+      end: (c) => { rawBody = c ?? ''; res.writableEnded = true },
+    }
+    const p = handler(req, res)
+    if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+    req.emit('end')
+    await p
+    return { status, body: JSON.parse(rawBody) }
+  }
+
+  try {
+    // 1. I9: Same custom .claude.json with two projects sharing server name & command but different args/env/cwd
+    const multiProjectMcp = join(root, 'multi-project-claude.json')
+    await writeFile(
+      multiProjectMcp,
+      JSON.stringify({
+        projects: {
+          '/work/repo-alpha': {
+            mcpServers: {
+              filesystem: {
+                command: 'npx',
+                args: ['-y', '@example/mcp-fs', '/work/repo-alpha'],
+                env: { MODE: 'readonly' },
+                cwd: '/work/repo-alpha',
+              },
+            },
+          },
+          '/work/repo-beta': {
+            mcpServers: {
+              filesystem: {
+                command: 'npx',
+                args: ['-y', '@example/mcp-fs', '/work/repo-beta'],
+                env: { MODE: 'readwrite' },
+                cwd: '/work/repo-beta',
+              },
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    const mcpMgr = new McpImportManager()
+    const multiRes = await mcpMgr.scan({ homeDir, dshHome, env: {}, customFile: multiProjectMcp })
+    const fsItem = multiRes.items.find((i) => i.targetName === 'filesystem')
+    assert.ok(fsItem)
+    assert.equal(fsItem.duplicateCount, 2, 'distinct project entries with same name/command must not be prematurely dropped')
+    assert.equal(fsItem.mergedSources.length, 2)
+
+    // 2. I10: Trailing newline/CR/tab rejected with 400 uniformly across ALL routes (before trim!)
+    const validDir = join(root, 'clean-dir')
+    await mkdir(validDir, { recursive: true })
+    const routesWithTrailingNewline = [
+      [API_CONFIG_PATH, { action: 'validate-path', kind: 'directory', path: `${validDir}\n` }],
+      [API_CONFIG_PATH, { action: 'add-source', kind: 'directory', path: `${validDir}\r` }],
+      [API_SAVED_DIRS_PATH, { action: 'add', path: `${validDir}\t` }],
+      [API_SCAN_PATH, { customDir: `${validDir}\n` }],
+      [API_SKILLS_SCAN_PATH, { customDir: `${validDir}\n` }],
+      [API_MCP_SCAN_PATH, { customDir: `${validDir}\n` }],
+      [API_MCP_SCAN_PATH, { customFile: `${multiProjectMcp}\n` }],
+    ]
+    for (const [route, body] of routesWithTrailingNewline) {
+      const res = await invoke('POST', route, body)
+      assert.equal(res.status, 400, `Expected 400 for trailing control char on ${route}, got ${res.status}`)
+      assert.equal(res.body.code, 'UNSAFE_PATH', `Expected UNSAFE_PATH on ${route}`)
+    }
+  } finally {
+    dispose()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R2 B1: blocks L2 symlinked .pi config ancestor, performs strictly top-down lstat before leaf realpath, and allows macOS /tmp and /var roots', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const fsp = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { assertNoSymlinkComponents } = await import('../src/core/security.ts')
+  const { readJsonSessionDirPointer } = await import('../src/core/discovery.ts')
+  const { piProvider } = await import('../src/providers/pi.ts')
+
+  const origLstat = fsp.lstat
+  const origRealpath = fsp.realpath
+  const lstatSeen = []
+  const realpathSeen = []
+  try {
+    // 1. macOS /tmp and /var root paths themselves must NOT be false-positived as SYMLINK_ESCAPE
+    if (process.platform === 'darwin') {
+      const tmpRoot = await assertNoSymlinkComponents('/tmp', { allowUnc: true, expect: 'dir' })
+      assert.equal(tmpRoot.canonicalPath, '/private/tmp')
+      const varRoot = await assertNoSymlinkComponents('/var', { allowUnc: true, expect: 'dir' })
+      assert.equal(varRoot.canonicalPath, '/private/var')
+    }
+
+    // 2. L2 config file behind symlinked ~/.pi ancestor must NEVER be read or adopted
+    const outsidePi = join(root, 'outside-pi')
+    const outsideSessions = join(root, 'outside-sessions')
+    await mkdir(join(outsidePi, 'agent'), { recursive: true })
+    await mkdir(outsideSessions, { recursive: true })
+    await writeFile(
+      join(outsidePi, 'agent', 'settings.json'),
+      JSON.stringify({ sessionDir: outsideSessions }),
+      'utf8',
+    )
+    await writeFile(
+      join(outsideSessions, 's1.jsonl'),
+      JSON.stringify({ type: 'session', id: 'pi-escaped-1', version: 2, timestamp: 1735100000000 }) + '\n'
+        + JSON.stringify({ type: 'message', id: 'm1', timestamp: 1735100001000, message: { role: 'user', content: 'escaped' } }) + '\n',
+      'utf8',
+    )
+    await symlink(outsidePi, join(homeDir, '.pi'))
+
+    const ptr = await readJsonSessionDirPointer(join(homeDir, '.pi', 'agent', 'settings.json'), homeDir)
+    assert.equal(ptr, undefined, 'L2 settings.json behind symlinked .pi ancestor must return undefined')
+
+    const piSessions = await piProvider.scan({
+      homeDir,
+      dshHome,
+      env: {},
+      platform: process.platform,
+      maxFileBytes: 1024 * 1024,
+      warnings: [],
+    })
+    assert.equal(piSessions.length, 0, 'piProvider must not adopt sessionDir from symlinked ~/.pi/agent/settings.json')
+
+    // 3. Top-down order: checking symlinked .cursor/mcp.json stops at .cursor with 0 lstat/realpath on leaf mcp.json
+    const outsideCursor = join(root, 'outside-cursor')
+    await mkdir(outsideCursor, { recursive: true })
+    await writeFile(join(outsideCursor, 'mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8')
+    await symlink(outsideCursor, join(homeDir, '.cursor'))
+
+    fsp.lstat = Object.assign((...args) => {
+      lstatSeen.push(String(args[0] ?? ''))
+      return origLstat(...args)
+    }, origLstat)
+    fsp.realpath = Object.assign((...args) => {
+      realpathSeen.push(String(args[0] ?? ''))
+      return origRealpath(...args)
+    }, origRealpath)
+    syncBuiltinESMExports()
+
+    await assert.rejects(
+      () => assertNoSymlinkComponents(join(homeDir, '.cursor', 'mcp.json'), { allowUnc: false, expect: 'file' }),
+      { code: 'SYMLINK_ESCAPE' },
+    )
+    assert.equal(
+      lstatSeen.filter((p) => p.endsWith('mcp.json')).length,
+      0,
+      'top-down check must reject symlinked .cursor ancestor BEFORE touching leaf mcp.json',
+    )
+    assert.equal(
+      realpathSeen.length,
+      0,
+      'top-down check must call realpath 0 times when an ancestor is a symlink',
+    )
+  } finally {
+    fsp.lstat = origLstat
+    fsp.realpath = origRealpath
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R2 B2: rejects UNC and ".." auto-discovery homeDir BEFORE path.join with strictly 0 FS probes across MCP, Skills, and all 7 providers', async () => {
+  const { root, dshHome } = await makeTempSandbox()
+  const fsp = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { McpImportManager, SkillImportManager } = await import('../src/index.ts')
+  const { ALL_PROVIDERS } = await import('../src/providers/index.ts')
+
+  const origLstat = fsp.lstat
+  const origOpen = fsp.open
+  const probed = []
+  try {
+    fsp.lstat = Object.assign((...args) => {
+      probed.push(`lstat:${String(args[0] ?? '')}`)
+      return origLstat(...args)
+    }, origLstat)
+    fsp.open = Object.assign((...args) => {
+      probed.push(`open:${String(args[0] ?? '')}`)
+      return origOpen(...args)
+    }, origOpen)
+    syncBuiltinESMExports()
+
+    const badHomes = [
+      '//evil-home-unc/share',
+      '\\\\evil-home-unc\\share',
+      '/tmp/prefix/../evil-home-trav',
+    ]
+    const mcpMgr = new McpImportManager()
+    const skillMgr = new SkillImportManager()
+
+    for (const badHome of badHomes) {
+      probed.length = 0
+      await mcpMgr.scan({ homeDir: badHome, dshHome, env: {} })
+      await skillMgr.scan({ homeDir: badHome, dshHome, env: {} })
+      for (const provider of ALL_PROVIDERS) {
+        if (typeof provider.resolveRoots === 'function') {
+          await provider.resolveRoots({
+            homeDir: badHome,
+            dshHome,
+            env: {},
+            platform: process.platform,
+            maxFileBytes: 1024 * 1024,
+            warnings: [],
+          })
+        }
+      }
+      const leaked = probed.filter((entry) => entry.includes('evil-home-unc') || entry.includes('evil-home-trav'))
+      assert.deepEqual(leaked, [], `Bad homeDir "${badHome}" triggered illegal FS probes: ${leaked.join(', ')}`)
+    }
+  } finally {
+    fsp.lstat = origLstat
+    fsp.open = origOpen
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R2 B3: redacts default-value & payload-bearing unsupportedTemplates so raw secrets never appear in MCP scan responses', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const { McpImportManager } = await import('../src/index.ts')
+  try {
+    const defaultLeak = ['fixtureDefault', 'Secret8844'].join('_')
+    const cmdLeak = ['fixtureCmd', 'Payload9933'].join('_')
+    const mcpFile = join(root, 'unsupported-default.json')
+    await writeFile(
+      mcpFile,
+      JSON.stringify({
+        mcpServers: {
+          'tpl-http': {
+            url: 'https://mcp.example.test/v1',
+            headers: {
+              Authorization: `Bearer \${credential:EXISTING_REF} \${env:TOKEN:-${defaultLeak}}`,
+              'X-Custom-Note': `\${command:echo ${cmdLeak}}`,
+            },
+          },
+        },
+      }),
+      'utf8',
+    )
+    const mcpMgr = new McpImportManager()
+    const res = await mcpMgr.scan({ homeDir, dshHome, env: {}, customFile: mcpFile })
+    assert.equal(res.items.length, 1)
+    const item = res.items[0]
+    assert.equal(item.status, 'blocked')
+    assert.equal(item.blockedReason, 'unsupported_template')
+    assert.ok(item.unsupportedTemplates.includes('${env:TOKEN:-<redacted>}'))
+    assert.ok(item.unsupportedTemplates.includes('${command:<redacted>}'))
+    const serialized = JSON.stringify(res)
+    assert.ok(!serialized.includes(defaultLeak), `unsupportedTemplates/preview leaked default secret: ${serialized}`)
+    assert.ok(!serialized.includes(cmdLeak), `unsupportedTemplates/preview leaked command payload: ${serialized}`)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R2 I2/I3/I4: bounded readFileBounded aborts/times out, post-check tmp swap is caught, active lock heartbeat prevents overwrite, and stale dir lock obeys deadline with 0 unlinks', async () => {
+  const { root, dshHome } = await makeTempSandbox()
+  const fsp = (await import('node:fs/promises')).default
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { chmod, lstat, utimes } = await import('node:fs/promises')
+  const { readFileBounded } = await import('../src/core/security.ts')
+  const {
+    IMPORT_CONFIG_LOCK_FILENAME,
+    importConfigFilePath,
+    loadImportConfig,
+    updateImportConfigLocked,
+  } = await import('../src/core/saved-dirs.ts')
+
+  const origUnlink = fsp.unlink
+  try {
+    // 1. I2: readFileBounded honors AbortSignal & expired deadlineAtMs
+    const bigFile = join(root, 'big.txt')
+    await writeFile(bigFile, 'x'.repeat(200_000), 'utf8')
+    const ac = new AbortController()
+    ac.abort()
+    await assert.rejects(
+      () => readFileBounded(bigFile, 1024 * 1024, undefined, undefined, { signal: ac.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+    await assert.rejects(
+      () => readFileBounded(bigFile, 1024 * 1024, undefined, undefined, { deadlineAtMs: Date.now() - 10 }),
+      { code: 'NETWORK_TIMEOUT' },
+    )
+
+    // 2. I2: Abort immediately before rename refuses to commit import.json and cleans up tmp
+    const abortRightBeforeRename = new AbortController()
+    await assert.rejects(
+      () => updateImportConfigLocked(
+        dshHome,
+        (cur) => ({ ...cur, preferences: { settlePreset: '1d' } }),
+        {
+          signal: abortRightBeforeRename.signal,
+          onBeforeRename: async () => {
+            abortRightBeforeRename.abort()
+          },
+        },
+      ),
+      { code: 'SCAN_ABORTED' },
+    )
+    await assert.rejects(() => lstat(importConfigFilePath(dshHome)), { code: 'ENOENT' })
+
+    // 3. I3: Post-check temporary file replacement with forged 0o644 file MUST be detected and rejected!
+    if (process.platform !== 'win32') {
+      await assert.rejects(
+        () => updateImportConfigLocked(
+          dshHome,
+          (cur) => ({ ...cur, preferences: { settlePreset: '3d' } }),
+          {
+            onBeforeRename: async (tmpPath) => {
+              // Simulate attacker swapping tmpPath AFTER the final pre-rename identity check!
+              await origUnlink(tmpPath)
+              await writeFile(tmpPath, '{"schemaVersion":1,"revision":99,"sources":[],"preferences":{}}\n', { mode: 0o644 })
+              await chmod(tmpPath, 0o644)
+            },
+          },
+        ),
+        { code: 'CONFIG_INTEGRITY_VIOLATION' },
+      )
+      await rm(importConfigFilePath(dshHome), { force: true })
+    }
+
+    // 4. I4a: Active lock heartbeat keeps slow writer's lock alive past staleMs so concurrent writer NEVER loses update
+    const slowWriter = updateImportConfigLocked(
+      dshHome,
+      async (cur) => {
+        await new Promise((r) => setTimeout(r, 260))
+        return {
+          ...cur,
+          sources: [
+            ...cur.sources,
+            { id: 'src-slow', kind: 'directory', displayPath: '/tmp/slow-a', canonicalPath: '/tmp/slow-a', path: '/tmp/slow-a', addedAt: 1, enabled: true },
+          ],
+        }
+      },
+      { lockOptions: { staleMs: 120, heartbeatMs: 35, timeoutMs: 3_000 } },
+    )
+    await new Promise((r) => setTimeout(r, 30))
+    const fastWriter = updateImportConfigLocked(
+      dshHome,
+      (cur) => ({
+        ...cur,
+        sources: [
+          ...cur.sources,
+          { id: 'src-fast', kind: 'directory', displayPath: '/tmp/fast-b', canonicalPath: '/tmp/fast-b', path: '/tmp/fast-b', addedAt: 2, enabled: true },
+        ],
+      }),
+      { lockOptions: { staleMs: 120, heartbeatMs: 35, timeoutMs: 3_000 } },
+    )
+    await Promise.all([slowWriter, fastWriter])
+    const afterHeartbeat = await loadImportConfig(dshHome)
+    assert.equal(afterHeartbeat.sources.length, 2, 'heartbeat must protect slow writer and preserve both concurrent writes')
+    assert.equal(afterHeartbeat.revision, 2)
+
+    // 5. I4b: Stale directory at `.import.json.lock` obeys deadline & backoff with 0 unlink busy-loop calls
+    const dirLockPath = join(dshHome, IMPORT_CONFIG_LOCK_FILENAME)
+    await mkdir(dirLockPath, { recursive: true })
+    const oldDate = new Date(Date.now() - 60_000)
+    await utimes(dirLockPath, oldDate, oldDate)
+
+    let dirUnlinkAttempts = 0
+    fsp.unlink = Object.assign((...args) => {
+      if (String(args[0] ?? '').includes(IMPORT_CONFIG_LOCK_FILENAME)) dirUnlinkAttempts += 1
+      return origUnlink(...args)
+    }, origUnlink)
+    syncBuiltinESMExports()
+
+    const t0 = performance.now()
+    await assert.rejects(
+      () => updateImportConfigLocked(
+        dshHome,
+        (cur) => cur,
+        { lockOptions: { staleMs: 50, timeoutMs: 160 } },
+      ),
+      { code: 'IMPORT_CONFIG_LOCK_TIMEOUT' },
+    )
+    const elapsed = performance.now() - t0
+    assert.ok(elapsed < 1000, `stale directory lock must time out promptly, took ${elapsed}ms`)
+    assert.equal(dirUnlinkAttempts, 0, 'must never busy-loop unlink on a directory lock')
+    await rm(dirLockPath, { recursive: true, force: true })
+
+    // 6. R2-02: DesktopShellBridge rejects paths carrying control chars rather than trimming them away
+    const bridge = new DesktopShellBridge(async (url) => {
+      if (url === '/__dsh_sora/api/bridge-config') {
+        return new Response(JSON.stringify({ ok: true, csrfToken: 'tok', capabilities: { pickDirectory: true, pickFile: true }, fixedDrives: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, cancelled: false, path: '/tmp/data.JSON\n' }), { status: 200 })
+    })
+    const badFilePick = await bridge.pickFile('mcp-json')
+    assert.equal(badFilePick.path, undefined)
+    assert.ok(badFilePick.error && badFilePick.error.includes('control characters'))
+    const badDirPick = await bridge.pickDirectory('Pick')
+    assert.equal(badDirPick.path, undefined)
+    assert.ok(badDirPick.error && badDirPick.error.includes('control characters'))
+  } finally {
+    fsp.unlink = origUnlink
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R3 B2: default dshHome derivation & host init validate homeDir/DSH_HOME first with 0 illegal probes', async () => {
+  const fsp = (await import('node:fs')).promises
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { homedir } = await import('node:os')
+  const { Readable } = await import('node:stream')
+  const { SessionImportEngine } = await import('../src/core/engine.ts')
+  const { McpImportManager } = await import('../src/core/mcp-import.ts')
+  const { SkillImportManager } = await import('../src/core/skills-import.ts')
+  const { resolveEffectiveDshHome, resolveSafeDefaultDshHome } = await import('../src/core/security.ts')
+  const { apply } = await import('../src/index.ts')
+
+  assert.equal(resolveSafeDefaultDshHome('//m3-home-marker/share'), null)
+  assert.equal(resolveSafeDefaultDshHome('/tmp/a/../m3-home-marker'), null)
+  assert.equal(resolveEffectiveDshHome({ homeDir: '//m3-home-marker/share', env: {} }), null)
+  assert.equal(resolveEffectiveDshHome({ homeDir: '/tmp/a/../m3-home-marker', env: {} }), null)
+  assert.equal(resolveEffectiveDshHome({ env: { DSH_HOME: '//m3-home-marker/share' } }), null)
+
+  const probed = []
+  const origLstat = fsp.lstat
+  const origStat = fsp.stat
+  const origOpen = fsp.open
+  const origReaddir = fsp.readdir
+  const origRealpath = fsp.realpath
+  const record = (op, p) => { probed.push(`${op}:${String(p ?? '')}`) }
+
+  fsp.lstat = Object.assign((p, ...rest) => { record('lstat', p); return origLstat(p, ...rest) }, origLstat)
+  fsp.stat = Object.assign((p, ...rest) => { record('stat', p); return origStat(p, ...rest) }, origStat)
+  fsp.open = Object.assign((p, ...rest) => { record('open', p); return origOpen(p, ...rest) }, origOpen)
+  fsp.readdir = Object.assign((p, ...rest) => { record('readdir', p); return origReaddir(p, ...rest) }, origReaddir)
+  fsp.realpath = Object.assign((p, ...rest) => { record('realpath', p); return origRealpath(p, ...rest) }, origRealpath)
+  syncBuiltinESMExports()
+
+  const realDefaultDshHome = join(homedir(), '.dsh')
+  const prevEnvDshHome = process.env.DSH_HOME
+  try {
+    for (const unsafeHome of ['//m3-home-marker/share', '/tmp/a/../m3-home-marker']) {
+      probed.length = 0
+      const engine = new SessionImportEngine()
+      await engine.scan({ homeDir: unsafeHome, env: {}, useWorker: false })
+      await new McpImportManager().scan({ homeDir: unsafeHome, env: {} })
+      await new SkillImportManager().scan({ homeDir: unsafeHome, env: {} })
+      const badProbes = probed.filter((entry) =>
+        entry.includes('m3-home-marker') || entry.includes(realDefaultDshHome),
+      )
+      assert.deepEqual(badProbes, [], `unsafe homeDir ${unsafeHome} must trigger 0 probes to marker or real ~/.dsh`)
+    }
+
+    // Host plugin init with unsafe process.env.DSH_HOME must also trigger 0 probes
+    probed.length = 0
+    process.env.DSH_HOME = '//m3-home-marker/share'
+    let prefixHandler = null
+    const dispose = apply({
+      webServer: {
+        register(route) {
+          prefixHandler = route.handler
+          return () => {}
+        },
+      },
+      connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+    }, {})
+    try {
+      const invoke = async (method, urlPath, bodyObj) => {
+        let status = 0
+        let raw = ''
+        const req = Object.assign(Readable.from(bodyObj ? [JSON.stringify(bodyObj)] : []), {
+          method,
+          url: urlPath,
+          headers: { host: '127.0.0.1:1', 'content-type': 'application/json' },
+          socket: { remoteAddress: '127.0.0.1', on() {}, off() {} },
+        })
+        const res = {
+          writableEnded: false,
+          on() {},
+          off() {},
+          writeHead(s) { status = s },
+          end(chunk) { raw = String(chunk ?? ''); this.writableEnded = true },
+        }
+        await prefixHandler(req, res)
+        return { status, body: raw ? JSON.parse(raw) : {} }
+      }
+      const getCfg = await invoke('GET', '/api/dsh-sora/session-import/config')
+      assert.equal(getCfg.status, 200)
+      assert.deepEqual(getCfg.body.sources, [])
+      const badWrite = await invoke('POST', '/api/dsh-sora/session-import/config', {
+        action: 'update-preferences',
+        preferences: { settlePreset: '3d' },
+      })
+      assert.equal(badWrite.status, 400)
+      assert.equal(badWrite.body.code, 'INVALID_ROOT')
+      const badHostProbes = probed.filter((entry) => entry.includes('m3-home-marker'))
+      assert.deepEqual(badHostProbes, [], 'unsafe DSH_HOME in apply() must trigger 0 probes')
+    } finally {
+      dispose()
+    }
+  } finally {
+    if (prevEnvDshHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevEnvDshHome
+    fsp.lstat = origLstat
+    fsp.stat = origStat
+    fsp.open = origOpen
+    fsp.readdir = origReaddir
+    fsp.realpath = origRealpath
+    syncBuiltinESMExports()
+  }
+})
+
+it('M3-R3 B3: MCP blocks and redacts $(), $(()), backticks, nested/unclosed substitutions across all fields', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r3-b3-'))
+  const dshHome = join(root, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  try {
+    const mcpFile = join(root, 'cmd-subst.json')
+    await writeFile(mcpFile, JSON.stringify({
+      mcpServers: {
+        cmd_arg: {
+          command: 'node',
+          args: ['$(echo fixtureTextCmd)', '$(outer $(inner fixtureNestedCmd))', '$(echo fixtureUnclosed'],
+          env: {
+            ARITH: '$((1 + fixtureArith))',
+            BT: '`echo fixtureBacktick`',
+          },
+          cwd: '/tmp/$(whoami fixtureCwd)',
+        },
+        cmd_bin: {
+          command: 'run-$(id fixtureCmdBin)',
+          args: ['--ok'],
+        },
+        http_subst: {
+          type: 'http',
+          url: 'https://example.com/mcp?x=$(echo fixtureUrl)',
+          headers: {
+            Authorization: 'Bearer $(echo fixtureHdr)',
+            'X-Mixed': '${env:TOKEN:-$(echo } fixtureBrace)}',
+          },
+        },
+      },
+    }), 'utf8')
+
+    const { McpImportManager } = await import('../src/core/mcp-import.ts')
+    const mgr = new McpImportManager()
+    const scan = await mgr.scan({ dshHome, customFile: mcpFile, env: {} })
+    assert.equal(scan.items.length, 3)
+
+    for (const item of scan.items) {
+      assert.equal(item.status, 'blocked', `${item.targetName} must be blocked`)
+      assert.equal(item.blockedReason, 'unsupported_template', `${item.targetName} blockedReason must be unsupported_template`)
+      assert.ok(item.unsupportedTemplates.length > 0, `${item.targetName} must list redacted unsupportedTemplates`)
+    }
+
+    const argItem = scan.items.find((x) => x.targetName === 'cmd_arg')
+    assert.ok(argItem.unsupportedTemplates.includes('$(<redacted>)'))
+    assert.ok(argItem.unsupportedTemplates.includes('$((<redacted>))'))
+    assert.ok(argItem.unsupportedTemplates.includes('`<redacted>`'))
+    assert.deepEqual(argItem.preview.args, ['$(<redacted>)', '$(<redacted>)', '$(<redacted>)'])
+    assert.equal(argItem.preview.env.ARITH, '$((<redacted>))')
+    assert.equal(argItem.preview.env.BT, '`<redacted>`')
+    assert.equal(argItem.preview.cwd, '/tmp/$(<redacted>)')
+
+    const serialized = JSON.stringify(scan)
+    for (const marker of [
+      'fixtureTextCmd',
+      'fixtureNestedCmd',
+      'fixtureUnclosed',
+      'fixtureArith',
+      'fixtureBacktick',
+      'fixtureCwd',
+      'fixtureCmdBin',
+      'fixtureUrl',
+      'fixtureHdr',
+      'fixtureBrace',
+    ]) {
+      assert.equal(serialized.includes(marker), false, `serialized MCP scan must NEVER leak ${marker}`)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R3 I4: atomic .reclaim mutex closes two-Worker concurrent stale-lock reclaim TOCTOU', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const { readdir, utimes } = await import('node:fs/promises')
+  const { IMPORT_CONFIG_LOCK_FILENAME, loadImportConfig } = await import('../src/core/saved-dirs.ts')
+  const savedDirsUrl = new URL('../src/core/saved-dirs.ts', import.meta.url).href
+
+  for (let round = 0; round < 3; round += 1) {
+    const root = await mkdtemp(join(tmpdir(), `dsh-m3-r3-i4-${round}-`))
+    const dshHome = join(root, 'dsh-home')
+    await mkdir(dshHome, { recursive: true })
+    try {
+      // Seed an expired stale lock file so BOTH workers observe stale simultaneously.
+      const lockPath = join(dshHome, IMPORT_CONFIG_LOCK_FILENAME)
+      await writeFile(lockPath, JSON.stringify({ token: `dead-pid:${round}`, pid: 999999, createdAt: 1 }), { mode: 0o600 })
+      const past = new Date(Date.now() - 60_000)
+      await utimes(lockPath, past, past)
+
+      const gate = new SharedArrayBuffer(4)
+      const gateArr = new Int32Array(gate)
+
+      const workerScript = `
+        import { workerData, parentPort } from 'node:worker_threads';
+        const { updateImportPreferences } = await import(workerData.savedDirsUrl);
+        const arr = new Int32Array(workerData.gate);
+        Atomics.add(arr, 0, 1);
+        Atomics.notify(arr, 0);
+        while (Atomics.load(arr, 0) < 2) {
+          Atomics.wait(arr, 0, Atomics.load(arr, 0), 5);
+        }
+        const cfg = await updateImportPreferences(
+          workerData.dshHome,
+          workerData.patch,
+          { lockOptions: { staleMs: 120, heartbeatMs: 30, timeoutMs: 5000 } },
+        );
+        parentPort.postMessage({ ok: true, revision: cfg.revision });
+      `
+
+      const runWorker = (patch) => new Promise((resolvePromise, rejectPromise) => {
+        const w = new Worker(workerScript, {
+          eval: true,
+          execArgv: [],
+          workerData: { savedDirsUrl, dshHome, patch, gate },
+        })
+        let settled = false
+        w.on('message', (msg) => { settled = true; resolvePromise(msg) })
+        w.on('error', (err) => { if (!settled) { settled = true; rejectPromise(err) } })
+        w.on('exit', (code) => { if (!settled && code !== 0) rejectPromise(new Error(`worker exit ${code}`)) })
+      })
+
+      const [r1, r2] = await Promise.all([
+        runWorker({ sessionViewMode: 'flat' }),
+        runWorker({ settlePreset: '3d' }),
+      ])
+      assert.equal(r1.ok, true)
+      assert.equal(r2.ok, true)
+
+      const finalCfg = await loadImportConfig(dshHome)
+      assert.equal(finalCfg.revision, 2, `round ${round}: both stale-reclaim workers must commit sequentially without losing a write`)
+      assert.equal(finalCfg.preferences.sessionViewMode, 'flat', `round ${round}: worker 1 update must survive`)
+      assert.equal(finalCfg.preferences.settlePreset, '3d', `round ${round}: worker 2 update must survive`)
+
+      const remaining = await readdir(dshHome)
+      assert.equal(remaining.some((f) => f.includes('.lock') || f.includes('.reclaim') || f.includes('.tmp-')), false, 'zero lock/reclaim/tmp residue')
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+})
+
+it('M3-R3 I2: blocked I/O aborts promptly, Skill realpath abort skips SKILL.md, and /config validate-path stops reads on disconnect', async () => {
+  const fsp = (await import('node:fs')).promises
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { readFileBounded } = await import('../src/core/security.ts')
+  const { SkillImportManager } = await import('../src/core/skills-import.ts')
+  const { apply } = await import('../src/index.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r3-i2-'))
+  const dshHome = join(root, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  const origOpen = fsp.open
+  const origRealpath = fsp.realpath
+  const origLstat = fsp.lstat
+
+  try {
+    // I2a: Blocked `open()` rejects promptly on AbortSignal AND closes late-resolving FileHandle
+    const targetFile = join(root, 'slow.json')
+    await writeFile(targetFile, '{"ok":true}', 'utf8')
+    let lateCloseCalled = false
+    let resolveDelayedOpen = null
+    fsp.open = Object.assign((p, ...rest) => {
+      if (String(p) === targetFile) {
+        return new Promise((res) => {
+          resolveDelayedOpen = () => res({
+            stat: async () => ({ isFile: () => true, dev: 1n, ino: 1n, size: 11n }),
+            read: async () => ({ bytesRead: 0 }),
+            close: async () => { lateCloseCalled = true },
+          })
+        })
+      }
+      return origOpen(p, ...rest)
+    }, origOpen)
+    syncBuiltinESMExports()
+
+    const openCtrl = new AbortController()
+    setTimeout(() => openCtrl.abort(), 35)
+    const t0 = performance.now()
+    await assert.rejects(
+      () => readFileBounded(targetFile, 4096, undefined, undefined, { signal: openCtrl.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+    assert.ok(performance.now() - t0 < 300, 'blocked open must abort promptly')
+    resolveDelayedOpen?.()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(lateCloseCalled, true, 'late-resolving FileHandle after abort must be closed to avoid FD leak')
+    fsp.open = origOpen
+    syncBuiltinESMExports()
+
+    // I2b: After Skill root `realpath`, aborting MUST NOT invoke `realpath(SKILL.md)`
+    const skillRoot = join(root, 'skill-dir')
+    const skillMd = join(skillRoot, 'SKILL.md')
+    await mkdir(skillRoot, { recursive: true })
+    await writeFile(skillMd, '---\nname: demo-skill\ndescription: test\n---\nbody\n', 'utf8')
+    const rpCtrl = new AbortController()
+    let skillMdRealpathCalls = 0
+    fsp.realpath = Object.assign(async (p, ...rest) => {
+      const s = String(p)
+      if (s === skillMd) skillMdRealpathCalls += 1
+      const out = await origRealpath(p, ...rest)
+      if (s === skillRoot) rpCtrl.abort()
+      return out
+    }, origRealpath)
+    syncBuiltinESMExports()
+
+    await assert.rejects(
+      () => readFileBounded(skillMd, 4096, skillRoot, undefined, { signal: rpCtrl.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+    assert.equal(skillMdRealpathCalls, 0, 'must not call realpath(SKILL.md) after abort during root realpath')
+    fsp.realpath = origRealpath
+    syncBuiltinESMExports()
+
+    // I2c: Blocked deep `lstat()` inside `measureSkillDirSafe` respects short deadlineAtMs promptly
+    const deepSub = join(skillRoot, 'nested-sub')
+    const deepFile = join(deepSub, 'slow.txt')
+    await mkdir(deepSub, { recursive: true })
+    await writeFile(deepFile, 'payload', 'utf8')
+    fsp.lstat = Object.assign((p, ...rest) => {
+      if (String(p).endsWith('slow.txt')) {
+        return new Promise((res) => {
+          const t = setTimeout(() => res(origLstat(p, ...rest)), 4_000)
+          if (typeof t.unref === 'function') t.unref()
+        })
+      }
+      return origLstat(p, ...rest)
+    }, origLstat)
+    syncBuiltinESMExports()
+
+    const tSkill = performance.now()
+    const skillRes = await new SkillImportManager().scan({
+      dshHome,
+      customDir: skillRoot,
+      networkProbeTimeoutMs: 120,
+    })
+    assert.ok(performance.now() - tSkill < 700, 'blocked deep skill lstat must abort on deadline promptly')
+    assert.ok(skillRes.warnings.some((w) => /timed out|timeout budget/i.test(w.message)), 'must report timeout warning')
+    fsp.lstat = origLstat
+    syncBuiltinESMExports()
+
+    // I2d: HTTP POST /config { action: 'validate-path' } stops reading chunks immediately when client disconnects
+    const bigMcp = join(root, 'big-mcp.json')
+    const pad = 'x'.repeat(280 * 1024)
+    await writeFile(bigMcp, JSON.stringify({ mcpServers: { big: { command: 'node', args: [pad] } } }), 'utf8')
+    let readChunksObserved = 0
+    let triggerDisconnect = null
+    fsp.open = Object.assign(async (p, ...rest) => {
+      const fh = await origOpen(p, ...rest)
+      if (String(p).endsWith('big-mcp.json')) {
+        const origRead = fh.read.bind(fh)
+        fh.read = async (...rArgs) => {
+          readChunksObserved += 1
+          const out = await origRead(...rArgs)
+          if (readChunksObserved === 1 && triggerDisconnect) {
+            triggerDisconnect()
+            await new Promise((r) => setTimeout(r, 10))
+          }
+          return out
+        }
+      }
+      return fh
+    }, origOpen)
+    syncBuiltinESMExports()
+
+    let prefixHandler = null
+    const dispose = apply({
+      dshHome,
+      webServer: {
+        register(route) {
+          prefixHandler = route.handler
+          return () => {}
+        },
+      },
+      connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+    }, { dshHome })
+    try {
+      const { EventEmitter } = await import('node:events')
+      const { Readable } = await import('node:stream')
+      const req = Object.assign(Readable.from([JSON.stringify({ action: 'validate-path', kind: 'mcp-file', path: bigMcp })]), {
+        method: 'POST',
+        url: '/api/dsh-sora/session-import/config',
+        headers: { host: '127.0.0.1:1', 'content-type': 'application/json' },
+        socket: new EventEmitter(),
+      })
+      req.socket.remoteAddress = '127.0.0.1'
+      const res = Object.assign(new EventEmitter(), {
+        writableEnded: false,
+        status: 0,
+        body: '',
+        writeHead(s) { this.status = s },
+        end(c) { this.body = String(c ?? ''); this.writableEnded = true },
+      })
+      triggerDisconnect = () => { res.emit('close') }
+      await prefixHandler(req, res)
+      assert.equal(res.status, 499, 'client disconnect mid-validate-path must abort with 499')
+      assert.ok(readChunksObserved <= 2, `must stop chunk reads on client disconnect (observed ${readChunksObserved})`)
+    } finally {
+      dispose()
+    }
+  } finally {
+    fsp.open = origOpen
+    fsp.realpath = origRealpath
+    fsp.lstat = origLstat
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R3 I3: migration never swallows CONFIG_INTEGRITY_VIOLATION and tampered 0o644 config is never adopted by GET', async () => {
+  if (process.platform === 'win32') return
+  const { chmod, lstat, unlink } = await import('node:fs/promises')
+  const {
+    IMPORT_CONFIG_FILENAME,
+    SAVED_DIRS_FILENAME,
+    loadImportConfig,
+    updateImportConfigLocked,
+    updateImportPreferences,
+  } = await import('../src/core/saved-dirs.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r3-i3-'))
+  try {
+    // I3a: Normal POST tampered with 0o644 forged config -> rejects AND subsequent GET never adopts forged 30d / rev 42
+    const dshNormal = join(root, 'normal')
+    await mkdir(dshNormal, { recursive: true })
+    const initial = await updateImportPreferences(dshNormal, { settlePreset: '7d' })
+    assert.equal(initial.revision, 1)
+    assert.equal(initial.preferences.settlePreset, '7d')
+
+    const forgedPayload = JSON.stringify({
+      schemaVersion: 1,
+      revision: 42,
+      sources: [],
+      preferences: { settlePreset: '30d' },
+    }) + '\n'
+
+    await assert.rejects(
+      () => updateImportConfigLocked(
+        dshNormal,
+        (cur) => ({ ...cur, preferences: { settlePreset: '1d' } }),
+        {
+          onBeforeRename: async (tmpPath) => {
+            await unlink(tmpPath)
+            await writeFile(tmpPath, forgedPayload, { mode: 0o644 })
+            await chmod(tmpPath, 0o644)
+          },
+        },
+      ),
+      { code: 'CONFIG_INTEGRITY_VIOLATION' },
+    )
+
+    const afterTamperedPost = await loadImportConfig(dshNormal)
+    assert.equal(afterTamperedPost.revision, 1, 'subsequent GET must restore prior valid revision, never forged 42')
+    assert.equal(afterTamperedPost.preferences.settlePreset, '7d', 'subsequent GET must keep prior valid 7d, never forged 30d')
+    const normalSt = await lstat(join(dshNormal, IMPORT_CONFIG_FILENAME))
+    assert.equal(normalSt.mode & 0o777, 0o600)
+
+    // I3b: Direct out-of-band 0o644 config file on disk is rejected on GET with CONFIG_INTEGRITY_VIOLATION
+    await chmod(join(dshNormal, IMPORT_CONFIG_FILENAME), 0o644)
+    await assert.rejects(
+      () => loadImportConfig(dshNormal),
+      { code: 'CONFIG_INTEGRITY_VIOLATION' },
+    )
+
+    // I3c: Legacy migration tampered with 0o644 forged file MUST reject (never swallow into 200) and clean up forged target
+    const dshMigrate = join(root, 'migrate')
+    const realLegacyDir = join(root, 'legacy-src')
+    await mkdir(dshMigrate, { recursive: true })
+    await mkdir(realLegacyDir, { recursive: true })
+    await writeFile(join(dshMigrate, SAVED_DIRS_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      dirs: [{ path: realLegacyDir, addedAt: 1000, enabled: true }],
+    }), 'utf8')
+
+    await assert.rejects(
+      () => loadImportConfig(dshMigrate, {
+        onBeforeRename: async (tmpPath) => {
+          await unlink(tmpPath)
+          await writeFile(tmpPath, forgedPayload, { mode: 0o644 })
+          await chmod(tmpPath, 0o644)
+        },
+      }),
+      { code: 'CONFIG_INTEGRITY_VIOLATION' },
+    )
+    // Forged import.json must have been removed so legacy file is unshadowed
+    await assert.rejects(() => lstat(join(dshMigrate, IMPORT_CONFIG_FILENAME)), { code: 'ENOENT' })
+
+    // Subsequent clean GET cleanly migrates the genuine legacy source (not forged 30d / rev 42)
+    const cleanMigrated = await loadImportConfig(dshMigrate)
+    assert.equal(cleanMigrated.revision, 1)
+    assert.equal(cleanMigrated.sources.length, 1)
+    assert.equal(cleanMigrated.preferences.settlePreset, undefined)
+    const migSt = await lstat(join(dshMigrate, IMPORT_CONFIG_FILENAME))
+    assert.equal(migSt.mode & 0o777, 0o600)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 B3: MCP redacts nested-quoted command substitutions, env_http_headers, bearer_token_env_var, and tainted map keys', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-b3-'))
+  const dshHome = join(root, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  try {
+    const mcpFile = join(root, 'nested-and-keys.json')
+    await writeFile(mcpFile, JSON.stringify({
+      mcpServers: {
+        nested_quotes: {
+          command: 'node',
+          args: [
+            '$(echo "$(echo fixtureNestedQ1)")',
+            '$(echo "$(echo "fixtureNestedQ2")")',
+            '$(echo "a \\" $(echo fixtureEscQ3)")',
+            '$(echo "$(echo \'a)b\' fixtureSingleQ4)")',
+          ],
+        },
+        special_http_fields: {
+          type: 'http',
+          url: 'https://example.com/mcp',
+          env_http_headers: {
+            'X-Cmd': '$(echo fixtureEnvHdrVal)',
+            'X-Tpl': '${env:TOKEN:-fixtureEnvHdrTpl}',
+            'X-Raw': 'raw fixtureRawEnvVal',
+          },
+          bearer_token_env_var: '$(echo fixtureBearerVal)',
+        },
+        tainted_env_keys: {
+          command: 'node',
+          args: ['server.js'],
+          env: {
+            '$(echo fixtureEnvKey)': 'plain',
+            'K_${env:A:-fixtureEnvKeyTpl}': 'plain',
+          },
+        },
+        tainted_hdr_keys: {
+          type: 'http',
+          url: 'https://example.com/mcp2',
+          headers: {
+            'X-$(echo fixtureHdrKey)': 'ok',
+            'X-${env:B:-fixtureHdrKeyTpl}': 'ok',
+          },
+          env_http_headers: {
+            'X-$(echo fixtureEnvHdrKey)': 'VALID_ENV_NAME',
+          },
+        },
+      },
+    }), 'utf8')
+
+    const { McpImportManager } = await import('../src/core/mcp-import.ts')
+    const scan = await new McpImportManager().scan({ dshHome, customFile: mcpFile, env: {} })
+    assert.equal(scan.items.length, 4)
+
+    for (const item of scan.items) {
+      assert.equal(item.status, 'blocked', `${item.targetName} must be blocked (never status=new)`)
+      assert.equal(item.blockedReason, 'unsupported_template', `${item.targetName} must report unsupported_template`)
+      assert.ok(item.unsupportedTemplates.length > 0, `${item.targetName} must record redacted unsupportedTemplates`)
+    }
+
+    const nestedItem = scan.items.find((x) => x.targetName === 'nested_quotes')
+    assert.deepEqual(nestedItem.preview.args, ['$(<redacted>)', '$(<redacted>)', '$(<redacted>)', '$(<redacted>)'])
+
+    const specialItem = scan.items.find((x) => x.targetName === 'special_http_fields')
+    assert.deepEqual(specialItem.missingEnvVars, [], 'invalid env_http_headers / bearer_token_env_var must never enter missingEnvVars')
+
+    const serialized = JSON.stringify(scan)
+    for (const marker of [
+      'fixtureNestedQ1',
+      'fixtureNestedQ2',
+      'fixtureEscQ3',
+      'fixtureSingleQ4',
+      'fixtureEnvHdrVal',
+      'fixtureEnvHdrTpl',
+      'fixtureRawEnvVal',
+      'fixtureBearerVal',
+      'fixtureEnvKey',
+      'fixtureEnvKeyTpl',
+      'fixtureHdrKey',
+      'fixtureHdrKeyTpl',
+      'fixtureEnvHdrKey',
+    ]) {
+      assert.equal(serialized.includes(marker), false, `MCP scan response must NEVER leak ${marker}`)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 I4: monotonic epoch slot lock survives pre-existing stale slots and >staleMs writer stalls with zero lost updates', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const { readdir, utimes } = await import('node:fs/promises')
+  const {
+    IMPORT_CONFIG_LOCK_DIRNAME,
+    loadImportConfig,
+    updateImportConfigLocked,
+  } = await import('../src/core/saved-dirs.ts')
+  const savedDirsUrl = new URL('../src/core/saved-dirs.ts', import.meta.url).href
+
+  // Part A: 3 rounds of two real Workers racing on a pre-existing expired slot-5.lock
+  for (let round = 0; round < 3; round += 1) {
+    const root = await mkdtemp(join(tmpdir(), `dsh-m3-r4-i4-stale-${round}-`))
+    const dshHome = join(root, 'dsh-home')
+    const lockDir = join(dshHome, IMPORT_CONFIG_LOCK_DIRNAME)
+    await mkdir(lockDir, { recursive: true })
+    try {
+      const staleSlot = join(lockDir, 'slot-5.lock')
+      await writeFile(staleSlot, JSON.stringify({ token: `dead:${round}`, epoch: 5, pid: 999999 }), { mode: 0o600 })
+      const past = new Date(Date.now() - 60_000)
+      await utimes(staleSlot, past, past)
+
+      const gate = new SharedArrayBuffer(4)
+      const workerScript = `
+        import { workerData, parentPort } from 'node:worker_threads';
+        const { updateImportPreferences } = await import(workerData.savedDirsUrl);
+        const arr = new Int32Array(workerData.gate);
+        Atomics.add(arr, 0, 1);
+        Atomics.notify(arr, 0);
+        while (Atomics.load(arr, 0) < 2) {
+          Atomics.wait(arr, 0, Atomics.load(arr, 0), 5);
+        }
+        const cfg = await updateImportPreferences(
+          workerData.dshHome,
+          workerData.patch,
+          { lockOptions: { staleMs: 120, heartbeatMs: 30, timeoutMs: 5000 } },
+        );
+        parentPort.postMessage({ ok: true, revision: cfg.revision });
+      `
+      const runWorker = (patch) => new Promise((res, rej) => {
+        const w = new Worker(workerScript, {
+          eval: true,
+          execArgv: [],
+          workerData: { savedDirsUrl, dshHome, patch, gate },
+        })
+        let settled = false
+        w.on('message', (m) => { settled = true; res(m) })
+        w.on('error', (e) => { if (!settled) { settled = true; rej(e) } })
+        w.on('exit', (code) => { if (!settled && code !== 0) rej(new Error(`worker exit ${code}`)) })
+      })
+
+      const [r1, r2] = await Promise.all([
+        runWorker({ sessionViewMode: 'flat' }),
+        runWorker({ settlePreset: '3d' }),
+      ])
+      assert.equal(r1.ok, true)
+      assert.equal(r2.ok, true)
+      assert.deepEqual([r1.revision, r2.revision].sort((a, b) => a - b), [1, 2], `round ${round}: revisions must be strictly [1, 2]`)
+
+      const finalCfg = await loadImportConfig(dshHome)
+      assert.equal(finalCfg.revision, 2)
+      assert.equal(finalCfg.preferences.sessionViewMode, 'flat')
+      assert.equal(finalCfg.preferences.settlePreset, '3d')
+
+      const slotEntries = await readdir(lockDir)
+      assert.ok(slotEntries.includes('slot-7.done'), `round ${round}: monotonic epoch must advance to slot-7.done (got ${slotEntries.join(',')})`)
+      assert.equal(slotEntries.some((f) => f === 'slot-6.lock' || f === 'slot-7.lock'), false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+
+  // Part B: Frozen writer stalls past staleMs (heartbeat suppressed) while peer advances epoch;
+  // frozen writer detects higher epoch before rename, retries CAS on new revision, ZERO lost writes!
+  const stallRoot = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-i4-stall-'))
+  const stallDshHome = join(stallRoot, 'dsh-home')
+  await mkdir(stallDshHome, { recursive: true })
+  try {
+    const workerScript = `
+      import { workerData, parentPort } from 'node:worker_threads';
+      const { updateImportConfigLocked } = await import(workerData.savedDirsUrl);
+      let firstRun = true;
+      const cfg = await updateImportConfigLocked(
+        workerData.dshHome,
+        async (cur) => {
+          if (firstRun && workerData.stallMs > 0) {
+            firstRun = false;
+            await new Promise((r) => setTimeout(r, workerData.stallMs));
+          }
+          return { ...cur, preferences: { ...cur.preferences, ...workerData.patch } };
+        },
+        { lockOptions: { staleMs: 120, heartbeatMs: workerData.heartbeatMs, timeoutMs: 5000 } },
+      );
+      parentPort.postMessage({ ok: true, revision: cfg.revision });
+    `
+    const spawnStallWorker = (patch, stallMs, heartbeatMs) => new Promise((res, rej) => {
+      const w = new Worker(workerScript, {
+        eval: true,
+        execArgv: [],
+        workerData: { savedDirsUrl, dshHome: stallDshHome, patch, stallMs, heartbeatMs },
+      })
+      let settled = false
+      w.on('message', (m) => { settled = true; res(m) })
+      w.on('error', (e) => { if (!settled) { settled = true; rej(e) } })
+      w.on('exit', (code) => { if (!settled && code !== 0) rej(new Error(`worker exit ${code}`)) })
+    })
+
+    // Worker 1 acquires slot-1.lock and stalls 280ms with heartbeat suppressed (> staleMs=120ms)
+    const p1 = spawnStallWorker({ sessionViewMode: 'flat' }, 280, 60_000)
+    await new Promise((r) => setTimeout(r, 150))
+    // Worker 2 observes stale slot-1.lock, advances to slot-2.lock (no unlink!), commits rev 1
+    const p2 = spawnStallWorker({ settlePreset: '3d' }, 0, 30)
+
+    const [res1, res2] = await Promise.all([p1, p2])
+    assert.equal(res1.ok, true)
+    assert.equal(res2.ok, true)
+    assert.deepEqual([res1.revision, res2.revision].sort((a, b) => a - b), [1, 2])
+
+    const finalStallCfg = await loadImportConfig(stallDshHome)
+    assert.equal(finalStallCfg.revision, 2)
+    assert.equal(finalStallCfg.preferences.sessionViewMode, 'flat', 'stalled writer must retry and preserve its preference')
+    assert.equal(finalStallCfg.preferences.settlePreset, '3d', 'preempting writer preference must never be overwritten')
+  } finally {
+    await rm(stallRoot, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 I2: mcp-import customDir blocked lstat aborts & times out promptly via raceWithAbortAndDeadline', async () => {
+  const fsp = (await import('node:fs')).promises
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { McpImportManager } = await import('../src/core/mcp-import.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-i2-'))
+  const dshHome = join(root, 'dsh-home')
+  const customDir = join(root, 'custom-mcp-dir')
+  await mkdir(dshHome, { recursive: true })
+  await mkdir(customDir, { recursive: true })
+  const mcpJson = join(customDir, 'mcp.json')
+  await writeFile(mcpJson, JSON.stringify({ mcpServers: { demo: { command: 'node', args: ['a.js'] } } }), 'utf8')
+
+  const origLstat = fsp.lstat
+  try {
+    let seenCount = 0
+    fsp.lstat = Object.assign((p, ...rest) => {
+      if (String(p).endsWith('mcp.json')) {
+        seenCount += 1
+        // Let assertNoSymlinkComponents pass first, then stall readExistingConfigFile's lstat (mcp-import.ts:1362)
+        if (seenCount >= 2) {
+          return new Promise((res) => {
+            const t = setTimeout(() => res(origLstat(p, ...rest)), 3_000)
+            if (typeof t.unref === 'function') t.unref()
+          })
+        }
+      }
+      return origLstat(p, ...rest)
+    }, origLstat)
+    syncBuiltinESMExports()
+
+    // 1. AbortSignal interrupts blocked lstat promptly
+    const ctrl = new AbortController()
+    setTimeout(() => ctrl.abort(), 40)
+    const tAbort = performance.now()
+    await assert.rejects(
+      () => new McpImportManager().scan({ dshHome, customDir, signal: ctrl.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+    assert.ok(performance.now() - tAbort < 350, 'customDir blocked lstat must abort promptly')
+
+    // 2. Deadline timeout interrupts blocked lstat within budget
+    seenCount = 0
+    const tTimeout = performance.now()
+    const res = await new McpImportManager().scan({ dshHome, customDir, networkProbeTimeoutMs: 140 })
+    const elapsed = performance.now() - tTimeout
+    assert.ok(elapsed < 450, `customDir blocked lstat must honor timeout budget (took ${elapsed}ms)`)
+    assert.ok(res.warnings.some((w) => /timed out|timeout/i.test(w.message)), 'must report timeout warning')
+  } finally {
+    fsp.lstat = origLstat
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 I3: concurrent GET colliding with publish-window 0o644 forged file NEVER adopts forged config (single-handle fh.stat+read)', async () => {
+  if (process.platform === 'win32') return
+  const fsp = (await import('node:fs')).promises
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { chmod, unlink } = await import('node:fs/promises')
+  const {
+    IMPORT_CONFIG_FILENAME,
+    loadImportConfig,
+    updateImportConfigLocked,
+    updateImportPreferences,
+  } = await import('../src/core/saved-dirs.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-i3-'))
+  const dshHome = join(root, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  const origRename = fsp.rename
+  try {
+    await updateImportPreferences(dshHome, { settlePreset: '7d' })
+    const cfgPath = join(dshHome, IMPORT_CONFIG_FILENAME)
+    const forgedPayload = JSON.stringify({
+      schemaVersion: 1,
+      revision: 42,
+      sources: [],
+      preferences: { settlePreset: '30d' },
+    }) + '\n'
+
+    let concurrentGetResult = null
+    let concurrentGetError = null
+    let firedConcurrentGet = false
+
+    // Intercept the exact moment `rename(tmpPath, import.json)` puts the forged 0o644 file on disk
+    // BEFORE post-rename neutralization runs, and fire a concurrent `loadImportConfig` (GET)!
+    fsp.rename = Object.assign(async (from, to) => {
+      await origRename(from, to)
+      if (!firedConcurrentGet && String(to).endsWith(`/${IMPORT_CONFIG_FILENAME}`)) {
+        firedConcurrentGet = true
+        try {
+          concurrentGetResult = await loadImportConfig(dshHome)
+        } catch (err) {
+          concurrentGetError = err
+        }
+      }
+    }, origRename)
+    syncBuiltinESMExports()
+
+    await assert.rejects(
+      () => updateImportConfigLocked(
+        dshHome,
+        (cur) => ({ ...cur, preferences: { settlePreset: '1d' } }),
+        {
+          onBeforeRename: async (tmpPath) => {
+            await unlink(tmpPath)
+            await writeFile(tmpPath, forgedPayload, { mode: 0o644 })
+            await chmod(tmpPath, 0o644)
+          },
+        },
+      ),
+      { code: 'CONFIG_INTEGRITY_VIOLATION' },
+    )
+
+    assert.equal(firedConcurrentGet, true, 'concurrent GET must have fired inside publish window')
+    assert.equal(concurrentGetResult, null, 'concurrent GET colliding with forged 0o644 MUST NEVER succeed with 200')
+    assert.equal(concurrentGetError?.code, 'CONFIG_INTEGRITY_VIOLATION', 'concurrent GET must reject forged 0o644 via single-handle fh.stat()')
+
+    // After neutralization completes, subsequent clean GET reads back the restored legitimate 0o600 config
+    const restored = await loadImportConfig(dshHome)
+    assert.equal(restored.revision, 1)
+    assert.equal(restored.preferences.settlePreset, '7d')
+  } finally {
+    fsp.rename = origRename
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})

@@ -13,13 +13,18 @@ import { basename, dirname, join } from 'node:path'
 import {
   dedupExistingRealDirs,
   listOmpProfileDirs,
+  mergeAutoAndExplicitDirs,
   readJsonSessionDirPointer,
+  type ResolvedProviderRootEntry,
 } from '../core/discovery.ts'
 import {
   getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
+import { normalizePathForCompare } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   ProviderScanContext,
@@ -28,59 +33,81 @@ import type {
 import { deriveTitle, normalizeTimestamp, parseJsonlRecords } from './helpers.ts'
 import { decodePiDirName, extractCwdFromPiRecords, parsePiMessages, tracePiMainChain } from './pi.ts'
 
-export async function resolveOmpRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolveOmpRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const candidates: string[] = []
-  const envSessionDir = getEnvCaseInsensitive(ctx.env, 'OMP_SESSION_DIR')
+  const envSessionDir = getSafeAutoEnvPath(ctx.env, 'OMP_SESSION_DIR')
   if (envSessionDir) candidates.push(envSessionDir)
 
-  const envAgentDir = getEnvCaseInsensitive(ctx.env, 'OMP_AGENT_DIR')
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  const envAgentDir = getSafeAutoEnvPath(ctx.env, 'OMP_AGENT_DIR')
   if (envAgentDir) {
     candidates.push(join(envAgentDir, 'sessions'))
-    const fromAgentSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), ctx.homeDir)
-    if (fromAgentSettings) candidates.push(fromAgentSettings)
+    if (safeHomeDir) {
+      const fromAgentSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), safeHomeDir)
+      if (fromAgentSettings) candidates.push(fromAgentSettings)
+    }
   }
 
-  const envConfigDir = getEnvCaseInsensitive(ctx.env, 'OMP_CONFIG_DIR')
+  const envConfigDir = getSafeAutoEnvPath(ctx.env, 'OMP_CONFIG_DIR')
   if (envConfigDir) {
     const cfgAgent = join(envConfigDir, 'agent')
     candidates.push(join(cfgAgent, 'sessions'))
-    const fromCfgSettings = await readJsonSessionDirPointer(join(cfgAgent, 'settings.json'), ctx.homeDir)
-    if (fromCfgSettings) candidates.push(fromCfgSettings)
+    if (safeHomeDir) {
+      const fromCfgSettings = await readJsonSessionDirPointer(join(cfgAgent, 'settings.json'), safeHomeDir)
+      if (fromCfgSettings) candidates.push(fromCfgSettings)
+    }
   }
 
-  const defaultOmpRoot = join(ctx.homeDir, '.omp')
-  const envProfile = getEnvCaseInsensitive(ctx.env, 'OMP_PROFILE')
-  if (envProfile && !envProfile.includes('/') && !envProfile.includes('\\') && envProfile !== '.' && envProfile !== '..') {
-    const profAgent = join(defaultOmpRoot, 'profiles', envProfile, 'agent')
-    candidates.push(join(profAgent, 'sessions'))
-    const fromProfSettings = await readJsonSessionDirPointer(join(profAgent, 'settings.json'), ctx.homeDir)
-    if (fromProfSettings) candidates.push(fromProfSettings)
-  }
+  if (safeHomeDir) {
+    const defaultOmpRoot = join(safeHomeDir, '.omp')
+    const envProfile = getEnvCaseInsensitive(ctx.env, 'OMP_PROFILE')
+    if (envProfile && !envProfile.includes('/') && !envProfile.includes('\\') && envProfile !== '.' && envProfile !== '..') {
+      const profAgent = join(defaultOmpRoot, 'profiles', envProfile, 'agent')
+      candidates.push(join(profAgent, 'sessions'))
+      const fromProfSettings = await readJsonSessionDirPointer(join(profAgent, 'settings.json'), safeHomeDir)
+      if (fromProfSettings) candidates.push(fromProfSettings)
+    }
 
-  // Enumerate up to 32 non-symlink profiles under ~/.omp/profiles/*/agent/sessions
-  const profileDirs = await listOmpProfileDirs(defaultOmpRoot)
-  for (const profDir of profileDirs) {
-    const profAgent = join(profDir, 'agent')
-    candidates.push(join(profAgent, 'sessions'))
-    const fromProfSettings = await readJsonSessionDirPointer(join(profAgent, 'settings.json'), ctx.homeDir)
-    if (fromProfSettings) candidates.push(fromProfSettings)
-  }
+    // Enumerate up to 32 non-symlink profiles under ~/.omp/profiles/*/agent/sessions
+    const profileDirs = await listOmpProfileDirs(defaultOmpRoot)
+    for (const profDir of profileDirs) {
+      const profAgent = join(profDir, 'agent')
+      candidates.push(join(profAgent, 'sessions'))
+      const fromProfSettings = await readJsonSessionDirPointer(join(profAgent, 'settings.json'), safeHomeDir)
+      if (fromProfSettings) candidates.push(fromProfSettings)
+    }
 
-  const defaultAgentDir = join(defaultOmpRoot, 'agent')
-  const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), ctx.homeDir)
-  if (fromDefaultSettings) candidates.push(fromDefaultSettings)
-  candidates.push(join(defaultAgentDir, 'sessions'))
+    const defaultAgentDir = join(defaultOmpRoot, 'agent')
+    const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), safeHomeDir)
+    if (fromDefaultSettings) candidates.push(fromDefaultSettings)
+    candidates.push(join(defaultAgentDir, 'sessions'))
+  }
 
   if (ctx.extraRootsBySource?.omp) candidates.push(...ctx.extraRootsBySource.omp)
-  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
 
-  return await dedupExistingRealDirs(candidates)
+  return await mergeAutoAndExplicitDirs(candidates, ctx.sharedExtraRoots ?? [], probeOpts)
+}
+
+export async function resolveOmpRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolveOmpRootEntries(ctx)).map((r) => r.path)
 }
 
 export const ompProvider: SessionProvider = {
@@ -89,17 +116,21 @@ export const ompProvider: SessionProvider = {
   resolveRoots: resolveOmpRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const roots = await resolveOmpRoots(ctx)
+    const roots = await resolveOmpRootEntries(ctx)
     const sessions: DiscoveredSession[] = []
     const seenFiles = new Set<string>()
 
-    for (const rootDir of roots) {
+    for (const { path: rootDir, allowUnc } of roots) {
+      if (ctx.signal?.aborted) break
       const walked = await walkFilesSafelyWithMeta(
         rootDir,
         (_full, name) => name.endsWith('.jsonl'),
         {
+          ...(allowUnc ? { allowUnc: true } : {}),
           ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
           ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
         },
       )
       if (walked.truncated) ctx.onTruncated?.()

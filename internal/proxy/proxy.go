@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -13,10 +14,14 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/boitar/dsh-sora/internal/config"
 	"github.com/boitar/dsh-sora/internal/credentials"
@@ -33,7 +38,41 @@ const (
 	// BridgeHeaderName is a non-simple custom header required by same-origin DSH
 	// frontend plugins when bootstrapping the desktop shell CSRF token.
 	BridgeHeaderName = "X-DSH-Sora-Bridge"
+	// PickFilePurposeMCPJSON is the sole allowlisted purpose for /__dsh_sora/api/pick-file.
+	PickFilePurposeMCPJSON = "mcp-json"
+
+	maxPickerRequestBodyBytes = 4 * 1024
+	maxPickerTitleRunes       = 256
 )
+
+// ErrDialogCancelled may be returned by PickDirectory / PickFile callbacks when
+// the user explicitly dismisses the native dialog without selecting a path.
+var ErrDialogCancelled = errors.New("dialog cancelled")
+
+// PickFileSpec describes server-owned native file dialog parameters mapped from
+// an allowlisted purpose identifier. Client payloads never supply title or filters.
+type PickFileSpec struct {
+	Purpose    string
+	Title      string
+	FilterName string
+	Extensions []string
+}
+
+// ResolvePickFileSpec maps an allowlisted pick-file purpose to its immutable
+// server-owned dialog specification.
+func ResolvePickFileSpec(purpose string) (PickFileSpec, bool) {
+	switch strings.TrimSpace(purpose) {
+	case PickFilePurposeMCPJSON:
+		return PickFileSpec{
+			Purpose:    PickFilePurposeMCPJSON,
+			Title:      "选择 MCP 配置文件 (.json)",
+			FilterName: "JSON 配置文件",
+			Extensions: []string{"json"},
+		}, true
+	default:
+		return PickFileSpec{}, false
+	}
+}
 
 // Options configures the local authenticating loopback proxy.
 type Options struct {
@@ -43,6 +82,8 @@ type Options struct {
 	PreferredPort int
 	// PickDirectory bridges /__dsh_sora/api/pick-directory to a native folder dialog.
 	PickDirectory func(ctx context.Context, title string) (string, error)
+	// PickFile bridges /__dsh_sora/api/pick-file to a native file dialog for allowlisted purposes.
+	PickFile func(ctx context.Context, spec PickFileSpec) (string, error)
 	// FixedDrives overrides fixed-drive probing for /__dsh_sora/api/bridge-config (tests).
 	FixedDrives func() []string
 	// OnConfigSaved is invoked asynchronously after setup writes credentials & provider patch.
@@ -74,6 +115,9 @@ type Server struct {
 	dshHomeApplying bool
 	dshHomeOps      map[string]map[string]string
 	dshHomeOrder    []string
+
+	dialogMu   sync.Mutex
+	dialogBusy bool
 }
 
 // Start creates and starts the loopback reverse proxy. If opts.TokenURL is
@@ -367,6 +411,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			"canChangeDshHome": s.opts.AppConfig.CanChangeDSHHome,
 			"capabilities": map[string]bool{
 				"pickDirectory": s.opts.PickDirectory != nil,
+				"pickFile":      s.opts.PickFile != nil,
 				"manageDshHome": s.opts.ManageDSHHome != nil,
 			},
 			"fixedDrives": fixedDrives,
@@ -494,27 +539,63 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
 		if !s.validateCSRF(r) {
 			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
+		}
+		fields, err := decodeStrictStringObject(r.Body, maxPickerRequestBodyBytes, map[string]struct{}{"title": {}})
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		rawTitle := fields["title"]
+		if err := validatePickerTitle(rawTitle); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if s.opts.PickDirectory == nil {
 			writeJSONError(w, http.StatusNotImplemented, "native directory picker is not available in this mode")
 			return
 		}
-		var body struct {
-			Title string `json:"title"`
-		}
-		_ = json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&body)
-		selected, err := s.opts.PickDirectory(r.Context(), body.Title)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		title := strings.TrimSpace(rawTitle)
+		s.serveNativePicker(w, r, nil, func(ctx context.Context) (string, error) {
+			return s.opts.PickDirectory(ctx, title)
+		})
+		return
+
+	case "/__dsh_sora/api/pick-file":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":       true,
-			"canceled": selected == "",
-			"path":     selected,
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
+		if !s.validateCSRF(r) {
+			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
+		}
+		fields, err := decodeStrictStringObject(r.Body, maxPickerRequestBodyBytes, map[string]struct{}{"purpose": {}})
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		spec, ok := ResolvePickFileSpec(fields["purpose"])
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "unsupported or missing pick-file purpose")
+			return
+		}
+		if s.opts.PickFile == nil {
+			writeJSONError(w, http.StatusNotImplemented, "native file picker is not available in this mode")
+			return
+		}
+		s.serveNativePicker(w, r, spec.Extensions, func(ctx context.Context) (string, error) {
+			return s.opts.PickFile(ctx, spec)
 		})
 		return
 
@@ -914,4 +995,311 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
+}
+
+func (s *Server) tryAcquireDialog() bool {
+	s.dialogMu.Lock()
+	defer s.dialogMu.Unlock()
+	if s.dialogBusy {
+		return false
+	}
+	s.dialogBusy = true
+	return true
+}
+
+func (s *Server) releaseDialog() {
+	s.dialogMu.Lock()
+	s.dialogBusy = false
+	s.dialogMu.Unlock()
+}
+
+type nativePickerOutcome struct {
+	path string
+	err  error
+}
+
+func (s *Server) serveNativePicker(
+	w http.ResponseWriter,
+	r *http.Request,
+	allowedExts []string,
+	run func(ctx context.Context) (string, error),
+) {
+	if !s.tryAcquireDialog() {
+		writeJSONError(w, http.StatusConflict, "another native picker dialog is already open")
+		return
+	}
+
+	resCh := make(chan nativePickerOutcome, 1)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(s.releaseDialog)
+	}
+
+	go func() {
+		var out nativePickerOutcome
+		defer func() {
+			if rec := recover(); rec != nil {
+				out = nativePickerOutcome{err: fmt.Errorf("native picker panic: %v", rec)}
+			}
+			release()
+			resCh <- out
+		}()
+		out.path, out.err = run(r.Context())
+	}()
+
+	select {
+	case <-r.Context().Done():
+		// Client disconnected or cancelled request: discard late picker result.
+		// The picker goroutine always releases dialogBusy when the OS dialog closes.
+		return
+	case out := <-resCh:
+		if r.Context().Err() != nil {
+			return
+		}
+		if out.err != nil {
+			if errors.Is(out.err, ErrDialogCancelled) {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":        true,
+					"cancelled": true,
+					"canceled":  true,
+					"path":      "",
+				})
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, out.err.Error())
+			return
+		}
+		// Inspect raw picker path BEFORE any whitespace trimming so a filename
+		// carrying control characters (e.g. `data.JSON\n`) is rejected with 400
+		// instead of silently redirecting to a sibling `data.JSON` (R2-02).
+		rawSelected := out.path
+		if rawSelected == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"cancelled": true,
+				"canceled":  true,
+				"path":      "",
+			})
+			return
+		}
+		if hasControlChars(rawSelected) {
+			writeJSONError(w, http.StatusBadRequest, "selected path must not contain control characters")
+			return
+		}
+		if strings.TrimSpace(rawSelected) == "" {
+			writeJSONError(w, http.StatusBadRequest, "selected path is invalid")
+			return
+		}
+		if len(allowedExts) > 0 {
+			if err := validatePickedRegularFile(r.Context(), rawSelected, allowedExts); err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"cancelled": false,
+			"canceled":  false,
+			"path":      rawSelected,
+		})
+	}
+}
+
+const pickedFileStatTimeout = 2 * time.Second
+
+func validatePickedRegularFile(ctx context.Context, selected string, allowedExts []string) error {
+	if !matchesAllowedExtension(selected, allowedExts) {
+		return errors.New("selected file extension is not permitted for this purpose")
+	}
+	statCtx, cancel := context.WithTimeout(ctx, pickedFileStatTimeout)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- inspectRegularFileNoSymlink(selected)
+	}()
+	select {
+	case <-statCtx.Done():
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("timed out verifying selected file")
+	case err := <-errCh:
+		return err
+	}
+}
+
+func inspectRegularFileNoSymlink(targetPath string) error {
+	if targetPath == "" || hasControlChars(targetPath) {
+		return errors.New("selected file path is invalid")
+	}
+	cleaned := filepath.Clean(targetPath)
+	if cleaned == "" || cleaned == "." || hasControlChars(cleaned) {
+		return errors.New("selected file path is invalid")
+	}
+	// Strictly top-down: walk all ancestor directory components via Lstat FIRST
+	// BEFORE probing the leaf path, so a symlinked ancestor always fails with
+	// the exact same error regardless of whether the leaf exists.
+	if err := assertNoSymlinkAncestors(cleaned); err != nil {
+		return err
+	}
+	// Only after every ancestor directory is verified non-symlink, Lstat the leaf
+	// so directories (e.g. folder.json), symlinks, and non-regular files are rejected.
+	leafInfo, err := os.Lstat(cleaned)
+	if err != nil {
+		return errors.New("selected file is not accessible")
+	}
+	if leafInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("selected path must not be a symbolic link")
+	}
+	if !leafInfo.Mode().IsRegular() {
+		return errors.New("selected path must be a regular file")
+	}
+	return nil
+}
+
+func assertNoSymlinkAncestors(absPath string) error {
+	vol := filepath.VolumeName(absPath)
+	rest := absPath[len(vol):]
+	sep := string(filepath.Separator)
+	trimmed := strings.TrimPrefix(rest, sep)
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, sep)
+	if len(parts) <= 1 {
+		return nil
+	}
+	// Inspect ancestor directory components (excluding the leaf, already Lstat-checked).
+	cursor := vol
+	if strings.HasPrefix(rest, sep) {
+		cursor += sep
+	}
+	for i := 0; i < len(parts)-1; i++ {
+		seg := parts[i]
+		if seg == "" || seg == "." {
+			continue
+		}
+		next := filepath.Join(cursor, seg)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return errors.New("selected file ancestor directory is not accessible")
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if runtime.GOOS == "darwin" && vol == "" && i == 0 && (seg == "var" || seg == "tmp" || seg == "etc") {
+				if linkTarget, rerr := os.Readlink(next); rerr == nil && (linkTarget == "private/"+seg || linkTarget == "/private/"+seg) {
+					cursor = "/private/" + seg
+					continue
+				}
+			}
+			return errors.New("selected path must not traverse a symbolic link directory")
+		}
+		if !fi.IsDir() {
+			return errors.New("selected path ancestor is not a directory")
+		}
+		cursor = next
+	}
+	return nil
+}
+
+// decodeStrictStringObject decodes a flat JSON object whose keys must match
+// `allowedKeys` with exact case sensitivity, zero duplicate keys, string-only
+// values, bounded size, and zero trailing tokens.
+func decodeStrictStringObject(r io.Reader, maxBytes int64, allowedKeys map[string]struct{}) (map[string]string, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, errors.New("failed to read JSON payload")
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, errors.New("request body exceeds maximum allowed size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("invalid JSON object payload")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid JSON payload")
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("invalid JSON object payload")
+	}
+	out := make(map[string]string, len(allowedKeys))
+	seen := make(map[string]struct{}, len(allowedKeys))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid JSON payload")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("invalid JSON key")
+		}
+		if _, dup := seen[key]; dup {
+			return nil, errors.New("duplicate JSON field")
+		}
+		seen[key] = struct{}{}
+		if _, allowed := allowedKeys[key]; !allowed {
+			return nil, errors.New("unknown JSON field")
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid JSON payload")
+		}
+		val, ok := valTok.(string)
+		if !ok {
+			return nil, errors.New("JSON field value must be a string")
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid JSON payload")
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, errors.New("invalid JSON object payload")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected trailing content in JSON payload")
+	}
+	return out, nil
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePickerTitle(title string) error {
+	if utf8.RuneCountInString(title) > maxPickerTitleRunes {
+		return errors.New("picker title exceeds maximum length")
+	}
+	if hasControlChars(title) {
+		return errors.New("picker title must not contain control characters")
+	}
+	return nil
+}
+
+func matchesAllowedExtension(rawPath string, allowedExts []string) bool {
+	if rawPath == "" || hasControlChars(rawPath) {
+		return false
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(rawPath)), ".")
+	if ext == "" {
+		return false
+	}
+	for _, a := range allowedExts {
+		if strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a)), ".") == ext {
+			return true
+		}
+	}
+	return false
 }

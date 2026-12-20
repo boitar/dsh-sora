@@ -27,10 +27,13 @@ import {
   classifySessionSummary,
   makeDedupKey,
 } from './dedup.ts'
+import { dedupExistingRealDirs } from './discovery.ts'
 import {
   DEFAULT_FULL_READ_THRESHOLD_BYTES,
   DEFAULT_MAX_FILE_BYTES,
+  assertNoSymlinkComponents,
   decompressZstdBounded,
+  normalizeUserPath,
   readFileBounded,
   readFileWindowedBounded,
   SecurityError,
@@ -113,6 +116,7 @@ export interface CoordinatedScanRequest {
   readonly platform: NodeJS.Platform
   readonly sources: readonly ImportSourceId[]
   readonly customDir?: string
+  readonly customDirAlreadyVerified?: boolean
   readonly extraRootsBySource: Readonly<Partial<Record<ImportSourceId, readonly string[]>>>
   readonly sharedExtraRoots: readonly string[]
   readonly activeSessionIds: readonly string[]
@@ -120,6 +124,7 @@ export interface CoordinatedScanRequest {
   readonly maxFileBytes: number
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
+  readonly networkProbeTimeoutMs?: number
   readonly existingWorkspaces: readonly ExistingWorkspaceInfo[]
 }
 
@@ -1028,7 +1033,9 @@ export async function runCoordinatedScan(
 
   const checkAborted = (): boolean => Boolean(runtime.signal?.aborted || runtime.isAborted?.())
 
-  runtime.cache.bindDshHome(request.dshHome)
+  if (request.dshHome) {
+    runtime.cache.bindDshHome(request.dshHome)
+  }
   emitProgress('preparing', 0, 0, 0, undefined, true)
 
   const warnings: ScanWarning[] = []
@@ -1042,65 +1049,125 @@ export async function runCoordinatedScan(
   }
 
   const activeSessionIdSet = new Set(request.activeSessionIds)
+  // Auto-discovery resolves under strict `allowUnc: false`; explicit user-added roots
+  // (`customDir` and L3 `sharedExtraRoots` from `$DSH_HOME/import.json`) are resolved
+  // separately under explicit trust-boundary rules (`allowUnc: true` + timeout + AbortSignal).
   const baseCtx: ProviderScanContext = {
     activeSessionIds: activeSessionIdSet,
     homeDir: request.homeDir,
     dshHome: request.dshHome,
     env: request.env,
     platform: request.platform,
-    ...(request.customDir ? { customDir: request.customDir } : {}),
     maxFileBytes: request.maxFileBytes,
     warnings,
     extraRootsBySource: request.extraRootsBySource,
-    sharedExtraRoots: request.sharedExtraRoots,
+    sharedExtraRoots: [],
     ...(request.walkMaxFiles !== undefined ? { walkMaxFiles: request.walkMaxFiles } : {}),
     ...(request.walkDeadlineMs !== undefined ? { walkDeadlineMs: request.walkDeadlineMs } : {}),
     ...(runtime.signal ? { signal: runtime.signal } : {}),
   }
 
   // Phase 1: Resolve roots ONCE per enabled source & deduplicate physical roots.
-  const enabledSet = new Set<ImportSourceId>(request.sources)
-  const uniqueDirRoots = new Map<string, { readonly path: string; readonly sources: Set<ImportSourceId> }>()
+  const uniqueDirRoots = new Map<string, { readonly path: string; readonly sources: Set<ImportSourceId>; allowUnc: boolean }>()
   const directSqliteFiles = new Map<string, { readonly path: string; readonly sources: Set<ImportSourceId> }>()
 
-  const resolvedPerSource = await Promise.all(
-    request.sources.map(async (source) => {
-      try {
-        const roots = await resolveRootsForSource(source, baseCtx)
-        return { source, roots }
-      } catch (err) {
-        warnings.push({
-          source,
-          message: err instanceof Error ? err.message : String(err),
-        })
-        return { source, roots: [] as string[] }
+  if (request.customDir) {
+    let explicitDirs: string[]
+    if (request.customDirAlreadyVerified) {
+      explicitDirs = [normalizeUserPath(request.customDir, { allowUnc: true, rejectTraversal: true })]
+    } else {
+      explicitDirs = await dedupExistingRealDirs([request.customDir], {
+        allowUnc: true,
+        ...(runtime.signal ? { signal: runtime.signal } : {}),
+        ...(request.networkProbeTimeoutMs !== undefined ? { timeoutMs: request.networkProbeTimeoutMs } : {}),
+        onError: (rawPath, err) => {
+          warnings.push({
+            source: request.sources[0] ?? 'codex',
+            path: rawPath,
+            message: err instanceof Error ? err.message : String(err),
+          })
+        },
+      })
+    }
+    for (const r of explicitDirs) {
+      for (const src of request.sources) {
+        recordDiscoveredRoot({ source: src, path: r, layer: 'custom' })
       }
-    }),
-  )
+      const cmp = normalizePathForCompare(r)
+      uniqueDirRoots.set(cmp, { path: r, sources: new Set(request.sources), allowUnc: true })
+    }
+  } else {
+    const resolvedPerSource = await Promise.all(
+      request.sources.map(async (source) => {
+        try {
+          const roots = await resolveRootsForSource(source, baseCtx)
+          return { source, roots }
+        } catch (err) {
+          warnings.push({
+            source,
+            message: err instanceof Error ? err.message : String(err),
+          })
+          return { source, roots: [] as string[] }
+        }
+      }),
+    )
+
+    if (checkAborted()) {
+      emitProgress('cancelled', 0, 0, 0, undefined, true)
+      return { descriptors: [], warnings, discoveredRoots, truncated: false, cacheHits: 0, scannedFiles: 0 }
+    }
+
+    for (const { source, roots } of resolvedPerSource) {
+      for (const r of roots) {
+        recordDiscoveredRoot({
+          source,
+          path: r,
+          layer: 'default',
+        })
+        const cmp = normalizePathForCompare(r)
+        if ((source === 'opencode' || source === 'pi-desktop') && isSqliteName(basename(r))) {
+          const existing = directSqliteFiles.get(cmp)
+          if (existing) existing.sources.add(source)
+          else directSqliteFiles.set(cmp, { path: r, sources: new Set([source]) })
+        } else {
+          const existing = uniqueDirRoots.get(cmp)
+          if (existing) existing.sources.add(source)
+          else uniqueDirRoots.set(cmp, { path: r, sources: new Set([source]), allowUnc: false })
+        }
+      }
+    }
+
+    // Explicitly user-saved L3 roots (`$DSH_HOME/import.json`): allow valid UNC & mapped drives with timeout/cancel.
+    if (request.sharedExtraRoots.length > 0) {
+      const explicitSavedDirs = await dedupExistingRealDirs(request.sharedExtraRoots, {
+        allowUnc: true,
+        ...(runtime.signal ? { signal: runtime.signal } : {}),
+        ...(request.networkProbeTimeoutMs !== undefined ? { timeoutMs: request.networkProbeTimeoutMs } : {}),
+        onError: (rawPath, err) => {
+          warnings.push({
+            source: request.sources[0] ?? 'codex',
+            path: rawPath,
+            message: err instanceof Error ? err.message : String(err),
+          })
+        },
+      })
+      for (const r of explicitSavedDirs) {
+        recordDiscoveredRoot({ source: 'all', path: r, layer: 'L3' })
+        const cmp = normalizePathForCompare(r)
+        const existing = uniqueDirRoots.get(cmp)
+        if (existing) {
+          for (const src of request.sources) existing.sources.add(src)
+          existing.allowUnc = true
+        } else {
+          uniqueDirRoots.set(cmp, { path: r, sources: new Set(request.sources), allowUnc: true })
+        }
+      }
+    }
+  }
 
   if (checkAborted()) {
     emitProgress('cancelled', 0, 0, 0, undefined, true)
     return { descriptors: [], warnings, discoveredRoots, truncated: false, cacheHits: 0, scannedFiles: 0 }
-  }
-
-  for (const { source, roots } of resolvedPerSource) {
-    for (const r of roots) {
-      recordDiscoveredRoot({
-        source,
-        path: r,
-        layer: request.customDir ? 'custom' : 'default',
-      })
-      const cmp = normalizePathForCompare(r)
-      if ((source === 'opencode' || source === 'pi-desktop') && isSqliteName(basename(r))) {
-        const existing = directSqliteFiles.get(cmp)
-        if (existing) existing.sources.add(source)
-        else directSqliteFiles.set(cmp, { path: r, sources: new Set([source]) })
-      } else {
-        const existing = uniqueDirRoots.get(cmp)
-        if (existing) existing.sources.add(source)
-        else uniqueDirRoots.set(cmp, { path: r, sources: new Set([source]) })
-      }
-    }
   }
 
   // Phase 2: Single shared directory traversal per unique physical root.
@@ -1117,7 +1184,7 @@ export async function runCoordinatedScan(
 
   const dirRootList = [...uniqueDirRoots.values()]
   const walkedResults = await Promise.all(
-    dirRootList.map(async ({ path: rootDir, sources }) => {
+    dirRootList.map(async ({ path: rootDir, sources, allowUnc }) => {
       if (checkAborted()) return undefined
       const wantCodexOnly = sources.size === 1 && sources.has('codex')
       const wantDsh = sources.has('dsh')
@@ -1134,8 +1201,11 @@ export async function runCoordinatedScan(
       }
 
       const walked = await walkDirectoryTreeShared(rootDir, predicate, {
+        ...(allowUnc ? { allowUnc: true } : {}),
+        rootAlreadyVerified: true,
         ...(request.walkMaxFiles !== undefined ? { maxFiles: request.walkMaxFiles } : {}),
         ...(request.walkDeadlineMs !== undefined ? { deadlineMs: request.walkDeadlineMs } : {}),
+        ...(request.networkProbeTimeoutMs !== undefined ? { probeTimeoutMs: request.networkProbeTimeoutMs } : {}),
         ...(runtime.signal ? { signal: runtime.signal } : {}),
       })
       return { walked, sources }
@@ -1169,6 +1239,7 @@ export async function runCoordinatedScan(
   if (directSqliteFiles.size > 0) {
     await Promise.all(
       [...directSqliteFiles.values()].map(async ({ path: dbPath, sources }) => {
+        if (checkAborted()) return
         const cmp = normalizePathForCompare(dbPath)
         const existing = fileEntries.get(cmp)
         if (existing) {
@@ -1176,12 +1247,25 @@ export async function runCoordinatedScan(
           return
         }
         try {
-          const lst = await lstat(dbPath, { bigint: true })
+          // Enforce strict auto-discovery boundary (allowUnc: false, no `..`, no ancestor/leaf symlinks)
+          // BEFORE any filesystem syscall on direct SQLite candidates (B1 + B2).
+          const verified = await assertNoSymlinkComponents(dbPath, {
+            allowUnc: false,
+            rejectTraversal: true,
+            expect: 'file',
+            ...(runtime.signal ? { signal: runtime.signal } : {}),
+            ...(request.networkProbeTimeoutMs !== undefined ? { timeoutMs: request.networkProbeTimeoutMs } : {}),
+          })
+          const verifiedPath = verified.canonicalPath
+          const lst = await lstat(verifiedPath, { bigint: true })
           if (lst.isSymbolicLink() || !lst.isFile()) return
-          const parentReal = await realpath(dirname(dbPath))
+          const parentReal = normalizeUserPath(await realpath(dirname(verifiedPath)), {
+            allowUnc: false,
+            rejectTraversal: true,
+          })
           const parentLst = await lstat(parentReal, { bigint: true })
           if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) return
-          const safeDbPath = join(parentReal, basename(dbPath))
+          const safeDbPath = join(parentReal, basename(verifiedPath))
           fileEntries.set(cmp, {
             file: {
               path: safeDbPath,
@@ -1201,13 +1285,13 @@ export async function runCoordinatedScan(
             verifiedRealDirs: new Set([parentReal]),
           })
         } catch {
-          // Ignore missing/unreadable direct DB files
+          // Ignore missing/unreadable/unsafe direct DB files
         }
       }),
     )
   }
 
-  const activeDshRoot = request.customDir
+  const activeDshRoot = request.customDir || !request.dshHome
     ? undefined
     : await canonicalComparePath(join(request.dshHome, 'sessions'))
 

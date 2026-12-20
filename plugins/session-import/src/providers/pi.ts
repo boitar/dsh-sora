@@ -10,14 +10,17 @@
 import { basename, dirname, join } from 'node:path'
 import {
   dedupExistingRealDirs,
+  mergeAutoAndExplicitDirs,
   readJsonSessionDirPointer,
+  type ResolvedProviderRootEntry,
 } from '../core/discovery.ts'
 import {
-  getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
-import { isCrossPlatformAbsolutePath, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
+import { isCrossPlatformAbsolutePath, normalizePathForCompare, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -241,33 +244,53 @@ export function parsePiMessages(chain: readonly Record<string, unknown>[]): Norm
   return messages
 }
 
-export async function resolvePiRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolvePiRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const candidates: string[] = []
-  const envSessionDir = getEnvCaseInsensitive(ctx.env, 'PI_CODING_AGENT_SESSION_DIR')
+  const envSessionDir = getSafeAutoEnvPath(ctx.env, 'PI_CODING_AGENT_SESSION_DIR')
   if (envSessionDir) candidates.push(envSessionDir)
 
-  const envAgentDir = getEnvCaseInsensitive(ctx.env, 'PI_CODING_AGENT_DIR')
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  const envAgentDir = getSafeAutoEnvPath(ctx.env, 'PI_CODING_AGENT_DIR')
   if (envAgentDir) {
     candidates.push(join(envAgentDir, 'sessions'))
-    const fromEnvSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), ctx.homeDir)
-    if (fromEnvSettings) candidates.push(fromEnvSettings)
+    if (safeHomeDir) {
+      const fromEnvSettings = await readJsonSessionDirPointer(join(envAgentDir, 'settings.json'), safeHomeDir)
+      if (fromEnvSettings) candidates.push(fromEnvSettings)
+    }
   }
 
-  const defaultAgentDir = join(ctx.homeDir, '.pi', 'agent')
-  const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), ctx.homeDir)
-  if (fromDefaultSettings) candidates.push(fromDefaultSettings)
-  candidates.push(join(defaultAgentDir, 'sessions'))
+  if (safeHomeDir) {
+    const defaultAgentDir = join(safeHomeDir, '.pi', 'agent')
+    const fromDefaultSettings = await readJsonSessionDirPointer(join(defaultAgentDir, 'settings.json'), safeHomeDir)
+    if (fromDefaultSettings) candidates.push(fromDefaultSettings)
+    candidates.push(join(defaultAgentDir, 'sessions'))
+  }
 
   if (ctx.extraRootsBySource?.pi) candidates.push(...ctx.extraRootsBySource.pi)
-  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
 
-  return await dedupExistingRealDirs(candidates)
+  return await mergeAutoAndExplicitDirs(candidates, ctx.sharedExtraRoots ?? [], probeOpts)
+}
+
+export async function resolvePiRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolvePiRootEntries(ctx)).map((r) => r.path)
 }
 
 export const piProvider: SessionProvider = {
@@ -276,17 +299,21 @@ export const piProvider: SessionProvider = {
   resolveRoots: resolvePiRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const roots = await resolvePiRoots(ctx)
+    const roots = await resolvePiRootEntries(ctx)
     const sessions: DiscoveredSession[] = []
     const seenFiles = new Set<string>()
 
-    for (const rootDir of roots) {
+    for (const { path: rootDir, allowUnc } of roots) {
+      if (ctx.signal?.aborted) break
       const walked = await walkFilesSafelyWithMeta(
         rootDir,
         (_full, name) => name.endsWith('.jsonl'),
         {
+          ...(allowUnc ? { allowUnc: true } : {}),
           ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
           ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
         },
       )
       if (walked.truncated) ctx.onTruncated?.()

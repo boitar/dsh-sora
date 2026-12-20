@@ -10,13 +10,17 @@
 import { basename, join } from 'node:path'
 import {
   dedupExistingRealDirs,
+  mergeAutoAndExplicitDirs,
   readCodexConfigDirHints,
+  type ResolvedProviderRootEntry,
 } from '../core/discovery.ts'
 import {
-  getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   readFileBounded,
+  sanitizeAutoBaseDir,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
+import { normalizePathForCompare } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -247,32 +251,52 @@ export function mergeCodexRollouts(rollouts: readonly CodexRollout[]): Discovere
   return sessions.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export async function resolveCodexRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolveCodexRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const candidates: string[] = []
-  const envCodexHome = getEnvCaseInsensitive(ctx.env, 'CODEX_HOME')
+  const safeHomeDir = sanitizeAutoBaseDir(ctx.homeDir)
+  const envCodexHome = getSafeAutoEnvPath(ctx.env, 'CODEX_HOME')
   if (envCodexHome) {
     candidates.push(join(envCodexHome, 'sessions'))
     candidates.push(join(envCodexHome, 'archived_sessions'))
-    const envHints = await readCodexConfigDirHints(join(envCodexHome, 'config.toml'), ctx.homeDir)
-    candidates.push(...envHints)
+    if (safeHomeDir) {
+      const envHints = await readCodexConfigDirHints(join(envCodexHome, 'config.toml'), safeHomeDir)
+      candidates.push(...envHints)
+    }
   }
 
-  const defaultCodexHome = join(ctx.homeDir, '.codex')
-  candidates.push(join(defaultCodexHome, 'sessions'))
-  candidates.push(join(defaultCodexHome, 'archived_sessions'))
-  const defaultHints = await readCodexConfigDirHints(join(defaultCodexHome, 'config.toml'), ctx.homeDir)
-  candidates.push(...defaultHints)
+  if (safeHomeDir) {
+    const defaultCodexHome = join(safeHomeDir, '.codex')
+    candidates.push(join(defaultCodexHome, 'sessions'))
+    candidates.push(join(defaultCodexHome, 'archived_sessions'))
+    const defaultHints = await readCodexConfigDirHints(join(defaultCodexHome, 'config.toml'), safeHomeDir)
+    candidates.push(...defaultHints)
+  }
 
   if (ctx.extraRootsBySource?.codex) candidates.push(...ctx.extraRootsBySource.codex)
-  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
 
-  return await dedupExistingRealDirs(candidates)
+  return await mergeAutoAndExplicitDirs(candidates, ctx.sharedExtraRoots ?? [], probeOpts)
+}
+
+export async function resolveCodexRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolveCodexRootEntries(ctx)).map((r) => r.path)
 }
 
 export const codexProvider: SessionProvider = {
@@ -281,17 +305,21 @@ export const codexProvider: SessionProvider = {
   resolveRoots: resolveCodexRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const roots = await resolveCodexRoots(ctx)
+    const roots = await resolveCodexRootEntries(ctx)
 
     const rollouts: CodexRollout[] = []
     const seenFiles = new Set<string>()
-    for (const rootDir of roots) {
+    for (const { path: rootDir, allowUnc } of roots) {
+      if (ctx.signal?.aborted) break
       const walked = await walkFilesSafelyWithMeta(
         rootDir,
         (_full, name) => name.startsWith('rollout-') && name.endsWith('.jsonl'),
         {
+          ...(allowUnc ? { allowUnc: true } : {}),
           ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
           ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
         },
       )
       if (walked.truncated) ctx.onTruncated?.()

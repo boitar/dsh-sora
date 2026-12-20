@@ -111,8 +111,31 @@ export function stripJsonc(raw: string): string {
   return out
 }
 
+/**
+ * Format a JSON syntax error WITHOUT ever echoing raw input snippets from V8/Node
+ * `SyntaxError.message`, preventing secrets inside malformed JSON from leaking into
+ * API responses or scan warnings.
+ */
+export function formatSafeJsonParseError(err: unknown): string {
+  if (err instanceof Error && typeof err.message === 'string') {
+    const lineCol = /\bline\s+(\d+)\s+column\s+(\d+)\b/i.exec(err.message)
+    if (lineCol) {
+      return `Invalid JSON syntax (line ${lineCol[1]}, column ${lineCol[2]})`
+    }
+    const pos = /\bposition\s+(\d+)\b/i.exec(err.message)
+    if (pos) {
+      return `Invalid JSON syntax (position ${pos[1]})`
+    }
+  }
+  return 'Invalid JSON syntax'
+}
+
 export function parseJsonc<T = unknown>(raw: string): T {
-  return JSON.parse(stripJsonc(raw)) as T
+  try {
+    return JSON.parse(stripJsonc(raw)) as T
+  } catch (err) {
+    throw new SyntaxError(formatSafeJsonParseError(err))
+  }
 }
 
 // ── Lightweight TOML parser ───────────────────────────────────────────────────

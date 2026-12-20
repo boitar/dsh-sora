@@ -189,6 +189,14 @@ export interface ProviderScanContext {
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
   readonly signal?: AbortSignal
+  /** Test-only filesystem hooks for deterministic cross-platform UNC/timeout verification. */
+  readonly fsOps?: {
+    readonly stat?: typeof import('node:fs/promises').stat
+    readonly lstat?: typeof import('node:fs/promises').lstat
+    readonly readlink?: typeof import('node:fs/promises').readlink
+    readonly realpath?: typeof import('node:fs/promises').realpath
+    readonly readdir?: typeof import('node:fs/promises').readdir
+  }
 }
 
 export interface SessionProvider {

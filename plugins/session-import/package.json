@@ -33,6 +33,6 @@
     }
   },
   "scripts": {
-    "test": "node --test test/session-import.test.mjs"
+    "test": "node --test test/session-import.test.mjs test/session-import-react18-e2e.test.mjs"
   }
 }
