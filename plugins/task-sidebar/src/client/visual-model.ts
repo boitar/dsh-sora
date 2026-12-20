@@ -1,7 +1,8 @@
 /**
  * Visual attention model (`shouldRecede`), right-hand single-slot status
- * derivation, and localStorage-backed collapse state persistence for
- * `@dsh-sora/dsh-task-sidebar`.
+ * derivation, T3 bottom 3-row dock collapse persistence (v2 all-collapsed
+ * default + mutually exclusive single expand), and `ActiveWorkingHoldTracker`
+ * anti-jump lock for `@dsh-sora/dsh-task-sidebar`.
  *
  * @module @dsh-sora/dsh-task-sidebar/client/visual-model
  */
@@ -10,7 +11,11 @@ import { isPendingInteraction, type TaskSectionId } from '../core/rules.ts'
 import { type TaskSidebarLocaleKey } from './locales.ts'
 import { type EnrichedSession } from './react-bridge.ts'
 
-export const COLLAPSE_STORAGE_KEY = 'dsh-sora:task-sidebar:collapse:v1'
+export const LEGACY_COLLAPSE_STORAGE_KEY = 'dsh-sora:task-sidebar:collapse:v1'
+export const COLLAPSE_STORAGE_KEY = 'dsh-sora:task-sidebar:collapse:v2'
+
+export type DockSectionId = 'working' | 'snoozed' | 'settled'
+export const DOCK_SECTION_ORDER: readonly DockSectionId[] = ['working', 'snoozed', 'settled']
 
 export interface SidebarCollapseState {
   readonly workspaces: Readonly<Record<string, boolean>>
@@ -24,8 +29,8 @@ export interface SidebarCollapseState {
 export const DEFAULT_COLLAPSE_STATE: SidebarCollapseState = {
   workspaces: {},
   sections: {
-    working: false,
-    snoozed: false,
+    working: true,
+    snoozed: true,
     settled: true,
   },
 }
@@ -33,6 +38,75 @@ export const DEFAULT_COLLAPSE_STATE: SidebarCollapseState = {
 export interface StorageLike {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
+}
+
+function parseWorkspaceCollapseMap(raw: unknown): Record<string, boolean> {
+  const workspaces: Record<string, boolean> = {}
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === 'boolean' && k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
+        workspaces[k] = v
+      }
+    }
+  }
+  return workspaces
+}
+
+/**
+ * Enforce T3 dock mutual exclusion: at most 1 dock section (`working`,
+ * `snoozed`, `settled`) may be expanded (`false`) at a time in normal mode.
+ */
+export function normalizeDockSections(rawSec: {
+  readonly working?: unknown
+  readonly snoozed?: unknown
+  readonly settled?: unknown
+}): SidebarCollapseState['sections'] {
+  let expandedKept: DockSectionId | null = null
+  const out = {
+    working: true,
+    snoozed: true,
+    settled: true,
+  }
+  for (const key of DOCK_SECTION_ORDER) {
+    const val = rawSec[key]
+    if (val === false && expandedKept === null) {
+      out[key] = false
+      expandedKept = key
+    } else {
+      out[key] = true
+    }
+  }
+  return out
+}
+
+/**
+ * Mutually exclusive toggle for the T3 bottom 3-row dock:
+ * - Clicking a collapsed row expands it and collapses the other two.
+ * - Clicking the currently expanded row collapses all three.
+ */
+export function toggleDockSection(
+  state: SidebarCollapseState,
+  target: DockSectionId,
+): SidebarCollapseState {
+  const currentlyCollapsed = state.sections[target]
+  if (!currentlyCollapsed) {
+    return {
+      ...state,
+      sections: {
+        working: true,
+        snoozed: true,
+        settled: true,
+      },
+    }
+  }
+  return {
+    ...state,
+    sections: {
+      working: target !== 'working',
+      snoozed: target !== 'snoozed',
+      settled: target !== 'settled',
+    },
+  }
 }
 
 export function loadCollapseState(storage?: StorageLike | null): SidebarCollapseState {
@@ -44,32 +118,34 @@ export function loadCollapseState(storage?: StorageLike | null): SidebarCollapse
         : null
   if (!store) return DEFAULT_COLLAPSE_STATE
   try {
-    const raw = store.getItem(COLLAPSE_STORAGE_KEY)
-    if (!raw) return DEFAULT_COLLAPSE_STATE
-    const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return DEFAULT_COLLAPSE_STATE
-    }
-    const workspaces: Record<string, boolean> = {}
-    if (parsed.workspaces && typeof parsed.workspaces === 'object' && !Array.isArray(parsed.workspaces)) {
-      for (const [k, v] of Object.entries(parsed.workspaces as Record<string, unknown>)) {
-        if (typeof v === 'boolean' && k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
-          workspaces[k] = v
+    const rawV2 = store.getItem(COLLAPSE_STORAGE_KEY)
+    if (rawV2) {
+      const parsed = JSON.parse(rawV2) as Record<string, unknown>
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const workspaces = parseWorkspaceCollapseMap(parsed.workspaces)
+        const rawSec =
+          parsed.sections && typeof parsed.sections === 'object' && !Array.isArray(parsed.sections)
+            ? (parsed.sections as Record<string, unknown>)
+            : {}
+        return {
+          workspaces,
+          sections: normalizeDockSections(rawSec),
         }
       }
     }
-    const rawSec =
-      parsed.sections && typeof parsed.sections === 'object' && !Array.isArray(parsed.sections)
-        ? (parsed.sections as Record<string, unknown>)
-        : {}
-    return {
-      workspaces,
-      sections: {
-        working: typeof rawSec.working === 'boolean' ? rawSec.working : DEFAULT_COLLAPSE_STATE.sections.working,
-        snoozed: typeof rawSec.snoozed === 'boolean' ? rawSec.snoozed : DEFAULT_COLLAPSE_STATE.sections.snoozed,
-        settled: typeof rawSec.settled === 'boolean' ? rawSec.settled : DEFAULT_COLLAPSE_STATE.sections.settled,
-      },
+
+    // Smooth migration from v1: preserve workspace collapse map, reset all 3 dock rows to collapsed
+    const rawV1 = store.getItem(LEGACY_COLLAPSE_STORAGE_KEY)
+    if (rawV1) {
+      const parsedV1 = JSON.parse(rawV1) as Record<string, unknown>
+      if (parsedV1 && typeof parsedV1 === 'object' && !Array.isArray(parsedV1)) {
+        return {
+          workspaces: parseWorkspaceCollapseMap(parsedV1.workspaces),
+          sections: { ...DEFAULT_COLLAPSE_STATE.sections },
+        }
+      }
     }
+    return DEFAULT_COLLAPSE_STATE
   } catch {
     return DEFAULT_COLLAPSE_STATE
   }
@@ -87,9 +163,73 @@ export function saveCollapseState(
         : null
   if (!store) return
   try {
-    store.setItem(COLLAPSE_STORAGE_KEY, JSON.stringify(state))
+    store.setItem(
+      COLLAPSE_STORAGE_KEY,
+      JSON.stringify({
+        workspaces: state.workspaces,
+        sections: normalizeDockSections(state.sections),
+      }),
+    )
   } catch {
     // Ignore quota/private-mode storage errors
+  }
+}
+
+/**
+ * Anti-jump lock (Milestone 2 Pillar D):
+ * When the currently selected session in the upper `active` area starts
+ * running (transitions `active -> working`), keep it in the upper `active`
+ * list until the user switches away to another session (or it leaves `working`
+ * via completion, attention, snooze, settle, or archive).
+ *
+ * Conversely, clicking an already-running task inside the bottom `working`
+ * dock does NOT yank it upward because its prior section was already `working`.
+ */
+export class ActiveWorkingHoldTracker {
+  private prevRawSectionById = new Map<string, TaskSectionId>()
+  private heldSessionId: string | null = null
+
+  resolveHeldSessionIds(
+    rawSectionById: ReadonlyMap<string, TaskSectionId>,
+    selectedSessionId: string | null | undefined,
+  ): ReadonlySet<string> {
+    const selected = typeof selectedSessionId === 'string' && selectedSessionId ? selectedSessionId : null
+
+    if (this.heldSessionId !== null) {
+      const raw = rawSectionById.get(this.heldSessionId)
+      if (selected !== this.heldSessionId || raw !== 'working') {
+        this.heldSessionId = null
+      }
+    }
+
+    if (this.heldSessionId === null && selected !== null) {
+      const curRaw = rawSectionById.get(selected)
+      const prevRaw = this.prevRawSectionById.get(selected)
+      if (curRaw === 'working' && prevRaw === 'active') {
+        this.heldSessionId = selected
+      }
+    }
+
+    const nextPrev = new Map<string, TaskSectionId>()
+    for (const [id, sec] of rawSectionById) {
+      nextPrev.set(id, sec)
+    }
+    this.prevRawSectionById = nextPrev
+
+    const held = new Set<string>()
+    if (this.heldSessionId !== null) {
+      held.add(this.heldSessionId)
+    }
+    return held
+  }
+
+  getHeldSessionId(): string | null {
+    return this.heldSessionId
+  }
+
+  clear(): void {
+    this.prevRawSectionById.clear()
+    this.heldSessionId = null
   }
 }
 

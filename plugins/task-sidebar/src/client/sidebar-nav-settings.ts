@@ -18,6 +18,7 @@ declare const __dshRequire: ((id: string) => unknown) | undefined
 export const SIDEBAR_NAV_SETTINGS_SECTION_ID = 'dsh-sora-sidebar-nav'
 export const SIDEBAR_NAV_SETTINGS_ORDER = 105
 export const SIDEBAR_NAV_SETTINGS_STYLE_ID = 'dsh-sora-sidebar-nav-settings-styles'
+export const MAX_PINNED_PANELS = 4
 
 export interface SidebarPanelEntry {
   readonly id: string
@@ -32,14 +33,38 @@ export interface SidebarPanelPrefsSnapshot {
 }
 
 export interface SidebarPanelPrefsService {
+  readonly maxPinned?: number
   getSnapshot(): SidebarPanelPrefsSnapshot
   subscribe(listener: () => void): () => void
   getPanels(): readonly SidebarPanelEntry[]
   subscribePanels(listener: () => void): () => void
+  getVisiblePinnedIds?(): readonly string[]
   setPinned(id: string, pinned: boolean): void
   setOrder(order: readonly string[]): void
   setNavCollapsed(collapsed: boolean): void
   reset(): void
+}
+
+/**
+ * Shared single-row top-capsule visibility rule (4-slot cap, identical to
+ * `patch_sidebar_panel_prefs` v4 and `patch_entry_customization_visible_pin` v2):
+ * returns at most `maxPinned` panel IDs from `orderedPanels` that are not in
+ * `unpinned`.
+ */
+export function computeVisiblePinnedIds(
+  orderedPanels: readonly SidebarPanelEntry[],
+  unpinned: readonly string[],
+  maxPinned: number = MAX_PINNED_PANELS,
+): string[] {
+  const unpinnedSet = new Set(unpinned)
+  const cap = Math.max(1, maxPinned)
+  const visible: string[] = []
+  for (const panel of orderedPanels) {
+    if (unpinnedSet.has(panel.id)) continue
+    visible.push(panel.id)
+    if (visible.length >= cap) break
+  }
+  return visible
 }
 
 interface ReactLike {
@@ -252,11 +277,28 @@ const SIDEBAR_NAV_SETTINGS_CSS = `
   color: var(--dsw-alias-label-primary, inherit);
 }
 .dsh-ts-navset__list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: 10px 16px;
   font-size: 12px;
   font-weight: 600;
   color: var(--dsw-alias-label-secondary, #71717a);
   border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.16));
+}
+.dsh-ts-navset__list-cap {
+  font-size: 11.5px;
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-tertiary, #71717a);
+}
+.dsh-ts-navset__list-hint {
+  padding: 8px 16px;
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-tertiary, #71717a);
+  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.12));
+  background: var(--dsw-alias-bg-base, transparent);
 }
 .dsh-ts-navset__row {
   display: flex;
@@ -388,15 +430,33 @@ const SIDEBAR_NAV_SETTINGS_CSS = `
   color: var(--dsw-alias-label-secondary, #71717a);
   font-size: 12.5px;
 }
+html[data-motion="off"] .dsh-ts-navset,
+html[data-motion="off"] .dsh-ts-navset *,
+html[data-motion="off"] .dsh-ts-navset *::after {
+  transition: none !important;
+  animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dsh-ts-navset,
+  .dsh-ts-navset *,
+  .dsh-ts-navset *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
 `
 
 function ensureSidebarNavSettingsStyles(): void {
   if (typeof document === 'undefined' || !document.head) return
-  if (document.getElementById(SIDEBAR_NAV_SETTINGS_STYLE_ID)) return
-  const style = document.createElement('style')
-  style.id = SIDEBAR_NAV_SETTINGS_STYLE_ID
-  style.textContent = SIDEBAR_NAV_SETTINGS_CSS
-  document.head.appendChild(style)
+  let style = document.getElementById(SIDEBAR_NAV_SETTINGS_STYLE_ID)
+  if (!style) {
+    style = document.createElement('style')
+    style.id = SIDEBAR_NAV_SETTINGS_STYLE_ID
+    document.head.appendChild(style)
+  }
+  if (style.textContent !== SIDEBAR_NAV_SETTINGS_CSS) {
+    style.textContent = SIDEBAR_NAV_SETTINGS_CSS
+  }
 }
 
 export function SidebarNavSectionIcon(props: { readonly size?: number; readonly active?: boolean }): unknown {
@@ -507,7 +567,17 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
       () => sortSidebarPanels(panels, prefs.order),
       [panels, prefs.order],
     )
-    const unpinnedSet = React.useMemo(() => new Set(prefs.unpinned), [prefs.unpinned])
+    const maxPinned = typeof service?.maxPinned === 'number' && service.maxPinned > 0
+      ? service.maxPinned
+      : MAX_PINNED_PANELS
+    const visiblePinnedIds = React.useMemo(() => {
+      if (typeof service?.getVisiblePinnedIds === 'function') {
+        const live = service.getVisiblePinnedIds()
+        if (Array.isArray(live)) return live
+      }
+      return computeVisiblePinnedIds(orderedPanels, prefs.unpinned, maxPinned)
+    }, [service, orderedPanels, prefs.unpinned, maxPinned])
+    const visiblePinnedSet = React.useMemo(() => new Set(visiblePinnedIds), [visiblePinnedIds])
 
     const renderPanelIcon = (id: string): unknown => {
       if (typeof props?.renderFactorySlot === 'function') {
@@ -608,13 +678,33 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
       h(
         'div',
         { className: 'dsh-ts-navset__card' },
-        h('div', { className: 'dsh-ts-navset__list-head' }, t(locale, 'navSettings.listTitle')),
+        h(
+          'div',
+          { className: 'dsh-ts-navset__list-head' },
+          h('span', null, t(locale, 'navSettings.listTitle')),
+          h(
+            'span',
+            {
+              className: 'dsh-ts-navset__list-cap',
+              'data-nav-pinned-count': `${visiblePinnedIds.length}/${maxPinned}`,
+            },
+            t(locale, 'navSettings.pinnedCount', {
+              count: visiblePinnedIds.length,
+              max: maxPinned,
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dsh-ts-navset__list-hint' },
+          t(locale, 'navSettings.fifoHint', { max: maxPinned }),
+        ),
         !service
           ? h('div', { className: 'dsh-ts-navset__empty' }, t(locale, 'navSettings.unavailable'))
           : orderedPanels.length === 0
             ? h('div', { className: 'dsh-ts-navset__empty' }, t(locale, 'navSettings.empty'))
             : orderedPanels.map((panel, index) => {
-                const isPinned = !unpinnedSet.has(panel.id)
+                const isPinned = visiblePinnedSet.has(panel.id)
                 const isFirst = index === 0
                 const isLast = index === orderedPanels.length - 1
                 const pinActionLabel = isPinned

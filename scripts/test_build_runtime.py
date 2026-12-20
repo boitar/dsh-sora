@@ -1072,7 +1072,9 @@ async function run() {
             _DSH_ARTIFACT_CLIENT_CSS_ANCHOR,
             _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR,
             _DSH_ARTIFACT_CLIENT_EN_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_ANCHOR,
             _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR,
+            _DSH_ARTIFACT_CLIENT_RIGHTBAR_TAB_ANCHOR,
             _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR,
             _DSH_ARTIFACT_CLIENT_ZH_ANCHOR,
             _DSH_ARTIFACT_PROMPT_ANCHOR,
@@ -1106,9 +1108,13 @@ async function run() {
                 "const c={" + _DSH_ARTIFACT_CLIENT_EN_ANCHOR + "};\n"
                 "const css=`" + _DSH_ARTIFACT_CLIENT_CSS_ANCHOR + "`;\n"
                 + _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR + "\n"
-                "function listComp(i,Tt,T,Q){"
+                "function listComp(i,Tt,T,Q,j,L,b,S){"
                 + _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR
+                + _DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_ANCHOR
                 + "return [" + _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR + "];}\n"
+                "function tabComp(pe,le,Q,L){let "
+                + _DSH_ARTIFACT_CLIENT_RIGHTBAR_TAB_ANCHOR
+                + "x=1;return de;}\n"
             )
 
             (lib / "index.js").write_text(index_src, encoding="utf-8")
@@ -1131,15 +1137,42 @@ async function run() {
             self.assertIn("offline local system font stack", patched_text)
 
             patched_client = (lib / "client.js").read_text(encoding="utf-8")
+            self.assertIn("/* dsh-sora-artifact-card-and-event-v2 */", patched_client)
             self.assertNotIn("dangerouslySetInnerHTML", patched_client)
             self.assertIn("dsh-artifact:changed", patched_client)
             self.assertIn("dsh-artifact__card", patched_client)
             self.assertIn("dsh-artifact__emptyexample", patched_client)
             self.assertIn('window.removeEventListener("dsh-artifact:changed"', patched_client)
+            self.assertIn('scope:sid?"session":"global"', patched_client)
 
             # 2. Idempotent second call
             r2 = patch_dsh_artifact(pkg)
             self.assertEqual(r2, {"indexJsPatched": False, "textJsPatched": False, "clientJsPatched": False})
+
+            # 2b. Duplicate, corrupted, and stale legacy markers fail loud
+            (lib / "client.js").write_text(
+                "/* dsh-sora-artifact-card-and-event */\nexport const legacy = 1;\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Stale pre-patched"):
+                patch_dsh_artifact(pkg)
+
+            (lib / "client.js").write_text(
+                "/* dsh-sora-artifact-card-and-event-v2 */\n/* dsh-sora-artifact-card-and-event-v2 */\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_dsh_artifact(pkg)
+
+            (lib / "client.js").write_text(
+                "/* dsh-sora-artifact-card-and-event-v2 */\n// truncated\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                patch_dsh_artifact(pkg)
+
+            # Restore clean patched client for runtime check
+            (lib / "client.js").write_text(patched_client, encoding="utf-8")
 
             # 3. Runtime execution on Node 24: syntax valid + reactive ctx.inject fires when services arrive
             node = find_host_node24()
@@ -1191,9 +1224,13 @@ async function run() {
             _SIDEBAR_APPLY_ANCHOR,
             _SIDEBAR_CSS_ANCHOR,
             _SIDEBAR_EN_LOCALE_ANCHOR,
+            _SIDEBAR_MORE_MENU_CSS_ANCHOR,
             _SIDEBAR_NAV_RENDER_ANCHOR,
+            _SIDEBAR_PANEL_MORE_ANCHOR,
             _SIDEBAR_PANEL_PINS_ANCHOR,
+            _SIDEBAR_PANEL_ROW_ANCHOR,
             _SIDEBAR_ROOT_PROPS_ANCHOR,
+            _SIDEBAR_SCROLL_AREA_CSS_ANCHOR,
             _SIDEBAR_WIDE_ANCHOR,
             _SIDEBAR_ZH_LOCALE_ANCHOR,
             find_host_node24,
@@ -1208,22 +1245,28 @@ async function run() {
             client_src = (
                 "const _deepseek_ai_dsh_client_store={createSnapshotStore(v){let s=v;const l=new Set();"
                 "return{getSnapshot:()=>s,set(n){s=n;l.forEach(f=>f())},subscribe(f){l.add(f);return()=>l.delete(f)}}}};\n"
-                "const react={useRef:v=>({current:v}),useEffect:()=>{},useMemo:f=>f()};\n"
+                "const react={useRef:v=>({current:v}),useEffect:()=>{},useMemo:f=>f(),useState:v=>[v,()=>{}]};\n"
                 "const react_jsx_runtime={jsx:()=>null,jsxs:()=>null};\n"
-                "const SidebarRoot_module_css_default={panelList:'p'};\n"
-                "const PanelRow=()=>null,PanelMoreMenu=()=>null,officialEntry=()=>void 0;\n"
+                "const clsx=(...a)=>a.filter(Boolean).join(' ');\n"
+                "const _deepseek_ai_dsh_client_ui_primitives={Menu:()=>null,MenuItem:()=>null,Tooltip:()=>null,IconAppsAddOutlineRegular:()=>null,IconPinOutlineRegular:()=>null};\n"
+                "const SidebarRoot_module_css_default={panelList:'p',panelRow:'pr',panelButton:'pb',panelActive:'pa',panelGlyph:'pg',panelTitle:'pt',wide:'w',panelPinButton:'ppb',moreMenu:'mm'};\n"
+                "const officialEntry=()=>void 0;\n"
                 + _SIDEBAR_PANEL_PINS_ANCHOR + "\n"
-                + "const css=`" + _SIDEBAR_CSS_ANCHOR + "`;\n"
+                + "const css=`" + _SIDEBAR_SCROLL_AREA_CSS_ANCHOR + _SIDEBAR_MORE_MENU_CSS_ANCHOR + _SIDEBAR_CSS_ANCHOR + "`;\n"
+                + _SIDEBAR_PANEL_ROW_ANCHOR + "\n"
+                + _SIDEBAR_PANEL_MORE_ANCHOR + "\n"
                 + _SIDEBAR_ROOT_PROPS_ANCHOR
                 + "const activePanelId=null,hasEntryActions=true,windowsTitlebar=false,settled=false;"
                 + _SIDEBAR_WIDE_ANCHOR
                 + "return " + _SIDEBAR_NAV_RENDER_ANCHOR + ";}\n"
                 + "const zh={" + _SIDEBAR_ZH_LOCALE_ANCHOR + "};\n"
                 + "const en={" + _SIDEBAR_EN_LOCALE_ANCHOR + "};\n"
-                + "export function apply(ctx){const workspaceNavigation=ctx.get('uiWorkspace');const panels=_deepseek_ai_dsh_client_store.createSnapshotStore([{id:'plugins',order:1,label:'Plugins'},{id:'artifacts',order:2,label:'Artifacts'},{id:'memory',order:3,label:'Memory'}]);"
+                + "export function apply(ctx){const workspaceNavigation=ctx.get('uiWorkspace');const panels=_deepseek_ai_dsh_client_store.createSnapshotStore(["
+                + "{id:'p1',order:1,label:'P1'},{id:'p2',order:2,label:'P2'},{id:'p3',order:3,label:'P3'},"
+                + "{id:'p4',order:4,label:'P4'},{id:'p5',order:5,label:'P5'}]);"
                 + _SIDEBAR_APPLY_ANCHOR
                 + "return injectProps;}\n"
-                + "export { sortSidebarPanels, WhisperChevronDivider, react };\n"
+                + "export { sortSidebarPanels, computeVisiblePinnedIds, MAX_PINNED_PANELS, WhisperChevronDivider, react };\n"
             )
             client_js = lib / "client.js"
             client_js.write_text(client_src, encoding="utf-8")
@@ -1232,7 +1275,11 @@ async function run() {
             r1 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r1, {"clientJsPatched": True})
             patched = client_js.read_text(encoding="utf-8")
-            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v3 */", patched)
+            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v4 */", patched)
+            self.assertIn("MAX_PINNED_PANELS=4", patched)
+            self.assertIn("computeVisiblePinnedIds", patched)
+            self.assertIn("width:300px", patched)
+            self.assertIn("dsh-sora-capsule-bar", patched)
             self.assertIn("dsh-sora.sidebar-panels.v1", patched)
             self.assertIn("dsh-sora-whisper-btn", patched)
             self.assertIn("html[data-motion=off]", patched)
@@ -1247,13 +1294,14 @@ async function run() {
             r2 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r2, {"clientJsPatched": False})
 
-            # 3. Node 24 syntax + behavioral verification (corrupt JSON fallback, plugins unpin, sort, storage sync, dispose, live rAF cancel)
+            # 3. Node 24 syntax + behavioral verification (4-slot cap, FIFO replace-last, 5th entry never lost, corrupt JSON fallback, storage sync, dispose, live rAF cancel)
             node = find_host_node24()
             self.assertIsNotNone(node)
             subprocess.run([str(node), "--check", str(client_js)], check=True)
 
             verify_js = (
-                f"import {{ apply, sortSidebarPanels, WhisperChevronDivider, react }} from {json.dumps(client_js.as_uri())};"
+                f"import {{ apply, sortSidebarPanels, computeVisiblePinnedIds, MAX_PINNED_PANELS, WhisperChevronDivider, react }} from {json.dumps(client_js.as_uri())};"
+                "if (MAX_PINNED_PANELS !== 4) process.exit(30);"
                 "const storeMap = new Map([['dsh-sora.sidebar-panels.v1', '{broken']]);"
                 "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
                 "const listenersByType = new Map();"
@@ -1266,18 +1314,25 @@ async function run() {
                 "const ctx = { get: () => ({}), effect: fn => { const c = fn(); if (typeof c === 'function') cleanups.push(c); }, provide: (n, s) => { provided = { n, s }; return () => { provided = null; }; }, layout: { toggleSidebar(){}, selectPanel(){} }, shortcuts: { catalog: {} }, slots: { entriesOfSlot: () => [], subscribe: () => () => {} } };"
                 "apply(ctx);"
                 "const svc = globalThis.__DSH_SORA_SIDEBAR_PREFS__;"
-                "if (!svc || provided?.n !== 'sidebarPanelPrefs') process.exit(31);"
+                "if (!svc || provided?.n !== 'sidebarPanelPrefs' || svc.maxPinned !== 4) process.exit(31);"
                 "if (svc.getSnapshot().unpinned.length !== 0 || svc.getSnapshot().navCollapsed !== false) process.exit(32);"
-                "svc.setPinned('plugins', false);"
-                "svc.setOrder(['memory', 'plugins']);"
+                # Initial 5 panels -> top 4 visible [p1, p2, p3, p4], p5 is in MoreMenu (never lost!)
+                "if (JSON.stringify(svc.getVisiblePinnedIds()) !== JSON.stringify(['p1','p2','p3','p4'])) process.exit(43);"
+                # FIFO replace-last: pin p5 when 4 already pinned -> [p5, p1, p2, p3] visible, p4 evicted to unpinned!
+                "svc.setPinned('p5', true);"
+                "if (JSON.stringify(svc.getVisiblePinnedIds()) !== JSON.stringify(['p5','p1','p2','p3'])) process.exit(44);"
+                "const fifoSaved = JSON.parse(storeMap.get('dsh-sora.sidebar-panels.v1'));"
+                "if (!fifoSaved.unpinned.includes('p4') || fifoSaved.unpinned.includes('p5')) process.exit(45);"
+                "svc.setPinned('p1', false);"
+                "svc.setOrder(['p3', 'p2', 'p1']);"
                 "svc.setNavCollapsed(true);"
                 "const saved = JSON.parse(storeMap.get('dsh-sora.sidebar-panels.v1'));"
-                "if (saved.unpinned[0] !== 'plugins' || saved.navCollapsed !== true) process.exit(33);"
-                "const sorted = sortSidebarPanels([{id:'plugins'},{id:'artifacts'},{id:'memory'}], saved.order).map(p => p.id);"
-                "if (JSON.stringify(sorted) !== JSON.stringify(['memory', 'plugins', 'artifacts'])) process.exit(34);"
-                "storeMap.set('dsh-sora.sidebar-panels.v1', JSON.stringify({ unpinned: ['artifacts'], order: [], navCollapsed: false }));"
+                "if (!saved.unpinned.includes('p1') || saved.navCollapsed !== true) process.exit(33);"
+                "const sorted = sortSidebarPanels([{id:'p1'},{id:'p2'},{id:'p3'}], saved.order).map(p => p.id);"
+                "if (JSON.stringify(sorted) !== JSON.stringify(['p3', 'p2', 'p1'])) process.exit(34);"
+                "storeMap.set('dsh-sora.sidebar-panels.v1', JSON.stringify({ unpinned: ['p2'], order: [], navCollapsed: false }));"
                 "for (const fn of [...(listenersByType.get('storage') ?? [])]) fn({ key: 'dsh-sora.sidebar-panels.v1' });"
-                "if (svc.getSnapshot().unpinned[0] !== 'artifacts' || svc.getSnapshot().navCollapsed !== false) process.exit(35);"
+                "if (svc.getSnapshot().unpinned[0] !== 'p2' || svc.getSnapshot().navCollapsed !== false) process.exit(35);"
                 "svc.reset();"
                 "if (svc.getSnapshot().unpinned.length !== 0) process.exit(36);"
                 "for (const c of cleanups) c();"
@@ -1320,8 +1375,12 @@ async function run() {
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 
-            # 4. N2: Stale pre-patched v1 or v2 runtime produces clear actionable error
-            for legacy_marker in ("/* dsh-sora-sidebar-panel-prefs */", "/* dsh-sora-sidebar-panel-prefs-v2 */"):
+            # 4. N2: Stale pre-patched v1, v2, or v3 runtime produces clear actionable error
+            for legacy_marker in (
+                "/* dsh-sora-sidebar-panel-prefs */",
+                "/* dsh-sora-sidebar-panel-prefs-v2 */",
+                "/* dsh-sora-sidebar-panel-prefs-v3 */",
+            ):
                 client_js.write_text(f"{legacy_marker}\nexport const stale = true;\n", encoding="utf-8")
                 with self.assertRaisesRegex(RuntimeError, "Stale pre-patched.*rebuild or reinstall"):
                     patch_sidebar_panel_prefs(pkg)
@@ -1344,8 +1403,10 @@ async function run() {
     def test_patch_entry_customization_visible_pin_idempotent_and_fail_loud(self) -> None:
         import subprocess
         from build_common import (
+            _ENTRY_CUSTOM_CREATE_PLUGIN_ANCHOR,
             _ENTRY_CUSTOM_CSS_ANCHOR,
             _ENTRY_CUSTOM_EN_ANCHOR,
+            _ENTRY_CUSTOM_FILTER_ANCHOR,
             _ENTRY_CUSTOM_HOVER_CSS_ANCHOR,
             _ENTRY_CUSTOM_PIN_BTN_ANCHOR,
             _ENTRY_CUSTOM_ROW_ANCHOR,
@@ -1361,9 +1422,11 @@ async function run() {
 
             client_src = (
                 "const css=`" + _ENTRY_CUSTOM_CSS_ANCHOR + "@media (hover:hover){" + _ENTRY_CUSTOM_HOVER_CSS_ANCHOR + "}`;\n"
-                "function render(moreEntries,region,EntryMenu_module_css_default,react_jsx_runtime,_deepseek_ai_dsh_client_ui_primitives,onDismiss,onPinnedChange,t){\n"
-                "  return " + _ENTRY_CUSTOM_ROW_ANCHOR + "{}),"
-                "  {" + _ENTRY_CUSTOM_PIN_BTN_ANCHOR + "}]}));\n"
+                "function render(entries,region,EntryMenu_module_css_default,react_jsx_runtime,_deepseek_ai_dsh_client_ui_primitives,onDismiss,onPinnedChange,t,createPlugin,browsable){\n"
+                "  " + _ENTRY_CUSTOM_FILTER_ANCHOR + "\n"
+                "  return [" + _ENTRY_CUSTOM_ROW_ANCHOR + "{}),"
+                "  {" + _ENTRY_CUSTOM_PIN_BTN_ANCHOR + "x:1}]}))"
+                + _ENTRY_CUSTOM_CREATE_PLUGIN_ANCHOR + "];\n"
                 "}\n"
                 "const en={" + _ENTRY_CUSTOM_EN_ANCHOR + "};\n"
                 "const zh={" + _ENTRY_CUSTOM_ZH_ANCHOR + "};\n"
@@ -1374,12 +1437,16 @@ async function run() {
             r1 = patch_entry_customization_visible_pin(pkg)
             self.assertEqual(r1, {"clientJsPatched": True})
             patched = client_js.read_text(encoding="utf-8")
+            self.assertIn("/* dsh-sora-entry-customization-visible-pin-v2 */", patched)
             self.assertIn(".T3y5qq_pinAnchor{opacity:.45", patched)
             self.assertNotIn(".T3y5qq_pinAnchor{opacity:0}", patched)
+            self.assertIn("__DSH_SORA_SIDEBAR_PREFS__", patched)
+            self.assertIn("getVisiblePinnedIds", patched)
             self.assertIn("onContextMenu:region===`sidebar`?", patched)
             self.assertIn("title:t(`pinTooltip`)", patched)
             self.assertIn("置顶到左侧栏", patched)
             self.assertIn("Pin to sidebar", patched)
+            self.assertNotIn("createPlugin&&canCreatePlugin&&onCreatePlugin!==void 0", patched)
 
             r2 = patch_entry_customization_visible_pin(pkg)
             self.assertEqual(r2, {"clientJsPatched": False})
@@ -1387,6 +1454,25 @@ async function run() {
             node = find_host_node24()
             self.assertIsNotNone(node)
             subprocess.run([str(node), "--check", str(client_js)], check=True)
+
+            # Stale legacy, duplicate, and corrupted markers rejected
+            client_js.write_text("/* dsh-sora-entry-customization-visible-pin */\nexport const old = 1;\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Stale pre-patched"):
+                patch_entry_customization_visible_pin(pkg)
+
+            client_js.write_text(
+                "/* dsh-sora-entry-customization-visible-pin-v2 */\n/* dsh-sora-entry-customization-visible-pin-v2 */\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_entry_customization_visible_pin(pkg)
+
+            client_js.write_text(
+                "/* dsh-sora-entry-customization-visible-pin-v2 */\n// partial\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                patch_entry_customization_visible_pin(pkg)
 
             client_js.write_text("export const broken = true;\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
@@ -2248,19 +2334,19 @@ async function run() {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # 1. patch_sidebar_panel_prefs duplicate v3 marker & corrupted partial body
+            # 1. patch_sidebar_panel_prefs duplicate v4 marker & corrupted partial body
             sb_pkg = root / "dsh-client-ui-sidebar"
             (sb_pkg / "lib").mkdir(parents=True)
             sb_js = sb_pkg / "lib" / "client.js"
             sb_js.write_text(
-                "/* dsh-sora-sidebar-panel-prefs-v3 */\n/* dsh-sora-sidebar-panel-prefs-v3 */\n",
+                "/* dsh-sora-sidebar-panel-prefs-v4 */\n/* dsh-sora-sidebar-panel-prefs-v4 */\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_sidebar_panel_prefs(sb_pkg)
 
-            sb_js.write_text("/* dsh-sora-sidebar-panel-prefs-v3 */\n// truncated body\n", encoding="utf-8")
-            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*WhisperChevronDivider"):
+            sb_js.write_text("/* dsh-sora-sidebar-panel-prefs-v4 */\n// truncated body\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*MAX_PINNED_PANELS=4"):
                 patch_sidebar_panel_prefs(sb_pkg)
 
             # 2. patch_primitives_fence_line_numbers duplicate marker & corrupted partial body
@@ -2344,6 +2430,111 @@ async function run() {
             )
             with self.assertRaisesRegex(RuntimeError, 'Corrupted partial patch.*r\\?\\.detail==="off"'):
                 patch_web_frontend_animated_rows_motion(wf_pkg)
+
+    def test_patch_layout_three_column_360px_and_sidebar_right_overlay_mode(self) -> None:
+        import subprocess
+        from build_common import (
+            _LAYOUT_CONSTANTS_ANCHOR,
+            _LAYOUT_DRAWER_WIDTH_ANCHOR,
+            _LAYOUT_PREFS_ANCHOR,
+            _LAYOUT_REDUCED_MOTION_ANCHOR,
+            _LAYOUT_RIGHTBAR_HANDLE_ANCHOR,
+            _LAYOUT_STORE_INIT_ANCHOR,
+            _LAYOUT_STORE_OPEN_ANCHOR,
+            _LAYOUT_STORE_TOGGLE_ANCHOR,
+            _SIDEBAR_RIGHT_CONTROLLER_ANCHOR,
+            _SIDEBAR_RIGHT_CSS_ANCHOR,
+            _SIDEBAR_RIGHT_PANEL_DESTRUCT_ANCHOR,
+            _SIDEBAR_RIGHT_PANEL_STYLE_ANCHOR,
+            _SIDEBAR_RIGHT_SEAT_MODE_ANCHOR,
+            _SIDEBAR_RIGHT_SEAT_RENDER_ANCHOR,
+            find_host_node24,
+            patch_layout_three_column_360px,
+            patch_sidebar_right_overlay_mode,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = find_host_node24()
+            self.assertIsNotNone(node)
+
+            # 1. patch_layout_three_column_360px
+            lay_pkg = root / "dsh-client-ui-layout"
+            (lay_pkg / "lib").mkdir(parents=True)
+            lay_js = lay_pkg / "lib" / "client.js"
+            lay_src = (
+                "const SIDEBAR_MIN_WIDTH=240,SIDEBAR_MAX_WIDTH=640;\n"
+                + _LAYOUT_CONSTANTS_ANCHOR + "\n"
+                + "const css=`" + _LAYOUT_REDUCED_MOTION_ANCHOR + "`;\n"
+                + "function calcPrefs(d,storedRightbarWidth,rightbarTrack,rightbarRatio,window){"
+                + _LAYOUT_PREFS_ANCHOR + "\n"
+                + _LAYOUT_DRAWER_WIDTH_ANCHOR + "\n"
+                + "const x = " + _LAYOUT_RIGHTBAR_HANDLE_ANCHOR + "});\n"
+                + "const init = {" + _LAYOUT_STORE_INIT_ANCHOR + "}};\n"
+                + "if(false){}" + _LAYOUT_STORE_TOGGLE_ANCHOR + ";\n"
+                + _LAYOUT_STORE_OPEN_ANCHOR + ";\n"
+                + "return {SIDEBAR_DEFAULT_WIDTH, RIGHTBAR_DEFAULT_WIDTH, defaultRightbarWidth};}\n"
+            )
+            lay_js.write_text(lay_src, encoding="utf-8")
+
+            self.assertEqual(patch_layout_three_column_360px(lay_pkg), {"clientJsPatched": True})
+            patched_lay = lay_js.read_text(encoding="utf-8")
+            self.assertIn("/* dsh-sora-layout-three-col-360-v1 */", patched_lay)
+            self.assertIn("SIDEBAR_DEFAULT_WIDTH=272", patched_lay)
+            self.assertIn("RIGHTBAR_DEFAULT_WIDTH=360", patched_lay)
+            self.assertIn("layoutInfo.rightbarTrack&&!layoutInfo.rightbarFullscreen", patched_lay)
+            self.assertEqual(patch_layout_three_column_360px(lay_pkg), {"clientJsPatched": False})
+            subprocess.run([str(node), "--check", str(lay_js)], check=True)
+
+            # Negative: duplicate & corrupted partial marker
+            lay_js.write_text(
+                "/* dsh-sora-layout-three-col-360-v1 */\n/* dsh-sora-layout-three-col-360-v1 */\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_layout_three_column_360px(lay_pkg)
+
+            lay_js.write_text("/* dsh-sora-layout-three-col-360-v1 */\n// truncated\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*SIDEBAR_DEFAULT_WIDTH=272"):
+                patch_layout_three_column_360px(lay_pkg)
+
+            # 2. patch_sidebar_right_overlay_mode
+            sr_pkg = root / "dsh-client-ui-sidebar-right"
+            (sr_pkg / "lib").mkdir(parents=True)
+            sr_js = sr_pkg / "lib" / "client.js"
+            sr_src = (
+                "const css=`" + _SIDEBAR_RIGHT_CSS_ANCHOR + "`;\n"
+                + _SIDEBAR_RIGHT_PANEL_DESTRUCT_ANCHOR
+                + "return {" + _SIDEBAR_RIGHT_PANEL_STYLE_ANCHOR + "ok:1};}\n"
+                + "function Seat(viewportWidth,sessionId,shown,canShow,surface,actions,active,measureRoom,occurrence,retainTab,shortcuts,splitPane,toggleFullscreen,width,fn){"
+                + _SIDEBAR_RIGHT_SEAT_MODE_ANCHOR
+                + "return fn({" + _SIDEBAR_RIGHT_SEAT_RENDER_ANCHOR + "\n"
+                + "function buildCtrl(){" + _SIDEBAR_RIGHT_CONTROLLER_ANCHOR + "\n"
+            )
+            sr_js.write_text(sr_src, encoding="utf-8")
+
+            self.assertEqual(patch_sidebar_right_overlay_mode(sr_pkg), {"clientJsPatched": True})
+            patched_sr = sr_js.read_text(encoding="utf-8")
+            self.assertIn("/* dsh-sora-sidebar-right-overlay-v1 */", patched_sr)
+            self.assertIn("const overlay=!fullscreen&&viewportWidth<1100;", patched_sr)
+            self.assertIn("const track=shown&&!autoFullscreen&&!overlay;", patched_sr)
+            self.assertIn('data-sidebar-right-panel=overlay', patched_sr)
+            self.assertIn("min(360px, 100vw)", patched_sr)
+            self.assertIn("controller.presentation=presentation;", patched_sr)
+            self.assertEqual(patch_sidebar_right_overlay_mode(sr_pkg), {"clientJsPatched": False})
+            subprocess.run([str(node), "--check", str(sr_js)], check=True)
+
+            # Negative: duplicate & corrupted partial marker
+            sr_js.write_text(
+                "/* dsh-sora-sidebar-right-overlay-v1 */\n/* dsh-sora-sidebar-right-overlay-v1 */\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
+                patch_sidebar_right_overlay_mode(sr_pkg)
+
+            sr_js.write_text("/* dsh-sora-sidebar-right-overlay-v1 */\n// truncated\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*viewportWidth<1100"):
+                patch_sidebar_right_overlay_mode(sr_pkg)
 
 
 if __name__ == "__main__":

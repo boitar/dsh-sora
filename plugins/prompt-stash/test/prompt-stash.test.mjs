@@ -28,10 +28,15 @@ import {
   resolveBlobResponsePolicy,
 } from '../src/index.ts'
 import {
+  PROMPT_STASH_TAB_ID,
+  PROMPT_STASH_TAB_KIND,
+  RIGHTBAR_TAB_SLOT,
+  RIGHTBAR_TAB_TITLE_SLOT,
   SLOT_NAME,
   apply as applyClient,
   canRestoreInPhase,
-  computeEarRightOffsetPx,
+  createPromptStashBridge,
+  hasLiveDraftContent,
   matchPromptStashShortcut,
   mergeDraftSnapshots,
   restorePromptStashItemTransactionally,
@@ -351,7 +356,7 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
     }
   })
 
-  it('merges DraftSnapshots losslessly, matches e.code=KeyS shortcuts, computes ear offset, and registers client slot + locales', () => {
+  it('merges DraftSnapshots losslessly, matches e.code=KeyS shortcuts, detects live draft content, and registers native rightbar tab + UI-less bridge', () => {
     // 1. Empty current -> exact snapshot preservation
     const incoming = {
       text: 'See @foo.ts',
@@ -382,16 +387,18 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
     assert.equal(matchPromptStashShortcut({ code: 'KeyS', metaKey: true, shiftKey: true, isComposing: true }, true), null)
     assert.equal(matchPromptStashShortcut({ code: 'KeyA', metaKey: true, shiftKey: true }, true), null)
 
-    // 4. Phase guard & ear anchor offset (respects collapsed rightbar!)
+    // 4. Phase guard & live draft detector
     assert.equal(canRestoreInPhase('plain'), true)
     assert.equal(canRestoreInPhase('claimed'), true)
     assert.equal(canRestoreInPhase('sending'), false)
     assert.equal(canRestoreInPhase('submitting'), false)
-    assert.equal(computeEarRightOffsetPx(null, 1440), 0)
-    assert.equal(computeEarRightOffsetPx({ left: 1080, width: 360 }, 1440), 360)
-    assert.equal(computeEarRightOffsetPx({ left: 792, width: 648 }, 1440, true), 0)
+    assert.equal(hasLiveDraftContent({ text: '   ', references: [] }, []), false)
+    assert.equal(hasLiveDraftContent({ text: 'hello', references: [] }, []), true)
+    assert.equal(hasLiveDraftContent({ text: '', references: [] }, ['att-1']), true)
+    assert.equal(hasLiveDraftContent({ text: '', references: [], command: { token: '/plan' } }, []), true)
+    assert.equal(hasLiveDraftContent({ text: '', references: [], quotes: [{ text: 'q' }] }, []), true)
 
-    // 5. Bilingual zh/en parity & slot registration
+    // 5. Bilingual zh/en parity & native rightbar tab + UI-less overlay registration (SSR safe)
     const zhKeys = Object.keys(PROMPT_STASH_MESSAGES.zh).sort()
     const enKeys = Object.keys(PROMPT_STASH_MESSAGES.en).sort()
     assert.deepEqual(zhKeys, enKeys)
@@ -400,8 +407,26 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
     assert.equal(t('en', 'drawer.title'), 'Prompt Stash')
 
     const registeredSlots = []
+    const registeredSpecs = []
     const registeredLocales = []
-    applyClient({
+    const registeredTabDefs = []
+    const effectCleanups = []
+
+    const fakeTabsRegistry = {
+      register(def) {
+        registeredTabDefs.push(def)
+        return () => {}
+      },
+      get: () => undefined,
+    }
+    const fakeSidebarRight = {
+      openTab: () => {},
+      toggleExpanded: () => {},
+      isExpanded: () => false,
+      active: () => undefined,
+    }
+
+    const fakeCtx = {
       locale: {
         register(ns, lang) {
           registeredLocales.push(`${ns}:${lang}`)
@@ -413,13 +438,44 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
           registeredSlots.push(slotName)
           return factory()
         },
-        register(spec) {
-          return spec
+        register(spec, component) {
+          registeredSpecs.push({ spec, component })
+          return () => {}
         },
       },
-    })
-    assert.deepEqual(registeredSlots, [SLOT_NAME])
+      effect(fn) {
+        const clean = fn()
+        if (typeof clean === 'function') effectCleanups.push(clean)
+      },
+      inject(deps, cb) {
+        assert.deepEqual(deps, ['sidebarRightTabs', 'sidebarRight'])
+        const clean = cb({
+          ...fakeCtx,
+          get(name) {
+            if (name === 'sidebarRightTabs') return fakeTabsRegistry
+            if (name === 'sidebarRight') return fakeSidebarRight
+            return undefined
+          },
+        })
+        if (typeof clean === 'function') effectCleanups.push(clean)
+      },
+    }
+
+    applyClient(fakeCtx)
+
+    assert.deepEqual(registeredSlots, [SLOT_NAME, RIGHTBAR_TAB_SLOT, RIGHTBAR_TAB_TITLE_SLOT])
     assert.deepEqual(registeredLocales.sort(), ['promptStash:en', 'promptStash:zh'])
+    assert.equal(registeredTabDefs.length, 1)
+    assert.equal(registeredTabDefs[0].id, PROMPT_STASH_TAB_ID)
+    assert.equal(registeredTabDefs[0].kind, PROMPT_STASH_TAB_KIND)
+    assert.equal(registeredTabDefs[0].priority, 'extension')
+    assert.equal(registeredSpecs[1].spec.key, PROMPT_STASH_TAB_ID)
+    assert.equal(registeredSpecs[2].spec.key, PROMPT_STASH_TAB_ID)
+    assert.equal(typeof globalThis.__DSH_SORA_PROMPT_STASH__?.getCount, 'function')
+
+    // Cleanup global count service on dispose
+    for (const clean of effectCleanups) clean()
+    assert.equal(globalThis.__DSH_SORA_PROMPT_STASH__, undefined)
   })
 
   it('rejects symlinked ancestor directories above DSH_HOME (Blocking 1) with zero writes to real-parent', async () => {
@@ -1444,83 +1500,141 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
   })
 })
 
-it('M2 regression: observeRightbarHostLayout rebinds cleanly when parent layout container replaces the rightbar host node', async () => {
-  const { observeRightbarHostLayout } = await import('../src/client/index.ts')
-
-  const makeEl = (id, parent = null) => ({
-    nodeType: 1,
-    id,
-    isConnected: true,
-    parentElement: parent,
-    matches: () => id.startsWith('host'),
-    querySelector: () => null,
-  })
-
-  const parent = makeEl('layout-parent', null)
-  let currentHost = makeEl('host-1', parent)
-  let currentTarget = makeEl('target-1', currentHost)
-  let layoutChanges = 0
-
-  const observedNodes = []
-  let activeCallback = null
-  class FakeMutationObserver {
-    constructor(cb) {
-      this.cb = cb
-      activeCallback = cb
-      this.targets = new Set()
-    }
-    observe(node) {
-      this.targets.add(node)
-      observedNodes.push(node)
-    }
-    disconnect() {
-      this.targets.clear()
-    }
+it('M2 regression: native rightbar tab supports auto-stash-before-overwrite in keep/pop modes, preserves append mode, and rolls back cleanly', async () => {
+  const sampleItem = {
+    id: 'stash-m2-1',
+    title: 'Replacement draft',
+    text: 'New task @src/main.ts',
+    draftSnapshot: {
+      text: 'New task @src/main.ts',
+      references: [{ source: 'reference', ref: '@src/main.ts', offset: 9, length: 12, label: 'src/main.ts', clipboardText: '@src/main.ts' }],
+      command: { token: '/review' },
+    },
+    attachments: [
+      { id: 'att-new', sha256: 'c'.repeat(64), kind: 'file', name: 'spec.md', mimeType: 'text/markdown', size: 8 },
+    ],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
   }
 
-  const roObserved = []
-  class FakeResizeObserver {
-    constructor(cb) { this.cb = cb }
-    observe(node) { roObserved.push(node) }
-    disconnect() {}
+  // (a) keep mode with non-empty composer -> auto-stashes old draft, replaces text + old attachments, does NOT delete stashed item
+  let currentDraft = { text: 'Unsaved WIP draft', references: [] }
+  let activeAtts = ['old-att-1']
+  const released = []
+  let autoStashCalls = 0
+  let deleteCalls = 0
+
+  const fakeFetch = async (_url, init) => {
+    if (init?.method === 'DELETE') {
+      deleteCalls += 1
+      return { ok: true, status: 200 }
+    }
+    return { ok: true, status: 200, arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer }
   }
 
-  const dispose = observeRightbarHostLayout({
-    findElements: () => ({ host: currentHost, target: currentTarget }),
-    nodeTouchesRightbar: (n) => Boolean(n && typeof n.id === 'string' && n.id.startsWith('host')),
-    onLayoutChange: () => { layoutChanges += 1 },
-    MutationObserverCtor: FakeMutationObserver,
-    ResizeObserverCtor: FakeResizeObserver,
+  const shell = {
+    get draftSnapshot() { return currentDraft },
+    setDraft(next) { currentDraft = typeof next === 'string' ? { text: next, references: [] } : next },
+    addAttachments(ids) { activeAtts.push(...ids); return true },
+    removeAttachment(id) { activeAtts = activeAtts.filter((x) => x !== id); return true },
+  }
+  const conversation = {
+    createDrafts(_sid, files) { return files.map((f, i) => ({ id: `new-draft-${i}`, kind: 'file', file: f })) },
+    releaseDraftAttachment(id) { released.push(id) },
+    releaseDraftAttachments(list) { for (const d of list) released.push(d.id) },
+  }
+
+  const keepRes = await restorePromptStashItemTransactionally({
+    item: sampleItem,
+    restoreMode: 'keep',
+    sessionId: 's1',
+    inputState: { draft: 'Unsaved WIP draft', attachmentIds: ['old-att-1'] },
+    shell,
+    conversation,
+    fetchImpl: fakeFetch,
+    autoStashCurrent: async () => {
+      autoStashCalls += 1
+      return { id: 'auto-1', title: 'Unsaved WIP draft', text: 'Unsaved WIP draft', attachments: [], createdAt: '', updatedAt: '' }
+    },
   })
+  assert.equal(autoStashCalls, 1, 'must auto-stash non-empty composer before replacing in keep mode')
+  assert.equal(keepRes.autoStashedItem?.id, 'auto-1')
+  assert.equal(keepRes.popped, false)
+  assert.equal(deleteCalls, 0)
+  assert.equal(currentDraft.text, 'New task @src/main.ts')
+  assert.deepEqual(activeAtts, ['new-draft-0'])
+  assert.deepEqual(released, ['old-att-1'])
 
-  try {
-    assert.ok(observedNodes.includes(currentHost), 'must observe initial host')
-    assert.ok(observedNodes.includes(parent), 'must observe stable layout parent container')
+  // (b) append mode with non-empty composer -> does NOT auto-stash, preserves old attachments & appends text
+  currentDraft = { text: 'Keep existing', references: [] }
+  activeAtts = ['old-att-2']
+  autoStashCalls = 0
+  const appendRes = await restorePromptStashItemTransactionally({
+    item: sampleItem,
+    restoreMode: 'append',
+    sessionId: 's1',
+    inputState: { draft: 'Keep existing', attachmentIds: ['old-att-2'] },
+    shell,
+    conversation,
+    fetchImpl: fakeFetch,
+    autoStashCurrent: async () => {
+      autoStashCalls += 1
+      return null
+    },
+  })
+  assert.equal(autoStashCalls, 0, 'append mode must NOT auto-stash or clear existing composer')
+  assert.equal(appendRes.popped, false)
+  assert.equal(currentDraft.text, 'Keep existing\n\n/review New task @src/main.ts')
+  assert.deepEqual(activeAtts, ['old-att-2', 'new-draft-0'])
 
-    // Parent replaces the entire rightbar host with a freshly constructed host-2 node
-    const oldHost = currentHost
-    oldHost.isConnected = false
-    const newHost = makeEl('host-2', parent)
-    const newTarget = makeEl('target-2', newHost)
-    currentHost = newHost
-    currentTarget = newTarget
-
-    // Deliver parent childList mutation (oldHost removed, newHost added)
-    activeCallback([
-      {
-        type: 'childList',
-        target: parent,
-        removedNodes: [oldHost],
-        addedNodes: [newHost],
+  // (c) rollback when setDraft fails after clearing old attachments -> restores old attachments & releases new ones
+  currentDraft = { text: 'Must survive', references: [] }
+  activeAtts = ['old-att-3']
+  const releasedOnFail = []
+  await assert.rejects(
+    () => restorePromptStashItemTransactionally({
+      item: sampleItem,
+      restoreMode: 'pop',
+      sessionId: 's1',
+      inputState: { draft: 'Must survive', attachmentIds: ['old-att-3'] },
+      shell: {
+        get draftSnapshot() { return currentDraft },
+        setDraft() { throw new Error('boom') },
+        addAttachments(ids) { activeAtts.push(...ids); return true },
+        removeAttachment(id) { activeAtts = activeAtts.filter((x) => x !== id); return true },
       },
-    ])
+      conversation: {
+        createDrafts(_sid, files) { return files.map((f, i) => ({ id: `rb-new-${i}`, kind: 'file', file: f })) },
+        releaseDraftAttachment(id) { releasedOnFail.push(id) },
+        releaseDraftAttachments(list) { for (const d of list) releasedOnFail.push(d.id) },
+      },
+      fetchImpl: fakeFetch,
+      autoStashCurrent: async () => ({ id: 'auto-2', title: 'Must survive', text: 'Must survive', attachments: [], createdAt: '', updatedAt: '' }),
+    }),
+    /boom/,
+  )
+  assert.deepEqual(activeAtts, ['old-att-3'], 'old attachments must be restored on Stage 2 rollback')
+  assert.deepEqual(releasedOnFail, ['rb-new-0'], 'new draft attachment must be released on rollback')
+  assert.equal(deleteCalls, 0, 'pop must NOT delete stashed item on Stage 2 failure')
 
-    assert.equal(layoutChanges, 1, 'replacing rightbar host via parent must trigger layout re-measure')
-    assert.ok(observedNodes.includes(newHost), 'must rebind MutationObserver to new host-2')
-    assert.ok(roObserved.includes(newHost), 'must rebind ResizeObserver to new host-2')
-  } finally {
-    dispose()
+  // (d) PromptStashBridge tracks session draft state & count notifications cleanly and disposes without leaks
+  const bridge = createPromptStashBridge()
+  let notifications = 0
+  const unsub = bridge.subscribe(() => { notifications += 1 })
+  bridge.setItems([sampleItem])
+  assert.equal(bridge.getCount(), 1)
+  assert.ok(notifications >= 1)
+  const rec = {
+    sessionId: 's1',
+    hasDraft: true,
+    readComposer: () => ({ sessionId: 's1', snapshot: { text: 'hi', references: [] }, ids: [], attachments: [], clear() {} }),
   }
+  bridge.setSession('s1', rec)
+  assert.equal(bridge.getSession('s1')?.hasDraft, true)
+  bridge.removeSession('s1', rec)
+  assert.equal(bridge.getSession('s1'), undefined)
+  unsub()
+  bridge.dispose()
 })
 
 it('commits the initial snapshot and clears only the unchanged composer after delayed POST', async () => {

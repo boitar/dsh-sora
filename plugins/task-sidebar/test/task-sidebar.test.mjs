@@ -585,15 +585,25 @@ test('client plugin registers sidebar.workspaces at priority -10 without re-decl
     },
   })
 
-  assert.equal(registeredSlots.length, 3)
+  assert.equal(registeredSlots.length, 6)
   assert.deepEqual(
     registeredSlots.map((entry) => entry.spec.name),
-    ['sidebar.workspaces', 'settings.section', 'settings.section.icon'],
+    [
+      'sidebar.workspaces',
+      'settings.section',
+      'settings.section.icon',
+      'conversation.session.header.corner',
+      'main',
+      'sidebar.panellist',
+    ],
   )
   assert.equal(registeredSlots[0].spec.priority, SIDEBAR_SLOT_PRIORITY)
   assert.equal(registeredSlots[0].spec.priority, -10)
   assert.equal(registeredSlots[0].spec.children, undefined)
   assert.equal(typeof registeredSlots[0].comp, 'function')
+  assert.equal(registeredSlots[3].spec.priority, -10)
+  assert.equal(registeredSlots[4].spec.key, 'dsh-sora-fleet')
+  assert.equal(registeredSlots[5].spec.id, 'dsh-sora-fleet')
 
   const zhKeys = Object.keys(TASK_SIDEBAR_MESSAGES.zh).sort()
   const enKeys = Object.keys(TASK_SIDEBAR_MESSAGES.en).sort()
@@ -1178,4 +1188,269 @@ test('M1 regression: scheduleLongWakeTimer chains bounded chunks for >24.85d sno
   assert.equal(pendingFn, null)
   assert.equal(cancelledWake, 0)
   assert.ok(clearedCount >= 1)
+})
+
+test('M2 Pillar B: topbar 4-panel buttons degrade progressively, toggle active/close cleanly, hide on Hero/global, and stay SSR-safe', async () => {
+  const {
+    HEADER_PANEL_DESCRIPTORS,
+    activateHeaderPanel,
+    readRightbarPresentation,
+    resolveAvailableHeaderPanels,
+    shouldHideHeaderPanels,
+  } = await import('../src/client/index.ts')
+
+  assert.equal(HEADER_PANEL_DESCRIPTORS.length, 4)
+  assert.deepEqual(
+    HEADER_PANEL_DESCRIPTORS.map((d) => d.kind),
+    ['dsh-context', 'artifact', 'dsh-mneme:memory', 'prompt-stash'],
+  )
+
+  // Progressive degradation: minimal preset with only prompt-stash registered -> only 1 button, zero crashes
+  const minimalReg = {
+    get(kind) {
+      return kind === 'prompt-stash' ? { id: 'dsh-sora:prompt-stash', kind } : undefined
+    },
+  }
+  assert.deepEqual(
+    resolveAvailableHeaderPanels(minimalReg).map((p) => p.kind),
+    ['prompt-stash'],
+  )
+  assert.deepEqual(resolveAvailableHeaderPanels(undefined), [])
+
+  // Hide on Hero (hideChrome or blank session), global page (activePanelId !== null), or missing sessionId
+  assert.equal(shouldHideHeaderPanels({ sessionId: 's1', hideChrome: true }), true)
+  assert.equal(shouldHideHeaderPanels({ sessionId: 's1', activePanelId: 'plugins' }), true)
+  assert.equal(shouldHideHeaderPanels({ sessionId: undefined, activePanelId: null }), true)
+  assert.equal(shouldHideHeaderPanels({ sessionId: 's1', sessionBlank: true, hasConversationContent: false }), true)
+  assert.equal(shouldHideHeaderPanels({ sessionId: 's1', sessionBlank: true, hasConversationContent: true }), false)
+  assert.equal(shouldHideHeaderPanels({ sessionId: 's1', activePanelId: null, sessionBlank: false }), false)
+
+  // Active highlight & toggle-close semantics + artifact opens without params.path (resets to session list)
+  let expanded = false
+  let activeKind
+  const openedCalls = []
+  let toggleCalls = 0
+  const sr = {
+    presentation: {
+      getSnapshot: () => ({ sessionId: 's1', expanded, activeKind }),
+    },
+    openTab(kind, opts) {
+      openedCalls.push({ kind, opts })
+      expanded = true
+      activeKind = kind
+    },
+    toggleExpanded() {
+      toggleCalls += 1
+      expanded = !expanded
+    },
+  }
+
+  assert.equal(activateHeaderPanel(sr, 'artifact', { sessionId: 's1', artifactResetSeq: 1 }), 'opened')
+  assert.equal(openedCalls.length, 1)
+  assert.equal(openedCalls[0].kind, 'artifact')
+  assert.equal(openedCalls[0].opts?.params, undefined, 'artifact must open without params.path')
+  assert.deepEqual(openedCalls[0].opts?.focus, { path: null, seq: 1 })
+  assert.deepEqual(readRightbarPresentation(sr), { sessionId: 's1', expanded: true, activeKind: 'artifact' })
+
+  // Clicking same active button closes rightbar
+  assert.equal(activateHeaderPanel(sr, 'artifact', { sessionId: 's1', artifactResetSeq: 2 }), 'closed')
+  assert.equal(toggleCalls, 1)
+  assert.equal(expanded, false)
+
+  // Clicking another tab opens it
+  assert.equal(activateHeaderPanel(sr, 'prompt-stash', { sessionId: 's1' }), 'opened')
+  assert.equal(activeKind, 'prompt-stash')
+  assert.equal(expanded, true)
+})
+
+test('M2 Pillar C1: global fleet overview handles GET aggregate, 405->POST summary fallback, unavailable degradation, and jump-to-fleet-view', async () => {
+  const {
+    CONVERSATION_STORE_KEY,
+    fetchGlobalFleetOverview,
+    jumpToSessionFleetView,
+  } = await import('../src/client/index.ts')
+
+  const sessions = [
+    { id: 'root-a', title: 'Build M2', updatedAt: 2000, workspaceName: 'dsh-sora' },
+    { id: 'child-a1', title: 'Worker 1', parentId: 'root-a', updatedAt: 2100 },
+    { id: 'root-b', title: 'Simple Chat', updatedAt: 1000, workspaceName: 'dsh-sora' },
+    { id: 'blank-1', title: '', blank: true },
+  ]
+
+  // 1. Direct GET 200 aggregate payload
+  const getRes = await fetchGlobalFleetOverview({
+    sessions,
+    fetchImpl: async (url, init) => {
+      assert.equal(init.method, 'GET')
+      assert.equal(String(url), './api/dsh-context/fleet')
+      return Response.json({
+        ok: true,
+        fleets: [
+          {
+            rootId: 'root-a',
+            familySize: 3,
+            members: [
+              { id: 'm1', name: 'Researcher', role: 'research', phase: 'running' },
+              { id: 'm2', name: 'Tester', role: 'qa', phase: 'completed' },
+            ],
+          },
+        ],
+      })
+    },
+  })
+  assert.equal(getRes.status, 'ready')
+  assert.equal(getRes.fleets.length, 1)
+  assert.equal(getRes.fleets[0].title, 'Build M2')
+  assert.deepEqual(getRes.stats, {
+    fleetCount: 1,
+    totalMembers: 2,
+    runningMembers: 1,
+    completedMembers: 1,
+    errorMembers: 0,
+  })
+
+  // 2. Real upstream dsh-context@0.93.0 contract: GET -> 405, fallback to POST { sessionId, summary: true }
+  const postBodies = []
+  const postRes = await fetchGlobalFleetOverview({
+    sessions,
+    fetchImpl: async (_url, init) => {
+      if (init.method === 'GET') return new Response(null, { status: 405 })
+      const body = JSON.parse(init.body)
+      postBodies.push(body)
+      if (body.sessionId === 'root-a') {
+        return Response.json({
+          ok: true,
+          value: {
+            rootId: 'root-a',
+            familySize: 2,
+            members: [{ id: 'child-a1', label: 'Worker 1', phase: 'working' }],
+          },
+        })
+      }
+      return Response.json({ ok: true, value: { rootId: body.sessionId, familySize: 1, members: [] } })
+    },
+  })
+  assert.equal(postRes.status, 'ready')
+  assert.equal(postRes.fleets.length, 1)
+  assert.equal(postRes.fleets[0].rootId, 'root-a')
+  assert.equal(postRes.fleets[0].runningCount, 1)
+  assert.equal(postBodies[0].sessionId, 'root-a', 'root sessions with child subagents must be queried first')
+  assert.equal(postBodies[0].summary, true)
+  assert.ok(postBodies.every((b) => b.sessionId !== 'blank-1' && b.sessionId !== 'child-a1'))
+
+  // 3. Backend 503 unavailable -> graceful degraded status with zero fake data
+  const unavail = await fetchGlobalFleetOverview({
+    sessions,
+    fetchImpl: async () => new Response(null, { status: 503 }),
+  })
+  assert.equal(unavail.status, 'unavailable')
+  assert.deepEqual(unavail.fleets, [])
+  assert.equal(unavail.stats.fleetCount, 0)
+
+  // 4. Jump to session's fleet view preserves existing draft, switches panel to null, opens session, activates fleet view
+  const memStorage = new Map([[`${CONVERSATION_STORE_KEY}.root-a`, JSON.stringify({ draft: 'keep draft', view: 'chat' })]])
+  const events = []
+  jumpToSessionFleetView('root-a', {
+    storage: {
+      getItem: (k) => memStorage.get(k) ?? null,
+      setItem: (k, v) => memStorage.set(k, v),
+    },
+    layout: { selectPanel: (p) => events.push(['panel', p]) },
+    uiWorkspace: { openSession: (s) => events.push(['open', s]) },
+    uiConversation: { binding: (s) => ({ activate: (v) => events.push(['activate', s, v]) }) },
+  })
+  const stored = JSON.parse(memStorage.get(`${CONVERSATION_STORE_KEY}.root-a`))
+  assert.equal(stored.draft, 'keep draft')
+  assert.equal(stored.view, 'fleet')
+  assert.deepEqual(events.slice(0, 3), [['panel', null], ['open', 'root-a'], ['activate', 'root-a', 'fleet']])
+})
+
+test('M2 Pillar C2 + D: 4-cap visiblePinnedIds, v2 dock collapse migration, mutual exclusion, ActiveWorkingHoldTracker, zero spin, and motion=off FLIP skip', async () => {
+  const {
+    ActiveWorkingHoldTracker,
+    COLLAPSE_STORAGE_KEY,
+    DEFAULT_COLLAPSE_STATE,
+    LEGACY_COLLAPSE_STORAGE_KEY,
+    MAX_PINNED_PANELS,
+    TASK_SIDEBAR_MESSAGES,
+    computeVisiblePinnedIds,
+    loadCollapseState,
+    toggleDockSection,
+  } = await import('../src/client/index.ts')
+  const { TASK_SIDEBAR_CSS } = await import('../src/client/styles.ts')
+  const { prefersReducedMotion } = await import('../src/client/motion.ts')
+
+  // 1. Pillar C2: 4-cap shared computeVisiblePinnedIds
+  assert.equal(MAX_PINNED_PANELS, 4)
+  const panels = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((id, i) => ({ id, order: i, label: id }))
+  assert.deepEqual(computeVisiblePinnedIds(panels, []), ['p1', 'p2', 'p3', 'p4'])
+  assert.deepEqual(computeVisiblePinnedIds(panels, ['p2']), ['p1', 'p3', 'p4', 'p5'])
+
+  // 2. Pillar D copy: "暂缓" (never "已暂缓") & zero dsh-ts-spin animation in CSS
+  assert.equal(TASK_SIDEBAR_MESSAGES.zh['section.snoozed'], '暂缓')
+  assert.equal(TASK_SIDEBAR_CSS.includes('dsh-ts-spin'), false, 'must contain zero dsh-ts-spin keyframes or classes')
+  assert.equal(TASK_SIDEBAR_CSS.includes('html[data-motion="off"]'), true)
+  assert.equal(TASK_SIDEBAR_CSS.includes('max-height: 232px'), true)
+  assert.equal(TASK_SIDEBAR_CSS.includes('min-height: 30px'), true)
+
+  // 3. Pillar D v2 collapse migration & default all-3-collapsed & mutual exclusion
+  assert.deepEqual(DEFAULT_COLLAPSE_STATE.sections, { working: true, snoozed: true, settled: true })
+  const legacyStoreMap = new Map([
+    [
+      LEGACY_COLLAPSE_STORAGE_KEY,
+      JSON.stringify({
+        workspaces: { 'ws-1': true },
+        sections: { working: false, snoozed: false, settled: true },
+      }),
+    ],
+  ])
+  const migrated = loadCollapseState({
+    getItem: (k) => legacyStoreMap.get(k) ?? null,
+    setItem: (k, v) => legacyStoreMap.set(k, v),
+  })
+  assert.deepEqual(migrated.workspaces, { 'ws-1': true }, 'must preserve workspace collapse states on v1->v2 migration')
+  assert.deepEqual(migrated.sections, { working: true, snoozed: true, settled: true }, 'must reset all 3 dock rows to collapsed')
+
+  // Mutual exclusion toggling
+  let st = toggleDockSection(migrated, 'working')
+  assert.deepEqual(st.sections, { working: false, snoozed: true, settled: true })
+  st = toggleDockSection(st, 'snoozed')
+  assert.deepEqual(st.sections, { working: true, snoozed: false, settled: true })
+  st = toggleDockSection(st, 'snoozed')
+  assert.deepEqual(st.sections, { working: true, snoozed: true, settled: true })
+
+  // Corrupted v2 storage with 2 expanded sections normalizes strictly to at most 1
+  const v2Map = new Map([
+    [COLLAPSE_STORAGE_KEY, JSON.stringify({ workspaces: {}, sections: { working: false, snoozed: false, settled: false } })],
+  ])
+  const loadedV2 = loadCollapseState({ getItem: (k) => v2Map.get(k) ?? null, setItem: () => {} })
+  const expandedCount = Object.values(loadedV2.sections).filter((c) => c === false).length
+  assert.equal(expandedCount, 1)
+
+  // 4. Pillar D ActiveWorkingHoldTracker: active selected task becoming running stays held until switched away
+  const tracker = new ActiveWorkingHoldTracker()
+  // Frame 1: s1 is active & selected, s2 is already working in dock
+  let held = tracker.resolveHeldSessionIds(new Map([['s1', 'active'], ['s2', 'working']]), 's1')
+  assert.equal(held.size, 0)
+  // Frame 2: user sends prompt on s1 -> s1 becomes running ('working') while still selected -> HELD in active!
+  held = tracker.resolveHeldSessionIds(new Map([['s1', 'working'], ['s2', 'working']]), 's1')
+  assert.equal(held.has('s1'), true, 'currently selected active task transitioning to working must stay held in active')
+  // Frame 3: stays held across subsequent renders while still selected
+  held = tracker.resolveHeldSessionIds(new Map([['s1', 'working'], ['s2', 'working']]), 's1')
+  assert.equal(held.has('s1'), true)
+  // Frame 4: user clicks s2 (already working in dock) -> s1 released to dock, s2 NOT yanked upward!
+  held = tracker.resolveHeldSessionIds(new Map([['s1', 'working'], ['s2', 'working']]), 's2')
+  assert.equal(held.size, 0, 'switching away releases s1 to dock and does not yank already-working s2 upward')
+
+  // 5. motion=off disables FLIP via prefersReducedMotion() (SSR safe when document undefined)
+  const prevDoc = globalThis.document
+  try {
+    globalThis.document = { documentElement: { dataset: { motion: 'off' } } }
+    assert.equal(prefersReducedMotion(), true)
+    globalThis.document = { documentElement: { dataset: { motion: 'standard' } } }
+    assert.equal(prefersReducedMotion(), false)
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document
+    else globalThis.document = prevDoc
+  }
 })

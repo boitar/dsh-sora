@@ -1,21 +1,20 @@
 /**
  * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-prompt-stash`.
  *
- * Kettu-style Prompt Stash Drawer:
- * - Mounted in `conversation.input.overlay` (`scope: 'session'`) and portaled
- *   to `document.body` so docked composers never clip fixed positioning.
- * - Losslessly stashes & restores text, `@file`/`@session` references,
- *   `dsh-auto-paste` chips, quotes, `/` commands, images, and file attachments
- *   (including attachment-only drafts with zero text).
- * - D3 default restore mode: "Insert & Keep" (switchable to "Insert & Remove"
- *   or "Always Append"), appending safely with a blank line if the composer is
- *   already non-empty.
- * - D4 right-sidebar coexistence: ear tab hugs the main conversation column's
- *   right boundary; drawer overlays the 344px right-sidebar slot without
- *   unmounting it or squeezing the main conversation column.
- * - Strict zero-overflow card box model (`scrollWidth <= clientWidth`).
- * - Platform-adaptive shortcuts using `e.code === 'KeyS'` (skipping IME
- *   composition so macOS `⌥⇧S -> Í` works reliably).
+ * Native Rightbar Tab architecture (Milestone 2):
+ * - Registers via upstream `sidebarRightTabs.register` + `sidebar.right.pane.tab`
+ *   (+ `sidebar.right.pane.tab.title`) so Prompt Stash occupies the native 360px
+ *   rightbar Grid track (or `<1100px` edge overlay) without occluding composer
+ *   send buttons or code-block copy buttons.
+ * - Keeps `conversation.input.overlay` strictly as a UI-less Composer draft /
+ *   attachment / `@reference` / quote / `/` command bridge (`returns null`).
+ * - Preserves 100% of existing Store, `/api/dsh-sora/prompt-stash/*` HTTP
+ *   contracts, RootFS Helper invariants, two-phase transactional rollback, and
+ *   keep / pop / append restore semantics (auto-stashing non-empty current
+ *   composer drafts before replacement in keep/pop modes).
+ * - Disables "Stash Current" whenever the active composer draft is empty and
+ *   avoids duplicate highlighted primary buttons in the empty state.
+ * - Complies with VDI zero-wide-blur shadows and `html[data-motion="off"]`.
  *
  * @module @dsh-sora/dsh-prompt-stash/client
  */
@@ -47,11 +46,15 @@ declare const __dshRequire: ((id: string) => unknown) | undefined
 export const inject = ['slots', 'locale']
 export const SLOT_NAME = 'conversation.input.overlay'
 export const PLUGIN_SLOT_ID = 'dsh-sora-prompt-stash'
+export const PROMPT_STASH_TAB_ID = 'dsh-sora:prompt-stash'
+export const PROMPT_STASH_TAB_KIND = 'prompt-stash'
+export const RIGHTBAR_TAB_SLOT = 'sidebar.right.pane.tab'
+export const RIGHTBAR_TAB_TITLE_SLOT = 'sidebar.right.pane.tab.title'
 export const LOCALE_NAMESPACE = 'promptStash'
 export const API_ITEMS_URL = './api/dsh-sora/prompt-stash/items'
 export const API_BLOBS_URL = './api/dsh-sora/prompt-stash/blobs'
 export const RESTORE_MODE_STORAGE_KEY = 'dsh-sora.prompt-stash.restoreMode'
-export const DRAWER_WIDTH_PX = 344
+export const PROMPT_STASH_COUNT_EVENT = 'dsh-sora:prompt-stash:count'
 
 export type RestoreMode = 'keep' | 'pop' | 'append'
 
@@ -61,11 +64,7 @@ interface ReactLike {
   useEffect(effect: () => void | (() => void), deps?: readonly unknown[]): void
   useMemo<T>(factory: () => T, deps?: readonly unknown[]): T
   useRef<T>(initial: T): { current: T }
-  useCallback<T extends (...args: never[]) => unknown>(fn: T, deps: readonly unknown[]): T
-}
-
-interface ReactDomLike {
-  createPortal(children: unknown, container: Element): unknown
+  useCallback<T extends (...args: never[]) => unknown>(fn: T, deps?: readonly unknown[]): T
 }
 
 function getReact(): ReactLike {
@@ -75,19 +74,6 @@ function getReact(): ReactLike {
   const g = globalThis as { __DSH_TEST_REACT__?: ReactLike }
   if (g.__DSH_TEST_REACT__) return g.__DSH_TEST_REACT__
   throw new Error('React runtime unavailable outside DSH client bundle')
-}
-
-function getReactDom(): ReactDomLike | null {
-  try {
-    if (typeof __dshRequire === 'function') {
-      const mod = __dshRequire('react-dom') as ReactDomLike | undefined
-      if (mod && typeof mod.createPortal === 'function') return mod
-    }
-  } catch {
-    // fallback
-  }
-  const g = globalThis as { __DSH_TEST_REACT_DOM__?: ReactDomLike }
-  return g.__DSH_TEST_REACT_DOM__ ?? null
 }
 
 interface LocaleServiceLike {
@@ -105,6 +91,25 @@ interface LocaleServiceLike {
 interface SlotRegistryLike {
   inject(slotName: string, factory: () => unknown): unknown
   register(spec: Record<string, unknown>, component: unknown): unknown
+}
+
+interface SidebarRightTabsLike {
+  register(definition: Record<string, unknown>): () => void
+  get?(kind: string): unknown
+}
+
+interface SidebarRightControllerLike {
+  openTab?(kind: string, options?: Record<string, unknown>): void
+  openTabIn?(sessionId: string, kind: string, options?: Record<string, unknown>): void
+  toggleExpanded?(): void
+  isExpanded?(): boolean
+  active?(): { readonly id: string; readonly kind: string } | undefined
+  hide?(tabId: string): void
+  close?(tabId: string): void
+  readonly mounted?: {
+    getSnapshot?(): string | undefined
+    subscribe?(listener: () => void): () => void
+  }
 }
 
 interface ComposerAttachmentLike {
@@ -164,137 +169,15 @@ interface OverlaySlotProps {
   readonly addFiles?: (files: readonly File[]) => string | null
 }
 
-export interface RightbarHostElementsLike {
-  readonly host: HTMLElement | null
-  readonly target: HTMLElement | null
-}
-
-/**
- * Observe the rightbar host/target AND the stable parent layout container via
- * lightweight `childList` observation so when the host element itself is
- * replaced or recreated by its parent container, stale observers detach and
- * rebind cleanly to the newly mounted host (M2).
- */
-export function observeRightbarHostLayout(options: {
-  readonly findElements: () => RightbarHostElementsLike
-  readonly nodeTouchesRightbar: (node: Node) => boolean
-  readonly onLayoutChange: () => void
-  readonly MutationObserverCtor?: typeof MutationObserver
-  readonly ResizeObserverCtor?: typeof ResizeObserver
-  readonly fallbackRoot?: Node | null
-}): () => void {
-  const MOCtor = options.MutationObserverCtor
-    ?? (typeof MutationObserver !== 'undefined' ? MutationObserver : undefined)
-  const ROCtor = options.ResizeObserverCtor
-    ?? (typeof ResizeObserver !== 'undefined' ? ResizeObserver : undefined)
-
-  let observedHost: HTMLElement | null = null
-  let observedParent: HTMLElement | null = null
-  let observedTarget: HTMLElement | null = null
-  const ro = ROCtor ? new ROCtor(options.onLayoutChange) : null
-
-  const attrFilter = ['style', 'data-rightbar-collapsed', 'data-sidebar-right-open', 'class']
-
-  const bindObservers = () => {
-    const { host, target } = options.findElements()
-    const parent = host?.parentElement ?? null
-    if (
-      host === observedHost
-      && target === observedTarget
-      && parent === observedParent
-      && observedHost !== null
-    ) {
-      return
-    }
-    mo?.disconnect()
-    ro?.disconnect()
-    observedHost = host
-    observedParent = parent
-    observedTarget = target
-    if (host) {
-      mo?.observe(host, {
-        attributes: true,
-        childList: true,
-        subtree: false,
-        attributeFilter: attrFilter,
-      })
-      if (parent && parent !== host) {
-        // Lightweight shallow childList observer on the stable parent layout
-        // container catches whole-host replacement or unmount/remount.
-        mo?.observe(parent, {
-          childList: true,
-          subtree: false,
-        })
-      }
-      if (target && target !== host) {
-        mo?.observe(target, {
-          attributes: true,
-          subtree: false,
-          attributeFilter: attrFilter,
-        })
-      }
-      ro?.observe(host)
-      if (target && target !== host) {
-        ro?.observe(target)
-      }
-    } else {
-      const rootNode = options.fallbackRoot !== undefined
-        ? options.fallbackRoot
-        : (typeof document !== 'undefined' ? document.body : null)
-      if (rootNode) {
-        mo?.observe(rootNode, {
-          childList: true,
-          subtree: true,
-        })
+interface RightbarTabSlotProps {
+  readonly sessionId?: string
+  readonly useTabInfo?: () => {
+    readonly tab?: {
+      readonly id?: string
+      readonly actions?: {
+        close?(): void
       }
     }
-  }
-
-  const mo = MOCtor
-    ? new MOCtor((records) => {
-        if (!observedHost) {
-          const found = records.some((rec) =>
-            Array.from(rec.addedNodes).some(options.nodeTouchesRightbar),
-          )
-          if (!found) return
-          bindObservers()
-          options.onLayoutChange()
-          return
-        }
-        if (observedHost && !observedHost.isConnected) {
-          bindObservers()
-          options.onLayoutChange()
-          return
-        }
-        const relevant = records.some((rec) => {
-          if (rec.type === 'attributes') return true
-          if (observedParent && rec.target === observedParent) {
-            for (const n of rec.removedNodes) {
-              if (n === observedHost || options.nodeTouchesRightbar(n)) return true
-            }
-            for (const n of rec.addedNodes) {
-              if (options.nodeTouchesRightbar(n)) return true
-            }
-            return false
-          }
-          for (const n of rec.addedNodes) {
-            if (options.nodeTouchesRightbar(n)) return true
-          }
-          for (const n of rec.removedNodes) {
-            if (options.nodeTouchesRightbar(n)) return true
-          }
-          return false
-        })
-        if (!relevant) return
-        bindObservers()
-        options.onLayoutChange()
-      })
-    : null
-
-  bindObservers()
-  return () => {
-    mo?.disconnect()
-    ro?.disconnect()
   }
 }
 
@@ -302,7 +185,16 @@ export interface PromptStashClientContext {
   readonly locale?: LocaleServiceLike
   readonly slots?: SlotRegistryLike
   readonly reflect?: { get?(name: string): unknown }
+  readonly get?: (name: string) => unknown
+  readonly inject?: (deps: readonly string[], callback: (scoped: PromptStashClientContext) => (() => void) | void) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
+  readonly sidebarRightTabs?: SidebarRightTabsLike
+  readonly sidebarRight?: SidebarRightControllerLike
+}
+
+export interface PromptStashCountService {
+  getCount(): number
+  subscribe(listener: () => void): () => void
 }
 
 function safeGetService<T>(ctx: PromptStashClientContext, serviceName: string): T | undefined {
@@ -314,7 +206,15 @@ function safeGetService<T>(ctx: PromptStashClientContext, serviceName: string): 
   } catch {
     // ignore Cordis reflect error
   }
-  if (!ctx.reflect) {
+  try {
+    if (typeof ctx.get === 'function') {
+      const val = ctx.get(serviceName)
+      if (val !== undefined) return val as T
+    }
+  } catch {
+    // ignore Cordis proxy error
+  }
+  if (!ctx.reflect && !ctx.get) {
     return (ctx as unknown as Record<string, unknown>)[serviceName] as T | undefined
   }
   return undefined
@@ -390,6 +290,19 @@ function textStartsWithCommandToken(text: string, token: string): boolean {
   )
 }
 
+export function hasLiveDraftContent(
+  snapshot: PromptStashDraftSnapshot | undefined,
+  attachmentIds: readonly string[] | undefined,
+): boolean {
+  if (attachmentIds && attachmentIds.length > 0) return true
+  if (!snapshot) return false
+  if (snapshot.text.trim().length > 0) return true
+  if (snapshot.references && snapshot.references.length > 0) return true
+  if (snapshot.quotes && snapshot.quotes.length > 0) return true
+  if (snapshot.command?.token?.trim()) return true
+  return false
+}
+
 /**
  * Losslessly merge an incoming `DraftSnapshot` onto a non-empty current
  * `DraftSnapshot`, separating with a blank line (`\n\n`), preserving any
@@ -418,8 +331,6 @@ export function mergeDraftSnapshots(
   const incomingToken = incoming.command?.token?.trim() ?? ''
   const mergedQuotes = [...curQuotes, ...(incoming.quotes ?? [])]
 
-  // If current has no text, no references, and no command (e.g., quotes only),
-  // incoming occupies offset 0 so DSH's leading-command claim semantics stay intact.
   if (curText.length === 0 && curRefs.length === 0 && curCommandToken.length === 0) {
     let nextText = incoming.text
     let prefixShift = 0
@@ -440,9 +351,6 @@ export function mergeDraftSnapshots(
     }
   }
 
-  // Current already has leading content or a leading command; attaching incoming.command
-  // at offset 0 would overwrite current's prefix in DSH's restoreCommand(). Preserve
-  // incoming's command token explicitly at the head of the appended segment instead.
   let incomingSegment = incoming.text
   let incomingPrefixShift = 0
   if (incomingToken && !textStartsWithCommandToken(incoming.text, incomingToken)) {
@@ -464,18 +372,6 @@ export function mergeDraftSnapshots(
     ...(current?.command ? { command: current.command } : {}),
     ...(mergedQuotes.length > 0 ? { quotes: mergedQuotes } : {}),
   }
-}
-
-export function computeEarRightOffsetPx(
-  rightbarRect: { readonly left: number; readonly width: number } | null | undefined,
-  viewportWidth: number,
-  rightbarCollapsed: boolean = false,
-): number {
-  if (rightbarCollapsed || !rightbarRect || !Number.isFinite(viewportWidth) || viewportWidth <= 0) return 0
-  if (rightbarRect.width > 0 && rightbarRect.left > 0 && rightbarRect.left < viewportWidth) {
-    return Math.max(0, Math.round(viewportWidth - rightbarRect.left))
-  }
-  return 0
 }
 
 function loadSavedRestoreMode(): RestoreMode {
@@ -545,6 +441,32 @@ function pasteFilesFallback(files: readonly File[]): boolean {
   }
 }
 
+function restoreFocusAfterClose(preferredTrigger?: HTMLElement | null): void {
+  if (typeof document === 'undefined') return
+  const focusLater = () => {
+    try {
+      if (
+        preferredTrigger
+        && preferredTrigger.isConnected
+        && preferredTrigger.closest('[aria-hidden="true"], [hidden]') === null
+      ) {
+        preferredTrigger.focus({ preventScroll: true })
+        return
+      }
+      const composer = document.querySelector<HTMLElement>(
+        '[data-composer-card] [contenteditable="true"], [data-composer-seat] [contenteditable="true"]',
+      )
+      if (composer && composer.isConnected) {
+        composer.focus({ preventScroll: true })
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+  if (typeof queueMicrotask === 'function') queueMicrotask(focusLater)
+  else focusLater()
+}
+
 export interface RestoreTransactionDeps {
   readonly item: PromptStashItem
   readonly restoreMode: RestoreMode
@@ -556,19 +478,24 @@ export interface RestoreTransactionDeps {
   readonly slotProps?: Pick<OverlaySlotProps, 'inputActions' | 'addFiles' | 'removeAttachment'>
   readonly fetchImpl?: typeof fetch
   readonly pasteFallback?: (files: readonly File[]) => boolean
+  readonly autoStashCurrent?: () => Promise<PromptStashItem | null>
 }
 
 /**
  * Two-phase transactional prompt restore:
  * - Stage 1 (read-only): fetch & assemble every attachment blob before mutating the composer.
- *   Any fetch failure aborts cleanly without touching the current draft (preventing duplicate text on retry).
- * - Stage 2 (rollback-safe): register attachments and apply draft snapshot; on any composer rejection
- *   or error, release newly created attachments and restore the original draft snapshot.
- * - Stage 3 (pop-only): delete the stashed item only after Stage 1 and Stage 2 both succeed.
+ *   Any fetch failure aborts cleanly without touching the current draft.
+ * - Stage 1.5 (keep/pop non-empty overwrite protection): when `restoreMode !== 'append'`,
+ *   composer currently holds draft text/refs/quotes/command/attachments, and `autoStashCurrent`
+ *   is provided, auto-stash the existing composer draft first before replacing it.
+ * - Stage 2 (rollback-safe): register attachments and apply draft snapshot; on any composer
+ *   rejection or error, release newly created attachments, re-attach any cleared previous
+ *   attachments, and restore the original draft snapshot.
+ * - Stage 3 (pop-only): delete the stashed item only after Stages 1–2 succeed.
  */
 export async function restorePromptStashItemTransactionally(
   deps: RestoreTransactionDeps,
-): Promise<{ readonly popped: boolean }> {
+): Promise<{ readonly popped: boolean; readonly autoStashedItem?: PromptStashItem | null }> {
   const {
     item,
     restoreMode,
@@ -580,6 +507,7 @@ export async function restorePromptStashItemTransactionally(
     slotProps,
     fetchImpl = fetch,
     pasteFallback = pasteFilesFallback,
+    autoStashCurrent,
   } = deps
 
   // Stage 1: Fetch all attachment blobs BEFORE modifying composer draft or attachments.
@@ -596,7 +524,7 @@ export async function restorePromptStashItemTransactionally(
     files.push(new File([buf], att.name, { type: att.mimeType || 'application/octet-stream' }))
   }
 
-  // Stage 2: Capture pre-change composer snapshot and apply attachments + draft with full rollback.
+  // Stage 2 prep: Capture pre-change composer snapshot + existing attachment IDs.
   const targetSnapshot: PromptStashDraftSnapshot = item.draftSnapshot ?? {
     text: item.text,
     references: [],
@@ -613,17 +541,26 @@ export async function restorePromptStashItemTransactionally(
       ? { quotes: curRawSnapshot.quotes.map((q) => ({ ...q })) }
       : {}),
   }
+  const prevAttachmentIds = [...(inputState?.attachmentIds ?? [])]
 
   const curHasContent = prevDraftSnapshot.text.length > 0
     || prevDraftSnapshot.references.length > 0
     || (prevDraftSnapshot.quotes?.length ?? 0) > 0
     || Boolean(prevDraftSnapshot.command?.token?.trim())
+  const curHasAny = curHasContent || prevAttachmentIds.length > 0
   const targetHasContent = targetSnapshot.text.length > 0
     || targetSnapshot.references.length > 0
     || (targetSnapshot.quotes?.length ?? 0) > 0
     || Boolean(targetSnapshot.command?.token?.trim())
 
-  const applyDraft = (draft: PromptStashDraftSnapshot): void => {
+  // Stage 1.5: Auto-stash existing non-empty composer draft before replacing in keep/pop modes.
+  let autoStashedItem: PromptStashItem | null = null
+  const shouldReplaceWithAutoStash = restoreMode !== 'append' && curHasAny && typeof autoStashCurrent === 'function'
+  if (shouldReplaceWithAutoStash) {
+    autoStashedItem = await autoStashCurrent()
+  }
+
+  const applyDraft = (draft: PromptStashDraftSnapshot | string): void => {
     if (shell?.setDraft) {
       shell.setDraft(draft)
     } else {
@@ -632,19 +569,24 @@ export async function restorePromptStashItemTransactionally(
     slotProps?.inputActions?.persistDraft?.()
   }
 
+  const removeAttachmentById = (id: string): void => {
+    if (shell?.removeAttachment) {
+      shell.removeAttachment(id)
+    } else if (slotProps?.removeAttachment) {
+      slotProps.removeAttachment(id)
+    } else {
+      slotProps?.inputActions?.removeAttachment?.(id)
+    }
+  }
+
   let createdDrafts: readonly ComposerAttachmentLike[] = []
   let attachedDraftIds: readonly string[] = []
+  let removedPrevAttachmentIds: string[] = []
   let draftApplied = false
 
   const rollback = (): void => {
     for (const id of attachedDraftIds) {
-      if (shell?.removeAttachment) {
-        shell.removeAttachment(id)
-      } else if (slotProps?.removeAttachment) {
-        slotProps.removeAttachment(id)
-      } else {
-        slotProps?.inputActions?.removeAttachment?.(id)
-      }
+      removeAttachmentById(id)
     }
     if (createdDrafts.length > 0) {
       if (typeof conversation?.releaseDraftAttachments === 'function') {
@@ -653,6 +595,13 @@ export async function restorePromptStashItemTransactionally(
         for (const d of createdDrafts) {
           conversation?.releaseDraftAttachment?.(d.id)
         }
+      }
+    }
+    if (removedPrevAttachmentIds.length > 0) {
+      if (shell?.addAttachments) {
+        shell.addAttachments(removedPrevAttachmentIds)
+      } else {
+        slotProps?.inputActions?.addAttachments?.(removedPrevAttachmentIds)
       }
     }
     if (draftApplied) {
@@ -665,6 +614,13 @@ export async function restorePromptStashItemTransactionally(
   }
 
   try {
+    if (shouldReplaceWithAutoStash && prevAttachmentIds.length > 0) {
+      for (const id of prevAttachmentIds) {
+        removeAttachmentById(id)
+        removedPrevAttachmentIds.push(id)
+      }
+    }
+
     if (files.length > 0) {
       if (sessionId && typeof conversation?.createDrafts === 'function') {
         const ordinary = sessions?.binding?.(sessionId)?.session?.getSnapshot?.()?.subagent === null
@@ -687,12 +643,20 @@ export async function restorePromptStashItemTransactionally(
       }
     }
 
-    if (targetHasContent) {
+    if (shouldReplaceWithAutoStash) {
+      applyDraft(targetHasContent ? targetSnapshot : '')
+      draftApplied = true
+    } else if (targetHasContent) {
       const nextDraft = (curHasContent || restoreMode === 'append')
         ? mergeDraftSnapshots(prevDraftSnapshot, targetSnapshot)
         : targetSnapshot
       applyDraft(nextDraft)
       draftApplied = true
+    }
+
+    // Release replaced old draft attachments only after Stage 2 fully commits.
+    for (const id of removedPrevAttachmentIds) {
+      conversation?.releaseDraftAttachment?.(id)
     }
   } catch (err) {
     rollback()
@@ -705,87 +669,44 @@ export async function restorePromptStashItemTransactionally(
       method: 'DELETE',
       credentials: 'same-origin',
     })
-    return { popped: delResp.ok }
+    return { popped: delResp.ok, ...(autoStashedItem !== null ? { autoStashedItem } : {}) }
   }
-  return { popped: false }
+  return { popped: false, ...(autoStashedItem !== null ? { autoStashedItem } : {}) }
 }
 
 const STYLE_ID = 'dsh-sora-prompt-stash-styles'
 const PROMPT_STASH_CSS = `
-.dsh-ps-ear {
-  position: fixed;
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 44;
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  width: 28px;
-  min-height: 60px;
-  padding: 9px 4px;
-  border-radius: 10px 0 0 10px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
-  border-right: 0;
-  background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, #ffffff));
-  color: var(--dsw-alias-label-secondary, #71717a);
-  box-shadow: -3px 2px 12px rgba(0, 0, 0, 0.08);
-  cursor: pointer;
-  user-select: none;
-  transition: background 0.14s ease, color 0.14s ease, width 0.14s ease, right 0.18s ease;
-}
-.dsh-ps-ear:hover {
-  width: 32px;
-  color: var(--dsw-alias-label-primary, #18181b);
-  background: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, #f4f4f5));
-}
-.dsh-ps-ear-badge {
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
-  border-radius: 999px;
-  background: var(--dsw-alias-state-business-primary, #2b5ce6);
-  color: var(--dsw-alias-label-on-color, #ffffff);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 16px;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
-}
-.dsh-ps-drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: ${DRAWER_WIDTH_PX}px;
-  max-width: calc(100vw - 16px);
-  z-index: 46;
+.dsh-ps-pane {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
   overflow: hidden;
-  background: var(--dsw-alias-bg-layer-1, var(--dsw-alias-bg-base, #ffffff));
+  background: var(--dsw-alias-bg-base, #ffffff);
   color: var(--dsw-alias-label-primary, #18181b);
-  border-left: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
-  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.14);
   font-size: 12.5px;
   user-select: none;
 }
-[data-windows-titlebar] .dsh-ps-drawer {
-  top: var(--dsh-windows-titlebar-height, 0px);
-}
-.dsh-ps-drawer *,
-.dsh-ps-drawer *::before,
-.dsh-ps-drawer *::after {
+.dsh-ps-pane *,
+.dsh-ps-pane *::before,
+.dsh-ps-pane *::after {
   box-sizing: border-box;
+}
+.dsh-ps-tab-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .dsh-ps-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 12px 12px 10px 14px;
+  padding: 10px 12px;
   border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
   flex-shrink: 0;
   min-width: 0;
@@ -838,12 +759,13 @@ const PROMPT_STASH_CSS = `
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 .dsh-ps-btn:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12));
 }
 .dsh-ps-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 .dsh-ps-btn-primary {
@@ -854,6 +776,12 @@ const PROMPT_STASH_CSS = `
 .dsh-ps-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
   background: var(--dsw-alias-state-business-primary, #2b5ce6);
+}
+.dsh-ps-btn-primary:disabled {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14));
+  color: var(--dsw-alias-label-tertiary, #71717a);
+  border-color: var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  opacity: 0.72;
 }
 .dsh-ps-btn-icon {
   width: 27px;
@@ -913,13 +841,13 @@ const PROMPT_STASH_CSS = `
   gap: 10px;
 }
 .dsh-ps-empty-icon {
-  width: 48px;
-  height: 48px;
-  border-radius: 13px;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.1));
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.08));
   color: var(--dsw-alias-label-secondary, #71717a);
   border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
 }
@@ -954,7 +882,7 @@ const PROMPT_STASH_CSS = `
   padding: 10px;
   border-radius: 10px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.26));
-  background: var(--dsw-alias-bg-base, transparent);
+  background: var(--dsw-alias-bg-layer-1, transparent);
   width: 100%;
   max-width: 100%;
   overflow: hidden;
@@ -967,7 +895,7 @@ const PROMPT_STASH_CSS = `
   padding: 7px 9px;
   border-radius: 7px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
-  background: var(--dsw-alias-bg-layer-1, transparent);
+  background: var(--dsw-alias-bg-base, transparent);
   color: inherit;
   font-size: 12px;
   font-family: inherit;
@@ -989,8 +917,8 @@ const PROMPT_STASH_CSS = `
   padding: 11px 12px;
   border-radius: 10px;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
-  background: var(--dsw-alias-bg-base, rgba(128,128,128,0.03));
-  transition: border-color 0.14s ease;
+  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.03));
+  transition: border-color 120ms ease;
 }
 .dsh-ps-card:hover {
   border-color: var(--dsw-alias-border-l3, rgba(128,128,128,0.38));
@@ -1152,6 +1080,18 @@ const PROMPT_STASH_CSS = `
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+html[data-motion="off"] .dsh-ps-pane,
+html[data-motion="off"] .dsh-ps-pane * {
+  transition: none !important;
+  animation: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dsh-ps-pane,
+  .dsh-ps-pane * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
 `
 
 function ensureStyles(doc: Document | undefined): void {
@@ -1174,7 +1114,7 @@ function StackedPaperIcon(React: ReactLike, size: number = 16): unknown {
       viewBox: '0 0 18 18',
       fill: 'none',
       stroke: 'currentColor',
-      strokeWidth: 1.5,
+      strokeWidth: 1.55,
       strokeLinecap: 'round',
       strokeLinejoin: 'round',
       'aria-hidden': 'true',
@@ -1186,7 +1126,7 @@ function StackedPaperIcon(React: ReactLike, size: number = 16): unknown {
   )
 }
 
-interface LiveComposer {
+export interface LiveComposer {
   sessionId?: string
   snapshot: PromptStashDraftSnapshot
   ids: readonly string[]
@@ -1203,7 +1143,7 @@ export async function stashComposer(read: () => LiveComposer, fetchImpl = fetch)
   if (ids.length !== resolvedAttachments.length || ids.some((id, i) => id !== resolvedAttachments[i]?.id)) {
     throw new Error('Draft attachments are unavailable')
   }
-  if (!snapshot.text.trim() && !snapshot.references?.length && !snapshot.quotes?.length && !ids.length) return null
+  if (!hasLiveDraftContent(snapshot, ids)) return null
 
   const uploadedAttachments: PromptStashAttachment[] = []
   for (const att of resolvedAttachments) {
@@ -1244,270 +1184,428 @@ export async function stashComposer(read: () => LiveComposer, fetchImpl = fetch)
   }
 
   const current = read()
-  if (current.sessionId === start.sessionId && JSON.stringify(current.snapshot) === fingerprint
-      && JSON.stringify(current.ids) === JSON.stringify(ids)
-      && resolvedAttachments.every((att, i) => current.attachments[i]?.id === att.id && current.attachments[i]?.file === att.file)) {
-    current.clear(uploadedAttachments.map(att => att.id))
+  if (
+    current.sessionId === start.sessionId
+    && JSON.stringify(current.snapshot) === fingerprint
+    && JSON.stringify(current.ids) === JSON.stringify(ids)
+    && resolvedAttachments.every((att, i) => current.attachments[i]?.id === att.id && current.attachments[i]?.file === att.file)
+  ) {
+    current.clear(uploadedAttachments.map((att) => att.id))
   }
   return postData.item
 }
 
-function createPromptStashOverlay(ctx: PromptStashClientContext) {
-  return function PromptStashOverlay(slotProps: OverlaySlotProps): unknown {
-    const React = getReact()
-    const ReactDOM = getReactDom()
-    const locale = detectActiveLocale(ctx.locale)
-    const isMac = isMacPlatform()
+export interface SessionComposerBridgeRecord {
+  readonly sessionId: string
+  readonly hasDraft: boolean
+  readonly inputState?: InputStateSnapshotLike
+  readonly slotProps?: OverlaySlotProps
+  readonly readComposer: () => LiveComposer
+}
 
+export interface PromptStashBridge {
+  setSession(sessionId: string, record: SessionComposerBridgeRecord): void
+  removeSession(sessionId: string, record: SessionComposerBridgeRecord): void
+  getSession(sessionId?: string): SessionComposerBridgeRecord | undefined
+  getItems(): readonly PromptStashItem[]
+  isLoading(): boolean
+  getToast(): string | null
+  setToast(msg: string | null): void
+  setItems(next: readonly PromptStashItem[] | ((prev: readonly PromptStashItem[]) => readonly PromptStashItem[])): void
+  fetchItems(fetchImpl?: typeof fetch): Promise<void>
+  subscribe(listener: () => void): () => void
+  getCount(): number
+  dispose(): void
+}
+
+export function createPromptStashBridge(): PromptStashBridge {
+  const sessions = new Map<string, SessionComposerBridgeRecord>()
+  const listeners = new Set<() => void>()
+  let lastSessionId: string | undefined
+  let items: readonly PromptStashItem[] = []
+  let loading = false
+  let toast: string | null = null
+  let toastTimer: ReturnType<typeof setTimeout> | null = null
+  let lastBroadcastCount = -1
+  let disposed = false
+
+  const emit = () => {
+    if (disposed) return
+    const nextCount = items.length
+    if (nextCount !== lastBroadcastCount) {
+      lastBroadcastCount = nextCount
+      if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+        try {
+          window.dispatchEvent(new CustomEvent(PROMPT_STASH_COUNT_EVENT, { detail: { count: nextCount } }))
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const listener of [...listeners]) {
+      try {
+        listener()
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
+
+  return {
+    setSession(sessionId, record) {
+      if (!sessionId) return
+      const prev = sessions.get(sessionId)
+      sessions.set(sessionId, record)
+      lastSessionId = sessionId
+      if (
+        !prev
+        || prev.hasDraft !== record.hasDraft
+        || prev.inputState?.phase !== record.inputState?.phase
+      ) {
+        emit()
+      }
+    },
+    removeSession(sessionId, record) {
+      if (sessions.get(sessionId) !== record) return
+      sessions.delete(sessionId)
+      if (lastSessionId === sessionId) {
+        const remaining = [...sessions.keys()]
+        lastSessionId = remaining.length > 0 ? remaining[remaining.length - 1] : undefined
+      }
+      emit()
+    },
+    getSession(sessionId) {
+      if (sessionId && sessions.has(sessionId)) return sessions.get(sessionId)
+      if (lastSessionId && sessions.has(lastSessionId)) return sessions.get(lastSessionId)
+      for (const rec of sessions.values()) return rec
+      return undefined
+    },
+    getItems() {
+      return items
+    },
+    isLoading() {
+      return loading
+    },
+    getToast() {
+      return toast
+    },
+    setToast(msg) {
+      toast = msg
+      if (toastTimer !== null) {
+        clearTimeout(toastTimer)
+        toastTimer = null
+      }
+      if (msg !== null && !disposed) {
+        toastTimer = setTimeout(() => {
+          toast = null
+          toastTimer = null
+          emit()
+        }, 2800)
+      }
+      emit()
+    },
+    setItems(next) {
+      items = typeof next === 'function' ? next(items) : next
+      emit()
+    },
+    async fetchItems(fetchImpl = fetch) {
+      if (typeof fetchImpl !== 'function' || disposed) return
+      loading = true
+      emit()
+      try {
+        const resp = await fetchImpl(API_ITEMS_URL, {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { accept: 'application/json' },
+        })
+        if (!resp.ok || disposed) return
+        const data = (await resp.json()) as { ok?: boolean; items?: PromptStashItem[] }
+        if (data?.ok && Array.isArray(data.items) && !disposed) {
+          items = data.items
+        }
+      } catch {
+        // non-fatal
+      } finally {
+        loading = false
+        emit()
+      }
+    },
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+    getCount() {
+      return items.length
+    },
+    dispose() {
+      disposed = true
+      if (toastTimer !== null) {
+        clearTimeout(toastTimer)
+        toastTimer = null
+      }
+      sessions.clear()
+      listeners.clear()
+    },
+  }
+}
+
+function resolveComposerServices(ctx: PromptStashClientContext, sessionId?: string) {
+  const conversation = safeGetService<ConversationServiceLike>(ctx, 'conversation')
+  const sessions = safeGetService<SessionsServiceLike>(ctx, 'sessions')
+  let shell: SessionInputShellLike | undefined
+  if (sessionId && conversation?.input?.for && sessions?.scope) {
+    try {
+      shell = conversation.input.for(sessions.scope(sessionId))
+    } catch {
+      shell = undefined
+    }
+  }
+  return { conversation, sessions, shell }
+}
+
+function createComposerOverlayBridge(ctx: PromptStashClientContext, bridge: PromptStashBridge) {
+  /**
+   * UI-less bridge mounted in `conversation.input.overlay` (`scope: 'session'`).
+   * Renders strictly `null` while exposing live Composer draft/attachments/refs/
+   * commands to the native rightbar tab.
+   */
+  return function PromptStashComposerBridge(slotProps: OverlaySlotProps): unknown {
+    const React = getReact()
     const sessionId = slotProps?.sessionId
     const inputState = typeof slotProps?.useInput === 'function'
       ? slotProps.useInput((s) => s)
       : undefined
 
-    const [open, setOpen] = React.useState(false)
-    const [items, setItems] = React.useState<readonly PromptStashItem[]>([])
-    const [loading, setLoading] = React.useState(false)
+    const mountedRef = React.useRef(true)
+    const slotPropsRef = React.useRef(slotProps)
+    slotPropsRef.current = slotProps
+    const inputStateRef = React.useRef(inputState)
+    inputStateRef.current = inputState
+
+    const readComposer = React.useCallback((): LiveComposer => {
+      const latestSlot = slotPropsRef.current
+      const latestInput = inputStateRef.current
+      const sid = latestSlot?.sessionId
+      const { conversation, shell } = resolveComposerServices(ctx, sid)
+      const ids = latestInput?.attachmentIds ?? []
+      const resolve = latestSlot?.resolveDraftAttachments ?? conversation?.resolveDraftAttachments?.bind(conversation)
+      return {
+        sessionId: sid,
+        snapshot: shell?.draftSnapshot ?? {
+          text: latestInput?.draft ?? '',
+          references: latestInput?.occurrences ?? [],
+        },
+        ids,
+        attachments: ids.length && resolve ? resolve(ids) : [],
+        clear(uploaded) {
+          if (!mountedRef.current) return
+          if (shell?.setDraft) shell.setDraft('')
+          else latestSlot?.inputActions?.setDraft?.('')
+          for (const id of uploaded) {
+            if (shell?.removeAttachment) shell.removeAttachment(id)
+            else latestSlot?.removeAttachment?.(id)
+            conversation?.releaseDraftAttachment?.(id)
+          }
+          latestSlot?.inputActions?.persistDraft?.()
+        },
+      }
+    }, [])
+
+    const liveDraftSnapshot = React.useMemo(() => {
+      const { shell } = resolveComposerServices(ctx, sessionId)
+      return shell?.draftSnapshot ?? {
+        text: inputState?.draft ?? '',
+        references: inputState?.occurrences ?? [],
+      }
+    }, [sessionId, inputState?.draft, inputState?.occurrences])
+
+    const hasDraft = hasLiveDraftContent(liveDraftSnapshot, inputState?.attachmentIds)
+
+    const recordRef = React.useRef<SessionComposerBridgeRecord | null>(null)
+    const latestRecord = React.useMemo<SessionComposerBridgeRecord | null>(
+      () => (sessionId
+        ? {
+            sessionId,
+            hasDraft,
+            inputState,
+            slotProps,
+            readComposer,
+          }
+        : null),
+      [sessionId, hasDraft, inputState, slotProps, readComposer],
+    )
+
+    React.useEffect(() => {
+      mountedRef.current = true
+      if (!sessionId || !latestRecord) return
+      recordRef.current = latestRecord
+      bridge.setSession(sessionId, latestRecord)
+    }, [sessionId, latestRecord])
+
+    React.useEffect(() => {
+      return () => {
+        mountedRef.current = false
+        if (sessionId && recordRef.current) {
+          bridge.removeSession(sessionId, recordRef.current)
+        }
+      }
+    }, [sessionId])
+
+    return null
+  }
+}
+
+function createPromptStashPane(
+  ctx: PromptStashClientContext,
+  bridge: PromptStashBridge,
+  getSidebarRight: () => SidebarRightControllerLike | undefined,
+  getLastTrigger: () => HTMLElement | null,
+) {
+  return function PromptStashPane(tabProps: RightbarTabSlotProps): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+    const isMac = isMacPlatform()
+
+    const tabInfo = typeof tabProps?.useTabInfo === 'function' ? tabProps.useTabInfo() : undefined
+    const sidebarRight = getSidebarRight()
+    const sessionId = tabProps?.sessionId
+      ?? (typeof sidebarRight?.mounted?.getSnapshot === 'function' ? sidebarRight.mounted.getSnapshot() : undefined)
+
+    const [, setTick] = React.useState(0)
     const [stashing, setStashing] = React.useState(false)
     const [restoringId, setRestoringId] = React.useState<string | null>(null)
     const [restoreMode, setRestoreMode] = React.useState<RestoreMode>(() => loadSavedRestoreMode())
     const [searchQuery, setSearchQuery] = React.useState('')
-    const [toast, setToast] = React.useState<string | null>(null)
     const [creatingNew, setCreatingNew] = React.useState(false)
     const [newTitle, setNewTitle] = React.useState('')
     const [newText, setNewText] = React.useState('')
     const [editingId, setEditingId] = React.useState<string | null>(null)
     const [editTitle, setEditTitle] = React.useState('')
     const [editText, setEditText] = React.useState('')
-    const [earRightPx, setEarRightPx] = React.useState(0)
-
-    const toastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
-    const showToast = React.useCallback((msg: string) => {
-      setToast(msg)
-      if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current)
-      toastTimerRef.current = setTimeout(() => {
-        setToast(null)
-        toastTimerRef.current = null
-      }, 2800)
-    }, [])
-
-    const resolveServices = () => {
-      const conversation = safeGetService<ConversationServiceLike>(ctx, 'conversation')
-      const sessions = safeGetService<SessionsServiceLike>(ctx, 'sessions')
-      let shell: SessionInputShellLike | undefined
-      if (sessionId && conversation?.input?.for && sessions?.scope) {
-        try {
-          shell = conversation.input.for(sessions.scope(sessionId))
-        } catch {
-          shell = undefined
-        }
-      }
-      return { conversation, sessions, shell }
-    }
-
-    const fetchItems = React.useCallback(async () => {
-      setLoading(true)
-      try {
-        const resp = await fetch(API_ITEMS_URL, {
-          method: 'GET',
-          credentials: 'same-origin',
-          headers: { accept: 'application/json' },
-        })
-        if (!resp.ok) return
-        const data = (await resp.json()) as { ok?: boolean; items?: PromptStashItem[] }
-        if (data?.ok && Array.isArray(data.items)) {
-          setItems(data.items)
-        }
-      } catch {
-        // non-fatal
-      } finally {
-        setLoading(false)
-      }
-    }, [])
 
     React.useEffect(() => {
       ensureStyles(typeof document !== 'undefined' ? document : undefined)
-      void fetchItems()
+      const unsub = bridge.subscribe(() => setTick((n) => n + 1))
+      void bridge.fetchItems()
       return () => {
-        if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current)
-      }
-    }, [fetchItems])
-
-    // Track main conversation column's right boundary so ear tab stays anchored
-    // flush against the right-sidebar divider when right sidebar is open (D4).
-    React.useEffect(() => {
-      if (typeof window === 'undefined' || typeof document === 'undefined') return
-      const RIGHTBAR_SELECTOR =
-        '[data-side="rightbar"], [data-rightbar-collapsed], [data-sidebar-right-open], [data-sidebar-right-panel]'
-
-      const findRightbarElements = (): { host: HTMLElement | null; target: HTMLElement | null } => {
-        const divider = document.querySelector<HTMLElement>('[data-side="rightbar"]')
-        const collapsed = document.querySelector<HTMLElement>('[data-rightbar-collapsed]')
-        const panel =
-          document.querySelector<HTMLElement>('[data-sidebar-right-open]')
-          ?? document.querySelector<HTMLElement>('[data-sidebar-right-panel]')
-        const target = divider ?? panel ?? collapsed
-        const host = collapsed ?? target?.parentElement ?? target ?? null
-        return { host, target }
-      }
-
-      const measure = () => {
-        const collapsed = document.querySelector('[data-rightbar-collapsed]') !== null
-        if (collapsed) {
-          setEarRightPx((prev) => (prev === 0 ? prev : 0))
-          return
-        }
-        const divider = document.querySelector<HTMLElement>('[data-side="rightbar"]')
-        const candidate =
-          divider
-          ?? document.querySelector<HTMLElement>('[data-sidebar-right-open]')
-          ?? document.querySelector<HTMLElement>('[data-sidebar-right-panel]')
-        let rect: { readonly left: number; readonly width: number } | null = null
-        if (candidate) {
-          const style = window.getComputedStyle(candidate)
-          if (style.display !== 'none' && style.visibility !== 'hidden') {
-            const r = candidate.getBoundingClientRect()
-            if (r.height > 0 && (divider !== null || r.width > 4)) {
-              rect = { left: r.left, width: Math.max(r.width, 1) }
-            }
-          }
-        }
-        const nextOffset = computeEarRightOffsetPx(rect, window.innerWidth, false)
-        setEarRightPx((prev) => (prev === nextOffset ? prev : nextOffset))
-      }
-
-      let rafId: number | null = null
-      const scheduleMeasure = () => {
-        if (rafId !== null) return
-        rafId = requestAnimationFrame(() => {
-          rafId = null
-          measure()
-        })
-      }
-
-      const nodeTouchesRightbar = (node: Node): boolean => {
-        if (node.nodeType !== 1) return false
-        const el = node as Element
-        return Boolean(el.matches?.(RIGHTBAR_SELECTOR) || el.querySelector?.(RIGHTBAR_SELECTOR))
-      }
-
-      const cleanup = observeRightbarHostLayout({
-        findElements: findRightbarElements,
-        nodeTouchesRightbar,
-        onLayoutChange: scheduleMeasure,
-      })
-
-      measure()
-      window.addEventListener('resize', scheduleMeasure)
-      return () => {
-        window.removeEventListener('resize', scheduleMeasure)
-        cleanup()
-        if (rafId !== null) cancelAnimationFrame(rafId)
+        unsub()
       }
     }, [])
 
-    const readComposer = (): LiveComposer => {
-      const { conversation, shell } = resolveServices()
-      const ids = inputState?.attachmentIds ?? []
-      const resolve = slotProps?.resolveDraftAttachments ?? conversation?.resolveDraftAttachments?.bind(conversation)
+    const items = bridge.getItems()
+    const loading = bridge.isLoading()
+    const toast = bridge.getToast()
+    const sessionBridge = bridge.getSession(sessionId)
+
+    const liveComposerForDraftCheck = React.useMemo(() => {
+      if (sessionBridge) {
+        return {
+          hasDraft: sessionBridge.hasDraft,
+          inputState: sessionBridge.inputState,
+        }
+      }
+      const { shell } = resolveComposerServices(ctx, sessionId)
+      return {
+        hasDraft: hasLiveDraftContent(shell?.draftSnapshot, undefined),
+        inputState: undefined,
+      }
+    }, [sessionBridge, sessionId])
+
+    const hasComposerDraft = liveComposerForDraftCheck.hasDraft
+
+    const readActiveComposer = React.useCallback((): LiveComposer => {
+      const activeBridge = bridge.getSession(sessionId)
+      if (activeBridge) return activeBridge.readComposer()
+      const { shell } = resolveComposerServices(ctx, sessionId)
       return {
         sessionId,
-        snapshot: shell?.draftSnapshot ?? { text: inputState?.draft ?? '', references: inputState?.occurrences ?? [] },
-        ids,
-        attachments: ids.length && resolve ? resolve(ids) : [],
-        clear(uploaded) {
-          if (shell?.setDraft) shell.setDraft('')
-          else slotProps?.inputActions?.setDraft?.('')
-          for (const id of uploaded) {
-            if (shell?.removeAttachment) shell.removeAttachment(id)
-            else slotProps?.removeAttachment?.(id)
-            conversation?.releaseDraftAttachment?.(id)
-          }
-          slotProps?.inputActions?.persistDraft?.()
+        snapshot: shell?.draftSnapshot ?? { text: '', references: [] },
+        ids: [],
+        attachments: [],
+        clear() {
+          shell?.setDraft?.('')
+          shell?.persistCurrentDraft?.()
         },
       }
-    }
-    const composerRef = React.useRef(readComposer)
-    composerRef.current = readComposer
-    const mounted = React.useRef(true)
-    React.useEffect(() => {
-      mounted.current = true
-      return () => { mounted.current = false }
-    }, [])
+    }, [sessionId])
 
     const handleStashCurrent = React.useCallback(async () => {
       if (stashing) return
       setStashing(true)
       try {
-        const item = await stashComposer(() => {
-          const live = composerRef.current()
-          return mounted.current ? live : { ...live, clear() {} }
-        })
+        const item = await stashComposer(readActiveComposer)
         if (!item) {
-          showToast(t(locale, 'toast.stashedEmpty'))
+          bridge.setToast(t(locale, 'toast.stashedEmpty'))
           return
         }
-        setItems(prev => [item, ...prev.filter(it => it.id !== item.id)])
-        setOpen(true)
-        showToast(t(locale, 'toast.stashed'))
+        bridge.setItems((prev) => [item, ...prev.filter((it) => it.id !== item.id)])
+        bridge.setToast(t(locale, 'toast.stashed'))
       } catch (err) {
-        showToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+        bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
         setStashing(false)
       }
-    }, [stashing, inputState, locale, sessionId, showToast, slotProps])
+    }, [stashing, readActiveComposer, locale])
 
-    const stashCurrentRef = React.useRef(handleStashCurrent)
-    stashCurrentRef.current = handleStashCurrent
-
-    // Global keyboard shortcut listener (e.code === 'KeyS', skip IME composing)
-    React.useEffect(() => {
-      if (typeof window === 'undefined') return
-      const onKeyDown = (e: KeyboardEvent) => {
-        const action = matchPromptStashShortcut(e, isMac)
-        if (!action) return
-        e.preventDefault()
-        e.stopPropagation()
-        if (action === 'toggle') {
-          setOpen((prev) => !prev)
-        } else if (action === 'stash') {
-          void stashCurrentRef.current()
-        }
+    const handleCloseTab = React.useCallback(() => {
+      const sr = getSidebarRight()
+      const tabId = tabInfo?.tab?.id
+      if (sr && tabId && typeof sr.hide === 'function') {
+        sr.hide(tabId)
+      } else if (sr && typeof sr.toggleExpanded === 'function' && sr.isExpanded?.()) {
+        sr.toggleExpanded()
+      } else if (typeof tabInfo?.tab?.actions?.close === 'function') {
+        tabInfo.tab.actions.close()
       }
-      window.addEventListener('keydown', onKeyDown, true)
-      return () => {
-        window.removeEventListener('keydown', onKeyDown, true)
-      }
-    }, [isMac])
+      restoreFocusAfterClose(getLastTrigger())
+    }, [tabInfo])
 
     const handleRestoreItem = async (item: PromptStashItem) => {
       if (restoringId !== null) return
+      const activeBridge = bridge.getSession(sessionId)
+      const inputState = activeBridge?.inputState
       if (!canRestoreInPhase(inputState?.phase)) {
-        showToast(t(locale, 'toast.restoreBlocked'))
+        bridge.setToast(t(locale, 'toast.restoreBlocked'))
         return
       }
       setRestoringId(item.id)
       try {
-        const { conversation, sessions, shell } = resolveServices()
-        const { popped } = await restorePromptStashItemTransactionally({
+        const targetSid = activeBridge?.sessionId ?? sessionId
+        const { conversation, sessions, shell } = resolveComposerServices(ctx, targetSid)
+        const { popped, autoStashedItem } = await restorePromptStashItemTransactionally({
           item,
           restoreMode,
-          sessionId,
+          sessionId: targetSid,
           inputState,
           shell,
           conversation,
           sessions,
-          slotProps,
+          slotProps: activeBridge?.slotProps,
+          autoStashCurrent: async () =>
+            stashComposer(() => {
+              const live = readActiveComposer()
+              return { ...live, clear() {} }
+            }),
         })
+        if (autoStashedItem) {
+          bridge.setItems((prev) => [autoStashedItem, ...prev.filter((it) => it.id !== autoStashedItem.id)])
+        }
         if (restoreMode === 'pop') {
           if (popped) {
-            setItems((prev) => prev.filter((it) => it.id !== item.id))
+            bridge.setItems((prev) => prev.filter((it) => it.id !== item.id))
           }
-          showToast(t(locale, 'toast.restoredPopped'))
+          bridge.setToast(
+            t(locale, autoStashedItem ? 'toast.restoredPoppedAutoStashed' : 'toast.restoredPopped'),
+          )
         } else {
-          showToast(t(locale, 'toast.restored'))
+          bridge.setToast(
+            t(locale, autoStashedItem ? 'toast.restoredAutoStashed' : 'toast.restored'),
+          )
         }
       } catch (err) {
-        showToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+        bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
         setRestoringId(null)
       }
@@ -1529,13 +1627,13 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
         if (!resp.ok || !data?.ok || !data.item) {
           throw new Error(data?.error ?? `HTTP ${resp.status}`)
         }
-        setItems((prev) => [data.item!, ...prev])
+        bridge.setItems((prev) => [data.item!, ...prev])
         setNewTitle('')
         setNewText('')
         setCreatingNew(false)
-        showToast(t(locale, 'toast.created'))
+        bridge.setToast(t(locale, 'toast.created'))
       } catch (err) {
-        showToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+        bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
       }
     }
 
@@ -1554,11 +1652,11 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
         if (!resp.ok || !data?.ok || !data.item) {
           throw new Error(data?.error ?? `HTTP ${resp.status}`)
         }
-        setItems((prev) => prev.map((it) => (it.id === item.id ? data.item! : it)))
+        bridge.setItems((prev) => prev.map((it) => (it.id === item.id ? data.item! : it)))
         setEditingId(null)
-        showToast(t(locale, 'toast.saved'))
+        bridge.setToast(t(locale, 'toast.saved'))
       } catch (err) {
-        showToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+        bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
       }
     }
 
@@ -1569,11 +1667,11 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
           credentials: 'same-origin',
         })
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-        setItems((prev) => prev.filter((it) => it.id !== id))
+        bridge.setItems((prev) => prev.filter((it) => it.id !== id))
         if (editingId === id) setEditingId(null)
-        showToast(t(locale, 'toast.deleted'))
+        bridge.setToast(t(locale, 'toast.deleted'))
       } catch (err) {
-        showToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+        bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
       }
     }
 
@@ -1582,9 +1680,9 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
         if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(item.text || item.title)
         }
-        showToast(t(locale, 'toast.copied'))
+        bridge.setToast(t(locale, 'toast.copied'))
       } catch (err) {
-        showToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+        bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
       }
     }
 
@@ -1598,146 +1696,208 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
       )
     }, [items, searchQuery])
 
-    const portalContent = React.createElement(
-      'div',
-      { 'data-prompt-stash-root': 'true' },
-      // Ear tab (always anchored to main column right edge when drawer is closed)
-      !open
-        ? React.createElement(
+    return React.createElement(
+      'section',
+      {
+        className: 'dsh-ps-pane',
+        'data-prompt-stash-pane': 'true',
+        'aria-label': t(locale, 'drawer.title'),
+      },
+      // Header
+      React.createElement(
+        'div',
+        { className: 'dsh-ps-header' },
+        React.createElement(
+          'div',
+          { className: 'dsh-ps-title-wrap' },
+          StackedPaperIcon(React, 15),
+          React.createElement('h3', { className: 'dsh-ps-title' }, t(locale, 'drawer.title')),
+          items.length > 0
+            ? React.createElement('span', { className: 'dsh-ps-count' }, String(items.length))
+            : null,
+        ),
+        React.createElement(
+          'div',
+          { className: 'dsh-ps-head-actions' },
+          React.createElement(
             'button',
             {
               type: 'button',
-              className: 'dsh-ps-ear',
-              'data-prompt-stash-ear': 'true',
-              'aria-label': t(locale, 'drawer.earLabel'),
-              title: t(locale, 'drawer.earLabel'),
-              style: { right: `${earRightPx}px` },
-              onClick: () => setOpen(true),
+              className: 'dsh-ps-btn dsh-ps-btn-primary',
+              'data-prompt-stash-capture': 'true',
+              disabled: stashing || !hasComposerDraft,
+              title: !hasComposerDraft ? t(locale, 'drawer.stashEmptyHint') : t(locale, 'drawer.stashCurrent'),
+              onClick: () => void handleStashCurrent(),
             },
-            StackedPaperIcon(React, 15),
-            items.length > 0
-              ? React.createElement('span', { className: 'dsh-ps-ear-badge' }, String(items.length))
-              : null,
+            stashing ? t(locale, 'drawer.stashing') : t(locale, 'drawer.stashCurrent'),
+          ),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-ps-btn dsh-ps-btn-icon',
+              'data-prompt-stash-new': 'true',
+              title: t(locale, 'drawer.newDraftTitle'),
+              'aria-label': t(locale, 'drawer.newDraft'),
+              onClick: () => setCreatingNew((v) => !v),
+            },
+            '+',
+          ),
+          React.createElement(
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-ps-btn dsh-ps-btn-icon',
+              'data-prompt-stash-close': 'true',
+              title: t(locale, 'drawer.closeLabel'),
+              'aria-label': t(locale, 'drawer.closeLabel'),
+              onClick: handleCloseTab,
+            },
+            '›',
+          ),
+        ),
+      ),
+
+      // Search + D3 Restore mode bar
+      items.length > 0
+        ? React.createElement(
+            'div',
+            { className: 'dsh-ps-subbar' },
+            React.createElement('input', {
+              type: 'text',
+              className: 'dsh-ps-search',
+              value: searchQuery,
+              placeholder: t(locale, 'drawer.searchPlaceholder'),
+              'aria-label': t(locale, 'drawer.searchPlaceholder'),
+              onChange: (e: Event) => setSearchQuery((e.target as HTMLInputElement).value),
+            }),
+            React.createElement(
+              'select',
+              {
+                className: 'dsh-ps-mode-select',
+                value: restoreMode,
+                'aria-label': t(locale, 'drawer.restoreModeLabel'),
+                'data-prompt-stash-restore-mode': 'true',
+                onChange: (e: Event) => {
+                  const next = (e.target as HTMLSelectElement).value as RestoreMode
+                  setRestoreMode(next)
+                  saveRestoreMode(next)
+                },
+              },
+              React.createElement('option', { value: 'keep' }, t(locale, 'drawer.restoreMode.keep')),
+              React.createElement('option', { value: 'pop' }, t(locale, 'drawer.restoreMode.pop')),
+              React.createElement('option', { value: 'append' }, t(locale, 'drawer.restoreMode.append')),
+            ),
           )
         : null,
 
-      // Slide-out drawer (344px, D4 overlays right sidebar slot without unmounting it)
-      open
-        ? React.createElement(
-            'aside',
-            {
-              className: 'dsh-ps-drawer',
-              'data-prompt-stash-drawer': 'true',
-              'aria-label': t(locale, 'drawer.title'),
-            },
-            // Header
-            React.createElement(
+      // Body
+      React.createElement(
+        'div',
+        { className: 'dsh-ps-body' },
+        creatingNew
+          ? React.createElement(
               'div',
-              { className: 'dsh-ps-header' },
+              { className: 'dsh-ps-composer-form', 'data-prompt-stash-new-form': 'true' },
+              React.createElement('input', {
+                type: 'text',
+                className: 'dsh-ps-input',
+                value: newTitle,
+                placeholder: t(locale, 'card.titlePlaceholder'),
+                onChange: (e: Event) => setNewTitle((e.target as HTMLInputElement).value),
+              }),
+              React.createElement('textarea', {
+                className: 'dsh-ps-textarea',
+                value: newText,
+                placeholder: t(locale, 'card.textPlaceholder'),
+                onChange: (e: Event) => setNewText((e.target as HTMLTextAreaElement).value),
+              }),
               React.createElement(
                 'div',
-                { className: 'dsh-ps-title-wrap' },
-                StackedPaperIcon(React, 15),
-                React.createElement('h3', { className: 'dsh-ps-title' }, t(locale, 'drawer.title')),
-                items.length > 0
-                  ? React.createElement('span', { className: 'dsh-ps-count' }, String(items.length))
-                  : null,
-              ),
-              React.createElement(
-                'div',
-                { className: 'dsh-ps-head-actions' },
+                { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ps-btn',
+                    onClick: () => {
+                      setCreatingNew(false)
+                      setNewTitle('')
+                      setNewText('')
+                    },
+                  },
+                  t(locale, 'card.cancel'),
+                ),
                 React.createElement(
                   'button',
                   {
                     type: 'button',
                     className: 'dsh-ps-btn dsh-ps-btn-primary',
-                    'data-prompt-stash-capture': 'true',
-                    disabled: stashing,
-                    onClick: () => void handleStashCurrent(),
+                    disabled: !newText.trim(),
+                    onClick: () => void handleCreateManual(),
                   },
-                  stashing ? t(locale, 'drawer.stashing') : t(locale, 'drawer.stashCurrent'),
-                ),
-                React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-ps-btn dsh-ps-btn-icon',
-                    'data-prompt-stash-new': 'true',
-                    title: t(locale, 'drawer.newDraftTitle'),
-                    'aria-label': t(locale, 'drawer.newDraft'),
-                    onClick: () => setCreatingNew((v) => !v),
-                  },
-                  '+',
-                ),
-                React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-ps-btn dsh-ps-btn-icon',
-                    'data-prompt-stash-close': 'true',
-                    title: t(locale, 'drawer.closeLabel'),
-                    'aria-label': t(locale, 'drawer.closeLabel'),
-                    onClick: () => setOpen(false),
-                  },
-                  '›',
+                  t(locale, 'card.save'),
                 ),
               ),
-            ),
+            )
+          : null,
 
-            // Search + D3 Restore mode bar
-            items.length > 0
-              ? React.createElement(
-                  'div',
-                  { className: 'dsh-ps-subbar' },
-                  React.createElement('input', {
-                    type: 'text',
-                    className: 'dsh-ps-search',
-                    value: searchQuery,
-                    placeholder: t(locale, 'drawer.searchPlaceholder'),
-                    'aria-label': t(locale, 'drawer.searchPlaceholder'),
-                    onChange: (e: Event) => setSearchQuery((e.target as HTMLInputElement).value),
-                  }),
-                  React.createElement(
-                    'select',
-                    {
-                      className: 'dsh-ps-mode-select',
-                      value: restoreMode,
-                      'aria-label': t(locale, 'drawer.restoreModeLabel'),
-                      'data-prompt-stash-restore-mode': 'true',
-                      onChange: (e: Event) => {
-                        const next = (e.target as HTMLSelectElement).value as RestoreMode
-                        setRestoreMode(next)
-                        saveRestoreMode(next)
-                      },
-                    },
-                    React.createElement('option', { value: 'keep' }, t(locale, 'drawer.restoreMode.keep')),
-                    React.createElement('option', { value: 'pop' }, t(locale, 'drawer.restoreMode.pop')),
-                    React.createElement('option', { value: 'append' }, t(locale, 'drawer.restoreMode.append')),
-                  ),
-                )
-              : null,
-
-            // Drawer body
-            React.createElement(
+        // Empty state (single restrained secondary CTA; no duplicate highlighted stash button)
+        items.length === 0 && !loading
+          ? React.createElement(
               'div',
-              { className: 'dsh-ps-body' },
-              // Inline manual new draft form
-              creatingNew
-                ? React.createElement(
+              { className: 'dsh-ps-empty', 'data-prompt-stash-empty': 'true' },
+              React.createElement(
+                'div',
+                { className: 'dsh-ps-empty-icon' },
+                StackedPaperIcon(React, 22),
+              ),
+              React.createElement('div', { className: 'dsh-ps-empty-title' }, t(locale, 'drawer.emptyTitle')),
+              React.createElement('div', { className: 'dsh-ps-empty-desc' }, t(locale, 'drawer.emptyDesc')),
+              React.createElement(
+                'div',
+                { className: 'dsh-ps-empty-actions' },
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ps-btn',
+                    'data-prompt-stash-empty-new': 'true',
+                    onClick: () => setCreatingNew(true),
+                  },
+                  t(locale, 'drawer.emptyNewBtn'),
+                ),
+              ),
+            )
+          : filteredItems.length === 0 && items.length > 0
+            ? React.createElement(
+                'div',
+                { className: 'dsh-ps-empty' },
+                React.createElement('div', { className: 'dsh-ps-empty-desc' }, t(locale, 'drawer.noMatch')),
+              )
+            : filteredItems.map((item) => {
+                const isEditing = editingId === item.id
+                const images = item.attachments.filter((a) => a.kind === 'image')
+                const files = item.attachments.filter((a) => a.kind !== 'image')
+                const refs = item.draftSnapshot?.references ?? []
+                const metaSummary = buildItemMetaSummary(locale, item)
+
+                if (isEditing) {
+                  return React.createElement(
                     'div',
-                    { className: 'dsh-ps-composer-form', 'data-prompt-stash-new-form': 'true' },
+                    { key: item.id, className: 'dsh-ps-composer-form', 'data-prompt-stash-card': item.id },
                     React.createElement('input', {
                       type: 'text',
                       className: 'dsh-ps-input',
-                      value: newTitle,
+                      value: editTitle,
                       placeholder: t(locale, 'card.titlePlaceholder'),
-                      onChange: (e: Event) => setNewTitle((e.target as HTMLInputElement).value),
+                      onChange: (e: Event) => setEditTitle((e.target as HTMLInputElement).value),
                     }),
                     React.createElement('textarea', {
                       className: 'dsh-ps-textarea',
-                      value: newText,
+                      value: editText,
                       placeholder: t(locale, 'card.textPlaceholder'),
-                      onChange: (e: Event) => setNewText((e.target as HTMLTextAreaElement).value),
+                      onChange: (e: Event) => setEditText((e.target as HTMLTextAreaElement).value),
                     }),
                     React.createElement(
                       'div',
@@ -1747,11 +1907,7 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
                         {
                           type: 'button',
                           className: 'dsh-ps-btn',
-                          onClick: () => {
-                            setCreatingNew(false)
-                            setNewTitle('')
-                            setNewText('')
-                          },
+                          onClick: () => setEditingId(null),
                         },
                         t(locale, 'card.cancel'),
                       ),
@@ -1760,259 +1916,177 @@ function createPromptStashOverlay(ctx: PromptStashClientContext) {
                         {
                           type: 'button',
                           className: 'dsh-ps-btn dsh-ps-btn-primary',
-                          disabled: !newText.trim(),
-                          onClick: () => void handleCreateManual(),
+                          onClick: () => void handleSaveEdit(item),
                         },
                         t(locale, 'card.save'),
                       ),
                     ),
                   )
-                : null,
+                }
 
-              // Empty state or cards
-              items.length === 0 && !loading
-                ? React.createElement(
+                return React.createElement(
+                  'article',
+                  { key: item.id, className: 'dsh-ps-card', 'data-prompt-stash-card': item.id },
+                  React.createElement(
                     'div',
-                    { className: 'dsh-ps-empty', 'data-prompt-stash-empty': 'true' },
+                    { className: 'dsh-ps-card-head' },
                     React.createElement(
                       'div',
-                      { className: 'dsh-ps-empty-icon' },
-                      StackedPaperIcon(React, 22),
+                      { className: 'dsh-ps-card-title', title: item.title },
+                      item.title,
                     ),
-                    React.createElement('div', { className: 'dsh-ps-empty-title' }, t(locale, 'drawer.emptyTitle')),
-                    React.createElement('div', { className: 'dsh-ps-empty-desc' }, t(locale, 'drawer.emptyDesc')),
                     React.createElement(
-                      'div',
-                      { className: 'dsh-ps-empty-actions' },
-                      React.createElement(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dsh-ps-btn dsh-ps-btn-primary',
-                          disabled: stashing,
-                          onClick: () => void handleStashCurrent(),
-                        },
-                        t(locale, 'drawer.emptyStashBtn'),
-                      ),
-                      React.createElement(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dsh-ps-btn',
-                          onClick: () => setCreatingNew(true),
-                        },
-                        t(locale, 'drawer.emptyNewBtn'),
-                      ),
+                      'span',
+                      { className: 'dsh-ps-card-age', title: item.updatedAt },
+                      formatAge(locale, item.updatedAt),
                     ),
-                  )
-                : filteredItems.length === 0 && items.length > 0
-                  ? React.createElement(
-                      'div',
-                      { className: 'dsh-ps-empty' },
-                      React.createElement('div', { className: 'dsh-ps-empty-desc' }, t(locale, 'drawer.noMatch')),
-                    )
-                  : filteredItems.map((item) => {
-                      const isEditing = editingId === item.id
-                      const images = item.attachments.filter((a) => a.kind === 'image')
-                      const files = item.attachments.filter((a) => a.kind !== 'image')
-                      const refs = item.draftSnapshot?.references ?? []
-                      const metaSummary = buildItemMetaSummary(locale, item)
-
-                      if (isEditing) {
-                        return React.createElement(
-                          'div',
-                          { key: item.id, className: 'dsh-ps-composer-form', 'data-prompt-stash-card': item.id },
-                          React.createElement('input', {
-                            type: 'text',
-                            className: 'dsh-ps-input',
-                            value: editTitle,
-                            placeholder: t(locale, 'card.titlePlaceholder'),
-                            onChange: (e: Event) => setEditTitle((e.target as HTMLInputElement).value),
+                  ),
+                  item.text.trim().length > 0
+                    ? React.createElement('p', { className: 'dsh-ps-card-preview' }, item.text)
+                    : null,
+                  images.length > 0
+                    ? React.createElement(
+                        'div',
+                        { className: 'dsh-ps-thumbs' },
+                        ...images.map((img) =>
+                          React.createElement('img', {
+                            key: `${img.id}-${img.sha256}`,
+                            className: 'dsh-ps-thumb',
+                            src: `${API_BLOBS_URL}/${encodeURIComponent(img.sha256)}`,
+                            alt: img.name,
+                            title: img.name,
+                            loading: 'lazy',
                           }),
-                          React.createElement('textarea', {
-                            className: 'dsh-ps-textarea',
-                            value: editText,
-                            placeholder: t(locale, 'card.textPlaceholder'),
-                            onChange: (e: Event) => setEditText((e.target as HTMLTextAreaElement).value),
-                          }),
-                          React.createElement(
-                            'div',
-                            { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
-                            React.createElement(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'dsh-ps-btn',
-                                onClick: () => setEditingId(null),
-                              },
-                              t(locale, 'card.cancel'),
-                            ),
-                            React.createElement(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'dsh-ps-btn dsh-ps-btn-primary',
-                                onClick: () => void handleSaveEdit(item),
-                              },
-                              t(locale, 'card.save'),
-                            ),
-                          ),
-                        )
-                      }
-
-                      return React.createElement(
-                        'article',
-                        { key: item.id, className: 'dsh-ps-card', 'data-prompt-stash-card': item.id },
-                        // Row 1: Header (Title + relative age)
-                        React.createElement(
-                          'div',
-                          { className: 'dsh-ps-card-head' },
-                          React.createElement(
-                            'div',
-                            { className: 'dsh-ps-card-title', title: item.title },
-                            item.title,
-                          ),
+                        ),
+                      )
+                    : null,
+                  files.length > 0 || refs.length > 0
+                    ? React.createElement(
+                        'div',
+                        { className: 'dsh-ps-chips' },
+                        ...files.map((f) =>
                           React.createElement(
                             'span',
-                            { className: 'dsh-ps-card-age', title: item.updatedAt },
-                            formatAge(locale, item.updatedAt),
+                            { key: `${f.id}-${f.sha256}`, className: 'dsh-ps-chip', title: f.name },
+                            React.createElement('span', { className: 'dsh-ps-chip-label' }, f.name),
                           ),
                         ),
-
-                        // Row 2: Body preview (3-line clamp, zero horizontal overflow)
-                        item.text.trim().length > 0
-                          ? React.createElement('p', { className: 'dsh-ps-card-preview' }, item.text)
-                          : null,
-
-                        // Row 3a: Image thumbnails strip
-                        images.length > 0
-                          ? React.createElement(
-                              'div',
-                              { className: 'dsh-ps-thumbs' },
-                              ...images.map((img) =>
-                                React.createElement('img', {
-                                  key: `${img.id}-${img.sha256}`,
-                                  className: 'dsh-ps-thumb',
-                                  src: `${API_BLOBS_URL}/${encodeURIComponent(img.sha256)}`,
-                                  alt: img.name,
-                                  title: img.name,
-                                  loading: 'lazy',
-                                }),
-                              ),
-                            )
-                          : null,
-
-                        // Row 3b: File & @reference chips (each strictly bounded max-width: 100%)
-                        files.length > 0 || refs.length > 0
-                          ? React.createElement(
-                              'div',
-                              { className: 'dsh-ps-chips' },
-                              ...files.map((f) =>
-                                React.createElement(
-                                  'span',
-                                  { key: `${f.id}-${f.sha256}`, className: 'dsh-ps-chip', title: f.name },
-                                  React.createElement('span', { className: 'dsh-ps-chip-label' }, f.name),
-                                ),
-                              ),
-                              ...refs.slice(0, 6).map((r, idx) =>
-                                React.createElement(
-                                  'span',
-                                  { key: `${r.ref}-${idx}`, className: 'dsh-ps-chip', title: r.clipboardText },
-                                  React.createElement('span', { className: 'dsh-ps-chip-label' }, `@${r.label}`),
-                                ),
-                              ),
-                            )
-                          : null,
-
-                        // Row 3c: Dedicated attachment/ref summary line (never shares row with buttons!)
-                        metaSummary
-                          ? React.createElement('div', { className: 'dsh-ps-card-meta', title: metaSummary }, metaSummary)
-                          : null,
-
-                        // Row 4: Dedicated action footer (Insert primary button + compact tools)
-                        React.createElement(
-                          'div',
-                          { className: 'dsh-ps-card-actions' },
+                        ...refs.slice(0, 6).map((r, idx) =>
                           React.createElement(
-                            'button',
-                            {
-                              type: 'button',
-                              className: 'dsh-ps-btn dsh-ps-btn-primary',
-                              'data-prompt-stash-insert': item.id,
-                              disabled: restoringId === item.id,
-                              onClick: () => void handleRestoreItem(item),
-                            },
-                            restoringId === item.id ? t(locale, 'card.inserting') : t(locale, 'card.insert'),
-                          ),
-                          React.createElement(
-                            'div',
-                            { className: 'dsh-ps-card-tools' },
-                            React.createElement(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'dsh-ps-tool-btn',
-                                'data-prompt-stash-edit': item.id,
-                                onClick: () => {
-                                  setEditingId(item.id)
-                                  setEditTitle(item.title)
-                                  setEditText(item.text)
-                                },
-                              },
-                              t(locale, 'card.edit'),
-                            ),
-                            React.createElement(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'dsh-ps-tool-btn',
-                                'data-prompt-stash-copy': item.id,
-                                onClick: () => void handleCopyItem(item),
-                              },
-                              t(locale, 'card.copy'),
-                            ),
-                            React.createElement(
-                              'button',
-                              {
-                                type: 'button',
-                                className: 'dsh-ps-tool-btn dsh-ps-tool-btn-danger',
-                                'data-prompt-stash-delete': item.id,
-                                onClick: () => void handleDeleteItem(item.id),
-                              },
-                              t(locale, 'card.delete'),
-                            ),
+                            'span',
+                            { key: `${r.ref}-${idx}`, className: 'dsh-ps-chip', title: r.clipboardText },
+                            React.createElement('span', { className: 'dsh-ps-chip-label' }, `@${r.label}`),
                           ),
                         ),
                       )
-                    }),
-            ),
+                    : null,
+                  metaSummary
+                    ? React.createElement('div', { className: 'dsh-ps-card-meta', title: metaSummary }, metaSummary)
+                    : null,
+                  React.createElement(
+                    'div',
+                    { className: 'dsh-ps-card-actions' },
+                    React.createElement(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-ps-btn dsh-ps-btn-primary',
+                        'data-prompt-stash-insert': item.id,
+                        disabled: restoringId === item.id,
+                        onClick: () => void handleRestoreItem(item),
+                      },
+                      restoringId === item.id ? t(locale, 'card.inserting') : t(locale, 'card.insert'),
+                    ),
+                    React.createElement(
+                      'div',
+                      { className: 'dsh-ps-card-tools' },
+                      React.createElement(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dsh-ps-tool-btn',
+                          'data-prompt-stash-edit': item.id,
+                          onClick: () => {
+                            setEditingId(item.id)
+                            setEditTitle(item.title)
+                            setEditText(item.text)
+                          },
+                        },
+                        t(locale, 'card.edit'),
+                      ),
+                      React.createElement(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dsh-ps-tool-btn',
+                          'data-prompt-stash-copy': item.id,
+                          onClick: () => void handleCopyItem(item),
+                        },
+                        t(locale, 'card.copy'),
+                      ),
+                      React.createElement(
+                        'button',
+                        {
+                          type: 'button',
+                          className: 'dsh-ps-tool-btn dsh-ps-tool-btn-danger',
+                          'data-prompt-stash-delete': item.id,
+                          onClick: () => void handleDeleteItem(item.id),
+                        },
+                        t(locale, 'card.delete'),
+                      ),
+                    ),
+                  ),
+                )
+              }),
+      ),
 
-            // Footer with toast + platform-adaptive shortcut hints
-            React.createElement(
-              'div',
-              { className: 'dsh-ps-footer' },
-              toast
-                ? React.createElement('div', { className: 'dsh-ps-toast', role: 'status' }, toast)
-                : null,
-              React.createElement(
-                'div',
-                { className: 'dsh-ps-shortcut-row' },
-                isMac ? t(locale, 'drawer.shortcutMac') : t(locale, 'drawer.shortcutWin'),
-              ),
-            ),
-          )
-        : null,
+      // Footer
+      React.createElement(
+        'div',
+        { className: 'dsh-ps-footer' },
+        toast
+          ? React.createElement('div', { className: 'dsh-ps-toast', role: 'status' }, toast)
+          : null,
+        React.createElement(
+          'div',
+          { className: 'dsh-ps-shortcut-row' },
+          isMac ? t(locale, 'drawer.shortcutMac') : t(locale, 'drawer.shortcutWin'),
+        ),
+      ),
     )
+  }
+}
 
-    if (ReactDOM && typeof document !== 'undefined' && document.body) {
-      return ReactDOM.createPortal(portalContent, document.body)
-    }
-    return portalContent
+function createPromptStashPaneTitle(ctx: PromptStashClientContext) {
+  return function PromptStashPaneTitle(): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+    return React.createElement(
+      'span',
+      { className: 'dsh-ps-tab-title' },
+      StackedPaperIcon(React, 14),
+      t(locale, 'drawer.tabTitle'),
+    )
   }
 }
 
 export function apply(ctx: PromptStashClientContext): void {
-  const registerLocales = () => {
+  const bridge = createPromptStashBridge()
+  let sidebarRightRef: SidebarRightControllerLike | undefined = safeGetService<SidebarRightControllerLike>(
+    ctx,
+    'sidebarRight',
+  )
+  let lastTriggerEl: HTMLElement | null = null
+
+  const runEffect = (fn: () => (() => void) | void, label: string): void => {
+    if (typeof ctx.effect === 'function') {
+      ctx.effect(fn, label)
+    } else {
+      fn()
+    }
+  }
+
+  runEffect(() => {
     const cleanups: Array<() => void> = []
     if (ctx.locale && typeof ctx.locale.register === 'function') {
       const cZh = ctx.locale.register(LOCALE_NAMESPACE, 'zh', { ...PROMPT_STASH_MESSAGES.zh })
@@ -2029,18 +2103,102 @@ export function apply(ctx: PromptStashClientContext): void {
     return () => {
       for (const fn of cleanups) fn()
     }
-  }
+  }, 'dsh-sora-prompt-stash:locales')
 
-  if (typeof ctx.effect === 'function') {
-    ctx.effect(registerLocales, 'dsh-sora-prompt-stash:locales')
-  } else {
-    registerLocales()
-  }
+  // Publish read-only count service for header indicator dot & clean up on dispose
+  runEffect(() => {
+    const g = globalThis as { __DSH_SORA_PROMPT_STASH__?: PromptStashCountService }
+    const prev = g.__DSH_SORA_PROMPT_STASH__
+    const countService: PromptStashCountService = {
+      getCount: () => bridge.getCount(),
+      subscribe: (listener) => bridge.subscribe(listener),
+    }
+    g.__DSH_SORA_PROMPT_STASH__ = countService
+    void bridge.fetchItems()
+    return () => {
+      if (g.__DSH_SORA_PROMPT_STASH__ === countService) {
+        if (prev === undefined) delete g.__DSH_SORA_PROMPT_STASH__
+        else g.__DSH_SORA_PROMPT_STASH__ = prev
+      }
+      bridge.dispose()
+    }
+  }, 'dsh-sora-prompt-stash:bridge-service')
+
+  // Global keyboard shortcuts (e.code === 'KeyS', skip IME composition)
+  runEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    const isMac = isMacPlatform()
+    let shortcutStashing = false
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = matchPromptStashShortcut(e, isMac)
+      if (!action) return
+      const sr = sidebarRightRef ?? safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight')
+      if (!sr) return
+      e.preventDefault()
+      e.stopPropagation()
+
+      if (action === 'toggle') {
+        const expanded = sr.isExpanded?.() === true
+        const activeKind = sr.active?.()?.kind
+        if (expanded && activeKind === PROMPT_STASH_TAB_KIND) {
+          sr.toggleExpanded?.()
+          restoreFocusAfterClose(lastTriggerEl)
+        } else {
+          if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+            lastTriggerEl = document.activeElement
+          }
+          try {
+            sr.openTab?.(PROMPT_STASH_TAB_KIND)
+          } catch {
+            // no mounted session surface
+          }
+        }
+        return
+      }
+
+      if (action === 'stash' && !shortcutStashing) {
+        shortcutStashing = true
+        const locale = detectActiveLocale(ctx.locale)
+        const mountedSid = sr.mounted?.getSnapshot?.()
+        const sessionBridge = bridge.getSession(mountedSid)
+        const reader = sessionBridge?.readComposer
+        ;(async () => {
+          try {
+            if (!reader) {
+              bridge.setToast(t(locale, 'toast.stashedEmpty'))
+              return
+            }
+            const item = await stashComposer(reader)
+            if (!item) {
+              bridge.setToast(t(locale, 'toast.stashedEmpty'))
+              return
+            }
+            bridge.setItems((prev) => [item, ...prev.filter((it) => it.id !== item.id)])
+            bridge.setToast(t(locale, 'toast.stashed'))
+            try {
+              sr.openTab?.(PROMPT_STASH_TAB_KIND)
+            } catch {
+              // non-fatal
+            }
+          } catch (err) {
+            bridge.setToast(t(locale, 'toast.error', { reason: err instanceof Error ? err.message : String(err) }))
+          } finally {
+            shortcutStashing = false
+          }
+        })()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true)
+    }
+  }, 'dsh-sora-prompt-stash:shortcuts')
 
   const slots = ctx.slots
   if (!slots) return
-  const Overlay = createPromptStashOverlay(ctx)
 
+  // 1. UI-less Composer bridge on `conversation.input.overlay`
+  const OverlayBridge = createComposerOverlayBridge(ctx, bridge)
   slots.inject(SLOT_NAME, () =>
     slots.register(
       {
@@ -2049,7 +2207,101 @@ export function apply(ctx: PromptStashClientContext): void {
         order: 20,
         label: () => t(detectActiveLocale(ctx.locale), 'drawer.title'),
       },
-      Overlay,
+      OverlayBridge,
     ),
   )
+
+  // 2. Native Rightbar Tab registration (`sidebarRightTabs` + `sidebar.right.pane.tab`)
+  const Pane = createPromptStashPane(
+    ctx,
+    bridge,
+    () => sidebarRightRef ?? safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight'),
+    () => lastTriggerEl,
+  )
+  const PaneTitle = createPromptStashPaneTitle(ctx)
+
+  const mountRightbarTab = (
+    tabsReg: SidebarRightTabsLike | undefined,
+    rightCtrl: SidebarRightControllerLike | undefined,
+    registerSlots: SlotRegistryLike,
+  ): (() => void) => {
+    const disposers: Array<() => void> = []
+    sidebarRightRef = rightCtrl ?? sidebarRightRef
+
+    if (tabsReg && typeof tabsReg.register === 'function') {
+      try {
+        const already = typeof tabsReg.get === 'function' ? tabsReg.get(PROMPT_STASH_TAB_KIND) : undefined
+        if (!already) {
+          const disposeType = tabsReg.register({
+            id: PROMPT_STASH_TAB_ID,
+            kind: PROMPT_STASH_TAB_KIND,
+            priority: 'extension',
+            title: () => t(detectActiveLocale(ctx.locale), 'drawer.title'),
+            guide: [
+              {
+                id: PROMPT_STASH_TAB_ID,
+                order: 40,
+                title: () => t(detectActiveLocale(ctx.locale), 'drawer.title'),
+                description: () => t(detectActiveLocale(ctx.locale), 'drawer.tabDescription'),
+                icon: (iconProps: { readonly size?: number }) =>
+                  StackedPaperIcon(getReact(), typeof iconProps?.size === 'number' ? iconProps.size : 18),
+              },
+            ],
+          })
+          if (typeof disposeType === 'function') disposers.push(disposeType)
+        }
+      } catch {
+        // Guard against duplicate tab registration during hot reload
+      }
+    }
+
+    const dBody = registerSlots.inject(RIGHTBAR_TAB_SLOT, () =>
+      registerSlots.register(
+        {
+          name: RIGHTBAR_TAB_SLOT,
+          key: PROMPT_STASH_TAB_ID,
+          locale: LOCALE_NAMESPACE,
+        },
+        Pane,
+      ),
+    )
+    if (typeof dBody === 'function') disposers.push(dBody as () => void)
+
+    const dTitle = registerSlots.inject(RIGHTBAR_TAB_TITLE_SLOT, () =>
+      registerSlots.register(
+        {
+          name: RIGHTBAR_TAB_TITLE_SLOT,
+          key: PROMPT_STASH_TAB_ID,
+          locale: LOCALE_NAMESPACE,
+        },
+        PaneTitle,
+      ),
+    )
+    if (typeof dTitle === 'function') disposers.push(dTitle as () => void)
+
+    return () => {
+      if (sidebarRightRef === rightCtrl) sidebarRightRef = undefined
+      for (const dispose of disposers.reverse()) {
+        try {
+          dispose()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['sidebarRightTabs', 'sidebarRight'], (scoped) => {
+      const tabsReg = safeGetService<SidebarRightTabsLike>(scoped, 'sidebarRightTabs')
+      const rightCtrl = safeGetService<SidebarRightControllerLike>(scoped, 'sidebarRight')
+      return mountRightbarTab(tabsReg, rightCtrl, scoped.slots ?? slots)
+    })
+  } else {
+    const tabsReg = safeGetService<SidebarRightTabsLike>(ctx, 'sidebarRightTabs')
+    const rightCtrl = safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight')
+    if (tabsReg || rightCtrl) {
+      runEffect(() => mountRightbarTab(tabsReg, rightCtrl, slots), 'dsh-sora-prompt-stash:rightbar-tab')
+    }
+  }
 }

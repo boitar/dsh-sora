@@ -23,6 +23,9 @@ export interface CapturedRowBox {
 }
 
 export function prefersReducedMotion(): boolean {
+  if (typeof document !== 'undefined' && document.documentElement?.dataset?.motion === 'off') {
+    return true
+  }
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false
   }

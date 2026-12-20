@@ -58,6 +58,7 @@ from build_common import (
     patch_dsh_artifact,
     patch_dsh_mneme_memory_dir,
     patch_entry_customization_visible_pin,
+    patch_layout_three_column_360px,
     patch_llm_pi_ai_package,
     patch_official_bundles_web_template,
     patch_primitives_animated_rows_motion,
@@ -68,6 +69,7 @@ from build_common import (
     patch_settings_general_version_label,
     patch_settings_models_default_reasoning,
     patch_sidebar_panel_prefs,
+    patch_sidebar_right_overlay_mode,
     patch_ui_plugin_manager_offline,
     patch_web_frontend_animated_rows_motion,
     patch_web_frontend_boot_motion,
@@ -1358,6 +1360,22 @@ def build_runtime(
 
     brand_title_patch_results = patch_brand_document_title(dsh_nm, brand_name=overlay_brand_name)
 
+    ui_layout_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-layout") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_layout_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-layout/lib/client.js")
+    layout_three_col_patch_results = [patch_layout_three_column_360px(p) for p in ui_layout_dirs]
+    subprocess.run([str(host_node), "--check", str(ui_layout_dirs[0] / "lib" / "client.js")], check=True)
+
+    ui_sidebar_right_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-sidebar-right") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_sidebar_right_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-sidebar-right/lib/client.js")
+    sidebar_right_overlay_patch_results = [patch_sidebar_right_overlay_mode(p) for p in ui_sidebar_right_dirs]
+    subprocess.run([str(host_node), "--check", str(ui_sidebar_right_dirs[0] / "lib" / "client.js")], check=True)
+
     ui_sidebar_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-sidebar") if (p / "lib" / "client.js").is_file()
     ]
@@ -1552,6 +1570,8 @@ def build_runtime(
         "contextMeterDisplayMode": context_meter_patch_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
         "brandDocumentTitle": brand_title_patch_results,
+        "layoutThreeColumn360px": layout_three_col_patch_results,
+        "sidebarRightOverlayMode": sidebar_right_overlay_patch_results,
         "sidebarPanelPrefs": sidebar_prefs_patch_results,
         "entryCustomizationVisiblePin": entry_custom_patch_results,
         "primitivesFenceLineNumbers": primitives_line_numbers_results,

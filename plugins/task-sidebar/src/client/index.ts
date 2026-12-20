@@ -60,6 +60,8 @@ import {
   type SweepActionKind,
 } from './action-sweep.ts'
 import { ExternalRowSlot } from './external-slot.ts'
+import { registerFleetOverview } from './fleet-overview.ts'
+import { registerHeaderPanelButtons } from './header-panel-buttons.ts'
 import {
   HOVER_CARD_DELAY_MS,
   SessionHoverCard,
@@ -129,20 +131,26 @@ import {
   type UndoEntrySnapshot,
 } from './undo-batch.ts'
 import {
+  ActiveWorkingHoldTracker,
   deriveRowTrailingStatus,
   isWorkingRowVisual,
   loadCollapseState,
+  normalizeDockSections,
   saveCollapseState,
   shouldRecedeRow,
+  toggleDockSection,
+  type DockSectionId,
   type SidebarCollapseState,
   type TrailingStatusDescriptor,
 } from './visual-model.ts'
 
 export { TASK_SIDEBAR_MESSAGES, resolveLocale, t } from './locales.ts'
 export {
+  MAX_PINNED_PANELS,
   SIDEBAR_NAV_SETTINGS_ORDER,
   SIDEBAR_NAV_SETTINGS_SECTION_ID,
   SidebarNavSectionIcon,
+  computeVisiblePinnedIds,
   createSidebarNavSettingsSection,
   movePanelInOrder,
   resolveSidebarPanelPrefsService,
@@ -151,6 +159,48 @@ export {
   type SidebarPanelPrefsService,
   type SidebarPanelPrefsSnapshot,
 } from './sidebar-nav-settings.ts'
+export {
+  HEADER_CORNER_PRIORITY,
+  HEADER_CORNER_SLOT,
+  HEADER_PANEL_DESCRIPTORS,
+  HEADER_PANELS_STYLE_ID,
+  activateHeaderPanel,
+  createHeaderPanelButtonsComponent,
+  readRightbarPresentation,
+  registerHeaderPanelButtons,
+  resolveAvailableHeaderPanels,
+  shouldHideHeaderPanels,
+  type HeaderPanelButtonsContextLike,
+  type HeaderPanelDescriptor,
+  type HeaderPanelKind,
+  type HeaderPanelSlotProps,
+  type SidebarRightControllerLike,
+  type SidebarRightPresentationSnapshot,
+  type SidebarRightTabsRegistryLike,
+} from './header-panel-buttons.ts'
+export {
+  CONVERSATION_STORE_KEY,
+  FLEET_API_URL,
+  FLEET_OVERVIEW_ORDER,
+  FLEET_OVERVIEW_PANEL_ID,
+  FLEET_OVERVIEW_STYLE_ID,
+  FleetNavIcon,
+  computeFleetStats,
+  createFleetOverviewComponent,
+  fetchGlobalFleetOverview,
+  jumpToSessionFleetView,
+  normalizeMemberStatus,
+  registerFleetOverview,
+  selectCandidateRootSessions,
+  type FleetMemberStatus,
+  type FleetMemberSummary,
+  type FleetOverviewContextLike,
+  type FleetOverviewResult,
+  type FleetOverviewSlotProps,
+  type FleetOverviewStats,
+  type FleetSessionSummary,
+  type SessionSnapshotCandidate,
+} from './fleet-overview.ts'
 export {
   BACKOFF_DELAYS_MS,
   IMMEDIATE_CONFLICT_RETRIES,
@@ -190,13 +240,19 @@ export {
   type UndoEntrySnapshot,
 } from './undo-batch.ts'
 export {
+  ActiveWorkingHoldTracker,
   COLLAPSE_STORAGE_KEY,
   DEFAULT_COLLAPSE_STATE,
+  DOCK_SECTION_ORDER,
+  LEGACY_COLLAPSE_STORAGE_KEY,
   deriveRowTrailingStatus,
   isWorkingRowVisual,
   loadCollapseState,
+  normalizeDockSections,
   saveCollapseState,
   shouldRecedeRow,
+  toggleDockSection,
+  type DockSectionId,
   type SidebarCollapseState,
   type TrailingStatusDescriptor,
 } from './visual-model.ts'
@@ -435,7 +491,7 @@ function renderStatusChipIcon(
     return IconSvg(React, 12, ICONS.bell)
   }
   if (desc.kind === 'running') {
-    return IconSvg(React, 12, ICONS.loader, { className: 'dsh-ts-status-spin' })
+    return IconSvg(React, 12, ICONS.loader)
   }
   return null
 }
@@ -551,12 +607,17 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     >(null)
     const [dragOverKey, setDragOverKey] = React.useState<string | null>(null)
 
-    // 7. Refs for DOM motion, ShiftGuard, Working grace, timers, and latest callbacks
+    // 7. Refs for DOM motion, ShiftGuard, Working grace, anti-jump hold, timers, and latest callbacks
+    const rootElRef = React.useRef<HTMLDivElement | null>(null)
     const searchInputRef = React.useRef<HTMLInputElement | null>(null)
     const listElRef = React.useRef<HTMLDivElement | null>(null)
     const shiftGuardRef = React.useRef<RowShiftGuard | null>(null)
     if (!shiftGuardRef.current) {
       shiftGuardRef.current = new RowShiftGuard()
+    }
+    const workingHoldTrackerRef = React.useRef<ActiveWorkingHoldTracker | null>(null)
+    if (!workingHoldTrackerRef.current) {
+      workingHoldTrackerRef.current = new ActiveWorkingHoldTracker()
     }
     const workingGraceRef = React.useRef<WorkingExitGraceTracker | null>(null)
     if (!workingGraceRef.current) {
@@ -578,6 +639,8 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       const controller = syncControllerRef.current
       return () => {
         controller?.dispose()
+        workingGraceRef.current?.clear()
+        workingHoldTrackerRef.current?.clear()
         if (hoverTimerRef.current) clearTimeout(hoverTimerRef.current)
         if (altTimerRef.current) clearTimeout(altTimerRef.current)
       }
@@ -825,16 +888,35 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       const pinnedOrder = new Map<string, number>()
       ;(workspaceSnap.pinnedSessionIds ?? []).forEach((id, idx) => pinnedOrder.set(id, idx))
 
+      const rawSectionById = new Map<string, TaskSectionId>()
+      const eligible: EnrichedSession[] = []
+      let selectedSessionId: string | null = null
+
+      for (const s of enrichedSessions) {
+        if (s.blank) continue
+        if (s.selected) selectedSessionId = s.id
+        if (filterSet.size > 0 && !filterSet.has(s.projectKey)) continue
+        const rawSec: TaskSectionId = sectionOf(s, effectiveMeta[s.id], taskState.prefs, nowMs)
+        rawSectionById.set(s.id, rawSec)
+        eligible.push(s)
+      }
+
+      const heldWorkingIds = workingHoldTrackerRef.current!.resolveHeldSessionIds(
+        rawSectionById,
+        selectedSessionId,
+      )
+
       const pinned: EnrichedSession[] = []
       const active: EnrichedSession[] = []
       const working: EnrichedSession[] = []
       const snoozed: EnrichedSession[] = []
       const settled: EnrichedSession[] = []
 
-      for (const s of enrichedSessions) {
-        if (s.blank) continue
-        if (filterSet.size > 0 && !filterSet.has(s.projectKey)) continue
-        const sec: TaskSectionId = sectionOf(s, effectiveMeta[s.id], taskState.prefs, nowMs)
+      for (const s of eligible) {
+        let sec: TaskSectionId = rawSectionById.get(s.id) ?? 'active'
+        if (sec === 'working' && heldWorkingIds.has(s.id)) {
+          sec = 'active'
+        }
         if (sec === 'archived') continue
         if (sec === 'pinned') pinned.push(s)
         else if (sec === 'active') active.push(s)
@@ -852,6 +934,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         working: sortWorkingSessions(working, sortDirection),
         snoozed: sortSnoozedSessions(snoozed, effectiveMeta, sortDirection),
         settled: sortSettledSessions(settled, effectiveMeta, sortDirection),
+        heldWorkingIds,
       }
     }, [
       enrichedSessions,
@@ -862,6 +945,86 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       nowMs,
       workspaceSnap.pinnedSessionIds,
     ])
+
+    // Mode B search partitioning: preserves dual-zone layout and auto-expands all matching dock rows
+    const trimmedSearchQuery = searchQuery.trim()
+    const modeBSearchBuckets = React.useMemo(() => {
+      if (!trimmedSearchQuery || taskState.prefs.viewMode !== 'status') return null
+
+      const snippetById = new Map<string, string>()
+      let matchedIds: Set<string>
+      if (searchHits !== null) {
+        matchedIds = new Set<string>()
+        for (const hit of searchHits) {
+          matchedIds.add(hit.sessionId)
+          if (hit.snippet) snippetById.set(hit.sessionId, hit.snippet)
+        }
+      } else {
+        const needle = trimmedSearchQuery.toLowerCase()
+        matchedIds = new Set<string>()
+        for (const s of enrichedSessions) {
+          if (s.blank) continue
+          if (
+            s.title.toLowerCase().includes(needle)
+            || s.workspaceTitle.toLowerCase().includes(needle)
+          ) {
+            matchedIds.add(s.id)
+          }
+        }
+      }
+
+      const pinned = partitioned.pinned.filter((s) => matchedIds.has(s.id))
+      const active = partitioned.active.filter((s) => matchedIds.has(s.id))
+      const working = partitioned.working.filter((s) => matchedIds.has(s.id))
+      const snoozed = partitioned.snoozed.filter((s) => matchedIds.has(s.id))
+      const settled = partitioned.settled.filter((s) => matchedIds.has(s.id))
+      const archived = enrichedSessions.filter(
+        (s) => !s.blank && s.archived && matchedIds.has(s.id),
+      )
+
+      return {
+        pinned,
+        active,
+        working,
+        snoozed,
+        settled,
+        archived,
+        snippetById,
+      }
+    }, [trimmedSearchQuery, taskState.prefs.viewMode, searchHits, enrichedSessions, partitioned])
+
+    const dockItemsBySection = React.useMemo(() => {
+      if (modeBSearchBuckets) {
+        return {
+          working: modeBSearchBuckets.working,
+          snoozed: modeBSearchBuckets.snoozed,
+          settled: modeBSearchBuckets.settled,
+        }
+      }
+      return {
+        working: partitioned.working,
+        snoozed: partitioned.snoozed,
+        settled: partitioned.settled,
+      }
+    }, [modeBSearchBuckets, partitioned])
+
+    const dockExpandedBySection = React.useMemo(() => {
+      if (modeBSearchBuckets) {
+        // Search multi-expand: expand every dock group that has at least 1 hit
+        return {
+          working: modeBSearchBuckets.working.length > 0,
+          snoozed: modeBSearchBuckets.snoozed.length > 0,
+          settled: modeBSearchBuckets.settled.length > 0,
+        }
+      }
+      // Normal mutually-exclusive expand (at most 1 expanded, all 3 collapsed by default)
+      const normalizedSec = normalizeDockSections(collapseState.sections)
+      return {
+        working: !normalizedSec.working,
+        snoozed: !normalizedSec.snoozed,
+        settled: !normalizedSec.settled,
+      }
+    }, [modeBSearchBuckets, collapseState.sections])
 
     const attentionCount = React.useMemo(
       () => enrichedSessions.filter((s) => !s.archived && !s.blank && isAttention(s)).length,
@@ -894,7 +1057,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     // 13. Ordered visible session list (for Alt 1–9 keycaps & Sweep lookup)
     const visibleOrderedEntries = React.useMemo(() => {
       const entries: Array<{ session: EnrichedSession; section: TaskSectionId }> = []
-      if (searchQuery.trim()) {
+      if (trimmedSearchQuery && taskState.prefs.viewMode !== 'status') {
         const byId = new Map<string, EnrichedSession>()
         for (const s of enrichedSessions) byId.set(s.id, s)
         for (const hit of searchHits ?? []) {
@@ -906,16 +1069,24 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         return entries
       }
       if (taskState.prefs.viewMode === 'status') {
-        for (const s of partitioned.pinned) entries.push({ session: s, section: 'pinned' })
-        for (const s of partitioned.active) entries.push({ session: s, section: 'active' })
-        if (taskState.prefs.showWorking && !collapseState.sections.working) {
-          for (const s of partitioned.working) entries.push({ session: s, section: 'working' })
+        const upperPinned = modeBSearchBuckets ? modeBSearchBuckets.pinned : partitioned.pinned
+        const upperActive = modeBSearchBuckets ? modeBSearchBuckets.active : partitioned.active
+        for (const s of upperPinned) entries.push({ session: s, section: 'pinned' })
+        for (const s of upperActive) entries.push({ session: s, section: 'active' })
+        if (modeBSearchBuckets) {
+          for (const s of modeBSearchBuckets.archived) entries.push({ session: s, section: 'archived' })
         }
-        if (!collapseState.sections.snoozed) {
-          for (const s of partitioned.snoozed) entries.push({ session: s, section: 'snoozed' })
+        if (dockExpandedBySection.working) {
+          for (const s of dockItemsBySection.working) entries.push({ session: s, section: 'working' })
         }
-        if (!collapseState.sections.settled) {
-          for (const s of partitioned.settled.slice(0, settledVisibleCount)) {
+        if (dockExpandedBySection.snoozed) {
+          for (const s of dockItemsBySection.snoozed) entries.push({ session: s, section: 'snoozed' })
+        }
+        if (dockExpandedBySection.settled) {
+          const settledList = modeBSearchBuckets
+            ? dockItemsBySection.settled
+            : dockItemsBySection.settled.slice(0, settledVisibleCount)
+          for (const s of settledList) {
             entries.push({ session: s, section: 'settled' })
           }
         }
@@ -947,8 +1118,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       }
       return entries
     }, [
-      searchQuery,
+      trimmedSearchQuery,
       searchHits,
+      modeBSearchBuckets,
+      dockExpandedBySection,
+      dockItemsBySection,
       enrichedSessions,
       effectiveMeta,
       taskState.prefs,
@@ -1679,7 +1853,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     }
 
     const focusAdjacentRow = (currentEl: HTMLElement, delta: -1 | 1): void => {
-      const container = listElRef.current
+      const container = rootElRef.current ?? listElRef.current
       if (!container) return
       const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-row-session-id]'))
       const idx = rows.indexOf(currentEl)
@@ -2186,63 +2360,152 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       commitPatch({ prefs: { projectFilter: [...next] } })
     }
 
-    // Mode B sections (working / snoozed / settled collapsible & persisted; settled 10 + 25)
-    const renderModeB = (): unknown => {
-      const hasAny =
-        partitioned.pinned.length > 0 ||
-        partitioned.active.length > 0 ||
-        partitioned.working.length > 0 ||
-        partitioned.snoozed.length > 0 ||
-        partitioned.settled.length > 0
+    // Mode B upper primary scroll area: strictly Pinned + Active (plus archived search hits when searching)
+    const renderModeBUpper = (): unknown => {
+      const upperPinned = modeBSearchBuckets ? modeBSearchBuckets.pinned : partitioned.pinned
+      const upperActive = modeBSearchBuckets ? modeBSearchBuckets.active : partitioned.active
+      const upperArchived = modeBSearchBuckets ? modeBSearchBuckets.archived : []
+      const snippets = modeBSearchBuckets?.snippetById
 
-      if (!hasAny) {
+      const hasUpper = upperPinned.length > 0 || upperActive.length > 0 || upperArchived.length > 0
+      const hasDockHits =
+        dockItemsBySection.working.length > 0
+        || dockItemsBySection.snoozed.length > 0
+        || dockItemsBySection.settled.length > 0
+
+      if (!hasUpper) {
+        if (modeBSearchBuckets) {
+          if (searchLoading && searchHits === null && !hasDockHits) {
+            return React.createElement('div', { className: 'dsh-ts-empty' }, t(locale, 'search.searching'))
+          }
+          if (!hasDockHits) {
+            return React.createElement('div', { className: 'dsh-ts-empty' }, t(locale, 'search.empty'))
+          }
+          return null
+        }
         return React.createElement('div', { className: 'dsh-ts-empty' }, t(locale, 'empty.status'))
       }
 
       const sections: unknown[] = []
-      const pushSection = (
+      const pushUpperSection = (
         key: TaskSectionId,
         labelKey: TaskSidebarLocaleKey,
         items: readonly EnrichedSession[],
-        opts?: { collapsible?: boolean; collapsed?: boolean; onToggle?: () => void; paginate?: boolean },
       ) => {
         if (items.length === 0) return
-        const isCollapsed = Boolean(opts?.collapsed)
-        const visible = opts?.paginate ? items.slice(0, settledVisibleCount) : items
-        const remaining = items.length - visible.length
-
         sections.push(
           React.createElement(
             'div',
             { key: `sec-${key}`, className: 'dsh-ts-section', 'data-task-section': key },
             React.createElement(
               'div',
-              {
-                className: 'dsh-ts-section-head',
-                onClick: opts?.onToggle,
-              },
+              { className: 'dsh-ts-section-head' },
               React.createElement(
                 'span',
                 { className: 'dsh-ts-section-head-left' },
-                opts?.collapsible
-                  ? IconSvg(React, 11, isCollapsed ? ICONS.chevronRight : ICONS.chevronDown)
-                  : null,
                 React.createElement('span', null, t(locale, labelKey)),
               ),
               React.createElement('span', { className: 'dsh-ts-count' }, String(items.length)),
             ),
-            !isCollapsed
+            ...items.map((s) =>
+              renderSessionRow(s, {
+                section: key,
+                showProjectTag: true,
+                snippet: snippets?.get(s.id),
+                showStatusActions: key !== 'archived',
+              }),
+            ),
+          ),
+        )
+      }
+
+      pushUpperSection('pinned', 'section.pinned', upperPinned)
+      pushUpperSection('active', 'section.active', upperActive)
+      if (upperArchived.length > 0) {
+        pushUpperSection('archived', 'section.archived', upperArchived)
+      }
+      return sections
+    }
+
+    // Mode B bottom fixed 3-row sink dock: Working / Snoozed / Settled (always visible even when empty)
+    const renderModeBDock = (): unknown => {
+      const dockConfigs: ReadonlyArray<{
+        readonly key: DockSectionId
+        readonly labelKey: TaskSidebarLocaleKey
+        readonly paginate?: boolean
+      }> = [
+        { key: 'working', labelKey: 'section.working' },
+        { key: 'snoozed', labelKey: 'section.snoozed' },
+        { key: 'settled', labelKey: 'section.settled', paginate: true },
+      ]
+      const snippets = modeBSearchBuckets?.snippetById
+
+      return React.createElement(
+        'div',
+        {
+          className: 'dsh-ts-dock',
+          'data-ts-dock': 'true',
+          'data-dock-search-active': modeBSearchBuckets ? 'true' : 'false',
+          onWheel: (e: WheelEvent) => {
+            // Prevent upstream sidebar createScrollHandoff() from hijacking wheel events inside the 232px dock scroller
+            e.stopPropagation()
+          },
+        },
+        ...dockConfigs.map(({ key, labelKey, paginate }) => {
+          const items = dockItemsBySection[key]
+          const isEmpty = items.length === 0
+          const isExpanded = !isEmpty && dockExpandedBySection[key]
+          const visible = paginate && !modeBSearchBuckets ? items.slice(0, settledVisibleCount) : items
+          const remaining = items.length - visible.length
+
+          return React.createElement(
+            'div',
+            {
+              key: `dock-${key}`,
+              className: 'dsh-ts-dock-group',
+              'data-task-section': key,
+              'data-dock-group': key,
+              'data-empty': isEmpty ? 'true' : 'false',
+              'data-expanded': isExpanded ? 'true' : 'false',
+            },
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-ts-dock-trigger',
+                'data-dock-trigger': key,
+                'data-empty': isEmpty ? 'true' : 'false',
+                'aria-expanded': isExpanded ? 'true' : 'false',
+                onClick: () => {
+                  if (modeBSearchBuckets || isEmpty) return
+                  shiftGuardRef.current?.markUserAction(Date.now())
+                  updateCollapseState((prev) => toggleDockSection(prev, key))
+                },
+              },
+              React.createElement(
+                'span',
+                { className: 'dsh-ts-dock-trigger-left' },
+                IconSvg(React, 11, isExpanded ? ICONS.chevronDown : ICONS.chevronRight),
+                React.createElement('span', null, t(locale, labelKey)),
+              ),
+              React.createElement('span', { className: 'dsh-ts-count' }, String(items.length)),
+            ),
+            isExpanded
               ? React.createElement(
-                  React.Fragment ?? 'div',
-                  null,
+                  'div',
+                  {
+                    className: 'dsh-ts-dock-list',
+                    'data-dock-list': key,
+                  },
                   ...visible.map((s) =>
                     renderSessionRow(s, {
                       section: key,
                       showProjectTag: true,
+                      snippet: snippets?.get(s.id),
                       showStatusActions: true,
                     }),
                   ),
-                  opts?.paginate && remaining > 0
+                  paginate && !modeBSearchBuckets && remaining > 0
                     ? React.createElement(
                         'button',
                         {
@@ -2258,44 +2521,9 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                     : null,
                 )
               : null,
-          ),
-        )
-      }
-
-      pushSection('pinned', 'section.pinned', partitioned.pinned)
-      pushSection('active', 'section.active', partitioned.active)
-      if (taskState.prefs.showWorking) {
-        pushSection('working', 'section.working', partitioned.working, {
-          collapsible: true,
-          collapsed: collapseState.sections.working,
-          onToggle: () =>
-            updateCollapseState((prev) => ({
-              ...prev,
-              sections: { ...prev.sections, working: !prev.sections.working },
-            })),
-        })
-      }
-      pushSection('snoozed', 'section.snoozed', partitioned.snoozed, {
-        collapsible: true,
-        collapsed: collapseState.sections.snoozed,
-        onToggle: () =>
-          updateCollapseState((prev) => ({
-            ...prev,
-            sections: { ...prev.sections, snoozed: !prev.sections.snoozed },
-          })),
-      })
-      pushSection('settled', 'section.settled', partitioned.settled, {
-        collapsible: true,
-        collapsed: collapseState.sections.settled,
-        onToggle: () =>
-          updateCollapseState((prev) => ({
-            ...prev,
-            sections: { ...prev.sections, settled: !prev.sections.settled },
-          })),
-        paginate: true,
-      })
-
-      return sections
+          )
+        }),
+      )
     }
 
     // Mode A (Workspace Tree) — zero degradation + persisted workspace collapse
@@ -2499,6 +2727,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     return React.createElement(
       'div',
       {
+        ref: rootElRef,
         className: 'dsh-ts-root',
         'data-task-sidebar': 'true',
         'data-view-mode': taskState.prefs.viewMode,
@@ -2779,12 +3008,15 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
             }
           },
         },
-        searchQuery.trim()
-          ? renderSearchResults()
-          : taskState.prefs.viewMode === 'status'
-            ? renderModeB()
+        taskState.prefs.viewMode === 'status'
+          ? renderModeBUpper()
+          : trimmedSearchQuery
+            ? renderSearchResults()
             : renderModeA(),
       ),
+
+      // T3 bottom fixed 3-row sink dock (Mode B only; sits strictly above host Footer)
+      taskState.prefs.viewMode === 'status' ? renderModeBDock() : null,
 
       // Inline Footer Slot: Drag-to-Settle Sweep Hint OR Aggregated 5s Undo Bar (never occludes rows!)
       sweepHintText
@@ -3103,4 +3335,10 @@ export function apply(ctx: TaskSidebarClientContext): void {
       SidebarNavSectionIcon,
     ),
   )
+
+  // Milestone 2 Pillar B: Topbar 4-panel button group (`conversation.session.header.corner`)
+  registerHeaderPanelButtons(ctx)
+
+  // Milestone 2 Pillar C1: Global read-only Fleet Overview page (`main` + `sidebar.panellist`)
+  registerFleetOverview(ctx)
 }

@@ -1275,6 +1275,15 @@ test('Wave 1 perf: running 1s timer updates only RunningElapsedLabel without re-
     await Promise.resolve()
     await Promise.resolve()
 
+    // M2 T3 dock: all 3 sink rows start collapsed by default; expand "working" to mount RunningElapsedLabel
+    const workingTrigger = walkNodes(rootFiber.lastTree).find(
+      (n) => n.props?.['data-dock-trigger'] === 'working',
+    )
+    assert.ok(workingTrigger, 'expected bottom dock working trigger')
+    assert.equal(workingTrigger.props['aria-expanded'], 'false')
+    workingTrigger.props.onClick()
+    await Promise.resolve()
+
     const findRunningLabelFiber = () =>
       [...harness.fibers.values()].find((f) => f.comp === RunningElapsedLabel)
 
@@ -1282,11 +1291,12 @@ test('Wave 1 perf: running 1s timer updates only RunningElapsedLabel without re-
     assert.equal(sharedSecondClock.getSubscriberCount(), 1)
     assert.ok(findRunningLabelFiber(), 'RunningElapsedLabel child must be mounted for running row')
 
-    // Verify s-snooze starts in snoozed section
-    const snoozedRowBefore = walkNodes(rootFiber.lastTree).find(
-      (n) => n.props?.['data-row-session-id'] === 's-snooze',
+    // Verify s-snooze is counted in snoozed dock (collapsed while working is expanded) before wake
+    const snoozedTriggerBefore = walkNodes(rootFiber.lastTree).find(
+      (n) => n.props?.['data-dock-trigger'] === 'snoozed',
     )
-    assert.equal(snoozedRowBefore?.props?.['data-row-section'], 'snoozed')
+    assert.ok(snoozedTriggerBefore)
+    assert.equal(snoozedTriggerBefore.props['data-empty'], 'false')
 
     // Advance 300ms (before snooze expiry at 500ms) -> zero top-level re-renders!
     const topRendersBeforeWait = rootFiber.renderCount
