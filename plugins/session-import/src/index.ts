@@ -47,8 +47,9 @@ import {
   readFileBounded,
   resolveExplicitScanRoot,
   SecurityError,
+  type ExpectedFileIdentity,
 } from './core/security.ts'
-import { parseJsonc } from './core/parsers.ts'
+import { formatSafeJsonParseError, parseJsonc } from './core/parsers.ts'
 import {
   isValidIsoUtcString,
   resolveSettledAtIso,
@@ -314,7 +315,7 @@ function readJsonBody(
           ? (parsed as Record<string, unknown>)
           : {})
       } catch (err) {
-        rejectPromise(new HttpBodyError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`))
+        rejectPromise(new HttpBodyError(400, `Invalid JSON body: ${formatSafeJsonParseError(err)}`))
       }
     })
     req.on('error', (err) => {
@@ -749,6 +750,20 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     return true
   }
 
+  /**
+   * Extract an optional user-supplied path while validating for NUL / ASCII control
+   * characters STRICTLY BEFORE trimming so trailing `\n`/`\r`/`\t` return 400 uniformly
+   * across every scan and configuration endpoint (I10).
+   */
+  const extractOptionalRawPath = (raw: unknown): string | undefined => {
+    if (typeof raw !== 'string') return undefined
+    if (raw.includes('\0') || /[\x00-\x1f\x7f]/.test(raw)) {
+      throw new SecurityError('UNSAFE_PATH', 'Path must not contain control characters')
+    }
+    const trimmed = raw.trim()
+    return trimmed.length > 0 ? trimmed : undefined
+  }
+
   const handleScan = async (
     body: Record<string, unknown>,
     sourceCtx?: CordisHostContext,
@@ -757,9 +772,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const sources = Array.isArray(body.sources)
       ? body.sources.filter((s): s is ImportSourceId => typeof s === 'string')
       : undefined
-    const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
-      ? body.customDir.trim()
-      : undefined
+    const customDir = extractOptionalRawPath(body.customDir)
     const rawClientScanId = typeof body.clientScanId === 'string' && body.clientScanId.trim().length > 0
       ? body.clientScanId
       : body.scanId
@@ -932,7 +945,14 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         enabled: s.enabled,
         ...(s.isNetworkPath ? { isNetworkPath: true } : {}),
       }))
-    return { ok: true, schemaVersion: cfg.schemaVersion, dirs, sources: cfg.sources, preferences: cfg.preferences }
+    return {
+      ok: true,
+      schemaVersion: cfg.schemaVersion,
+      revision: cfg.revision,
+      dirs,
+      sources: cfg.sources,
+      preferences: cfg.preferences,
+    }
   }
 
   const validateCustomSourcePath = async (
@@ -946,15 +966,16 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         ...(signal ? { signal } : {}),
         maxBytes: DEFAULT_MAX_MCP_CONFIG_BYTES,
       })
-      const buf = await readFileBounded(checked.canonicalPath, DEFAULT_MAX_MCP_CONFIG_BYTES)
+      const expectedIdentity: ExpectedFileIdentity | undefined =
+        checked.dev !== undefined && checked.ino !== undefined
+          ? { dev: checked.dev, ino: checked.ino }
+          : undefined
+      const buf = await readFileBounded(checked.canonicalPath, DEFAULT_MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
       let parsed: unknown
       try {
         parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
       } catch (err) {
-        throw new SecurityError(
-          'INVALID_MCP_JSON',
-          `Invalid JSON in MCP config file: ${err instanceof Error ? err.message : String(err)}`,
-        )
+        throw new SecurityError('INVALID_MCP_JSON', formatSafeJsonParseError(err))
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SecurityError('INVALID_MCP_JSON', 'MCP config JSON root must be an object')
@@ -998,6 +1019,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         ok: true,
         entry,
         schemaVersion: updated.schemaVersion,
+        revision: updated.revision,
         sources: updated.sources,
         dirs: updated.sources.filter((s) => s.kind === 'directory'),
         preferences: updated.preferences,
@@ -1005,11 +1027,14 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
     if (action === 'remove-source') {
       const explicitKind = body.kind === 'mcp-file' || body.kind === 'directory' ? kind : undefined
-      const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, explicitKind)
+      const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, explicitKind, {
+        ...(signal ? { signal } : {}),
+      })
       return {
         ok: true,
         ...(removed ? { removed } : {}),
         schemaVersion: updated.schemaVersion,
+        revision: updated.revision,
         sources: updated.sources,
         dirs: updated.sources.filter((s) => s.kind === 'directory'),
         preferences: updated.preferences,
@@ -1020,10 +1045,12 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, {
         kind,
         ...(label ? { label } : {}),
+        ...(signal ? { signal } : {}),
       })
       return {
         ok: true,
         schemaVersion: updated.schemaVersion,
+        revision: updated.revision,
         sources: updated.sources,
         dirs: updated.sources.filter((s) => s.kind === 'directory'),
         preferences: updated.preferences,
@@ -1033,10 +1060,13 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
       const rawPrefs = body.preferences && typeof body.preferences === 'object' && !Array.isArray(body.preferences)
         ? (body.preferences as Partial<ImportUserPreferences>)
         : {}
-      const updated = await updateImportPreferences(dshHome, rawPrefs)
+      const updated = await updateImportPreferences(dshHome, rawPrefs, {
+        ...(signal ? { signal } : {}),
+      })
       return {
         ok: true,
         schemaVersion: updated.schemaVersion,
+        revision: updated.revision,
         sources: updated.sources,
         dirs: updated.sources.filter((s) => s.kind === 'directory'),
         preferences: updated.preferences,
@@ -1055,9 +1085,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   const handleSkillsScan = async (body: Record<string, unknown>, signal?: AbortSignal) => {
-    const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
-      ? body.customDir.trim()
-      : undefined
+    const customDir = extractOptionalRawPath(body.customDir)
     const res = await skillManager.scan({
       dshHome,
       ...(customDir ? { customDir } : {}),
@@ -1092,12 +1120,8 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   const handleMcpScan = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext, signal?: AbortSignal) => {
-    const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
-      ? body.customDir.trim()
-      : undefined
-    const customFile = typeof body.customFile === 'string' && body.customFile.trim().length > 0
-      ? body.customFile.trim()
-      : undefined
+    const customDir = extractOptionalRawPath(body.customDir)
+    const customFile = extractOptionalRawPath(body.customFile)
     const res = await mcpImportManager.scan({
       dshHome,
       hostServices: resolveMcpHostServices(sourceCtx),
@@ -1154,20 +1178,37 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     })
   }
 
-  const handleMutateSavedDirs = async (body: Record<string, unknown>) => {
+  const handleMutateSavedDirs = async (body: Record<string, unknown>, signal?: AbortSignal) => {
     const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'add'
     const rawPath = typeof body.path === 'string' ? body.path : ''
     const label = typeof body.label === 'string' ? body.label : undefined
     const kind: CustomSourceKind = body.kind === 'mcp-file' ? 'mcp-file' : 'directory'
     if (kind === 'mcp-file') {
       if (action === 'remove' || action === 'delete') {
-        const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, 'mcp-file')
-        return { ok: true, ...(removed ? { removed } : {}), dirs: updated.sources.filter((s) => s.kind === 'directory'), sources: updated.sources }
+        const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, 'mcp-file', {
+          ...(signal ? { signal } : {}),
+        })
+        return {
+          ok: true,
+          ...(removed ? { removed } : {}),
+          revision: updated.revision,
+          dirs: updated.sources.filter((s) => s.kind === 'directory'),
+          sources: updated.sources,
+        }
       }
       if (action === 'toggle' || action === 'set-enabled') {
         const enabled = body.enabled !== false
-        const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, { kind: 'mcp-file', ...(label ? { label } : {}) })
-        return { ok: true, dirs: updated.sources.filter((s) => s.kind === 'directory'), sources: updated.sources }
+        const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, {
+          kind: 'mcp-file',
+          ...(label ? { label } : {}),
+          ...(signal ? { signal } : {}),
+        })
+        return {
+          ok: true,
+          revision: updated.revision,
+          dirs: updated.sources.filter((s) => s.kind === 'directory'),
+          sources: updated.sources,
+        }
       }
       if (action === 'add' || action === 'upsert') {
         const enabled = body.enabled !== false
@@ -1176,21 +1217,28 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           kind: 'mcp-file',
           enabled,
           ...(label ? { label } : {}),
+          ...(signal ? { signal } : {}),
         })
-        return { ok: true, entry, dirs: updated.sources.filter((s) => s.kind === 'directory'), sources: updated.sources }
+        return {
+          ok: true,
+          entry,
+          revision: updated.revision,
+          dirs: updated.sources.filter((s) => s.kind === 'directory'),
+          sources: updated.sources,
+        }
       }
       throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
     }
     if (action === 'remove' || action === 'delete') {
-      const updated = await removeSavedDir(dshHome, rawPath)
+      const updated = await removeSavedDir(dshHome, rawPath, signal)
       const cfg = await loadImportConfig(dshHome)
-      return { ok: true, dirs: updated.dirs, sources: cfg.sources }
+      return { ok: true, revision: cfg.revision, dirs: updated.dirs, sources: cfg.sources }
     }
     if (action === 'toggle' || action === 'set-enabled') {
       const enabled = body.enabled !== false
-      const updated = await setSavedDirEnabled(dshHome, rawPath, enabled, label)
+      const updated = await setSavedDirEnabled(dshHome, rawPath, enabled, label, signal)
       const cfg = await loadImportConfig(dshHome)
-      return { ok: true, dirs: updated.dirs, sources: cfg.sources }
+      return { ok: true, revision: cfg.revision, dirs: updated.dirs, sources: cfg.sources }
     }
     if (action === 'add' || action === 'upsert') {
       const enabled = body.enabled !== false
@@ -1198,9 +1246,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         path: rawPath,
         enabled,
         ...(label ? { label } : {}),
+        ...(signal ? { signal } : {}),
       })
       const cfg = await loadImportConfig(dshHome)
-      return { ok: true, dirs: updated.dirs, sources: cfg.sources }
+      return { ok: true, revision: cfg.revision, dirs: updated.dirs, sources: cfg.sources }
     }
     throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
   }
@@ -1362,7 +1411,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             return
           }
           if (pathname === API_SAVED_DIRS_PATH) {
-            sendJson(res, 200, await handleMutateSavedDirs(body))
+            sendJson(res, 200, await runWithClientAbort((sig) => handleMutateSavedDirs(body, sig)))
             return
           }
           if (pathname === API_CONFIG_PATH) {
@@ -1391,12 +1440,19 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           }
           sendJson(res, 404, { ok: false, error: `Unknown session-import endpoint: ${pathname}` })
         } catch (err) {
-          if (err instanceof ScanAbortedError) {
+          if (err instanceof ScanAbortedError || (err instanceof SecurityError && err.code === 'SCAN_ABORTED')) {
             sendJson(res, 499, { ok: false, aborted: true, error: err.message })
             return
           }
           if (err instanceof ScanSnapshotError || err instanceof DuplicateScanIdError) {
             sendJson(res, err.status, { ok: false, code: err.code, error: err.message })
+            return
+          }
+          if (err instanceof SecurityError) {
+            const secStatus = err.code === 'IMPORT_CONFIG_TOO_LARGE'
+              ? 413
+              : (err.code === 'IMPORT_CONFIG_UNREADABLE' || err.code === 'IMPORT_CONFIG_CORRUPT' ? 500 : 400)
+            sendJson(res, secStatus, { ok: false, code: err.code, error: err.message })
             return
           }
           const status = err instanceof HttpBodyError ? err.status : 400
@@ -1441,7 +1497,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
               ? (parsed as Record<string, unknown>)
               : {}
           } catch (err) {
-            throw new HttpBodyError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`)
+            throw new HttpBodyError(400, `Invalid JSON body: ${formatSafeJsonParseError(err)}`)
           }
         }
         if (Buffer.isBuffer(rawBody) || rawBody instanceof Uint8Array) {
@@ -1456,7 +1512,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
               ? (parsed as Record<string, unknown>)
               : {}
           } catch (err) {
-            throw new HttpBodyError(400, `Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`)
+            throw new HttpBodyError(400, `Invalid JSON body: ${formatSafeJsonParseError(err)}`)
           }
         }
         if (typeof rawBody === 'object') {
@@ -1498,9 +1554,32 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
           const body = options.allowBody === false ? {} : parseBoundedLegacyBody(req?.body)
           return { status: 200, body: await handler(body) }
         } catch (err) {
+          if (err instanceof ScanAbortedError || (err instanceof SecurityError && err.code === 'SCAN_ABORTED')) {
+            return {
+              status: 499,
+              body: {
+                ok: false,
+                aborted: true,
+                error: err.message,
+              },
+            }
+          }
           if (err instanceof ScanSnapshotError || err instanceof DuplicateScanIdError) {
             return {
               status: err.status,
+              body: {
+                ok: false,
+                code: err.code,
+                error: err.message,
+              },
+            }
+          }
+          if (err instanceof SecurityError) {
+            const secStatus = err.code === 'IMPORT_CONFIG_TOO_LARGE'
+              ? 413
+              : (err.code === 'IMPORT_CONFIG_UNREADABLE' || err.code === 'IMPORT_CONFIG_CORRUPT' ? 500 : 400)
+            return {
+              status: secStatus,
               body: {
                 ok: false,
                 code: err.code,

@@ -12,7 +12,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { lstat, mkdir, open, opendir, readdir, realpath, stat } from 'node:fs/promises'
+import { lstat, mkdir, open, opendir, readdir, readlink, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -67,6 +67,36 @@ export function getEnvCaseInsensitive(
     }
   }
   return undefined
+}
+
+/**
+ * Read a path environment variable for auto-discovery, validating it strictly under
+ * `allowUnc: false, rejectTraversal: true` BEFORE any `path.join()` call so POSIX
+ * `path.join('//host/share', 'sub')` can never collapse `//` into `/` or normalize `..` (B2).
+ */
+export function getSafeAutoEnvPath(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  name: string,
+): string | undefined {
+  if (!env || !name) return undefined
+  let raw: string | undefined
+  if (Object.hasOwn(env, name) && typeof env[name] === 'string') {
+    raw = env[name]
+  } else {
+    const targetLower = name.toLowerCase()
+    for (const key of Object.keys(env)) {
+      if (key.toLowerCase() === targetLower && typeof env[key] === 'string') {
+        raw = env[key]
+        break
+      }
+    }
+  }
+  if (!raw || raw.trim().length === 0) return undefined
+  try {
+    return normalizeUserPath(raw, { allowUnc: false, rejectTraversal: true })
+  } catch {
+    return undefined
+  }
 }
 
 export interface NormalizeUserPathOptions {
@@ -190,24 +220,39 @@ export function normalizeExplicitScanPath(rawPath: string): string {
 /**
  * Execute an async filesystem/network probe with an explicit timeout budget and
  * AbortSignal cancellation so stalled SMB/UNC mounts can never hang the host.
+ * Passes the combined `signal` (aborted on timeout OR external abort) into `work`
+ * so every inner step can fail fast without continuing background I/O.
  */
 export async function runWithTimeoutAndAbort<T>(
-  work: (signal: AbortSignal) => Promise<T>,
+  work: (signal: AbortSignal, didTimeout: () => boolean) => Promise<T>,
   options: {
     readonly timeoutMs: number
     readonly signal?: AbortSignal
     readonly label?: string
+    /** Optional shared wall-clock deadline (epoch ms) capping total scan probe time. */
+    readonly deadlineAtMs?: number
   },
 ): Promise<T> {
   if (options.signal?.aborted) {
     throw new SecurityError('SCAN_ABORTED', `${options.label ?? 'Operation'} cancelled`)
   }
-  const timeoutMs = Math.max(1, options.timeoutMs)
+  const now = Date.now()
+  const remainingFromDeadline = options.deadlineAtMs !== undefined
+    ? options.deadlineAtMs - now
+    : Number.POSITIVE_INFINITY
+  if (remainingFromDeadline <= 0) {
+    throw new SecurityError(
+      'NETWORK_TIMEOUT',
+      `${options.label ?? 'Network path probe'} exceeded scan timeout budget`,
+    )
+  }
+  const timeoutMs = Math.max(1, Math.min(options.timeoutMs, remainingFromDeadline))
   const controller = new AbortController()
+  let timedOut = false
   let timer: ReturnType<typeof setTimeout> | undefined
   let onExternalAbort: (() => void) | undefined
 
-  const workPromise = Promise.resolve().then(() => work(controller.signal))
+  const workPromise = Promise.resolve().then(() => work(controller.signal, () => timedOut))
   // Prevent unhandled rejections if timeout/abort settles the race before work finishes.
   workPromise.catch(() => {})
 
@@ -216,6 +261,7 @@ export async function runWithTimeoutAndAbort<T>(
       workPromise,
       new Promise<T>((_res, rej) => {
         timer = setTimeout(() => {
+          timedOut = true
           controller.abort()
           rej(new SecurityError(
             'NETWORK_TIMEOUT',
@@ -419,8 +465,10 @@ async function assertSafeSubpathInternal(
     throw new SecurityError('INVALID_ROOT', 'Root directory must be a non-empty string without NUL bytes')
   }
 
-  const resolvedRoot = resolve(rootDir)
-  const resolvedCandidate = resolve(resolvedRoot, candidatePath)
+  const resolvedRoot = isUncPath(rootDir) ? rootDir : resolve(rootDir)
+  const resolvedCandidate = (isUncPath(candidatePath) || isUncPath(resolvedRoot))
+    ? (isUncPath(candidatePath) ? candidatePath : resolve(resolvedRoot, candidatePath))
+    : resolve(resolvedRoot, candidatePath)
 
   // Always compare canonical realpaths so OS temp symlinks (e.g. /var -> /private/var on macOS)
   // are handled accurately while still blocking both lexical traversal and symlink escapes.
@@ -463,9 +511,11 @@ export interface SafeScanRootOptions {
   readonly rejectTraversal?: boolean
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
+  readonly deadlineAtMs?: number
   readonly fsOps?: {
     readonly stat?: typeof stat
     readonly lstat?: typeof lstat
+    readonly readlink?: typeof readlink
     readonly realpath?: typeof realpath
   }
 }
@@ -481,72 +531,380 @@ export interface ResolvedMcpConfigFile {
   readonly canonicalPath: string
   readonly isNetworkPath: boolean
   readonly size: number
+  readonly dev?: bigint
+  readonly ino?: bigint
 }
 
+export interface VerifiedNoSymlinkPath {
+  readonly displayPath: string
+  readonly canonicalPath: string
+  readonly exists: boolean
+  readonly isNetworkPath: boolean
+  readonly size?: number
+  readonly dev?: bigint
+  readonly ino?: bigint
+}
+
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[/\\]/
+
 function resolveLookupTarget(cleaned: string): string {
-  // Preserve UNC paths verbatim so POSIX `path.resolve` never prepends cwd in cross-platform checks.
-  return isUncPath(cleaned) ? cleaned : resolve(cleaned)
+  // Preserve UNC and cross-platform Windows drive paths verbatim on POSIX.
+  if (isUncPath(cleaned)) return cleaned
+  if (process.platform !== 'win32' && WINDOWS_DRIVE_PREFIX_RE.test(cleaned)) return cleaned
+  return resolve(cleaned)
+}
+
+function throwIfProbeAborted(signal: AbortSignal | undefined, didTimeout: () => boolean, label: string): void {
+  if (!signal?.aborted) return
+  if (didTimeout()) {
+    throw new SecurityError('NETWORK_TIMEOUT', `${label} timed out`)
+  }
+  throw new SecurityError('SCAN_ABORTED', `${label} cancelled`)
+}
+
+/**
+ * Component-by-component no-follow path verifier (B1 + B2 + I2):
+ * 1. Validates path syntax & trust boundary (`allowUnc`, no `..`, no device/control chars)
+ *    STRICTLY BEFORE any filesystem syscall (`lstat`/`stat`/`realpath`).
+ * 2. Walks every path component from root to leaf calling `lstat()`, refusing ANY
+ *    symlink in leaf OR user-controlled ancestor directories.
+ *    Allows ONLY macOS first-level system aliases `/var`, `/tmp`, `/etc` -> `private/...`.
+ * 3. Calls `realpath()` on the verified non-symlink path and re-validates the resolved
+ *    target under the same `allowUnc` trust boundary.
+ * 4. Checks the combined timeout + `AbortSignal` before and after every async syscall.
+ */
+export async function assertNoSymlinkComponents(
+  targetPath: string,
+  options: SafeScanRootOptions & {
+    readonly expect?: 'file' | 'dir' | 'any'
+    readonly allowNotExistLeaf?: boolean
+    readonly allowNotExistAncestors?: boolean
+  } = {},
+): Promise<VerifiedNoSymlinkPath> {
+  const allowUnc = Boolean(options.allowUnc)
+  const rejectTraversal = options.rejectTraversal !== false
+  const cleaned = normalizeUserPath(targetPath, { allowUnc, rejectTraversal })
+  const inputIsUnc = isUncPath(cleaned)
+  const isWinDrive = WINDOWS_DRIVE_PREFIX_RE.test(cleaned)
+  const label = `Path verify (${cleaned})`
+
+  const hasCustomStatOnly = Boolean(options.fsOps?.stat && !options.fsOps?.lstat)
+  const hasCustomRealpathOnly = Boolean(
+    options.fsOps?.realpath
+    && !options.fsOps?.lstat
+    && !options.fsOps?.stat
+    && process.platform !== 'win32'
+    && (inputIsUnc || isWinDrive),
+  )
+  const lstatFn = options.fsOps?.lstat ?? lstat
+  const statFn = options.fsOps?.stat ?? stat
+  const readlinkFn = options.fsOps?.readlink ?? readlink
+  const realpathFn = options.fsOps?.realpath ?? realpath
+  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+
+  return await runWithTimeoutAndAbort(
+    async (combinedSignal, didTimeout) => {
+      throwIfProbeAborted(combinedSignal, didTimeout, label)
+
+      // Custom fsOps mock supplying only `realpath` for cross-platform UNC/WinDrive tests on POSIX
+      if (hasCustomRealpathOnly) {
+        const lookup = resolveLookupTarget(cleaned)
+        const real = await realpathFn(lookup)
+        throwIfProbeAborted(combinedSignal, didTimeout, label)
+        const canonical = normalizeUserPath(real, { allowUnc, rejectTraversal })
+        return {
+          displayPath: cleaned,
+          canonicalPath: canonical,
+          exists: true,
+          isNetworkPath: inputIsUnc || isUncPath(canonical),
+        }
+      }
+
+      // Custom fsOps mock (e.g. cross-platform mapped-drive tests providing only stat + realpath)
+      if (hasCustomStatOnly) {
+        const lookup = resolveLookupTarget(cleaned)
+        const st = await statFn(lookup)
+        throwIfProbeAborted(combinedSignal, didTimeout, label)
+        if (typeof (st as { isSymbolicLink?: () => boolean }).isSymbolicLink === 'function'
+          && (st as { isSymbolicLink: () => boolean }).isSymbolicLink()) {
+          throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink path: ${cleaned}`)
+        }
+        if (options.expect === 'dir' && !st.isDirectory()) {
+          throw new SecurityError('NOT_A_DIRECTORY', `Path is not a directory: ${cleaned}`)
+        }
+        if (options.expect === 'file' && !st.isFile()) {
+          throw new SecurityError('NOT_A_FILE', `Path is not a regular file: ${cleaned}`)
+        }
+        const real = await realpathFn(lookup)
+        throwIfProbeAborted(combinedSignal, didTimeout, label)
+        const canonical = normalizeUserPath(real, { allowUnc, rejectTraversal })
+        return {
+          displayPath: cleaned,
+          canonicalPath: canonical,
+          exists: true,
+          isNetworkPath: inputIsUnc || isUncPath(canonical),
+          ...(typeof st.size === 'number' ? { size: st.size } : {}),
+        }
+      }
+
+      // Cross-platform Windows drive or UNC string on POSIX without injected fsOps:
+      // never treat as a relative POSIX path under cwd.
+      if (process.platform !== 'win32' && (inputIsUnc || isWinDrive) && !options.fsOps) {
+        if (options.allowNotExistLeaf || options.allowNotExistAncestors) {
+          return {
+            displayPath: cleaned,
+            canonicalPath: cleaned,
+            exists: false,
+            isNetworkPath: inputIsUnc,
+          }
+        }
+        const err = new Error(`ENOENT: path does not exist on this platform: ${cleaned}`) as NodeJS.ErrnoException
+        err.code = 'ENOENT'
+        throw err
+      }
+
+      // Fast-path mathematical proof for existing real filesystem paths (zero extra ancestor lstats):
+      // 1. Call lstat() on the leaf FIRST (before realpath) -> immediately catches leaf symlinks.
+      // 2. Call realpath() and compare against the exact normalized input (plus optional macOS
+      //    depth-0 `/var`, `/tmp`, `/etc` -> `/private/...` system alias).
+      // 3. If exact match holds, NO intermediate component can be a symlink (any symlink component
+      //    would change the resolved realpath). On ANY mismatch or ENOENT, fall through to the
+      //    full root-to-leaf component lstat() loop.
+      if (!options.fsOps && !inputIsUnc && !isWinDrive) {
+        const absFast = resolve(cleaned)
+        try {
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+          const fastLst = await lstat(absFast, { bigint: true })
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+          if (fastLst.isSymbolicLink()) {
+            throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink path component: ${absFast}`)
+          }
+          if (options.expect === 'dir' && !fastLst.isDirectory()) {
+            throw new SecurityError('NOT_A_DIRECTORY', `Path is not a directory: ${cleaned}`)
+          }
+          if (options.expect === 'file' && !fastLst.isFile()) {
+            throw new SecurityError('NOT_A_FILE', `Path is not a regular file: ${cleaned}`)
+          }
+          const fastReal = await realpathFn(absFast)
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+          const canonicalFast = normalizeUserPath(fastReal, { allowUnc, rejectTraversal })
+          let macOsAliasMatch = false
+          if (process.platform === 'darwin' && canonicalFast !== absFast) {
+            const aliasMatch = /^\/(var|tmp|etc)(?:\/|$)/.exec(absFast)
+            if (aliasMatch && canonicalFast === `/private${absFast}`) {
+              const target = await readlinkFn(`/${aliasMatch[1]!}`)
+              throwIfProbeAborted(combinedSignal, didTimeout, label)
+              if (target === `private/${aliasMatch[1]!}` || target === `/private/${aliasMatch[1]!}`) {
+                macOsAliasMatch = true
+              }
+            }
+          }
+          if (canonicalFast === absFast || macOsAliasMatch) {
+            return {
+              displayPath: cleaned,
+              canonicalPath: canonicalFast,
+              exists: true,
+              isNetworkPath: inputIsUnc || isUncPath(canonicalFast),
+              size: Number(fastLst.size),
+              dev: fastLst.dev,
+              ino: fastLst.ino,
+            }
+          }
+          // Mismatch (possible ancestor symlink or case difference): fall through to full component lstat walk.
+        } catch (err) {
+          if (err instanceof SecurityError) throw err
+          // ENOENT or other error: fall through to component walk (which handles allowNotExist* or rethrows).
+        }
+      }
+
+      let rootAnchor = ''
+      let pathSep = sep
+      let segments: string[] = []
+      if (inputIsUnc) {
+        pathSep = cleaned.startsWith('\\\\') ? '\\' : '/'
+        const body = cleaned.slice(2).replace(/[/\\]+$/, '')
+        const parts = body.split(/[/\\]/).filter(Boolean)
+        rootAnchor = `${pathSep}${pathSep}${parts[0]}${pathSep}${parts[1]}`
+        segments = parts.slice(2)
+      } else if (isWinDrive) {
+        pathSep = cleaned[2] === '/' ? '/' : '\\'
+        rootAnchor = `${cleaned.slice(0, 2)}${pathSep}`
+        segments = cleaned.slice(3).split(/[/\\]/).filter(Boolean)
+      } else {
+        const abs = resolve(cleaned)
+        pathSep = '/'
+        rootAnchor = '/'
+        segments = abs.slice(1).split('/').filter(Boolean)
+      }
+
+      let cursor = rootAnchor
+      let leafLst: Awaited<ReturnType<typeof lstat>> | undefined
+      let leafBigLst: { readonly dev: bigint; readonly ino: bigint; readonly size: bigint } | undefined
+
+      if (segments.length === 0) {
+        // Root anchor itself (e.g. `\\server\share`, `Z:\`, `/`)
+        try {
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+          const lst = await lstatFn(cursor)
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+          if (typeof lst.isSymbolicLink === 'function' && lst.isSymbolicLink()) {
+            throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink root path: ${cursor}`)
+          }
+          if (options.expect === 'dir' && !lst.isDirectory()) {
+            throw new SecurityError('NOT_A_DIRECTORY', `Path is not a directory: ${cursor}`)
+          }
+          if (options.expect === 'file' && !lst.isFile()) {
+            throw new SecurityError('NOT_A_FILE', `Path is not a regular file: ${cursor}`)
+          }
+          leafLst = lst
+        } catch (err) {
+          if (err instanceof SecurityError) throw err
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && (options.allowNotExistLeaf || options.allowNotExistAncestors)) {
+            return { displayPath: cleaned, canonicalPath: cleaned, exists: false, isNetworkPath: inputIsUnc }
+          }
+          throw err
+        }
+      } else {
+        for (let i = 0; i < segments.length; i += 1) {
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+          const seg = segments[i]!
+          const isLeaf = i === segments.length - 1
+          const nextCursor = cursor === '/' || cursor.endsWith('\\') || cursor.endsWith('/')
+            ? `${cursor}${seg}`
+            : `${cursor}${pathSep}${seg}`
+
+          let lst: Awaited<ReturnType<typeof lstat>>
+          try {
+            lst = isLeaf && !options.fsOps?.lstat
+              ? (await lstat(nextCursor, { bigint: true }) as unknown as Awaited<ReturnType<typeof lstat>>)
+              : await lstatFn(nextCursor)
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+              if ((isLeaf && options.allowNotExistLeaf) || options.allowNotExistAncestors) {
+                return {
+                  displayPath: cleaned,
+                  canonicalPath: cleaned,
+                  exists: false,
+                  isNetworkPath: inputIsUnc,
+                }
+              }
+            }
+            throw err
+          }
+          throwIfProbeAborted(combinedSignal, didTimeout, label)
+
+          if (typeof lst.isSymbolicLink === 'function' && lst.isSymbolicLink()) {
+            // Allow ONLY macOS first-level OS symlinks `/var`, `/tmp`, `/etc` -> `private/<seg>`
+            if (
+              process.platform === 'darwin'
+              && rootAnchor === '/'
+              && i === 0
+              && (seg === 'var' || seg === 'tmp' || seg === 'etc')
+            ) {
+              const target = await readlinkFn(nextCursor)
+              throwIfProbeAborted(combinedSignal, didTimeout, label)
+              if (target === `private/${seg}` || target === `/private/${seg}`) {
+                cursor = `/private/${seg}`
+                if (isLeaf) {
+                  const realAlias = await lstatFn(cursor)
+                  throwIfProbeAborted(combinedSignal, didTimeout, label)
+                  if (options.expect === 'dir' && !realAlias.isDirectory()) {
+                    throw new SecurityError('NOT_A_DIRECTORY', `Path is not a directory: ${cleaned}`)
+                  }
+                  if (options.expect === 'file' && !realAlias.isFile()) {
+                    throw new SecurityError('NOT_A_FILE', `Path is not a regular file: ${cleaned}`)
+                  }
+                  leafLst = realAlias
+                }
+                continue
+              }
+            }
+            throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink path component: ${nextCursor}`)
+          }
+
+          if (!isLeaf) {
+            if (!lst.isDirectory()) {
+              throw new SecurityError('NOT_A_DIRECTORY', `Ancestor is not a directory: ${nextCursor}`)
+            }
+          } else {
+            if (options.expect === 'dir' && !lst.isDirectory()) {
+              throw new SecurityError('NOT_A_DIRECTORY', `Path is not a directory: ${cleaned}`)
+            }
+            if (options.expect === 'file' && !lst.isFile()) {
+              throw new SecurityError('NOT_A_FILE', `Path is not a regular file: ${cleaned}`)
+            }
+            leafLst = lst
+            if (typeof (lst as unknown as { dev?: unknown }).dev === 'bigint') {
+              const bi = lst as unknown as { dev: bigint; ino: bigint; size: bigint }
+              leafBigLst = bi
+            }
+          }
+          cursor = nextCursor
+        }
+      }
+
+      throwIfProbeAborted(combinedSignal, didTimeout, label)
+      const real = await realpathFn(cursor)
+      throwIfProbeAborted(combinedSignal, didTimeout, label)
+      const canonical = normalizeUserPath(real, { allowUnc, rejectTraversal })
+      const sizeNum = leafBigLst !== undefined
+        ? Number(leafBigLst.size)
+        : (typeof leafLst?.size === 'number' ? leafLst.size : undefined)
+      return {
+        displayPath: cleaned,
+        canonicalPath: canonical,
+        exists: true,
+        isNetworkPath: inputIsUnc || isUncPath(canonical),
+        ...(sizeNum !== undefined ? { size: sizeNum } : {}),
+        ...(leafBigLst ? { dev: leafBigLst.dev, ino: leafBigLst.ino } : {}),
+      }
+    },
+    {
+      timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+      label,
+    },
+  )
 }
 
 /**
  * Validate an explicitly user-added/user-selected read-only scan directory:
  * - Permits valid UNC shares and Windows mapped drives (including post-`realpath()` UNC targets)
- * - Always hard-rejects Win32 device namespaces (`\\?\`, `\\.\`), NUL, control chars, and `..` traversal
- * - Executes `stat` + `realpath` under an explicit timeout + `AbortSignal` budget
+ * - Always hard-rejects Win32 device namespaces (`\\?\`, `\\.\`), NUL, control chars, `..`, and symlinks
+ * - Executes under an explicit timeout + `AbortSignal` budget
  * - Preserves both `displayPath` (for UI) and `canonicalPath` (for deduplication)
  */
 export async function resolveExplicitScanRoot(
   dirPath: string,
   options: Omit<SafeScanRootOptions, 'allowUnc'> = {},
 ): Promise<ResolvedExplicitScanRoot> {
-  let cleaned: string
   try {
-    cleaned = normalizeUserPath(dirPath, { allowUnc: true, rejectTraversal: true })
-  } catch (err) {
-    if (err instanceof SecurityError && (err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
-      throw err
+    const verified = await assertNoSymlinkComponents(dirPath, {
+      ...options,
+      allowUnc: true,
+      rejectTraversal: true,
+      expect: 'dir',
+    })
+    return {
+      displayPath: verified.displayPath,
+      canonicalPath: verified.canonicalPath,
+      isNetworkPath: verified.isNetworkPath,
     }
-    throw new SecurityError('INVALID_SCAN_ROOT', err instanceof Error ? err.message : 'Scan directory path is invalid')
-  }
-
-  const inputIsUnc = isUncPath(cleaned)
-  const lookupTarget = resolveLookupTarget(cleaned)
-  const statFn = options.fsOps?.stat ?? stat
-  const realpathFn = options.fsOps?.realpath ?? realpath
-  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
-
-  const probed = await runWithTimeoutAndAbort(
-    async () => {
-      const st = await statFn(lookupTarget)
-      if (!st.isDirectory()) {
-        throw new SecurityError('NOT_A_DIRECTORY', `Scan path is not a directory: ${lookupTarget}`)
-      }
-      const real = await realpathFn(lookupTarget)
-      // Secondary security check on the post-realpath target (handles mapped drive -> UNC consistently
-      // while still hard-rejecting Win32 device namespaces or control characters).
-      const canonical = normalizeUserPath(real, { allowUnc: true, rejectTraversal: true })
-      return canonical
-    },
-    {
-      timeoutMs,
-      ...(options.signal ? { signal: options.signal } : {}),
-      label: `Scan root probe (${cleaned})`,
-    },
-  )
-
-  return {
-    displayPath: cleaned,
-    canonicalPath: probed,
-    isNetworkPath: inputIsUnc || isUncPath(probed),
+  } catch (err) {
+    if (err instanceof SecurityError && err.code === 'INVALID_PATH') {
+      throw new SecurityError('INVALID_SCAN_ROOT', err.message)
+    }
+    throw err
   }
 }
 
 /**
  * Validate an explicitly user-selected/user-entered single MCP `.json` config file:
- * - Enforces `.json` suffix, explicit path safety (allows valid UNC & mapped drives, rejects device paths/traversal)
- * - Runs `lstat()` BEFORE `realpath()` so symlinks are caught and rejected before target resolution
+ * - Enforces `.json` suffix, explicit path rules (allows valid UNC & mapped drives, rejects device paths/traversal)
+ * - Walks EVERY ancestor and leaf component via `lstat()` BEFORE `realpath()` (B1)
  * - Re-validates the resolved `realpath()` target against the same explicit security boundary
- * - Executes under an explicit timeout + `AbortSignal` budget
+ * - Executes under an explicit timeout + `AbortSignal` budget and returns `(dev, ino)` identity for TOCTOU-free reads
  */
 export async function assertSafeMcpConfigFile(
   filePath: string,
@@ -567,44 +925,27 @@ export async function assertSafeMcpConfigFile(
     throw new SecurityError('INVALID_MCP_FILE', `MCP config file must have a .json extension: ${cleaned}`)
   }
 
-  const inputIsUnc = isUncPath(cleaned)
-  const lookupTarget = resolveLookupTarget(cleaned)
-  const lstatFn = options.fsOps?.lstat ?? lstat
-  const realpathFn = options.fsOps?.realpath ?? realpath
-  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
-
-  const probed = await runWithTimeoutAndAbort(
-    async () => {
-      // CRITICAL: Always call lstat() BEFORE realpath() so symlinks are detected on the original path!
-      const lst = await lstatFn(lookupTarget)
-      if (lst.isSymbolicLink()) {
-        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink MCP config file: ${cleaned}`)
-      }
-      if (!lst.isFile()) {
-        throw new SecurityError('NOT_A_FILE', `MCP config path is not a regular file: ${cleaned}`)
-      }
-      if (lst.size > maxBytes) {
-        throw new SecurityError(
-          'FILE_TOO_LARGE',
-          `MCP config file exceeds safety size limit (${lst.size} > ${maxBytes} bytes): ${cleaned}`,
-        )
-      }
-      const real = await realpathFn(lookupTarget)
-      const canonical = normalizeUserPath(real, { allowUnc, rejectTraversal: true })
-      return { canonical, size: lst.size }
-    },
-    {
-      timeoutMs,
-      ...(options.signal ? { signal: options.signal } : {}),
-      label: `MCP file probe (${cleaned})`,
-    },
-  )
+  const verified = await assertNoSymlinkComponents(cleaned, {
+    ...options,
+    allowUnc,
+    rejectTraversal: true,
+    expect: 'file',
+  })
+  const size = verified.size ?? 0
+  if (size > maxBytes) {
+    throw new SecurityError(
+      'FILE_TOO_LARGE',
+      `MCP config file exceeds safety size limit (${size} > ${maxBytes} bytes): ${cleaned}`,
+    )
+  }
 
   return {
-    displayPath: cleaned,
-    canonicalPath: probed.canonical,
-    isNetworkPath: inputIsUnc || isUncPath(probed.canonical),
-    size: probed.size,
+    displayPath: verified.displayPath,
+    canonicalPath: verified.canonicalPath,
+    isNetworkPath: verified.isNetworkPath,
+    size,
+    ...(verified.dev !== undefined ? { dev: verified.dev } : {}),
+    ...(verified.ino !== undefined ? { ino: verified.ino } : {}),
   }
 }
 
@@ -614,42 +955,21 @@ export async function assertSafeScanRoot(
   options: SafeScanRootOptions = {},
 ): Promise<string> {
   const allowUnc = Boolean(options.allowUnc)
-  const rejectTraversal = Boolean(options.rejectTraversal ?? allowUnc)
-  let cleaned: string
+  const rejectTraversal = options.rejectTraversal !== false
   try {
-    cleaned = normalizeUserPath(dirPath, { allowUnc, rejectTraversal })
+    const verified = await assertNoSymlinkComponents(dirPath, {
+      ...options,
+      allowUnc,
+      rejectTraversal,
+      expect: 'dir',
+    })
+    return verified.canonicalPath
   } catch (err) {
-    if (err instanceof SecurityError && (err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
-      throw err
+    if (err instanceof SecurityError && err.code === 'INVALID_PATH') {
+      throw new SecurityError('INVALID_SCAN_ROOT', err.message)
     }
-    throw new SecurityError('INVALID_SCAN_ROOT', err instanceof Error ? err.message : 'Scan directory path is invalid')
+    throw err
   }
-  const lookupTarget = resolveLookupTarget(cleaned)
-  const statFn = options.fsOps?.stat ?? stat
-  const realpathFn = options.fsOps?.realpath ?? realpath
-
-  const probe = async (): Promise<string> => {
-    const st = await statFn(lookupTarget)
-    if (!st.isDirectory()) {
-      throw new SecurityError('NOT_A_DIRECTORY', `Scan path is not a directory: ${lookupTarget}`)
-    }
-    const real = await realpathFn(lookupTarget)
-    // Secondary post-realpath validation keeps mapped-drive -> UNC consistent with trust boundary.
-    return normalizeUserPath(real, { allowUnc, rejectTraversal })
-  }
-
-  if (options.timeoutMs !== undefined || options.signal !== undefined || isUncPath(cleaned)) {
-    return await runWithTimeoutAndAbort(
-      () => probe(),
-      {
-        timeoutMs: options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
-        ...(options.signal ? { signal: options.signal } : {}),
-        label: `Scan root probe (${cleaned})`,
-      },
-    )
-  }
-
-  return await probe()
 }
 
 /** Validate and encode a session ID into a safe single directory component. */
@@ -1349,6 +1669,13 @@ export interface WalkFilesOptions {
   readonly allowUnc?: boolean
   /** Explicit network root probe timeout budget in milliseconds. */
   readonly probeTimeoutMs?: number
+  /** Test-only hook overriding `stat`/`lstat`/`realpath`/`readdir` for cross-platform UNC & timeout tests. */
+  readonly fsOps?: {
+    readonly stat?: typeof stat
+    readonly lstat?: typeof lstat
+    readonly realpath?: typeof realpath
+    readonly readdir?: typeof readdir
+  }
   /** Test-only hook invoked after directory enumeration finishes and before batch `lstat`. */
   readonly onBeforeBatchStat?: () => void | Promise<void>
 }
@@ -1408,11 +1735,14 @@ export async function walkFilesSafelyWithMeta(
       ...(options.allowUnc ? { allowUnc: true, rejectTraversal: true } : {}),
       ...(options.signal ? { signal: options.signal } : {}),
       ...(options.probeTimeoutMs !== undefined ? { timeoutMs: options.probeTimeoutMs } : {}),
+      ...(options.fsOps ? { fsOps: options.fsOps } : {}),
     })
   } catch {
     return { files: [], truncated: false }
   }
 
+  const readdirFn = options.fsOps?.readdir ?? readdir
+  const lstatFn = options.fsOps?.lstat ?? lstat
   const maxDepth = options.maxDepth ?? 8
   const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_WALK_MAX_FILES)
   const deadlineMs = Math.max(1, options.deadlineMs ?? DEFAULT_WALK_DEADLINE_MS)
@@ -1435,8 +1765,21 @@ export async function walkFilesSafelyWithMeta(
 
     let entries
     try {
-      entries = await readdir(dir, { withFileTypes: true })
-    } catch {
+      const remaining = Math.max(1, deadline - Date.now())
+      entries = (options.allowUnc || options.signal)
+        ? await runWithTimeoutAndAbort(
+            async () => await readdirFn(dir, { withFileTypes: true }),
+            {
+              timeoutMs: remaining,
+              ...(options.signal ? { signal: options.signal } : {}),
+              label: `Read directory (${dir})`,
+            },
+          )
+        : await readdirFn(dir, { withFileTypes: true })
+    } catch (err) {
+      if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+        truncated = true
+      }
       return
     }
 
@@ -1455,7 +1798,9 @@ export async function walkFilesSafelyWithMeta(
       // Fast dirent symlink skip without extra lstat syscall
       if (entry.isSymbolicLink()) continue
 
-      const fullPath = join(dir, entry.name)
+      const fullPath = isUncPath(dir)
+        ? `${dir.replace(/[/\\]+$/, '')}${dir.startsWith('\\\\') ? '\\' : '/'}${entry.name}`
+        : join(dir, entry.name)
       if (entry.isDirectory()) {
         if (isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
           continue
@@ -1478,7 +1823,7 @@ export async function walkFilesSafelyWithMeta(
       // Fallback when filesystem returns DT_UNKNOWN
       let lst
       try {
-        lst = await lstat(fullPath)
+        lst = await lstatFn(fullPath)
       } catch {
         continue
       }
@@ -1577,7 +1922,17 @@ export async function walkDirectoryTreeShared(
       // Pin a kernel directory stream (`DIR*`) for enumeration, then verify
       // realpath containment and non-symlink identity BEFORE recording into
       // `verifiedRealDirs` or trusting any enumerated entry.
-      dirHandle = await opendir(dir, { bufferSize: 512 })
+      const remaining = Math.max(1, deadline - Date.now())
+      dirHandle = (options.allowUnc || options.signal)
+        ? await runWithTimeoutAndAbort(
+            async () => await opendir(dir, { bufferSize: 512 }),
+            {
+              timeoutMs: remaining,
+              ...(options.signal ? { signal: options.signal } : {}),
+              label: `Open directory (${dir})`,
+            },
+          )
+        : await opendir(dir, { bufferSize: 512 })
       const dirId = await verifyDirectoryBounded(dir)
       if (!dirId) {
         return
@@ -1601,7 +1956,9 @@ export async function walkDirectoryTreeShared(
         if (entry.name.includes('\0')) continue
         if (entry.isSymbolicLink()) continue
 
-        const fullPath = join(dir, entry.name)
+        const fullPath = isUncPath(dir)
+          ? `${dir.replace(/[/\\]+$/, '')}${dir.startsWith('\\\\') ? '\\' : '/'}${entry.name}`
+          : join(dir, entry.name)
         if (entry.isDirectory()) {
           if (!isBlacklistedDirectory(entry.name, fullPath, blacklist)) {
             subdirs.push(fullPath)

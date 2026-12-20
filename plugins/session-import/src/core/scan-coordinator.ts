@@ -31,7 +31,9 @@ import { dedupExistingRealDirs } from './discovery.ts'
 import {
   DEFAULT_FULL_READ_THRESHOLD_BYTES,
   DEFAULT_MAX_FILE_BYTES,
+  assertNoSymlinkComponents,
   decompressZstdBounded,
+  normalizeUserPath,
   readFileBounded,
   readFileWindowedBounded,
   SecurityError,
@@ -1228,6 +1230,7 @@ export async function runCoordinatedScan(
   if (directSqliteFiles.size > 0) {
     await Promise.all(
       [...directSqliteFiles.values()].map(async ({ path: dbPath, sources }) => {
+        if (checkAborted()) return
         const cmp = normalizePathForCompare(dbPath)
         const existing = fileEntries.get(cmp)
         if (existing) {
@@ -1235,12 +1238,25 @@ export async function runCoordinatedScan(
           return
         }
         try {
-          const lst = await lstat(dbPath, { bigint: true })
+          // Enforce strict auto-discovery boundary (allowUnc: false, no `..`, no ancestor/leaf symlinks)
+          // BEFORE any filesystem syscall on direct SQLite candidates (B1 + B2).
+          const verified = await assertNoSymlinkComponents(dbPath, {
+            allowUnc: false,
+            rejectTraversal: true,
+            expect: 'file',
+            ...(runtime.signal ? { signal: runtime.signal } : {}),
+            ...(request.networkProbeTimeoutMs !== undefined ? { timeoutMs: request.networkProbeTimeoutMs } : {}),
+          })
+          const verifiedPath = verified.canonicalPath
+          const lst = await lstat(verifiedPath, { bigint: true })
           if (lst.isSymbolicLink() || !lst.isFile()) return
-          const parentReal = await realpath(dirname(dbPath))
+          const parentReal = normalizeUserPath(await realpath(dirname(verifiedPath)), {
+            allowUnc: false,
+            rejectTraversal: true,
+          })
           const parentLst = await lstat(parentReal, { bigint: true })
           if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) return
-          const safeDbPath = join(parentReal, basename(dbPath))
+          const safeDbPath = join(parentReal, basename(verifiedPath))
           fileEntries.set(cmp, {
             file: {
               path: safeDbPath,
@@ -1260,7 +1276,7 @@ export async function runCoordinatedScan(
             verifiedRealDirs: new Set([parentReal]),
           })
         } catch {
-          // Ignore missing/unreadable direct DB files
+          // Ignore missing/unreadable/unsafe direct DB files
         }
       }),
     )

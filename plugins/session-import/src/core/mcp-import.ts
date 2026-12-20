@@ -26,29 +26,33 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, realpath } from 'node:fs/promises'
+import { lstat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { dedupExistingRealDirs, listOmpProfileDirs } from './discovery.ts'
-import { parseJsonc, parseTomlMcp } from './parsers.ts'
+import { formatSafeJsonParseError, parseJsonc, parseTomlMcp } from './parsers.ts'
 import { loadImportConfig } from './saved-dirs.ts'
 import {
   DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+  DEFAULT_WALK_DEADLINE_MS,
   SecurityError,
+  assertNoSymlinkComponents,
   assertSafeMcpConfigFile,
   assertSafeScanRoot,
   getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   isUncPath,
-  normalizeUserPath,
   readFileBounded,
-  runWithTimeoutAndAbort,
   withPathLock,
+  type ExpectedFileIdentity,
 } from './security.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
 
 export const MCP_SERVER_NAME_RE = /^[A-Za-z0-9_-]{1,32}$/
 export const CREDENTIAL_REF_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const TEMPLATE_TOKEN_EXACT_RE = /^\$\{credential:[A-Za-z_][A-Za-z0-9_]*\}$/
+const TEMPLATE_PLACEHOLDER_GLOBAL_RE = /\$\{(?:credential|env):[A-Za-z_][A-Za-z0-9_]*\}/g
+const SAFE_AUTH_SCHEME_PREFIX_RE = /^(?:Bearer|Basic|Token|ApiKey)\s*$/i
 const TEMPLATE_SUSPECT_RE = /\$\{[^}]*\}/g
 const ENV_TEMPLATE_RE = /\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g
 const BARE_ENV_VAR_RE = /^\$([A-Z_][A-Z0-9_]{1,})$/
@@ -815,10 +819,18 @@ function sanitizeUrlForMcp(rawUrl: string, tracker: SanitizeTracker): string {
   const queryParts: string[] = []
   for (const [k, rawV] of parsed.searchParams.entries()) {
     const restoredVal = restoreTokens(rawV)
+    const keyIsSensitive = SENSITIVE_QUERY_PARAM_RE.test(k) || SENSITIVE_KEY_RE.test(k)
     if (
       restoredVal.length > 0
       && !TEMPLATE_TOKEN_EXACT_RE.test(restoredVal)
-      && (SENSITIVE_QUERY_PARAM_RE.test(k) || SENSITIVE_KEY_RE.test(k) || isLikelySecretValue(restoredVal))
+      && (restoredVal.includes('${credential:') || restoredVal.includes('${env:'))
+    ) {
+      const cleaned = sanitizeMixedTemplateValue(restoredVal, `Q_${k}`, keyIsSensitive, tracker)
+      queryParts.push(`${encodeURIComponent(k)}=${cleaned}`)
+    } else if (
+      restoredVal.length > 0
+      && !TEMPLATE_TOKEN_EXACT_RE.test(restoredVal)
+      && (keyIsSensitive || isLikelySecretValue(restoredVal))
     ) {
       const ref = allocateLocalRef(tracker, `Q_${k}`, restoredVal)
       queryParts.push(`${encodeURIComponent(k)}=\${credential:${ref}}`)
@@ -852,6 +864,93 @@ function sanitizeInlineSecretsInArgText(text: string, fieldHint: string, tracker
   return out
 }
 
+function sanitizeMixedLiteralSegment(
+  segment: string,
+  isLeadingPrefix: boolean,
+  fieldHint: string,
+  keyIsSensitive: boolean,
+  partIdx: number,
+  tracker: SanitizeTracker,
+): string {
+  if (!segment) return ''
+  // Pure whitespace or benign delimiter punctuation between placeholders carries no secret.
+  if (/^[\s:;.,=/-]*$/.test(segment)) return segment
+  // Preserve safe auth scheme prefixes immediately preceding the first placeholder (e.g. `Bearer ${credential:...}`).
+  if (isLeadingPrefix && SAFE_AUTH_SCHEME_PREFIX_RE.test(segment)) return segment
+
+  if (keyIsSensitive) {
+    const leadWs = /^(\s*)/.exec(segment)?.[1] ?? ''
+    const trailWs = /(\s*)$/.exec(segment)?.[1] ?? ''
+    const core = segment.slice(leadWs.length, segment.length - trailWs.length)
+    if (!core) return segment
+    if (isLeadingPrefix) {
+      const { prefix, secret } = extractBearerPrefix(core)
+      if (!secret) return segment
+      const ref = allocateLocalRef(tracker, `${fieldHint}_PART${partIdx}`, secret)
+      return `${leadWs}${prefix}\${credential:${ref}}${trailWs}`
+    }
+    const ref = allocateLocalRef(tracker, `${fieldHint}_PART${partIdx}`, core)
+    return `${leadWs}\${credential:${ref}}${trailWs}`
+  }
+
+  if (isLikelySecretValue(segment.trim())) {
+    const leadWs = /^(\s*)/.exec(segment)?.[1] ?? ''
+    const trailWs = /(\s*)$/.exec(segment)?.[1] ?? ''
+    const core = segment.slice(leadWs.length, segment.length - trailWs.length)
+    const { prefix, secret } = extractBearerPrefix(core)
+    const ref = allocateLocalRef(tracker, `${fieldHint}_PART${partIdx}`, secret || core)
+    return `${leadWs}${prefix}\${credential:${ref}}${trailWs}`
+  }
+  if (hasInlineSecret(segment)) {
+    return sanitizeInlineSecretsInArgText(segment, `${fieldHint}_PART${partIdx}`, tracker)
+  }
+  return segment
+}
+
+/**
+ * Redact plaintext secrets even when mixed alongside `${credential:...}` or `${env:...}`
+ * template placeholders (e.g. `Authorization: Bearer ${env:TOKEN} raw-secret`, B3).
+ */
+function sanitizeMixedTemplateValue(
+  resolved: string,
+  fieldHint: string,
+  keyIsSensitive: boolean,
+  tracker: SanitizeTracker,
+): string {
+  if (!resolved) return resolved
+  const hasTemplate = resolved.includes('${credential:') || resolved.includes('${env:')
+  if (!hasTemplate) {
+    if (keyIsSensitive || isLikelySecretValue(resolved)) {
+      const { prefix, secret } = extractBearerPrefix(resolved)
+      if (secret.length > 0) {
+        const ref = allocateLocalRef(tracker, fieldHint, secret)
+        return `${prefix}\${credential:${ref}}`
+      }
+      return resolved
+    }
+    if (hasInlineSecret(resolved)) {
+      return sanitizeInlineSecretsInArgText(resolved, fieldHint, tracker)
+    }
+    return resolved
+  }
+
+  let out = ''
+  let lastIndex = 0
+  let partIdx = 0
+  TEMPLATE_PLACEHOLDER_GLOBAL_RE.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = TEMPLATE_PLACEHOLDER_GLOBAL_RE.exec(resolved)) !== null) {
+    const literal = resolved.slice(lastIndex, match.index)
+    out += sanitizeMixedLiteralSegment(literal, lastIndex === 0, fieldHint, keyIsSensitive, partIdx, tracker)
+    out += match[0]
+    lastIndex = match.index + match[0].length
+    partIdx += 1
+  }
+  const tail = resolved.slice(lastIndex)
+  out += sanitizeMixedLiteralSegment(tail, lastIndex === 0, fieldHint, keyIsSensitive, partIdx, tracker)
+  return out
+}
+
 function trySanitizeHeaderArg(
   expr: string,
   tracker: SanitizeTracker,
@@ -868,16 +967,7 @@ function trySanitizeHeaderArg(
   if (TEMPLATE_TOKEN_EXACT_RE.test(hdrVal)) {
     return { matched: true, sanitized: `${hdrName}: ${hdrVal}` }
   }
-  if (!hdrVal.includes('${credential:') && !hdrVal.includes('${env:')) {
-    const { prefix, secret } = extractBearerPrefix(hdrVal)
-    if (secret.length > 0 && !TEMPLATE_TOKEN_EXACT_RE.test(secret)) {
-      const ref = allocateLocalRef(tracker, `ARG_${hdrName}`, secret)
-      return { matched: true, sanitized: `${hdrName}: ${prefix}\${credential:${ref}}` }
-    }
-    return { matched: true, sanitized: `${hdrName}: ${hdrVal}` }
-  }
-  // Partially templated header value that still carries inline plaintext tokens
-  const cleaned = sanitizeInlineSecretsInArgText(hdrVal, `ARG_${hdrName}`, tracker)
+  const cleaned = sanitizeMixedTemplateValue(hdrVal, `ARG_${hdrName}`, sensitiveName, tracker)
   return { matched: true, sanitized: `${hdrName}: ${cleaned}` }
 }
 
@@ -900,17 +990,14 @@ function sanitizeArgsForMcp(rawArgs: readonly string[], tracker: SanitizeTracker
         continue
       }
 
-      // 1b. Sensitive flag name or secret-like value
+      // 1b. Sensitive flag name or secret-like value (including mixed-template values, B3)
       if (
         val.length > 0
         && !TEMPLATE_TOKEN_EXACT_RE.test(val)
-        && !val.includes('${credential:')
-        && !val.includes('${env:')
         && (SENSITIVE_ARG_FLAG_RE.test(flag) || isLikelySecretValue(val))
       ) {
-        const { prefix, secret } = extractBearerPrefix(val)
-        const ref = allocateLocalRef(tracker, `ARG_${flagKey}`, secret)
-        out.push(`${flag}=${prefix}\${credential:${ref}}`)
+        const cleaned = sanitizeMixedTemplateValue(val, `ARG_${flagKey}`, SENSITIVE_ARG_FLAG_RE.test(flag), tracker)
+        out.push(`${flag}=${cleaned}`)
         continue
       }
 
@@ -964,13 +1051,9 @@ function sanitizeArgsForMcp(rawArgs: readonly string[], tracker: SanitizeTracker
       && SENSITIVE_ARG_FLAG_RE.test(rawArgs[i - 1]!)
       && !arg.startsWith('-')
       && !TEMPLATE_TOKEN_EXACT_RE.test(arg)
-      && !arg.includes('${credential:')
-      && !arg.includes('${env:')
     ) {
       const prevFlag = rawArgs[i - 1]!.replace(/^-+/, '')
-      const { prefix, secret } = extractBearerPrefix(arg)
-      const ref = allocateLocalRef(tracker, `ARG_${prevFlag}`, secret)
-      out.push(`${prefix}\${credential:${ref}}`)
+      out.push(sanitizeMixedTemplateValue(arg, `ARG_${prevFlag}`, true, tracker))
       continue
     }
 
@@ -1007,18 +1090,7 @@ function sanitizeEnvForMcp(
   if (!rawEnv) return out
   for (const [k, rawV] of Object.entries(rawEnv)) {
     const resolved = resolveEnvTemplatesInString(rawV, k, tracker)
-    if (
-      resolved.length > 0
-      && !resolved.includes('${credential:')
-      && !resolved.includes('${env:')
-      && (SENSITIVE_KEY_RE.test(k) || isLikelySecretValue(resolved))
-    ) {
-      const { prefix, secret } = extractBearerPrefix(resolved)
-      const ref = allocateLocalRef(tracker, k, secret)
-      out[k] = `${prefix}\${credential:${ref}}`
-    } else {
-      out[k] = resolved
-    }
+    out[k] = sanitizeMixedTemplateValue(resolved, k, SENSITIVE_KEY_RE.test(k), tracker)
   }
   return out
 }
@@ -1033,18 +1105,7 @@ function sanitizeHeadersForMcp(
   if (rawHeaders) {
     for (const [k, rawV] of Object.entries(rawHeaders)) {
       const resolved = resolveEnvTemplatesInString(rawV, `HDR_${k}`, tracker)
-      if (
-        resolved.length > 0
-        && !resolved.includes('${credential:')
-        && !resolved.includes('${env:')
-        && (SENSITIVE_KEY_RE.test(k) || isLikelySecretValue(resolved))
-      ) {
-        const { prefix, secret } = extractBearerPrefix(resolved)
-        const ref = allocateLocalRef(tracker, `HDR_${k}`, secret)
-        out[k] = `${prefix}\${credential:${ref}}`
-      } else {
-        out[k] = resolved
-      }
+      out[k] = sanitizeMixedTemplateValue(resolved, `HDR_${k}`, SENSITIVE_KEY_RE.test(k), tracker)
     }
   }
 
@@ -1165,12 +1226,15 @@ function parseGenericMcpServerMap(
   return entries
 }
 
-async function readExistingConfigFile(filePath: string): Promise<string | undefined> {
+async function readExistingConfigFile(
+  filePath: string,
+  expectedIdentity?: ExpectedFileIdentity,
+): Promise<string | undefined> {
   try {
     const abs = isUncPath(filePath) ? filePath : resolve(filePath)
     const lst = await lstat(abs)
     if (lst.isSymbolicLink() || !lst.isFile()) return undefined
-    const buf = await readFileBounded(abs, MAX_MCP_CONFIG_BYTES)
+    const buf = await readFileBounded(abs, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
     return buf.toString('utf8')
   } catch {
     return undefined
@@ -1379,6 +1443,13 @@ export class McpImportManager {
 
   async scan(options: ScanMcpOptions = {}): Promise<McpScanResult> {
     this.pruneExpiredScans()
+    const checkAborted = (): void => {
+      if (options.signal?.aborted) {
+        throw new SecurityError('SCAN_ABORTED', 'MCP scan cancelled')
+      }
+    }
+    checkAborted()
+
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
     const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
@@ -1405,55 +1476,50 @@ export class McpImportManager {
     const rawEntries: RawExternalMcpEntry[] = []
     const seenConfigFiles = new Set<string>()
     const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+    const scanDeadlineAt = Date.now() + (
+      options.networkProbeTimeoutMs !== undefined
+        ? Math.max(options.networkProbeTimeoutMs, 1)
+        : DEFAULT_WALK_DEADLINE_MS
+    )
 
     const inspectNonSymlinkConfigFile = async (
       source: McpSourceId,
       filePath: string,
       isExplicit: boolean,
-    ): Promise<string | undefined> => {
-      if (options.signal?.aborted) return undefined
-      const absPath = isUncPath(filePath) ? filePath : resolve(filePath)
-      let lst
+    ): Promise<{ readonly canonicalPath: string; readonly identity?: ExpectedFileIdentity } | undefined> => {
+      checkAborted()
       try {
-        lst = await runWithTimeoutAndAbort(
-          () => lstat(absPath),
-          {
-            timeoutMs: probeTimeoutMs,
-            ...(options.signal ? { signal: options.signal } : {}),
-            label: `Inspect MCP config (${absPath})`,
-          },
-        )
-      } catch (err) {
-        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
-          warnings.push({ source, path: absPath, message: err.message })
-        }
-        return undefined
-      }
-      // CRITICAL: Check lstat().isSymbolicLink() BEFORE calling realpath() so symlinks
-      // on the original config path are always detected and refused.
-      if (lst.isSymbolicLink()) {
-        warnings.push({
-          source,
-          path: absPath,
-          message: `Refused symlink MCP config file: ${absPath}`,
+        // Enforces trust boundary (`allowUnc: isExplicit`, no `..`) BEFORE ANY filesystem
+        // syscall (B2), walks EVERY ancestor & leaf component via `lstat()` rejecting symlinks
+        // BEFORE `realpath()` (B1), and bounds all probes by shared deadline + AbortSignal (I2).
+        const verified = await assertNoSymlinkComponents(filePath, {
+          allowUnc: isExplicit,
+          rejectTraversal: true,
+          expect: 'file',
+          timeoutMs: probeTimeoutMs,
+          deadlineAtMs: scanDeadlineAt,
+          ...(options.signal ? { signal: options.signal } : {}),
         })
-        return undefined
-      }
-      if (!lst.isFile()) return undefined
-
-      try {
-        const real = await runWithTimeoutAndAbort(
-          () => realpath(absPath),
-          {
-            timeoutMs: probeTimeoutMs,
-            ...(options.signal ? { signal: options.signal } : {}),
-            label: `Resolve MCP config (${absPath})`,
-          },
-        )
-        return normalizeUserPath(real, { allowUnc: isExplicit, rejectTraversal: isExplicit })
+        return {
+          canonicalPath: verified.canonicalPath,
+          ...(verified.dev !== undefined && verified.ino !== undefined
+            ? { identity: { dev: verified.dev, ino: verified.ino } }
+            : {}),
+        }
       } catch (err) {
-        if (err instanceof SecurityError) {
-          warnings.push({ source, path: absPath, message: err.message })
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') {
+          throw err
+        }
+        if (err instanceof SecurityError && (err.code === 'SYMLINK_ESCAPE' || err.code === 'NETWORK_TIMEOUT')) {
+          warnings.push({
+            source,
+            path: filePath,
+            message: err.code === 'SYMLINK_ESCAPE'
+              ? `Refused symlink MCP config file: ${filePath}`
+              : err.message,
+          })
+        } else if (err instanceof SecurityError && isExplicit) {
+          warnings.push({ source, path: filePath, message: err.message })
         }
         return undefined
       }
@@ -1465,13 +1531,16 @@ export class McpImportManager {
       extractor: (parsed: Record<string, unknown>, realFile: string) => RawExternalMcpEntry[],
       isExplicit = false,
     ): Promise<void> => {
-      const realFile = await inspectNonSymlinkConfigFile(source, filePath, isExplicit)
-      if (!realFile) return
+      const inspected = await inspectNonSymlinkConfigFile(source, filePath, isExplicit)
+      if (!inspected) return
+      const realFile = inspected.canonicalPath
       const key = `${source}:${normalizePathForCompare(realFile)}`
       if (seenConfigFiles.has(key)) return
       seenConfigFiles.add(key)
 
-      const text = await readExistingConfigFile(realFile)
+      checkAborted()
+      const text = await readExistingConfigFile(realFile, inspected.identity)
+      checkAborted()
       if (!text) return
       try {
         const parsed = parseJsonc<Record<string, unknown>>(text)
@@ -1482,7 +1551,7 @@ export class McpImportManager {
         warnings.push({
           source,
           path: realFile,
-          message: `Failed to parse JSON/JSONC: ${err instanceof Error ? err.message : String(err)}`,
+          message: `Failed to parse JSON/JSONC: ${formatSafeJsonParseError(err)}`,
         })
       }
     }
@@ -1493,22 +1562,25 @@ export class McpImportManager {
       extractor: (parsed: Record<string, unknown>, realFile: string) => RawExternalMcpEntry[],
       isExplicit = false,
     ): Promise<void> => {
-      const realFile = await inspectNonSymlinkConfigFile(source, filePath, isExplicit)
-      if (!realFile) return
+      const inspected = await inspectNonSymlinkConfigFile(source, filePath, isExplicit)
+      if (!inspected) return
+      const realFile = inspected.canonicalPath
       const key = `${source}:${normalizePathForCompare(realFile)}`
       if (seenConfigFiles.has(key)) return
       seenConfigFiles.add(key)
 
-      const text = await readExistingConfigFile(realFile)
+      checkAborted()
+      const text = await readExistingConfigFile(realFile, inspected.identity)
+      checkAborted()
       if (!text) return
       try {
         const parsed = parseTomlMcp(text)
         rawEntries.push(...extractor(parsed, realFile))
-      } catch (err) {
+      } catch {
         warnings.push({
           source,
           path: realFile,
-          message: `Failed to parse TOML: ${err instanceof Error ? err.message : String(err)}`,
+          message: 'Failed to parse TOML configuration',
         })
       }
     }
@@ -1534,25 +1606,47 @@ export class McpImportManager {
     const extractOpenCodeMcp = (parsed: Record<string, unknown>, realFile: string) =>
       parseGenericMcpServerMap('opencode', realFile, parsed.mcp ?? parsed.mcpServers)
 
+    const stableSortedRecord = (rec: Readonly<Record<string, string>> | undefined): Array<[string, string]> =>
+      rec ? Object.entries(rec).sort(([a], [b]) => a.localeCompare(b)) : []
+
     const extractCustomMcpJson = (parsed: Record<string, unknown>, realFile: string): RawExternalMcpEntry[] => {
       const disabled = new Set(toStringArray(parsed.disabledServers))
       const out: RawExternalMcpEntry[] = []
       const seenRaw = new Set<string>()
-      const pushUnique = (entries: RawExternalMcpEntry[]) => {
+      const pushUnique = (scopeKey: string, entries: RawExternalMcpEntry[]) => {
         for (const entry of entries) {
-          const k = `${entry.rawName}:${entry.transport}:${entry.command ?? ''}:${entry.url ?? ''}`
-          if (seenRaw.has(k)) continue
-          seenRaw.add(k)
+          // Full semantic deduplication key including scope/project, args, env, headers, cwd (I9)
+          const semanticKey = createHash('sha256')
+            .update(JSON.stringify([
+              scopeKey,
+              entry.rawName,
+              entry.transport,
+              entry.command ?? '',
+              entry.args ?? [],
+              stableSortedRecord(entry.env),
+              entry.cwd ?? '',
+              entry.url ?? '',
+              stableSortedRecord(entry.headers),
+              stableSortedRecord(entry.envHttpHeaders),
+              entry.bearerTokenEnvVar ?? '',
+              entry.sourceDisabled,
+            ]))
+            .digest('hex')
+          if (seenRaw.has(semanticKey)) continue
+          seenRaw.add(semanticKey)
           out.push({ ...entry, source: 'custom' })
         }
       }
-      if (parsed.mcpServers) pushUnique(parseGenericMcpServerMap('custom', realFile, parsed.mcpServers, disabled))
-      if (parsed.servers) pushUnique(parseGenericMcpServerMap('custom', realFile, parsed.servers, disabled))
-      if (parsed.mcp) pushUnique(parseGenericMcpServerMap('custom', realFile, parsed.mcp, disabled))
+      if (parsed.mcpServers) pushUnique('root', parseGenericMcpServerMap('custom', realFile, parsed.mcpServers, disabled))
+      if (parsed.servers) pushUnique('root', parseGenericMcpServerMap('custom', realFile, parsed.servers, disabled))
+      if (parsed.mcp) pushUnique('root', parseGenericMcpServerMap('custom', realFile, parsed.mcp, disabled))
       if (parsed.projects && typeof parsed.projects === 'object' && !Array.isArray(parsed.projects)) {
-        for (const projVal of Object.values(parsed.projects as Record<string, unknown>)) {
+        for (const [projKey, projVal] of Object.entries(parsed.projects as Record<string, unknown>)) {
           if (projVal && typeof projVal === 'object' && !Array.isArray(projVal)) {
-            pushUnique(parseGenericMcpServerMap('custom', realFile, (projVal as Record<string, unknown>).mcpServers, disabled))
+            pushUnique(
+              `project:${projKey}`,
+              parseGenericMcpServerMap('custom', realFile, (projVal as Record<string, unknown>).mcpServers, disabled),
+            )
           }
         }
       }
@@ -1567,17 +1661,21 @@ export class McpImportManager {
         allowUnc: true,
         ...(options.signal ? { signal: options.signal } : {}),
         timeoutMs: probeTimeoutMs,
+        deadlineAtMs: scanDeadlineAt,
         maxBytes: MAX_MCP_CONFIG_BYTES,
       })
-      const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES)
+      checkAborted()
+      const expectedIdentity: ExpectedFileIdentity | undefined =
+        safeFile.dev !== undefined && safeFile.ino !== undefined
+          ? { dev: safeFile.dev, ino: safeFile.ino }
+          : undefined
+      const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
+      checkAborted()
       let parsed: unknown
       try {
         parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
       } catch (err) {
-        throw new SecurityError(
-          'INVALID_MCP_JSON',
-          `Invalid JSON in MCP config file: ${err instanceof Error ? err.message : String(err)}`,
-        )
+        throw new SecurityError('INVALID_MCP_JSON', formatSafeJsonParseError(err))
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new SecurityError('INVALID_MCP_JSON', 'MCP config JSON root must be an object')
@@ -1589,6 +1687,7 @@ export class McpImportManager {
         rejectTraversal: true,
         ...(options.signal ? { signal: options.signal } : {}),
         timeoutMs: probeTimeoutMs,
+        deadlineAtMs: scanDeadlineAt,
       })
       await loadJsonConfig('custom', join(safeCustom, '.claude.json'), (p, f) =>
         extractClaudeJson(p, f).map((e) => ({ ...e, source: 'custom' })),
@@ -1611,13 +1710,13 @@ export class McpImportManager {
     } else {
       // 1. Claude Code
       await loadJsonConfig('claude-code', join(homeDir, '.claude.json'), extractClaudeJson)
-      const claudeCfgDir = getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR')
+      const claudeCfgDir = getSafeAutoEnvPath(env, 'CLAUDE_CONFIG_DIR')
       if (claudeCfgDir) {
         await loadJsonConfig('claude-code', join(claudeCfgDir, '.claude.json'), extractClaudeJson)
       }
 
       // 2. Codex
-      const codexHome = getEnvCaseInsensitive(env, 'CODEX_HOME')
+      const codexHome = getSafeAutoEnvPath(env, 'CODEX_HOME')
       if (codexHome) await loadTomlConfig('codex', join(codexHome, 'config.toml'), extractCodexToml)
       await loadTomlConfig('codex', join(homeDir, '.codex', 'config.toml'), extractCodexToml)
 
@@ -1625,9 +1724,11 @@ export class McpImportManager {
       await loadJsonConfig('cursor', join(homeDir, '.cursor', 'mcp.json'), extractPiStyleMcpJson('cursor'))
 
       // 4. OpenCode
+      const ocCfgDir = getSafeAutoEnvPath(env, 'OPENCODE_CONFIG_DIR')
+      const xdgCfgHome = getSafeAutoEnvPath(env, 'XDG_CONFIG_HOME')
       const ocDirs = [
-        ...(getEnvCaseInsensitive(env, 'OPENCODE_CONFIG_DIR') ? [getEnvCaseInsensitive(env, 'OPENCODE_CONFIG_DIR')!] : []),
-        ...(getEnvCaseInsensitive(env, 'XDG_CONFIG_HOME') ? [join(getEnvCaseInsensitive(env, 'XDG_CONFIG_HOME')!, 'opencode')] : []),
+        ...(ocCfgDir ? [ocCfgDir] : []),
+        ...(xdgCfgHome ? [join(xdgCfgHome, 'opencode')] : []),
         join(homeDir, '.config', 'opencode'),
       ]
       for (const dir of ocDirs) {
@@ -1637,26 +1738,28 @@ export class McpImportManager {
       }
 
       // 5. Pi
-      const piAgentDir = getEnvCaseInsensitive(env, 'PI_CODING_AGENT_DIR')
+      const piAgentDir = getSafeAutoEnvPath(env, 'PI_CODING_AGENT_DIR')
       if (piAgentDir) await loadJsonConfig('pi', join(piAgentDir, 'mcp.json'), extractPiStyleMcpJson('pi'))
       await loadJsonConfig('pi', join(homeDir, '.pi', 'agent', 'mcp.json'), extractPiStyleMcpJson('pi'))
 
       // 6. Pi Desktop
+      const appDataDir = getSafeAutoEnvPath(env, 'APPDATA')
+      const localAppDataDir = getSafeAutoEnvPath(env, 'LOCALAPPDATA')
       const piDesktopDirs = [
         join(homeDir, '.pi', 'desktop'),
         join(homeDir, 'Library', 'Application Support', 'pi-desktop'),
         join(homeDir, 'Library', 'Application Support', 'PI-Desktop'),
-        ...(getEnvCaseInsensitive(env, 'APPDATA') ? [join(getEnvCaseInsensitive(env, 'APPDATA')!, 'pi-desktop')] : []),
-        ...(getEnvCaseInsensitive(env, 'LOCALAPPDATA') ? [join(getEnvCaseInsensitive(env, 'LOCALAPPDATA')!, 'pi-desktop')] : []),
+        ...(appDataDir ? [join(appDataDir, 'pi-desktop')] : []),
+        ...(localAppDataDir ? [join(localAppDataDir, 'pi-desktop')] : []),
       ]
       for (const d of piDesktopDirs) {
         await loadJsonConfig('pi-desktop', join(d, 'mcp.json'), extractPiStyleMcpJson('pi-desktop'))
       }
 
       // 7. OMP
-      const ompAgentDir = getEnvCaseInsensitive(env, 'OMP_AGENT_DIR')
+      const ompAgentDir = getSafeAutoEnvPath(env, 'OMP_AGENT_DIR')
       if (ompAgentDir) await loadJsonConfig('omp', join(ompAgentDir, 'mcp.json'), extractPiStyleMcpJson('omp'))
-      const ompCfgDir = getEnvCaseInsensitive(env, 'OMP_CONFIG_DIR')
+      const ompCfgDir = getSafeAutoEnvPath(env, 'OMP_CONFIG_DIR')
       if (ompCfgDir) await loadJsonConfig('omp', join(ompCfgDir, 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
       await loadJsonConfig('omp', join(homeDir, '.omp', 'agent', 'mcp.json'), extractPiStyleMcpJson('omp'))
       for (const profDir of await listOmpProfileDirs(join(homeDir, '.omp'))) {
@@ -1668,53 +1771,91 @@ export class McpImportManager {
       await loadJsonConfig('antigravity', join(homeDir, '.gemini', 'antigravity', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
 
       // 9. Persisted L3 custom sources from `$DSH_HOME/import.json` (both directories and single MCP `.json` files)
-      const importCfg = await loadImportConfig(dshHome)
-      const enabledCustomDirs = await dedupExistingRealDirs(
-        importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.canonicalPath),
-        {
-          allowUnc: true,
-          ...(options.signal ? { signal: options.signal } : {}),
-          timeoutMs: probeTimeoutMs,
-          onError: (rawPath, err) => {
-            warnings.push({
-              source: 'custom',
-              path: rawPath,
-              message: err instanceof Error ? err.message : String(err),
-            })
-          },
-        },
-      )
-      for (const sd of enabledCustomDirs) {
-        await loadJsonConfig('custom', join(sd, 'mcp.json'), extractPiStyleMcpJson('custom'), true)
-        await loadJsonConfig('custom', join(sd, 'mcp_config.json'), extractPiStyleMcpJson('custom'), true)
-        await loadJsonConfig('custom', join(sd, '.claude.json'), (p, f) =>
-          extractClaudeJson(p, f).map((e) => ({ ...e, source: 'custom' })),
-          true,
-        )
+      let importCfg: Awaited<ReturnType<typeof loadImportConfig>> | undefined
+      try {
+        importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+        warnings.push({
+          source: 'custom',
+          path: join(dshHome, 'import.json'),
+          message: err instanceof Error ? err.message : String(err),
+        })
       }
-      for (const customFileSource of importCfg.sources.filter((s) => s.enabled && s.kind === 'mcp-file')) {
-        if (options.signal?.aborted) break
-        try {
-          const safeFile = await assertSafeMcpConfigFile(customFileSource.canonicalPath, {
+      if (importCfg) {
+        // Re-verify persisted `displayPath` so post-save symlink replacement on directories is always caught (B1).
+        const enabledCustomDirs = await dedupExistingRealDirs(
+          importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.displayPath),
+          {
             allowUnc: true,
+            throwOnAbort: true,
             ...(options.signal ? { signal: options.signal } : {}),
             timeoutMs: probeTimeoutMs,
-            maxBytes: MAX_MCP_CONFIG_BYTES,
-          })
-          const key = `custom:${normalizePathForCompare(safeFile.canonicalPath)}`
-          if (seenConfigFiles.has(key)) continue
-          seenConfigFiles.add(key)
-          const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES)
-          const parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            rawEntries.push(...extractCustomMcpJson(parsed, safeFile.canonicalPath))
+            deadlineAtMs: scanDeadlineAt,
+            onError: (rawPath, err) => {
+              warnings.push({
+                source: 'custom',
+                path: rawPath,
+                message: err instanceof Error ? err.message : String(err),
+              })
+            },
+          },
+        )
+        for (const sd of enabledCustomDirs) {
+          await loadJsonConfig('custom', join(sd, 'mcp.json'), extractPiStyleMcpJson('custom'), true)
+          await loadJsonConfig('custom', join(sd, 'mcp_config.json'), extractPiStyleMcpJson('custom'), true)
+          await loadJsonConfig('custom', join(sd, '.claude.json'), (p, f) =>
+            extractClaudeJson(p, f).map((e) => ({ ...e, source: 'custom' })),
+            true,
+          )
+        }
+        for (const customFileSource of importCfg.sources.filter((s) => s.enabled && s.kind === 'mcp-file')) {
+          checkAborted()
+          try {
+            // Re-verify BOTH original `displayPath` AND stored `canonicalPath` before reading (B1).
+            const safeFile = await assertSafeMcpConfigFile(customFileSource.displayPath, {
+              allowUnc: true,
+              ...(options.signal ? { signal: options.signal } : {}),
+              timeoutMs: probeTimeoutMs,
+              deadlineAtMs: scanDeadlineAt,
+              maxBytes: MAX_MCP_CONFIG_BYTES,
+            })
+            if (normalizePathForCompare(safeFile.canonicalPath) !== normalizePathForCompare(customFileSource.canonicalPath)) {
+              await assertSafeMcpConfigFile(customFileSource.canonicalPath, {
+                allowUnc: true,
+                ...(options.signal ? { signal: options.signal } : {}),
+                timeoutMs: probeTimeoutMs,
+                deadlineAtMs: scanDeadlineAt,
+                maxBytes: MAX_MCP_CONFIG_BYTES,
+              })
+            }
+            const key = `custom:${normalizePathForCompare(safeFile.canonicalPath)}`
+            if (seenConfigFiles.has(key)) continue
+            seenConfigFiles.add(key)
+            checkAborted()
+            const expectedIdentity: ExpectedFileIdentity | undefined =
+              safeFile.dev !== undefined && safeFile.ino !== undefined
+                ? { dev: safeFile.dev, ino: safeFile.ino }
+                : undefined
+            const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity)
+            checkAborted()
+            let parsed: unknown
+            try {
+              parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
+            } catch (parseErr) {
+              throw new SecurityError('INVALID_MCP_JSON', formatSafeJsonParseError(parseErr))
+            }
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+              rawEntries.push(...extractCustomMcpJson(parsed as Record<string, unknown>, safeFile.canonicalPath))
+            }
+          } catch (err) {
+            if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+            warnings.push({
+              source: 'custom',
+              path: customFileSource.displayPath,
+              message: err instanceof Error ? err.message : String(err),
+            })
           }
-        } catch (err) {
-          warnings.push({
-            source: 'custom',
-            path: customFileSource.displayPath,
-            message: err instanceof Error ? err.message : String(err),
-          })
         }
       }
     }

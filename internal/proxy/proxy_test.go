@@ -863,11 +863,25 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 	cfg, _ := config.Defaults()
 	cfg.DSHHome = t.TempDir()
 
+	fixtureDir := t.TempDir()
+	validMCPFile := filepath.Join(fixtureDir, "mcp_config.json")
+	if err := os.WriteFile(validMCPFile, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatalf("write validMCPFile: %v", err)
+	}
+	recoveredMCPFile := filepath.Join(fixtureDir, "recovered.json")
+	if err := os.WriteFile(recoveredMCPFile, []byte(`{"mcpServers":{}}`), 0o600); err != nil {
+		t.Fatalf("write recoveredMCPFile: %v", err)
+	}
+	folderJSON := filepath.Join(fixtureDir, "folder.json")
+	if err := os.MkdirAll(folderJSON, 0o700); err != nil {
+		t.Fatalf("mkdir folder.json: %v", err)
+	}
+
 	var (
-		mu              sync.Mutex
-		lastSpec        PickFileSpec
-		dirHandler      func(ctx context.Context, title string) (string, error)
-		fileHandler     func(ctx context.Context, spec PickFileSpec) (string, error)
+		mu          sync.Mutex
+		lastSpec    PickFileSpec
+		dirHandler  func(ctx context.Context, title string) (string, error)
+		fileHandler func(ctx context.Context, spec PickFileSpec) (string, error)
 	)
 	dirHandler = func(ctx context.Context, title string) (string, error) {
 		return "/tmp/picked-dir", nil
@@ -876,7 +890,7 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 		mu.Lock()
 		lastSpec = spec
 		mu.Unlock()
-		return "/tmp/mcp_config.json", nil
+		return validMCPFile, nil
 	}
 
 	srv, err := Start(context.Background(), Options{
@@ -981,11 +995,17 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 		{"/__dsh_sora/api/pick-file", `{"purpose":"arbitrary-file"}`},
 		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json","title":"Evil","filters":["*"]}`},
 		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json","path":"/etc/passwd"}`},
+		{"/__dsh_sora/api/pick-file", `{"PURPOSE":"mcp-json"}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"evil","purpose":"mcp-json"}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json","purpose":"mcp-json"}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":123}`},
 		{"/__dsh_sora/api/pick-file", `{bad json`},
 		{"/__dsh_sora/api/pick-file", `null`},
 		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}{"extra":1}`},
 		{"/__dsh_sora/api/pick-file", `{"purpose":"` + strings.Repeat("a", 5000) + `"}`},
 		{"/__dsh_sora/api/pick-directory", `{bad json`},
+		{"/__dsh_sora/api/pick-directory", `{"Title":"CaseMismatch"}`},
+		{"/__dsh_sora/api/pick-directory", `{"title":"a","title":"b"}`},
 		{"/__dsh_sora/api/pick-directory", `{"title":"Ok","extraField":true}`},
 		{"/__dsh_sora/api/pick-directory", `{"title":"` + strings.Repeat("x", 5000) + `"}`},
 		{"/__dsh_sora/api/pick-directory", `{"title":"bad\ntitle"}`},
@@ -999,7 +1019,7 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 
 	// 4. Valid pick-file with purpose="mcp-json" uses server-owned title & json filter
 	okResp, okBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
-	if okResp.StatusCode != http.StatusOK || okBody["ok"] != true || okBody["path"] != "/tmp/mcp_config.json" || okBody["cancelled"] != false {
+	if okResp.StatusCode != http.StatusOK || okBody["ok"] != true || okBody["path"] != validMCPFile || okBody["cancelled"] != false {
 		t.Fatalf("unexpected pick-file response: status=%d body=%+v", okResp.StatusCode, okBody)
 	}
 	mu.Lock()
@@ -1097,10 +1117,10 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 
 	mu.Lock()
-	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return "/tmp/recovered.json", nil }
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return recoveredMCPFile, nil }
 	mu.Unlock()
 	afterCancelResp, afterCancelBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
-	if afterCancelResp.StatusCode != http.StatusOK || afterCancelBody["path"] != "/tmp/recovered.json" {
+	if afterCancelResp.StatusCode != http.StatusOK || afterCancelBody["path"] != recoveredMCPFile {
 		t.Fatalf("picker after client cancel failed (possible mutex leak): status=%d body=%+v", afterCancelResp.StatusCode, afterCancelBody)
 	}
 
@@ -1120,12 +1140,54 @@ func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
 		t.Fatalf("picker after panic failed: status=%d body=%+v", afterPanicResp.StatusCode, afterPanicBody)
 	}
 
-	// 9. pick-file rejects non-.json selected file path with 400
+	// 9. pick-file rejects non-.json, directory ending in .json, symlink .json, and symlink-ancestor .json with 400 (I1)
 	mu.Lock()
-	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return "/tmp/secrets.txt", nil }
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return filepath.Join(fixtureDir, "secrets.txt"), nil }
 	mu.Unlock()
 	badExtResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
 	if badExtResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("non-json selected path status = %d, want 400", badExtResp.StatusCode)
+	}
+
+	mu.Lock()
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return folderJSON, nil }
+	mu.Unlock()
+	dirJSONResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if dirJSONResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("folder.json directory status = %d, want 400", dirJSONResp.StatusCode)
+	}
+
+	if runtime.GOOS != "windows" {
+		symlinkJSON := filepath.Join(fixtureDir, "link.json")
+		if err := os.Symlink(validMCPFile, symlinkJSON); err != nil {
+			t.Fatalf("symlink link.json: %v", err)
+		}
+		mu.Lock()
+		fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return symlinkJSON, nil }
+		mu.Unlock()
+		symResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+		if symResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("symlink .json status = %d, want 400", symResp.StatusCode)
+		}
+
+		realSub := filepath.Join(fixtureDir, "real-sub")
+		if err := os.MkdirAll(realSub, 0o700); err != nil {
+			t.Fatalf("mkdir real-sub: %v", err)
+		}
+		realSubJSON := filepath.Join(realSub, "nested.json")
+		if err := os.WriteFile(realSubJSON, []byte(`{}`), 0o600); err != nil {
+			t.Fatalf("write nested.json: %v", err)
+		}
+		symAnc := filepath.Join(fixtureDir, "sym-sub")
+		if err := os.Symlink(realSub, symAnc); err != nil {
+			t.Fatalf("symlink sym-sub: %v", err)
+		}
+		mu.Lock()
+		fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return filepath.Join(symAnc, "nested.json"), nil }
+		mu.Unlock()
+		symAncResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+		if symAncResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("symlink-ancestor .json status = %d, want 400", symAncResp.StatusCode)
+		}
 	}
 }

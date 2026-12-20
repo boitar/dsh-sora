@@ -320,11 +320,25 @@ export class SessionImportEngine {
       recordDiscoveredRoot({ source: 'all', path: safeCustomDir, layer: 'custom' })
     } else {
       // L3: Persisted saved directories (enabled -> scan roots; disabled -> L4 suppression blocklist)
-      const savedFile = await loadSavedDirs(dshHome)
-      const { enabledPaths, disabledKeys } = partitionSavedDirs(savedFile.dirs)
-      sharedExtraRoots = enabledPaths
-      for (const p of enabledPaths) {
-        recordDiscoveredRoot({ source: 'all', path: p, layer: 'L3' })
+      let disabledKeys = new Set<string>()
+      try {
+        const savedFile = await loadSavedDirs(dshHome)
+        const partitioned = partitionSavedDirs(savedFile.dirs)
+        sharedExtraRoots = partitioned.enabledPaths
+        disabledKeys = partitioned.disabledKeys
+        // Only record unverified L3 roots here for custom non-builtin providers;
+        // built-in coordinated scans verify every L3 root before recording it (B1).
+        if (!this.usesBuiltInProviders) {
+          for (const p of partitioned.enabledPaths) {
+            recordDiscoveredRoot({ source: 'all', path: p, layer: 'L3' })
+          }
+        }
+      } catch (err) {
+        warnings.push({
+          source: activeSourceIds[0] ?? 'codex',
+          path: join(dshHome, 'import.json'),
+          message: err instanceof Error ? err.message : String(err),
+        })
       }
 
       // L4: O(1) fixed-anchor probing on validated non-system Windows fixed drives (1.5s budget per drive)

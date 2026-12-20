@@ -12,14 +12,14 @@
  */
 
 import { lstat, readdir, realpath } from 'node:fs/promises'
-import { basename, isAbsolute, join, relative, resolve } from 'node:path'
+import { basename, isAbsolute, join, relative } from 'node:path'
 import {
   DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+  SecurityError,
+  assertNoSymlinkComponents,
   getEnvCaseInsensitive,
-  isUncPath,
   normalizeUserPath,
   readFileBounded,
-  runWithTimeoutAndAbort,
 } from './security.ts'
 import type { SavedDirEntry } from './saved-dirs.ts'
 import type { ImportSourceId } from './types.ts'
@@ -49,29 +49,34 @@ export function expandTildePath(rawPath: string, homeDir: string): string {
 }
 
 /**
- * Validate a config-sourced path (`~` expansion + UNC/device/bare-drive rejection +
- * non-symlink check) and return its canonical realpath if it exists as expected.
+ * Validate a config-sourced path (`~` expansion + UNC/device/bare-drive/`..` rejection +
+ * ancestor & leaf non-symlink verification + post-`realpath()` secondary UNC check)
+ * and return its canonical realpath if it exists as expected.
  */
 export async function resolveSafeConfigPointer(
   rawPath: string,
   homeDir: string,
   expect: 'dir' | 'file' = 'dir',
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
 ): Promise<string | undefined> {
-  if (typeof rawPath !== 'string' || rawPath.trim().length === 0) return undefined
-  const expanded = expandTildePath(rawPath, homeDir)
-  let cleaned: string
+  if (typeof rawPath !== 'string' || rawPath.length === 0) return undefined
+  // Reject control characters / NUL and lexical `..` segments BEFORE trimming or tilde expansion (I10 + B2).
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) return undefined
+  const trimmed = rawPath.trim()
+  if (trimmed.length === 0) return undefined
+  if (trimmed.split(/[/\\]/).includes('..')) return undefined
+  const expanded = expandTildePath(trimmed, homeDir)
   try {
-    cleaned = normalizeUserPath(expanded)
-  } catch {
-    return undefined
-  }
-  const abs = resolve(cleaned)
-  try {
-    const lst = await lstat(abs)
-    if (lst.isSymbolicLink()) return undefined
-    if (expect === 'dir' && !lst.isDirectory()) return undefined
-    if (expect === 'file' && !lst.isFile()) return undefined
-    return await realpath(abs)
+    // Reject UNC, Win32 device paths, bare drives, and `..` traversal BEFORE any filesystem syscall.
+    const cleaned = normalizeUserPath(expanded, { allowUnc: false, rejectTraversal: true })
+    const verified = await assertNoSymlinkComponents(cleaned, {
+      allowUnc: false,
+      rejectTraversal: true,
+      expect,
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    })
+    return verified.canonicalPath
   } catch {
     return undefined
   }
@@ -128,8 +133,11 @@ export async function readClaudeJsonProjectHints(
     }
     const cfgDir = parsed.configDir ?? parsed.claudeConfigDir
     if (typeof cfgDir === 'string' && cfgDir.trim().length > 0) {
-      const safe = await resolveSafeConfigPointer(join(expandTildePath(cfgDir, homeDir), 'projects'), homeDir, 'dir')
-      if (safe) hints.push(safe)
+      const safeBase = await resolveSafeConfigPointer(cfgDir, homeDir, 'dir')
+      if (safeBase) {
+        const safe = await resolveSafeConfigPointer(join(safeBase, 'projects'), homeDir, 'dir')
+        if (safe) hints.push(safe)
+      }
     }
   } catch {
     // Non-fatal malformed JSON
@@ -183,11 +191,13 @@ export async function readCodexConfigDirHints(
       const safe = await resolveSafeConfigPointer(val, homeDir, 'dir')
       if (safe) hints.push(safe)
     } else if (key === 'codex_home') {
-      const base = expandTildePath(val, homeDir)
-      const s1 = await resolveSafeConfigPointer(join(base, 'sessions'), homeDir, 'dir')
-      const s2 = await resolveSafeConfigPointer(join(base, 'archived_sessions'), homeDir, 'dir')
-      if (s1) hints.push(s1)
-      if (s2) hints.push(s2)
+      const safeBase = await resolveSafeConfigPointer(val, homeDir, 'dir')
+      if (safeBase) {
+        const s1 = await resolveSafeConfigPointer(join(safeBase, 'sessions'), homeDir, 'dir')
+        const s2 = await resolveSafeConfigPointer(join(safeBase, 'archived_sessions'), homeDir, 'dir')
+        if (s1) hints.push(s1)
+        if (s2) hints.push(s2)
+      }
     }
   }
   return hints
@@ -199,11 +209,16 @@ export async function readCodexConfigDirHints(
  */
 export async function listOmpProfileDirs(ompRoot: string): Promise<string[]> {
   const profilesDir = join(ompRoot, 'profiles')
+  let verifiedProfilesDir: string
   let entries
   try {
-    const rootLst = await lstat(profilesDir)
-    if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) return []
-    entries = await readdir(profilesDir, { withFileTypes: true })
+    const verified = await assertNoSymlinkComponents(profilesDir, {
+      allowUnc: false,
+      rejectTraversal: true,
+      expect: 'dir',
+    })
+    verifiedProfilesDir = verified.canonicalPath
+    entries = await readdir(verifiedProfilesDir, { withFileTypes: true })
   } catch {
     return []
   }
@@ -212,11 +227,12 @@ export async function listOmpProfileDirs(ompRoot: string): Promise<string[]> {
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (dirs.length >= MAX_OMP_PROFILE_DIRS) break
     if (entry.name.includes('\0') || entry.name === '.' || entry.name === '..') continue
-    const full = join(profilesDir, entry.name)
+    const full = join(verifiedProfilesDir, entry.name)
     try {
       const lst = await lstat(full)
       if (lst.isSymbolicLink() || !lst.isDirectory()) continue
-      dirs.push(await realpath(full))
+      const real = await realpath(full)
+      dirs.push(normalizeUserPath(real, { allowUnc: false, rejectTraversal: true }))
     } catch {
       continue
     }
@@ -293,6 +309,12 @@ async function probeL4AnchorSafe(
   fsOps?: { readonly lstat?: typeof lstat; readonly realpath?: typeof realpath },
 ): Promise<string | undefined> {
   if (signal?.aborted) return undefined
+  // Secondary guard: L4 auto-discovery must never probe UNC roots.
+  try {
+    normalizeUserPath(driveRootReal, { allowUnc: false, rejectTraversal: true })
+  } catch {
+    return undefined
+  }
   const lstatFn = fsOps?.lstat ?? lstat
   const realpathFn = fsOps?.realpath ?? realpath
   // Check each intermediate segment for symlinks so no symlink escape can occur on any component.
@@ -317,9 +339,10 @@ async function probeL4AnchorSafe(
     if (kind === 'file' && !finalLst.isFile()) return undefined
     const realTarget = await realpathFn(cursor)
     if (signal?.aborted) return undefined
-    const rel = relative(driveRootReal, realTarget)
+    const safeTarget = normalizeUserPath(realTarget, { allowUnc: false, rejectTraversal: true })
+    const rel = relative(driveRootReal, safeTarget)
     if (rel.startsWith('..') || isAbsolute(rel)) return undefined
-    return realTarget
+    return safeTarget
   } catch {
     return undefined
   }
@@ -377,12 +400,21 @@ export async function probeNonSystemFixedDrives(options: {
 
     const work = async (): Promise<Array<{ readonly source: ImportSourceId; readonly path: string }>> => {
       if (driveSignal.aborted) return []
+      // Reject UNC / device / traversal roots BEFORE any syscall (B2).
+      let safeMappedRoot: string
+      try {
+        safeMappedRoot = normalizeUserPath(mappedRoot, { allowUnc: false, rejectTraversal: true })
+      } catch {
+        return []
+      }
       if (options.probeDriveImpl) {
-        return await options.probeDriveImpl(drive, mappedRoot, anchors, driveSignal)
+        return await options.probeDriveImpl(drive, safeMappedRoot, anchors, driveSignal)
       }
       let realDriveRoot: string
       try {
-        realDriveRoot = await (options.fsOps?.realpath ?? realpath)(mappedRoot)
+        const resolvedRoot = await (options.fsOps?.realpath ?? realpath)(safeMappedRoot)
+        // Reject mapped drives resolving to UNC BEFORE running any of the 16 anchor probes (B2).
+        realDriveRoot = normalizeUserPath(resolvedRoot, { allowUnc: false, rejectTraversal: true })
       } catch {
         return []
       }
@@ -469,7 +501,7 @@ export async function probeNonSystemFixedDrives(options: {
   return hits
 }
 
-/** Partition L3 saved directories into enabled roots and disabled blocklist keys. */
+/** Partition L3 saved directories into enabled roots (preserving original `displayPath` for symlink checks) and disabled blocklist keys. */
 export function partitionSavedDirs(dirs: readonly SavedDirEntry[]): {
   readonly enabledPaths: string[]
   readonly disabledKeys: Set<string>
@@ -477,11 +509,14 @@ export function partitionSavedDirs(dirs: readonly SavedDirEntry[]): {
   const enabledPaths: string[] = []
   const disabledKeys = new Set<string>()
   for (const entry of dirs) {
-    const key = normalizePathForCompare(entry.path)
+    const canonKey = normalizePathForCompare(entry.path)
+    const displayKey = entry.displayPath ? normalizePathForCompare(entry.displayPath) : undefined
     if (entry.enabled) {
-      enabledPaths.push(entry.path)
+      // Preserve `displayPath` so rescan re-verifies every original component against symlink replacement (B1).
+      enabledPaths.push(entry.displayPath ?? entry.path)
     } else {
-      disabledKeys.add(key)
+      disabledKeys.add(canonKey)
+      if (displayKey) disabledKeys.add(displayKey)
     }
   }
   return { enabledPaths, disabledKeys }
@@ -492,56 +527,55 @@ export interface DedupDirsOptions {
   readonly allowUnc?: boolean
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
+  readonly deadlineAtMs?: number
+  /** When `true`, rethrow `SCAN_ABORTED` instead of silently breaking. */
+  readonly throwOnAbort?: boolean
   readonly onError?: (rawPath: string, error: unknown) => void
   readonly fsOps?: {
+    readonly stat?: typeof import('node:fs/promises').stat
     readonly realpath?: typeof realpath
     readonly lstat?: typeof lstat
+    readonly readlink?: typeof import('node:fs/promises').readlink
   }
 }
 
-/** Normalize and deduplicate candidate existing directories via `realpath` (rejects UNC by default). */
+/**
+ * Normalize and deduplicate candidate existing directories via component-level
+ * non-symlink verification + `realpath` (strictly rejects UNC & `..` by default).
+ */
 export async function dedupExistingRealDirs(
   candidates: readonly string[],
   options: DedupDirsOptions = {},
 ): Promise<string[]> {
   const allowUnc = Boolean(options.allowUnc)
-  const realpathFn = options.fsOps?.realpath ?? realpath
-  const lstatFn = options.fsOps?.lstat ?? lstat
   const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
   const seen = new Set<string>()
   const result: string[] = []
   for (const raw of candidates) {
-    if (options.signal?.aborted) break
-    if (!raw || typeof raw !== 'string') continue
-    let cleaned: string
-    try {
-      cleaned = normalizeUserPath(raw, { allowUnc, rejectTraversal: allowUnc })
-    } catch (err) {
-      options.onError?.(raw, err)
-      continue
+    if (options.signal?.aborted) {
+      if (options.throwOnAbort) throw new SecurityError('SCAN_ABORTED', 'Directory discovery cancelled')
+      break
     }
+    if (!raw || typeof raw !== 'string') continue
     try {
-      const lookupTarget = isUncPath(cleaned) ? cleaned : resolve(cleaned)
-      const probe = async (): Promise<string | undefined> => {
-        const real = await realpathFn(lookupTarget)
-        const validated = normalizeUserPath(real, { allowUnc, rejectTraversal: allowUnc })
-        const lst = await lstatFn(validated)
-        if (!lst.isDirectory()) return undefined
-        return validated
-      }
-      const real = (allowUnc || options.signal || options.timeoutMs !== undefined)
-        ? await runWithTimeoutAndAbort(() => probe(), {
-            timeoutMs,
-            ...(options.signal ? { signal: options.signal } : {}),
-            label: `Probe directory (${cleaned})`,
-          })
-        : await probe()
-      if (!real) continue
-      const key = normalizePathForCompare(real)
+      const verified = await assertNoSymlinkComponents(raw, {
+        allowUnc,
+        rejectTraversal: true,
+        expect: 'dir',
+        timeoutMs,
+        ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.fsOps ? { fsOps: options.fsOps } : {}),
+      })
+      const key = normalizePathForCompare(verified.canonicalPath)
       if (seen.has(key)) continue
       seen.add(key)
-      result.push(real)
+      result.push(verified.canonicalPath)
     } catch (err) {
+      if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') {
+        if (options.throwOnAbort) throw err
+        break
+      }
       options.onError?.(raw, err)
       continue
     }
@@ -549,30 +583,85 @@ export async function dedupExistingRealDirs(
   return result
 }
 
-/** Normalize and deduplicate candidate existing regular files via `realpath`. */
-export async function dedupExistingRealFiles(candidates: readonly string[]): Promise<string[]> {
+/**
+ * Normalize and deduplicate candidate existing regular files via component-level
+ * non-symlink verification + `realpath` (strictly rejects UNC & `..` by default).
+ */
+export async function dedupExistingRealFiles(
+  candidates: readonly string[],
+  options: DedupDirsOptions = {},
+): Promise<string[]> {
+  const allowUnc = Boolean(options.allowUnc)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
   const seen = new Set<string>()
   const result: string[] = []
   for (const raw of candidates) {
-    if (!raw || typeof raw !== 'string') continue
-    let cleaned: string
-    try {
-      cleaned = normalizeUserPath(raw)
-    } catch {
-      continue
+    if (options.signal?.aborted) {
+      if (options.throwOnAbort) throw new SecurityError('SCAN_ABORTED', 'File discovery cancelled')
+      break
     }
+    if (!raw || typeof raw !== 'string') continue
     try {
-      const abs = resolve(cleaned)
-      const lst = await lstat(abs)
-      if (lst.isSymbolicLink() || !lst.isFile()) continue
-      const real = await realpath(abs)
-      const key = normalizePathForCompare(real)
+      const verified = await assertNoSymlinkComponents(raw, {
+        allowUnc,
+        rejectTraversal: true,
+        expect: 'file',
+        timeoutMs,
+        ...(options.deadlineAtMs !== undefined ? { deadlineAtMs: options.deadlineAtMs } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.fsOps ? { fsOps: options.fsOps } : {}),
+      })
+      const key = normalizePathForCompare(verified.canonicalPath)
       if (seen.has(key)) continue
       seen.add(key)
-      result.push(real)
-    } catch {
+      result.push(verified.canonicalPath)
+    } catch (err) {
+      if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') {
+        if (options.throwOnAbort) throw err
+        break
+      }
+      options.onError?.(raw, err)
       continue
     }
   }
   return result
+}
+
+export interface ResolvedProviderRootEntry {
+  readonly path: string
+  readonly allowUnc: boolean
+}
+
+/**
+ * Merge auto-discovered (`allowUnc: false`) and explicit user-added (`allowUnc: true`)
+ * directory candidates while preserving trust-boundary authorization per root (B2 + I5).
+ */
+export async function mergeAutoAndExplicitDirs(
+  autoCandidates: readonly string[],
+  explicitCandidates: readonly string[],
+  options: Omit<DedupDirsOptions, 'allowUnc'> = {},
+): Promise<ResolvedProviderRootEntry[]> {
+  const autoDirs = await dedupExistingRealDirs(autoCandidates, { ...options, allowUnc: false })
+  const explicitDirs = explicitCandidates.length > 0
+    ? await dedupExistingRealDirs(explicitCandidates, { ...options, allowUnc: true })
+    : []
+  const byKey = new Map<string, ResolvedProviderRootEntry>()
+  const order: string[] = []
+  for (const dir of autoDirs) {
+    const key = normalizePathForCompare(dir)
+    if (!byKey.has(key)) {
+      order.push(key)
+      byKey.set(key, { path: dir, allowUnc: false })
+    }
+  }
+  for (const dir of explicitDirs) {
+    const key = normalizePathForCompare(dir)
+    if (!byKey.has(key)) {
+      order.push(key)
+      byKey.set(key, { path: dir, allowUnc: true })
+    } else {
+      byKey.set(key, { path: dir, allowUnc: true })
+    }
+  }
+  return order.map((k) => byKey.get(k)!)
 }

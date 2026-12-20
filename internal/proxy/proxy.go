@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -545,14 +547,13 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
 			return
 		}
-		var body struct {
-			Title string `json:"title"`
-		}
-		if err := decodeStrictJSONObject(r.Body, maxPickerRequestBodyBytes, &body); err != nil {
+		fields, err := decodeStrictStringObject(r.Body, maxPickerRequestBodyBytes, map[string]struct{}{"title": {}})
+		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := validatePickerTitle(body.Title); err != nil {
+		rawTitle := fields["title"]
+		if err := validatePickerTitle(rawTitle); err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -560,7 +561,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotImplemented, "native directory picker is not available in this mode")
 			return
 		}
-		title := strings.TrimSpace(body.Title)
+		title := strings.TrimSpace(rawTitle)
 		s.serveNativePicker(w, r, nil, func(ctx context.Context) (string, error) {
 			return s.opts.PickDirectory(ctx, title)
 		})
@@ -579,14 +580,12 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
 			return
 		}
-		var body struct {
-			Purpose string `json:"purpose"`
-		}
-		if err := decodeStrictJSONObject(r.Body, maxPickerRequestBodyBytes, &body); err != nil {
+		fields, err := decodeStrictStringObject(r.Body, maxPickerRequestBodyBytes, map[string]struct{}{"purpose": {}})
+		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		spec, ok := ResolvePickFileSpec(body.Purpose)
+		spec, ok := ResolvePickFileSpec(fields["purpose"])
 		if !ok {
 			writeJSONError(w, http.StatusBadRequest, "unsupported or missing pick-file purpose")
 			return
@@ -1080,9 +1079,14 @@ func (s *Server) serveNativePicker(
 			})
 			return
 		}
-		if len(allowedExts) > 0 && !matchesAllowedExtension(selected, allowedExts) {
-			writeJSONError(w, http.StatusBadRequest, "selected file extension is not permitted for this purpose")
-			return
+		if len(allowedExts) > 0 {
+			if err := validatePickedRegularFile(r.Context(), selected, allowedExts); err != nil {
+				if r.Context().Err() != nil {
+					return
+				}
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":        true,
@@ -1093,28 +1097,161 @@ func (s *Server) serveNativePicker(
 	}
 }
 
-func decodeStrictJSONObject(r io.Reader, maxBytes int64, dst any) error {
+const pickedFileStatTimeout = 2 * time.Second
+
+func validatePickedRegularFile(ctx context.Context, selected string, allowedExts []string) error {
+	if !matchesAllowedExtension(selected, allowedExts) {
+		return errors.New("selected file extension is not permitted for this purpose")
+	}
+	statCtx, cancel := context.WithTimeout(ctx, pickedFileStatTimeout)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- inspectRegularFileNoSymlink(selected)
+	}()
+	select {
+	case <-statCtx.Done():
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("timed out verifying selected file")
+	case err := <-errCh:
+		return err
+	}
+}
+
+func inspectRegularFileNoSymlink(targetPath string) error {
+	cleaned := filepath.Clean(strings.TrimSpace(targetPath))
+	if cleaned == "" || cleaned == "." || strings.ContainsRune(cleaned, 0) {
+		return errors.New("selected file path is invalid")
+	}
+	// Check leaf with Lstat first so directories (e.g. folder.json), symlinks,
+	// and non-regular files (FIFO/socket/device) are immediately rejected.
+	leafInfo, err := os.Lstat(cleaned)
+	if err != nil {
+		return errors.New("selected file is not accessible")
+	}
+	if leafInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("selected path must not be a symbolic link")
+	}
+	if !leafInfo.Mode().IsRegular() {
+		return errors.New("selected path must be a regular file")
+	}
+	// Also walk ancestors without following user-controlled symlinks
+	// (allowing only macOS top-level /var, /tmp, /etc -> private/... aliases).
+	if err := assertNoSymlinkAncestors(cleaned); err != nil {
+		return err
+	}
+	return nil
+}
+
+func assertNoSymlinkAncestors(absPath string) error {
+	vol := filepath.VolumeName(absPath)
+	rest := absPath[len(vol):]
+	sep := string(filepath.Separator)
+	trimmed := strings.TrimPrefix(rest, sep)
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.Split(trimmed, sep)
+	if len(parts) <= 1 {
+		return nil
+	}
+	// Inspect ancestor directory components (excluding the leaf, already Lstat-checked).
+	cursor := vol
+	if strings.HasPrefix(rest, sep) {
+		cursor += sep
+	}
+	for i := 0; i < len(parts)-1; i++ {
+		seg := parts[i]
+		if seg == "" || seg == "." {
+			continue
+		}
+		next := filepath.Join(cursor, seg)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return errors.New("selected file ancestor directory is not accessible")
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if runtime.GOOS == "darwin" && vol == "" && i == 0 && (seg == "var" || seg == "tmp" || seg == "etc") {
+				if linkTarget, rerr := os.Readlink(next); rerr == nil && (linkTarget == "private/"+seg || linkTarget == "/private/"+seg) {
+					cursor = "/private/" + seg
+					continue
+				}
+			}
+			return errors.New("selected path must not traverse a symbolic link directory")
+		}
+		if !fi.IsDir() {
+			return errors.New("selected path ancestor is not a directory")
+		}
+		cursor = next
+	}
+	return nil
+}
+
+// decodeStrictStringObject decodes a flat JSON object whose keys must match
+// `allowedKeys` with exact case sensitivity, zero duplicate keys, string-only
+// values, bounded size, and zero trailing tokens.
+func decodeStrictStringObject(r io.Reader, maxBytes int64, allowedKeys map[string]struct{}) (map[string]string, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
 	if err != nil {
-		return errors.New("failed to read JSON payload")
+		return nil, errors.New("failed to read JSON payload")
 	}
 	if int64(len(raw)) > maxBytes {
-		return errors.New("request body exceeds maximum allowed size")
+		return nil, errors.New("request body exceeds maximum allowed size")
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return errors.New("invalid JSON object payload")
+		return nil, errors.New("invalid JSON object payload")
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return errors.New("invalid JSON payload")
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid JSON payload")
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return errors.New("unexpected trailing content in JSON payload")
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, errors.New("invalid JSON object payload")
 	}
-	return nil
+	out := make(map[string]string, len(allowedKeys))
+	seen := make(map[string]struct{}, len(allowedKeys))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid JSON payload")
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, errors.New("invalid JSON key")
+		}
+		if _, dup := seen[key]; dup {
+			return nil, errors.New("duplicate JSON field")
+		}
+		seen[key] = struct{}{}
+		if _, allowed := allowedKeys[key]; !allowed {
+			return nil, errors.New("unknown JSON field")
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return nil, errors.New("invalid JSON payload")
+		}
+		val, ok := valTok.(string)
+		if !ok {
+			return nil, errors.New("JSON field value must be a string")
+		}
+		out[key] = val
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return nil, errors.New("invalid JSON payload")
+	}
+	if delim, ok := endTok.(json.Delim); !ok || delim != '}' {
+		return nil, errors.New("invalid JSON object payload")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected trailing content in JSON payload")
+	}
+	return out, nil
 }
 
 func validatePickerTitle(title string) error {

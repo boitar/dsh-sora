@@ -27,11 +27,15 @@ import { dedupExistingRealDirs, listOmpProfileDirs } from './discovery.ts'
 import { loadImportConfig } from './saved-dirs.ts'
 import {
   DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+  DEFAULT_WALK_DEADLINE_MS,
   SecurityError,
   assertSafeScanRoot,
   ensureSafeWriteTarget,
   getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
+  normalizeUserPath,
   readFileBounded,
+  runWithTimeoutAndAbort,
   withPathLock,
 } from './security.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
@@ -66,7 +70,6 @@ export interface SkillSourceOccurrence {
   readonly status: SkillItemStatus
   readonly fileCount: number
   readonly totalBytes: number
-  readonly description: string
 }
 
 export interface ScannedSkillItem {
@@ -605,10 +608,23 @@ export class SkillImportManager {
 
   async scan(options: ScanSkillsOptions = {}): Promise<SkillScanResult> {
     this.pruneExpiredScans()
+    const checkAborted = (): void => {
+      if (options.signal?.aborted) {
+        throw new SecurityError('SCAN_ABORTED', 'Skill scan cancelled')
+      }
+    }
+    checkAborted()
+
     const homeDir = options.homeDir ?? homedir()
     const env = options.env ?? process.env
     const dshHome = options.dshHome ?? getEnvCaseInsensitive(env, 'DSH_HOME') ?? join(homeDir, '.dsh')
     const warnings: SkillScanWarning[] = []
+    const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+    const scanDeadlineAt = Date.now() + (
+      options.networkProbeTimeoutMs !== undefined
+        ? Math.max(options.networkProbeTimeoutMs, 1)
+        : DEFAULT_WALK_DEADLINE_MS
+    )
 
     const targetSkillsDir = join(dshHome, 'skills')
     const existingTargetNames = new Set<string>()
@@ -623,28 +639,32 @@ export class SkillImportManager {
 
     // Native `~/.agents/skills` and `$DSH_AGENTS_HOME/skills` roots (already natively loaded by DSH)
     const nativeAgentsCandidates: string[] = [join(homeDir, '.agents', 'skills')]
-    const dshAgentsHome = getEnvCaseInsensitive(env, 'DSH_AGENTS_HOME')
+    const dshAgentsHome = getSafeAutoEnvPath(env, 'DSH_AGENTS_HOME')
     if (dshAgentsHome) nativeAgentsCandidates.push(join(dshAgentsHome, 'skills'))
-    const nativeAgentsRoots = await dedupExistingRealDirs(nativeAgentsCandidates)
+    const nativeAgentsRoots = await dedupExistingRealDirs(nativeAgentsCandidates, {
+      allowUnc: false,
+      throwOnAbort: true,
+      timeoutMs: probeTimeoutMs,
+      deadlineAtMs: scanDeadlineAt,
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
     const nativeSkillNames = new Set<string>()
 
-    const rootsToScan: Array<{ source: SkillSourceId; dir: string; isNativeAgents: boolean }> = []
+    const rootsToScan: Array<{ source: SkillSourceId; dir: string; isNativeAgents: boolean; allowUnc: boolean }> = []
     const seenRootKeys = new Set<string>()
-    const addRoot = (source: SkillSourceId, dir: string, isNativeAgents = false) => {
+    const addRoot = (source: SkillSourceId, dir: string, isNativeAgents = false, allowUnc = false) => {
       const k = normalizePathForCompare(dir)
       if (seenRootKeys.has(k)) return
       // Never scan target `$DSH_HOME/skills` as an import source.
       if (k === normalizePathForCompare(resolve(targetSkillsDir))) return
       seenRootKeys.add(k)
-      rootsToScan.push({ source, dir, isNativeAgents })
+      rootsToScan.push({ source, dir, isNativeAgents, allowUnc })
     }
 
     // First register native ~/.agents/skills roots so we know which skills DSH already loads natively.
     for (const nr of nativeAgentsRoots) {
-      addRoot('agents-native', nr, true)
+      addRoot('agents-native', nr, true, false)
     }
-
-    const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
 
     if (options.customDir) {
       const safeCustom = await assertSafeScanRoot(options.customDir, {
@@ -652,25 +672,28 @@ export class SkillImportManager {
         rejectTraversal: true,
         ...(options.signal ? { signal: options.signal } : {}),
         timeoutMs: probeTimeoutMs,
+        deadlineAtMs: scanDeadlineAt,
       })
-      addRoot('custom', safeCustom, false)
+      addRoot('custom', safeCustom, false, true)
     } else {
+      const claudeCfgEnv = getSafeAutoEnvPath(env, 'CLAUDE_CONFIG_DIR')
+      const codexHomeEnv = getSafeAutoEnvPath(env, 'CODEX_HOME')
+      const xdgCfgEnv = getSafeAutoEnvPath(env, 'XDG_CONFIG_HOME')
+      const piAgentEnv = getSafeAutoEnvPath(env, 'PI_CODING_AGENT_DIR')
+      const ompAgentEnv = getSafeAutoEnvPath(env, 'OMP_AGENT_DIR')
+      const ompCfgEnv = getSafeAutoEnvPath(env, 'OMP_CONFIG_DIR')
       const sourceDefs: Array<{ source: SkillSourceId; candidates: string[] }> = [
         {
           source: 'claude-code',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'CLAUDE_CONFIG_DIR')!, 'skills')]
-              : []),
+            ...(claudeCfgEnv ? [join(claudeCfgEnv, 'skills')] : []),
             join(homeDir, '.claude', 'skills'),
           ],
         },
         {
           source: 'codex',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'CODEX_HOME')
-              ? [join(getEnvCaseInsensitive(env, 'CODEX_HOME')!, 'skills')]
-              : []),
+            ...(codexHomeEnv ? [join(codexHomeEnv, 'skills')] : []),
             join(homeDir, '.codex', 'skills'),
           ],
         },
@@ -681,30 +704,22 @@ export class SkillImportManager {
         {
           source: 'opencode',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'XDG_CONFIG_HOME')
-              ? [join(getEnvCaseInsensitive(env, 'XDG_CONFIG_HOME')!, 'opencode', 'skills')]
-              : []),
+            ...(xdgCfgEnv ? [join(xdgCfgEnv, 'opencode', 'skills')] : []),
             join(homeDir, '.config', 'opencode', 'skills'),
           ],
         },
         {
           source: 'pi',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'PI_CODING_AGENT_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'PI_CODING_AGENT_DIR')!, 'skills')]
-              : []),
+            ...(piAgentEnv ? [join(piAgentEnv, 'skills')] : []),
             join(homeDir, '.pi', 'agent', 'skills'),
           ],
         },
         {
           source: 'omp',
           candidates: [
-            ...(getEnvCaseInsensitive(env, 'OMP_AGENT_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'OMP_AGENT_DIR')!, 'skills')]
-              : []),
-            ...(getEnvCaseInsensitive(env, 'OMP_CONFIG_DIR')
-              ? [join(getEnvCaseInsensitive(env, 'OMP_CONFIG_DIR')!, 'agent', 'skills')]
-              : []),
+            ...(ompAgentEnv ? [join(ompAgentEnv, 'skills')] : []),
+            ...(ompCfgEnv ? [join(ompCfgEnv, 'agent', 'skills')] : []),
             join(homeDir, '.omp', 'agent', 'skills'),
             join(homeDir, '.omp', 'managed-skills'),
             ...(await listOmpProfileDirs(join(homeDir, '.omp'))).map((p) => join(p, 'agent', 'skills')),
@@ -717,35 +732,58 @@ export class SkillImportManager {
       ]
 
       for (const def of sourceDefs) {
-        const dirs = await dedupExistingRealDirs(def.candidates)
-        for (const d of dirs) addRoot(def.source, d, false)
+        checkAborted()
+        const dirs = await dedupExistingRealDirs(def.candidates, {
+          allowUnc: false,
+          throwOnAbort: true,
+          timeoutMs: probeTimeoutMs,
+          deadlineAtMs: scanDeadlineAt,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        for (const d of dirs) addRoot(def.source, d, false, false)
       }
 
-      // Include enabled L3 custom directories from `$DSH_HOME/import.json`
-      const importCfg = await loadImportConfig(dshHome)
-      const enabledSaved = await dedupExistingRealDirs(
-        importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.canonicalPath),
-        {
-          allowUnc: true,
-          ...(options.signal ? { signal: options.signal } : {}),
-          timeoutMs: probeTimeoutMs,
-          onError: (rawPath, err) => {
-            warnings.push({
-              source: 'custom',
-              path: rawPath,
-              message: err instanceof Error ? err.message : String(err),
-            })
-          },
-        },
-      )
-      for (const sd of enabledSaved) {
-        addRoot('custom', sd, false)
-        const nested = await dedupExistingRealDirs([join(sd, 'skills')], {
-          allowUnc: true,
-          ...(options.signal ? { signal: options.signal } : {}),
-          timeoutMs: probeTimeoutMs,
+      // Include enabled L3 custom directories from `$DSH_HOME/import.json` (re-verifying `displayPath` against symlinks, B1)
+      let importCfg: Awaited<ReturnType<typeof loadImportConfig>> | undefined
+      try {
+        importCfg = await loadImportConfig(dshHome, { ...(options.signal ? { signal: options.signal } : {}) })
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+        warnings.push({
+          source: 'custom',
+          path: join(dshHome, 'import.json'),
+          message: err instanceof Error ? err.message : String(err),
         })
-        for (const nd of nested) addRoot('custom', nd, false)
+      }
+      if (importCfg) {
+        const enabledSaved = await dedupExistingRealDirs(
+          importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.displayPath),
+          {
+            allowUnc: true,
+            throwOnAbort: true,
+            ...(options.signal ? { signal: options.signal } : {}),
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+            onError: (rawPath, err) => {
+              warnings.push({
+                source: 'custom',
+                path: rawPath,
+                message: err instanceof Error ? err.message : String(err),
+              })
+            },
+          },
+        )
+        for (const sd of enabledSaved) {
+          addRoot('custom', sd, false, true)
+          const nested = await dedupExistingRealDirs([join(sd, 'skills')], {
+            allowUnc: true,
+            throwOnAbort: true,
+            ...(options.signal ? { signal: options.signal } : {}),
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+          })
+          for (const nd of nested) addRoot('custom', nd, false, true)
+        }
       }
     }
 
@@ -757,6 +795,7 @@ export class SkillImportManager {
       skillDir: string,
       isNativeAgents: boolean,
     ): Promise<void> => {
+      checkAborted()
       const dirKey = normalizePathForCompare(skillDir)
       if (seenSkillDirs.has(dirKey)) return
       seenSkillDirs.add(dirKey)
@@ -768,10 +807,12 @@ export class SkillImportManager {
       } catch {
         return
       }
+      checkAborted()
 
       const fallbackDirName = basename(skillDir)
       const norm = normalizeSkillFrontmatter(mdBuf.toString('utf8'), fallbackDirName)
       const measured = await measureSkillDirSafe(skillDir)
+      checkAborted()
 
       const itemId = `sk-${createHash('sha256').update(`${source}:${dirKey}`).digest('hex').slice(0, 14)}`
       let status: SkillItemStatus
@@ -802,7 +843,6 @@ export class SkillImportManager {
         status,
         fileCount: measured.fileCount,
         totalBytes: measured.totalBytes,
-        description: norm.description,
       }
 
       itemsMap.set(itemId, {
@@ -824,21 +864,40 @@ export class SkillImportManager {
     }
 
     for (const root of rootsToScan) {
+      checkAborted()
       // Check if root itself is a skill directory containing SKILL.md
       try {
-        const directMd = await lstat(join(root.dir, 'SKILL.md'))
-        if (directMd.isFile()) {
+        const directMd = await runWithTimeoutAndAbort(
+          async () => await lstat(join(root.dir, 'SKILL.md')),
+          {
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Inspect skill root (${root.dir})`,
+          },
+        )
+        if (!directMd.isSymbolicLink() && directMd.isFile()) {
           await inspectSkillDirectory(root.source, root.dir, root.isNativeAgents)
           continue
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
         // Not a direct skill dir; enumerate children
       }
 
       let entries
       try {
-        entries = await readdir(root.dir, { withFileTypes: true })
+        entries = await runWithTimeoutAndAbort(
+          async () => await readdir(root.dir, { withFileTypes: true }),
+          {
+            timeoutMs: probeTimeoutMs,
+            deadlineAtMs: scanDeadlineAt,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Read skill root (${root.dir})`,
+          },
+        )
       } catch (err) {
+        if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
         warnings.push({
           source: root.source,
           path: root.dir,
@@ -848,14 +907,19 @@ export class SkillImportManager {
       }
 
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        checkAborted()
         if (entry.name.startsWith('.') || !isSafePathEntryName(entry.name)) continue
         const childPath = join(root.dir, entry.name)
         try {
           const lst = await lstat(childPath)
           if (lst.isSymbolicLink() || !lst.isDirectory()) continue
-          const realChild = await realpath(childPath)
+          const realChild = normalizeUserPath(await realpath(childPath), {
+            allowUnc: root.allowUnc,
+            rejectTraversal: true,
+          })
           await inspectSkillDirectory(root.source, realChild, root.isNativeAgents)
-        } catch {
+        } catch (err) {
+          if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
           continue
         }
       }
@@ -906,7 +970,6 @@ export class SkillImportManager {
         status: g.status,
         fileCount: g.fileCount,
         totalBytes: g.totalBytes,
-        description: g.description,
       }))
       const updatedPrimary: InternalSkillCandidate = {
         ...primary,

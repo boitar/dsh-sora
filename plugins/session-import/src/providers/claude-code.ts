@@ -10,14 +10,16 @@
 import { basename, dirname, join } from 'node:path'
 import {
   dedupExistingRealDirs,
+  mergeAutoAndExplicitDirs,
   readClaudeJsonProjectHints,
+  type ResolvedProviderRootEntry,
 } from '../core/discovery.ts'
 import {
-  getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   readFileBounded,
   walkFilesSafelyWithMeta,
 } from '../core/security.ts'
-import { isCrossPlatformAbsolutePath, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
+import { isCrossPlatformAbsolutePath, normalizePathForCompare, reconstructHyphenEncodedPath } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -248,18 +250,30 @@ export function deduplicateByFirstMessageWindow(
   return kept.sort((a, b) => b.updatedAt - a.updatedAt)
 }
 
-export async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolveClaudeRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const candidates: string[] = []
-  const envConfigDir = getEnvCaseInsensitive(ctx.env, 'CLAUDE_CONFIG_DIR')
+  const envConfigDir = getSafeAutoEnvPath(ctx.env, 'CLAUDE_CONFIG_DIR')
   if (envConfigDir) candidates.push(join(envConfigDir, 'projects'))
 
-  const xdgConfig = getEnvCaseInsensitive(ctx.env, 'XDG_CONFIG_HOME')
+  const xdgConfig = getSafeAutoEnvPath(ctx.env, 'XDG_CONFIG_HOME')
   if (xdgConfig) candidates.push(join(xdgConfig, 'claude', 'projects'))
 
   candidates.push(join(ctx.homeDir, '.claude', 'projects'))
@@ -268,9 +282,12 @@ export async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<stri
   candidates.push(...claudeHints)
 
   if (ctx.extraRootsBySource?.['claude-code']) candidates.push(...ctx.extraRootsBySource['claude-code'])
-  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
 
-  return await dedupExistingRealDirs(candidates)
+  return await mergeAutoAndExplicitDirs(candidates, ctx.sharedExtraRoots ?? [], probeOpts)
+}
+
+export async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolveClaudeRootEntries(ctx)).map((r) => r.path)
 }
 
 export const claudeCodeProvider: SessionProvider = {
@@ -279,7 +296,7 @@ export const claudeCodeProvider: SessionProvider = {
   resolveRoots: resolveClaudeRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const roots = await resolveClaudeRoots(ctx)
+    const roots = await resolveClaudeRootEntries(ctx)
 
     // Group chunks across multiple files that share the same explicit sessionId.
     const mergedById = new Map<string, {
@@ -290,13 +307,17 @@ export const claudeCodeProvider: SessionProvider = {
     }>()
     const seenFiles = new Set<string>()
 
-    for (const rootDir of roots) {
+    for (const { path: rootDir, allowUnc } of roots) {
+      if (ctx.signal?.aborted) break
       const walked = await walkFilesSafelyWithMeta(
         rootDir,
         (_full, name) => name.endsWith('.jsonl'),
         {
+          ...(allowUnc ? { allowUnc: true } : {}),
           ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
           ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
         },
       )
       if (walked.truncated) ctx.onTruncated?.()

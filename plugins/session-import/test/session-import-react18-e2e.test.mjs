@@ -826,12 +826,18 @@ describe('Session Import v3 Real React 18 + Playwright Chromium E2E', { skip: !H
       const dupText = await page.textContent('[data-duplicate-details="code-review"]')
       assert.ok(dupText.includes('Claude Code') && dupText.includes('Codex CLI') && dupText.includes('Cursor'))
 
-      // Select the conflicting skill too -> default conflict policy is skip!
+      // Select the conflicting skill too -> default conflict policy is skip! (N3: directly assert HTTP payload)
       await page.locator('[data-import-tab-panel="skills"] tbody tr').first().locator('input[type="checkbox"]').check()
       await page.click('[data-skills-import-submit="true"]')
       await page.waitForSelector('[data-skills-import-result="true"]')
       const skillSummaryText = await page.textContent('[data-skills-import-result="true"]')
       assert.ok(skillSummaryText.includes('导入 1') && skillSummaryText.includes('冲突跳过 1'))
+      assert.equal(skillImportPayloads.length, 1)
+      assert.deepEqual(
+        skillImportPayloads[0].selections.find((s) => s.itemId === 'sk-dup-1'),
+        { itemId: 'sk-dup-1', conflictAction: 'skip' },
+        'Skills import HTTP body must explicitly send default conflictAction: skip',
+      )
 
       // 6. MCP tab: single-file .json picker (`pickFile(purpose: "mcp-json")`) + ×2 duplicate merge + conflict skip + probe
       await page.click('[data-import-tab="mcp"]')
@@ -860,6 +866,12 @@ describe('Session Import v3 Real React 18 + Playwright Chromium E2E', { skip: !H
       await page.waitForSelector('[data-mcp-import-result="true"]')
       const mcpSummaryText = await page.textContent('[data-mcp-import-result="true"]')
       assert.ok(mcpSummaryText.includes('导入 1') && mcpSummaryText.includes('冲突跳过 1'))
+      assert.equal(mcpImportPayloads.length, 1)
+      assert.deepEqual(
+        mcpImportPayloads[0].selections.find((s) => s.itemId === 'mcp-dup-1'),
+        { itemId: 'mcp-dup-1', conflictAction: 'skip' },
+        'MCP import HTTP body must explicitly send default conflictAction: skip',
+      )
       await page.click('button:has-text("测试连通并启用: docs-search")')
       await page.waitForSelector('text=连通成功，已启用 docs-search')
       assert.equal(mcpProbePayloads.length, 1)
@@ -887,7 +899,493 @@ describe('Session Import v3 Real React 18 + Playwright Chromium E2E', { skip: !H
       assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`)
     } finally {
       if (browser) await browser.close()
-      if (server) await new Promise((r) => server.close(r))
+      if (server) {
+        server.closeAllConnections?.()
+        await new Promise((r) => server.close(r))
+      }
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('verifies M3-R1 regressions in real Chromium: B5 manual conflict override preservation, I6 per-tab scan isolation, I7 serialized removal/retryable Undo, I8 custom days debounce cancel, and N2 monotonic progress', async () => {
+    const fixture = prepareRealSessionImportFixture()
+    const { chromium } = await import(pathToFileURL(PW_ENTRY).href)
+    let browser = null
+    let server = null
+
+    let configRevision = 1
+    let customSources = [
+      { id: 'src-a', kind: 'directory', displayPath: '/tmp/dir-a', canonicalPath: '/tmp/dir-a', path: '/tmp/dir-a', addedAt: 1, enabled: true },
+      { id: 'src-b', kind: 'directory', displayPath: '/tmp/dir-b', canonicalPath: '/tmp/dir-b', path: '/tmp/dir-b', addedAt: 2, enabled: true },
+    ]
+    let failNextUndoOnce = true
+    const prefPayloads = []
+    const skillImportPayloads = []
+    const mcpImportPayloads = []
+
+    // I6 coordination gates: delay POST /skills/import until user switches to MCP and starts slow MCP scan,
+    // then let /skills/import resolve so its post-import runSkillsScan runs while MCP scan is in flight!
+    let skillRescanCallCount = 0
+    let resolveSkillImport = null
+    let skillImportStartedResolve = null
+    const skillImportStarted = new Promise((r) => { skillImportStartedResolve = r })
+    let resolveDelayedSkillRescan = null
+    let delayedSkillRescanStartedResolve = null
+    const delayedSkillRescanStarted = new Promise((r) => { delayedSkillRescanStartedResolve = r })
+    let mcpSlowScanResolve = null
+    let mcpSlowScanStartedResolve = null
+    const mcpSlowScanStarted = new Promise((r) => { mcpSlowScanStartedResolve = r })
+    let mcpScanAbortedOnServer = false
+
+    // N2 out-of-order progress polling gates
+    let progressPollCount = 0
+    let resolveStalePoll1 = null
+    let poll2DoneResolve = null
+    const poll2Done = new Promise((r) => { poll2DoneResolve = r })
+    let resolveSessionScan = null
+    let sessionScanStartedResolve = null
+    const sessionScanStarted = new Promise((r) => { sessionScanStartedResolve = r })
+
+    try {
+      const [reactCode, reactDomCode, clientBundleCode] = await Promise.all([
+        readFile(fixture.reactUmd, 'utf8'),
+        readFile(fixture.reactDomUmd, 'utf8'),
+        readFile(fixture.clientBundle, 'utf8'),
+      ])
+
+      const readJsonBody = async (req) => {
+        const chunks = []
+        for await (const ch of req) chunks.push(ch)
+        return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
+      }
+
+      server = http.createServer(async (req, res) => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const send = (status, data) => {
+          if (res.writableEnded) return
+          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify(data))
+        }
+
+        if (url.pathname === '/harness.html') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body><div id="app"></div></body></html>')
+          return
+        }
+
+        if (url.pathname === '/__dsh_sora/api/bridge-config') {
+          send(200, { ok: true, csrfToken: 'csrf-r1', capabilities: { pickDirectory: true, pickFile: true }, fixedDrives: [] })
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/config') {
+          if (req.method === 'GET') {
+            send(200, {
+              ok: true,
+              schemaVersion: 1,
+              revision: configRevision,
+              sources: customSources,
+              dirs: customSources.filter((s) => s.kind === 'directory'),
+              preferences: {},
+            })
+            return
+          }
+          const body = await readJsonBody(req)
+          if (body.action === 'remove-source') {
+            // Artificial delay on first removal to verify FIFO serialization (I7)
+            if (body.path === '/tmp/dir-a') await new Promise((r) => setTimeout(r, 40))
+            const removed = customSources.find((s) => s.displayPath === body.path)
+            customSources = customSources.filter((s) => s.displayPath !== body.path)
+            configRevision += 1
+            send(200, {
+              ok: true,
+              revision: configRevision,
+              ...(removed ? { removed } : {}),
+              sources: customSources,
+              dirs: customSources,
+              preferences: {},
+            })
+            return
+          }
+          if (body.action === 'add-source') {
+            if (failNextUndoOnce) {
+              failNextUndoOnce = false
+              send(500, { ok: false, error: 'Transient disk lock error' })
+              return
+            }
+            configRevision += 1
+            const entry = {
+              id: `src-restored-${configRevision}`,
+              kind: body.kind === 'mcp-file' ? 'mcp-file' : 'directory',
+              displayPath: body.path,
+              canonicalPath: body.path,
+              path: body.path,
+              addedAt: Date.now(),
+              enabled: body.enabled !== false,
+            }
+            customSources = [...customSources.filter((s) => s.displayPath !== body.path), entry]
+            send(200, { ok: true, revision: configRevision, entry, sources: customSources, dirs: customSources, preferences: {} })
+            return
+          }
+          if (body.action === 'update-preferences') {
+            configRevision += 1
+            prefPayloads.push(body.preferences ?? {})
+            send(200, { ok: true, revision: configRevision, sources: customSources, dirs: customSources, preferences: body.preferences ?? {} })
+            return
+          }
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/scan/progress') {
+          const scanId = url.searchParams.get('scanId') || 's'
+          progressPollCount += 1
+          const myPoll = progressPollCount
+          if (myPoll === 1) {
+            // Delay poll #1 so poll #2 returns first (N2 out-of-order test)
+            await new Promise((r) => { resolveStalePoll1 = r })
+            send(200, {
+              ok: true,
+              progress: { scanId, phase: 'parsing', scannedFiles: 1, totalFiles: 40, discoveredSessions: 1, startedAt: 900, updatedAt: 1000 },
+            })
+            return
+          }
+          send(200, {
+            ok: true,
+            progress: { scanId, phase: 'parsing', scannedFiles: 15, totalFiles: 40, discoveredSessions: 6, startedAt: 900, updatedAt: 2000 },
+          })
+          if (myPoll === 2) poll2DoneResolve()
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/scan') {
+          await readJsonBody(req)
+          sessionScanStartedResolve()
+          await new Promise((r) => { resolveSessionScan = r })
+          send(200, {
+            ok: true,
+            scanId: 'snap-n2',
+            items: [],
+            warnings: [],
+            countsBySource: { pi: 0, omp: 0, 'pi-desktop': 0, opencode: 0, 'claude-code': 0, codex: 0, dsh: 0 },
+            countsByStatus: { new: 0, appendable: 0, imported: 0 },
+          })
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/scan/cancel') {
+          await readJsonBody(req)
+          send(200, { ok: true, cancelled: true })
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/skills/scan') {
+          await readJsonBody(req)
+          skillRescanCallCount += 1
+          if (skillRescanCallCount === 2) {
+            // Post-import background rescan (delayed for I6)
+            delayedSkillRescanStartedResolve()
+            await new Promise((r) => { resolveDelayedSkillRescan = r })
+          }
+          send(200, {
+            ok: true,
+            scanId: `sk-r1-${skillRescanCallCount}`,
+            items: [
+              {
+                itemId: 'sk-a',
+                source: 'claude-code',
+                sourceDir: '/a/skill-a',
+                rawName: 'skill-a',
+                targetName: 'skill-a',
+                description: 'Skill A',
+                status: 'conflict',
+                migratedKeys: [],
+                fileCount: 1,
+                totalBytes: 100,
+                duplicateCount: 1,
+                mergedSources: [{ itemId: 'sk-a', source: 'claude-code', sourceDir: '/a/skill-a', status: 'conflict', fileCount: 1, totalBytes: 100 }],
+              },
+              {
+                itemId: 'sk-b',
+                source: 'codex',
+                sourceDir: '/b/skill-b',
+                rawName: 'skill-b',
+                targetName: 'skill-b',
+                description: 'Skill B',
+                status: 'conflict',
+                migratedKeys: [],
+                fileCount: 1,
+                totalBytes: 100,
+                duplicateCount: 1,
+                mergedSources: [{ itemId: 'sk-b', source: 'codex', sourceDir: '/b/skill-b', status: 'conflict', fileCount: 1, totalBytes: 100 }],
+              },
+            ],
+            warnings: [],
+          })
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/skills/import') {
+          const body = await readJsonBody(req)
+          skillImportPayloads.push(body)
+          skillImportStartedResolve()
+          await new Promise((r) => { resolveSkillImport = r })
+          send(200, { ok: true, results: [], summary: { imported: 0, overwritten: 1, renamed: 1, skipped: 0, failed: 0 } })
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/mcp/scan') {
+          await readJsonBody(req)
+          req.on('close', () => {
+            if (!res.writableEnded) mcpScanAbortedOnServer = true
+          })
+          if (!mcpSlowScanResolve) {
+            mcpSlowScanStartedResolve()
+            await new Promise((r) => { mcpSlowScanResolve = r })
+          }
+          send(200, {
+            ok: true,
+            scanId: 'mcp-r1-1',
+            items: [
+              {
+                itemId: 'mcp-a',
+                source: 'claude-code',
+                sourceFile: '/a/.claude.json',
+                rawName: 'srv-a',
+                targetName: 'srv-a',
+                transport: 'stdio',
+                legacySse: false,
+                defaultSelected: false,
+                defaultEnabled: false,
+                sourceDisabled: false,
+                status: 'conflict',
+                missingEnvVars: [],
+                unsupportedTemplates: [],
+                credentialRefs: [],
+                duplicateCount: 1,
+                mergedSources: [{ itemId: 'mcp-a', source: 'claude-code', sourceFile: '/a/.claude.json', rawName: 'srv-a', transport: 'stdio', status: 'conflict', sourceDisabled: false }],
+                preview: { command: 'node', args: ['a.js'], env: {} },
+              },
+              {
+                itemId: 'mcp-b',
+                source: 'cursor',
+                sourceFile: '/b/mcp.json',
+                rawName: 'srv-b',
+                targetName: 'srv-b',
+                transport: 'stdio',
+                legacySse: false,
+                defaultSelected: false,
+                defaultEnabled: false,
+                sourceDisabled: false,
+                status: 'conflict',
+                missingEnvVars: [],
+                unsupportedTemplates: [],
+                credentialRefs: [],
+                duplicateCount: 1,
+                mergedSources: [{ itemId: 'mcp-b', source: 'cursor', sourceFile: '/b/mcp.json', rawName: 'srv-b', transport: 'stdio', status: 'conflict', sourceDisabled: false }],
+                preview: { command: 'node', args: ['b.js'], env: {} },
+              },
+              {
+                itemId: 'mcp-res',
+                source: 'codex',
+                sourceFile: '/c/config.toml',
+                rawName: 'builtin-srv',
+                targetName: 'builtin-srv',
+                transport: 'stdio',
+                legacySse: false,
+                defaultSelected: false,
+                defaultEnabled: false,
+                sourceDisabled: false,
+                status: 'reserved',
+                missingEnvVars: [],
+                unsupportedTemplates: [],
+                credentialRefs: [],
+                duplicateCount: 1,
+                mergedSources: [{ itemId: 'mcp-res', source: 'codex', sourceFile: '/c/config.toml', rawName: 'builtin-srv', transport: 'stdio', status: 'reserved', sourceDisabled: false }],
+                preview: { command: 'node', args: ['c.js'], env: {} },
+              },
+            ],
+            warnings: [],
+          })
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/session-import/mcp/import') {
+          const body = await readJsonBody(req)
+          mcpImportPayloads.push(body)
+          send(200, { ok: true, results: [], summary: { imported: 0, overwritten: 1, renamed: 1, skipped: 1, failed: 0 } })
+          return
+        }
+
+        send(404, { ok: false, error: 'not found' })
+      })
+
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const baseUrl = `http://127.0.0.1:${server.address().port}`
+
+      browser = await chromium.launch({ headless: true })
+      const page = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage()
+      const pageErrors = []
+      page.on('pageerror', (e) => pageErrors.push(e.message))
+
+      await page.goto(`${baseUrl}/harness.html`, { waitUntil: 'domcontentloaded' })
+      await page.addScriptTag({ content: reactCode })
+      await page.addScriptTag({ content: reactDomCode })
+      await page.evaluate((bundleSrc) => {
+        const React = window.React
+        const ReactDOM = window.ReactDOM
+        window.__dshRequire = (id) => {
+          if (id === 'react') return React
+          throw new Error('Unexpected require: ' + id)
+        }
+        let loadedMod = null
+        window.__ModuleLoader__ = { load(mod) { loadedMod = mod.factory(window.__dshRequire) } }
+        new Function(bundleSrc)()
+        let Panel = null
+        loadedMod.apply({
+          locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          slots: {
+            inject(_n, f) { f() },
+            register(spec, comp) { if (spec.name === 'settings.section') Panel = comp },
+          },
+          sessions: { refresh: async () => {} },
+          workspaces: { refresh: async () => {} },
+        })
+        const root = ReactDOM.createRoot(document.getElementById('app'))
+        window.__TEST_ROOT__ = root
+        root.render(React.createElement(Panel))
+      }, clientBundleCode)
+
+      await page.waitForSelector('[data-custom-source-row="/tmp/dir-a"]')
+      await page.waitForSelector('[data-custom-source-row="/tmp/dir-b"]')
+
+      // ── I7: Rapidly click remove on dir-a and dir-b + fail Undo once (retryable) -> succeed on retry ──
+      await page.click('[data-custom-source-remove="/tmp/dir-a"]')
+      await page.click('[data-custom-source-remove="/tmp/dir-b"]')
+      await page.waitForFunction(() =>
+        document.querySelectorAll('[data-custom-source-row]').length === 0,
+      )
+      // Undo latest confirmed removal (dir-b): first attempt returns 500 -> Undo stays visible with inline error!
+      await page.waitForSelector('[data-custom-source-undo="true"]')
+      await page.click('[data-custom-undo-btn="true"]')
+      await page.waitForSelector('[data-custom-undo-error="true"]')
+      assert.equal(await page.locator('[data-custom-undo-btn="true"]').isVisible(), true, 'Undo button must remain retryable after failure')
+      // Retry Undo -> succeeds and restores dir-b without resurrecting dir-a!
+      await page.click('[data-custom-undo-btn="true"]')
+      await page.waitForSelector('[data-custom-source-row="/tmp/dir-b"]')
+      assert.equal(await page.locator('[data-custom-source-row="/tmp/dir-a"]').count(), 0)
+
+      // ── I8: Custom days debounce must NEVER overwrite subsequently chosen preset ──
+      await page.click('[data-settle-preset="custom"]')
+      await page.fill('input[placeholder="1-365"]', '42')
+      // Immediately switch to 30d BEFORE 180ms debounce completes
+      await page.click('[data-settle-preset="30d"]')
+      await page.waitForTimeout(260)
+      assert.equal(await page.getAttribute('[data-settle-preset="30d"]', 'data-active'), 'true', '30d preset must stay active')
+      assert.equal(await page.getAttribute('[data-settle-preset="custom"]', 'data-active'), null)
+      assert.ok(prefPayloads.length >= 1)
+      assert.equal(prefPayloads[prefPayloads.length - 1].settlePreset, '30d', 'stale custom-days debounce must never persist custom after switching to 30d')
+
+      // ── N2: Out-of-order scan progress polling never regresses displayed count ──
+      await page.click('[data-scan-trigger="true"]')
+      await sessionScanStarted
+      await poll2Done
+      await page.waitForFunction(() => (document.querySelector('[data-scan-progress="true"]')?.textContent ?? '').includes('15/40'))
+      // Now resolve stale poll #1 (`1/40`, older updatedAt) -> display MUST stay at `15/40`!
+      resolveStalePoll1()
+      await page.waitForTimeout(80)
+      const progressTextAfterStale = await page.textContent('[data-scan-progress="true"]')
+      assert.ok(progressTextAfterStale.includes('15/40'), `Progress regressed on stale poll: ${progressTextAfterStale}`)
+      assert.ok(!progressTextAfterStale.includes('1/40'))
+      resolveSessionScan()
+      await page.waitForFunction(() => !document.querySelector('[data-scan-progress="true"]'))
+
+      // ── B5 + I6 + N3: Skills manual conflict override preserved across batch policy toggle + post-import rescan isolation ──
+      await page.click('[data-import-tab="skills"]')
+      await page.waitForSelector('[data-import-tab-panel="skills"]')
+      await page.click('[data-scan-trigger="true"]')
+      await page.waitForSelector('[data-skill-conflict-select="skill-a"]')
+
+      // Manually set skill-a -> rename, then click batch conflict policy -> overwrite!
+      await page.selectOption('[data-skill-conflict-select="skill-a"]', 'rename')
+      await page.waitForSelector('[data-conflict-manual="skill-a"]')
+      await page.click('[data-conflict-policy="overwrite"]')
+
+      // skill-a MUST keep manual `rename` while skill-b adopts batch `overwrite`!
+      assert.equal(await page.inputValue('[data-skill-conflict-select="skill-a"]'), 'rename')
+      assert.equal(await page.inputValue('[data-skill-conflict-select="skill-b"]'), 'overwrite')
+
+      // Check both conflict skills & submit import (hold POST /skills/import until MCP scan starts!)
+      const skillCheckboxes = page.locator('[data-import-tab-panel="skills"] tbody input[type="checkbox"]')
+      await skillCheckboxes.nth(0).check()
+      await skillCheckboxes.nth(1).check()
+      await page.click('[data-skills-import-submit="true"]')
+      await skillImportStarted
+
+      assert.equal(skillImportPayloads.length, 1)
+      const skSelMap = new Map(skillImportPayloads[0].selections.map((s) => [s.itemId, s.conflictAction]))
+      assert.equal(skSelMap.get('sk-a'), 'rename', 'B5: manual override rename must survive batch overwrite toggle in HTTP body')
+      assert.equal(skSelMap.get('sk-b'), 'overwrite', 'B5: non-overridden row must follow batch overwrite in HTTP body')
+
+      // Immediately switch to MCP tab while Skills import is still in flight -> start slow MCP scan
+      await page.click('[data-import-tab="mcp"]')
+      await page.waitForSelector('[data-import-tab-panel="mcp"]')
+      await page.click('[data-scan-trigger="true"]')
+      await mcpSlowScanStarted
+
+      // Now let Skills import resolve -> triggers post-import runSkillsScan() WHILE MCP scan is in flight (I6)!
+      resolveSkillImport()
+      await delayedSkillRescanStarted
+      resolveDelayedSkillRescan()
+      await page.waitForTimeout(80)
+      assert.equal(mcpScanAbortedOnServer, false, 'I6: old-tab post-import rescan must NEVER cancel active MCP tab scan')
+
+      // Finish MCP scan cleanly
+      mcpSlowScanResolve()
+      await page.waitForSelector('[data-mcp-conflict-select="srv-a"]')
+
+      // Verify Skills tab is NOT stuck in busy state when switching back & forth
+      await page.click('[data-import-tab="skills"]')
+      await page.waitForSelector('[data-import-tab-panel="skills"]')
+      assert.equal(await page.isDisabled('[data-scan-trigger="true"]'), false, 'I6: Skills tab must not be stuck busy')
+
+      // ── B5 + N3 on MCP tab: manual override + reserved guardrail + reset defaults ──
+      await page.click('[data-import-tab="mcp"]')
+      await page.waitForSelector('[data-mcp-conflict-select="srv-a"]')
+      await page.selectOption('[data-mcp-conflict-select="srv-a"]', 'rename')
+      await page.waitForSelector('[data-conflict-manual="srv-a"]')
+      await page.click('[data-conflict-policy="overwrite"]')
+
+      assert.equal(await page.inputValue('[data-mcp-conflict-select="srv-a"]'), 'rename')
+      assert.equal(await page.inputValue('[data-mcp-conflict-select="srv-b"]'), 'overwrite')
+      assert.equal(await page.inputValue('[data-mcp-conflict-select="builtin-srv"]'), 'skip', 'reserved MCP item must never switch to overwrite')
+
+      const mcpCheckboxes = page.locator('[data-import-tab-panel="mcp"] tbody input[type="checkbox"]')
+      await mcpCheckboxes.nth(0).check()
+      await mcpCheckboxes.nth(1).check()
+      await mcpCheckboxes.nth(2).check()
+      await page.click('[data-mcp-import-submit="true"]')
+      await page.waitForSelector('[data-mcp-import-result="true"]')
+
+      assert.equal(mcpImportPayloads.length, 1)
+      const mcpSelMap = new Map(mcpImportPayloads[0].selections.map((s) => [s.itemId, s.conflictAction]))
+      assert.equal(mcpSelMap.get('mcp-a'), 'rename', 'B5: MCP manual rename override must survive batch overwrite toggle')
+      assert.equal(mcpSelMap.get('mcp-b'), 'overwrite', 'B5: MCP non-overridden row must follow batch overwrite')
+      assert.equal(mcpSelMap.get('mcp-res'), 'skip', 'B5: reserved MCP item must stay skip')
+
+      // Verify "Reset Defaults" clears manual override
+      await page.selectOption('[data-mcp-conflict-select="srv-a"]', 'skip')
+      await page.waitForSelector('[data-mcp-reset-overrides="true"]')
+      await page.click('[data-mcp-reset-overrides="true"]')
+      assert.equal(await page.inputValue('[data-mcp-conflict-select="srv-a"]'), 'overwrite')
+
+      await page.evaluate(() => { window.__TEST_ROOT__.unmount() })
+      await page.waitForTimeout(30)
+      assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`)
+    } finally {
+      if (browser) await browser.close()
+      if (server) {
+        server.closeAllConnections?.()
+        await new Promise((r) => server.close(r))
+      }
       await rm(fixture.tmpDir, { recursive: true, force: true })
     }
   })

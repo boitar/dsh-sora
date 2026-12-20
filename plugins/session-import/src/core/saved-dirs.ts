@@ -4,31 +4,33 @@
  *
  * Implements L3 discovery storage + user preferences with strict atomic persistence:
  * - Follows configurable `$DSH_HOME` (never hardcodes `~/.dsh/import.json`)
- * - Serialized under `withPathLock`
- * - Parent/file symlink rejection via `ensureSafeWriteTarget`
- * - `0o600` permissions + explicit `fsync` + atomic `rename` (tmp cleanup on error)
- * - `schemaVersion: 1` and max 32 deduplicated custom source entries
- * - Supports both `'directory'` and `'mcp-file'` custom sources, preserving
- *   `displayPath` (UI) and `canonicalPath` (dedup) for local, mapped-drive, and
- *   explicitly authorized UNC network paths
+ * - Serialized across both threads and processes (`withPathLock` + cross-process
+ *   `O_CREAT | O_EXCL | O_NOFOLLOW` lock file with stale recovery & backoff retry)
+ * - Fail-closed config reading: non-`ENOENT` read/parse/size errors abort writes
+ *   rather than silently wiping valid config or shadowing legacy `session-import-dirs.json`
+ * - Enforces pre-write 1 MiB UTF-8 byte cap aligned with reader cap
+ * - Eliminates tmp-file race window via handle-bound `fh.chmod(0o600)` + `fh.sync()`
+ *   and pre-`rename` `(dev, ino)` + non-symlink parent/target verification
+ * - Unconditionally validates leaf & ancestor non-symlink components on save, Undo,
+ *   toggle-enable, and legacy `/saved-dirs` paths
  * - `enabled: false` acts as a persistent blocklist suppressing L4 auto-discovery
- *   so dismissed/disabled paths are never silently re-scanned.
  *
  * @module @dsh-sora/dsh-session-import/core/saved-dirs
  */
 
 import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { chmod, lstat, open, realpath, rename, unlink } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { lstat, open, realpath, rename, unlink } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { formatSafeJsonParseError } from './parsers.ts'
 import {
   DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
   SecurityError,
+  assertNoSymlinkComponents,
   ensureSafeWriteTarget,
   isUncPath,
   normalizeUserPath,
   readFileBounded,
-  runWithTimeoutAndAbort,
   withPathLock,
 } from './security.ts'
 import {
@@ -39,10 +41,13 @@ import { normalizePathForCompare } from './workspace-match.ts'
 
 export const IMPORT_CONFIG_FILENAME = 'import.json'
 export const SAVED_DIRS_FILENAME = 'session-import-dirs.json'
+export const IMPORT_CONFIG_LOCK_FILENAME = '.import.json.lock'
 export const IMPORT_CONFIG_SCHEMA_VERSION = 1 as const
 export const MAX_CUSTOM_SOURCES = 32
 export const MAX_SAVED_DIRS = MAX_CUSTOM_SOURCES
-const MAX_IMPORT_CONFIG_BYTES = 1024 * 1024 // 1 MiB
+export const MAX_IMPORT_CONFIG_BYTES = 1024 * 1024 // 1 MiB
+const CROSS_PROCESS_LOCK_TIMEOUT_MS = 10_000
+const CROSS_PROCESS_LOCK_STALE_MS = 15_000
 
 export type CustomSourceKind = 'directory' | 'mcp-file'
 export type ConflictPolicyPreference = 'skip' | 'overwrite' | 'rename'
@@ -72,6 +77,8 @@ export interface ImportUserPreferences {
 
 export interface ImportConfigFile {
   readonly schemaVersion: 1
+  /** Monotonic persisted write revision used for cross-request/client ordering (I4 + I7). */
+  readonly revision: number
   readonly sources: readonly CustomSourceEntry[]
   readonly preferences: ImportUserPreferences
 }
@@ -112,6 +119,10 @@ export function savedDirsFilePath(dshHome: string): string {
   return join(dshHome, SAVED_DIRS_FILENAME)
 }
 
+function importConfigLockFilePath(dshHome: string): string {
+  return join(dshHome, IMPORT_CONFIG_LOCK_FILENAME)
+}
+
 function makeCustomSourceId(kind: CustomSourceKind, canonicalPath: string): string {
   const key = `${kind}:${normalizePathForCompare(canonicalPath)}`
   return `src-${createHash('sha256').update(key).digest('hex').slice(0, 12)}`
@@ -121,6 +132,10 @@ function sanitizeLabel(raw: unknown): string | undefined {
   return typeof raw === 'string' && raw.trim().length > 0
     ? raw.trim().slice(0, 80)
     : undefined
+}
+
+function sanitizeRevision(raw: unknown): number {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : 0
 }
 
 function sanitizePreferences(raw: unknown): ImportUserPreferences {
@@ -213,10 +228,120 @@ function parseSourceEntries(rawList: unknown): CustomSourceEntry[] {
   return valid
 }
 
+function throwIfAborted(signal: AbortSignal | undefined, action: string): void {
+  if (signal?.aborted) {
+    throw new SecurityError('SCAN_ABORTED', `${action} cancelled`)
+  }
+}
+
+async function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal, 'Import config lock wait')
+  await new Promise<void>((resolveSleep, rejectSleep) => {
+    let onAbort: (() => void) | undefined
+    const timer = setTimeout(() => {
+      if (onAbort && signal) signal.removeEventListener('abort', onAbort)
+      resolveSleep()
+    }, ms)
+    if (signal) {
+      onAbort = () => {
+        clearTimeout(timer)
+        rejectSleep(new SecurityError('SCAN_ABORTED', 'Import config lock wait cancelled'))
+      }
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  })
+}
+
+/**
+ * Cross-Worker / cross-process exclusive file lock using `O_CREAT | O_EXCL | O_NOFOLLOW`
+ * with stale lock recovery and jittered backoff retry (I4).
+ */
+async function withCrossProcessFileLock<T>(
+  dshHome: string,
+  fn: () => Promise<T>,
+  options: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {},
+): Promise<T> {
+  throwIfAborted(options.signal, 'Import config write')
+  const lockPath = await ensureSafeWriteTarget(dshHome, importConfigLockFilePath(dshHome))
+  const token = `${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`
+  const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
+  const deadline = Date.now() + Math.max(100, options.timeoutMs ?? CROSS_PROCESS_LOCK_TIMEOUT_MS)
+
+  let acquired = false
+  let attempt = 0
+  while (!acquired) {
+    throwIfAborted(options.signal, 'Import config lock acquisition')
+    try {
+      const fh = await open(lockPath, flags, 0o600)
+      try {
+        await fh.writeFile(token, 'utf8')
+        if (process.platform !== 'win32') {
+          await fh.chmod(0o600)
+        }
+      } finally {
+        await fh.close()
+      }
+      acquired = true
+      break
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'ELOOP') {
+        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
+      }
+      if (code !== 'EEXIST') {
+        throw err
+      }
+      // Check for symlink or stale lock file left behind by a crashed process
+      try {
+        const lst = await lstat(lockPath)
+        if (lst.isSymbolicLink()) {
+          throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
+        }
+        if (Date.now() - lst.mtimeMs > CROSS_PROCESS_LOCK_STALE_MS) {
+          try { await unlink(lockPath) } catch { /* race with another worker */ }
+          continue
+        }
+      } catch (statErr) {
+        if (statErr instanceof SecurityError) throw statErr
+        if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+          continue
+        }
+      }
+      if (Date.now() >= deadline) {
+        throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
+      }
+      attempt += 1
+      const backoff = Math.min(80, 8 + attempt * 4 + Math.floor(Math.random() * 12))
+      await sleepWithAbort(backoff, options.signal)
+    }
+  }
+
+  try {
+    return await fn()
+  } finally {
+    try {
+      const lst = await lstat(lockPath)
+      if (!lst.isSymbolicLink() && lst.isFile()) {
+        await unlink(lockPath)
+      }
+    } catch {
+      // Already removed or inaccessible
+    }
+  }
+}
+
+/**
+ * Validate and canonicalize a custom source path:
+ * - Always rejects control chars (before trim), Win32 device paths, and `..` traversal
+ * - Walks EVERY existing ancestor and leaf component via `lstat()` BEFORE `realpath()`
+ *   so symlinks on leaf OR ancestor directories are unconditionally rejected (B1)
+ * - Re-validates post-`realpath()` result under `allowUnc: true, rejectTraversal: true`
+ */
 async function canonicalizeCustomSourcePath(
   rawPath: string,
   kind: CustomSourceKind,
   options: {
+    readonly requireExisting?: boolean
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
     readonly realpathImpl?: typeof realpath
@@ -226,74 +351,92 @@ async function canonicalizeCustomSourcePath(
   readonly canonicalPath: string
   readonly compareKeys: readonly string[]
   readonly isNetworkPath: boolean
+  readonly exists: boolean
 }> {
+  throwIfAborted(options.signal, 'Canonicalize custom source')
   const cleaned = normalizeUserPath(rawPath, { allowUnc: true, rejectTraversal: true })
   if (kind === 'mcp-file' && !cleaned.toLowerCase().endsWith('.json')) {
     throw new SecurityError('INVALID_MCP_FILE', `MCP config file must have a .json extension: ${cleaned}`)
   }
 
-  const inputIsUnc = isUncPath(cleaned)
-  const lookupTarget = inputIsUnc ? cleaned : resolve(cleaned)
-  const realpathFn = options.realpathImpl ?? realpath
+  const verified = await assertNoSymlinkComponents(cleaned, {
+    allowUnc: true,
+    rejectTraversal: true,
+    expect: kind === 'mcp-file' ? 'file' : 'dir',
+    allowNotExistLeaf: !options.requireExisting,
+    allowNotExistAncestors: !options.requireExisting,
+    timeoutMs: options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+    ...(options.signal ? { signal: options.signal } : {}),
+    ...(options.realpathImpl ? { fsOps: { realpath: options.realpathImpl } } : {}),
+  })
 
-  let canonicalPath = cleaned
-  try {
-    const resolvedReal = await runWithTimeoutAndAbort(
-      async () => await realpathFn(lookupTarget),
-      {
-        timeoutMs: options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
-        ...(options.signal ? { signal: options.signal } : {}),
-        label: `Canonicalize custom source (${cleaned})`,
-      },
-    )
-    // Secondary post-realpath validation: allows mapped drive -> UNC while hard-rejecting device paths.
-    canonicalPath = normalizeUserPath(resolvedReal, { allowUnc: true, rejectTraversal: true })
-  } catch (err) {
-    // Re-throw explicit security errors from post-realpath validation; tolerate unmounted/ENOENT paths.
-    if (err instanceof SecurityError && (err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
-      throw err
-    }
-    canonicalPath = cleaned
-  }
-
-  const isNetworkPath = inputIsUnc || isUncPath(canonicalPath)
   const keys = new Set<string>([
-    normalizePathForCompare(canonicalPath),
-    normalizePathForCompare(cleaned),
+    normalizePathForCompare(verified.canonicalPath),
+    normalizePathForCompare(verified.displayPath),
   ])
   return {
-    displayPath: cleaned,
-    canonicalPath,
+    displayPath: verified.displayPath,
+    canonicalPath: verified.canonicalPath,
     compareKeys: [...keys],
-    isNetworkPath,
+    isNetworkPath: verified.isNetworkPath,
+    exists: verified.exists,
   }
 }
 
-async function fileExistsSafe(filePath: string): Promise<boolean> {
-  try {
-    await lstat(filePath)
-    return true
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return false
-    return true
+async function writeImportConfigAtomic(
+  dshHome: string,
+  data: ImportConfigFile,
+  signal?: AbortSignal,
+): Promise<void> {
+  throwIfAborted(signal, 'Write import configuration')
+  const payload = `${JSON.stringify(data, null, 2)}\n`
+  const payloadBytes = Buffer.byteLength(payload, 'utf8')
+  if (payloadBytes > MAX_IMPORT_CONFIG_BYTES) {
+    throw new SecurityError(
+      'IMPORT_CONFIG_TOO_LARGE',
+      `Import configuration exceeds maximum size (${payloadBytes} > ${MAX_IMPORT_CONFIG_BYTES} bytes)`,
+    )
   }
-}
 
-async function writeImportConfigAtomic(dshHome: string, data: ImportConfigFile): Promise<void> {
   const safePath = await ensureSafeWriteTarget(dshHome, importConfigFilePath(dshHome))
   const tmpPath = `${safePath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
-  const payload = `${JSON.stringify(data, null, 2)}\n`
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
   let fh: Awaited<ReturnType<typeof open>> | null = null
   try {
+    throwIfAborted(signal, 'Write import configuration')
     fh = await open(tmpPath, flags, 0o600)
     await fh.writeFile(payload, 'utf8')
+    // Set restrictive permissions & fsync directly on the open FileHandle (eliminates path-based chmod race, I3).
+    if (process.platform !== 'win32') {
+      await fh.chmod(0o600)
+    }
     await fh.sync()
+    const handleStat = await fh.stat({ bigint: true })
     await fh.close()
     fh = null
-    if (process.platform !== 'win32') {
-      await chmod(tmpPath, 0o600)
+
+    // Aborted signal must never commit the staged file to disk (I2).
+    throwIfAborted(signal, 'Write import configuration')
+
+    // Re-verify tmp file identity `(dev, ino)` plus non-symlink parent & target before atomic rename (I3).
+    const tmpLst = await lstat(tmpPath, { bigint: true })
+    if (tmpLst.isSymbolicLink() || !tmpLst.isFile() || tmpLst.dev !== handleStat.dev || tmpLst.ino !== handleStat.ino) {
+      throw new SecurityError('SYMLINK_ESCAPE', 'Temporary import config file identity changed before rename')
     }
+    const parentLst = await lstat(dirname(safePath))
+    if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) {
+      throw new SecurityError('SYMLINK_ESCAPE', 'Import configuration parent directory is not a safe directory')
+    }
+    try {
+      const targetLst = await lstat(safePath)
+      if (targetLst.isSymbolicLink() || !targetLst.isFile()) {
+        throw new SecurityError('SYMLINK_ESCAPE', 'Refusing to overwrite symlink or non-regular import configuration')
+      }
+    } catch (targetErr) {
+      if (targetErr instanceof SecurityError) throw targetErr
+      if ((targetErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw targetErr
+    }
+
     await rename(tmpPath, safePath)
   } catch (err) {
     if (fh) {
@@ -304,105 +447,250 @@ async function writeImportConfigAtomic(dshHome: string, data: ImportConfigFile):
   }
 }
 
-async function readImportConfigFileDirectly(filePath: string): Promise<ImportConfigFile | null> {
+/**
+ * Strictly read `$DSH_HOME/import.json`:
+ * - Returns `null` ONLY when the file genuinely does not exist (`ENOENT`).
+ * - Throws `SecurityError` (`IMPORT_CONFIG_TOO_LARGE` / `IMPORT_CONFIG_CORRUPT` /
+ *   `IMPORT_CONFIG_UNREADABLE`) on ANY non-`ENOENT` error so callers NEVER wipe
+ *   existing config or shadow legacy files on transient I/O or corruption errors (B4).
+ */
+async function readImportConfigFileStrict(filePath: string): Promise<ImportConfigFile | null> {
+  let lst
   try {
-    const rawBuf = await readFileBounded(filePath, MAX_IMPORT_CONFIG_BYTES)
-    const parsed = JSON.parse(rawBuf.toString('utf8')) as Partial<ImportConfigFile> & { dirs?: unknown }
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      if (parsed.schemaVersion === 1) {
-        const sources = parseSourceEntries(Array.isArray(parsed.sources) ? parsed.sources : parsed.dirs)
-        const preferences = sanitizePreferences(parsed.preferences)
-        return { schemaVersion: 1, sources, preferences }
-      }
-    }
-  } catch {
-    // Missing or unreadable
+    lst = await lstat(filePath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+    throw new SecurityError(
+      'IMPORT_CONFIG_UNREADABLE',
+      `Failed to inspect import configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
+    )
   }
-  return null
-}
+  if (lst.isSymbolicLink()) {
+    throw new SecurityError('SYMLINK_ESCAPE', 'Refusing symlink import configuration file')
+  }
+  if (!lst.isFile()) {
+    throw new SecurityError('IMPORT_CONFIG_UNREADABLE', 'Refusing non-regular import configuration file')
+  }
+  if (lst.size > MAX_IMPORT_CONFIG_BYTES) {
+    throw new SecurityError(
+      'IMPORT_CONFIG_TOO_LARGE',
+      `Import configuration exceeds maximum size (${lst.size} > ${MAX_IMPORT_CONFIG_BYTES} bytes)`,
+    )
+  }
 
-async function readLegacySavedDirsDirectly(dshHome: string): Promise<CustomSourceEntry[] | null> {
-  const legacyPath = savedDirsFilePath(dshHome)
-  if (!(await fileExistsSafe(legacyPath))) return null
+  let rawBuf: Buffer
   try {
-    const rawBuf = await readFileBounded(legacyPath, MAX_IMPORT_CONFIG_BYTES)
-    const parsed = JSON.parse(rawBuf.toString('utf8')) as Partial<SavedDirsFile>
-    if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.dirs)) {
-      return parseSourceEntries(parsed.dirs)
+    rawBuf = await readFileBounded(filePath, MAX_IMPORT_CONFIG_BYTES)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+    if (err instanceof SecurityError && err.code === 'FILE_TOO_LARGE') {
+      throw new SecurityError('IMPORT_CONFIG_TOO_LARGE', err.message)
     }
-  } catch {
-    // Corrupt or unreadable legacy file
+    if (err instanceof SecurityError) {
+      throw new SecurityError('IMPORT_CONFIG_UNREADABLE', err.message)
+    }
+    throw new SecurityError(
+      'IMPORT_CONFIG_UNREADABLE',
+      `Failed to read import configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
+    )
   }
-  return null
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawBuf.toString('utf8'))
+  } catch (err) {
+    throw new SecurityError('IMPORT_CONFIG_CORRUPT', `Import configuration is invalid JSON: ${formatSafeJsonParseError(err)}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SecurityError('IMPORT_CONFIG_CORRUPT', 'Import configuration root must be a JSON object')
+  }
+  const obj = parsed as Partial<ImportConfigFile> & { dirs?: unknown }
+  if (obj.schemaVersion !== 1 || (!Array.isArray(obj.sources) && !Array.isArray(obj.dirs))) {
+    throw new SecurityError('IMPORT_CONFIG_CORRUPT', 'Import configuration has unsupported schemaVersion or missing sources list')
+  }
+  const sources = parseSourceEntries(Array.isArray(obj.sources) ? obj.sources : obj.dirs)
+  const preferences = sanitizePreferences(obj.preferences)
+  const revision = sanitizeRevision(obj.revision)
+  return { schemaVersion: 1, revision, sources, preferences }
 }
 
 /**
- * Internal unlocked reader (callers mutating or migrating MUST hold `import-config` lock).
- * When `$DSH_HOME/import.json` does not exist yet and legacy `$DSH_HOME/session-import-dirs.json`
+ * Strictly read legacy `$DSH_HOME/session-import-dirs.json`:
+ * Returns `null` ONLY on `ENOENT`; throws `SecurityError` on any non-`ENOENT` error
+ * so a write never creates an empty `import.json` that permanently shadows legacy data (B4).
+ */
+async function readLegacySavedDirsStrict(dshHome: string): Promise<CustomSourceEntry[] | null> {
+  const legacyPath = savedDirsFilePath(dshHome)
+  let lst
+  try {
+    lst = await lstat(legacyPath)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+    throw new SecurityError(
+      'IMPORT_CONFIG_UNREADABLE',
+      `Failed to inspect legacy saved-dirs configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
+    )
+  }
+  if (lst.isSymbolicLink()) {
+    throw new SecurityError('SYMLINK_ESCAPE', 'Refusing symlink legacy saved-dirs file')
+  }
+  if (!lst.isFile()) {
+    throw new SecurityError('IMPORT_CONFIG_UNREADABLE', 'Refusing non-regular legacy saved-dirs file')
+  }
+  if (lst.size > MAX_IMPORT_CONFIG_BYTES) {
+    throw new SecurityError(
+      'IMPORT_CONFIG_TOO_LARGE',
+      `Legacy saved-dirs file exceeds maximum size (${lst.size} > ${MAX_IMPORT_CONFIG_BYTES} bytes)`,
+    )
+  }
+
+  let rawBuf: Buffer
+  try {
+    rawBuf = await readFileBounded(legacyPath, MAX_IMPORT_CONFIG_BYTES)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+    if (err instanceof SecurityError && err.code === 'FILE_TOO_LARGE') {
+      throw new SecurityError('IMPORT_CONFIG_TOO_LARGE', err.message)
+    }
+    throw new SecurityError(
+      'IMPORT_CONFIG_UNREADABLE',
+      `Failed to read legacy saved-dirs configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
+    )
+  }
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawBuf.toString('utf8'))
+  } catch (err) {
+    throw new SecurityError('IMPORT_CONFIG_CORRUPT', `Legacy saved-dirs file is invalid JSON: ${formatSafeJsonParseError(err)}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new SecurityError('IMPORT_CONFIG_CORRUPT', 'Legacy saved-dirs root must be a JSON object')
+  }
+  const obj = parsed as Partial<SavedDirsFile>
+  if (obj.schemaVersion !== 1 || !Array.isArray(obj.dirs)) {
+    throw new SecurityError('IMPORT_CONFIG_CORRUPT', 'Legacy saved-dirs file has invalid schemaVersion or dirs array')
+  }
+  return parseSourceEntries(obj.dirs)
+}
+
+async function fileExistsStrict(filePath: string): Promise<boolean> {
+  try {
+    await lstat(filePath)
+    return true
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return false
+    // Non-ENOENT (EACCES, EIO, etc.) must be handled by strict reader, not treated as absent.
+    return true
+  }
+}
+
+/**
+ * Internal unlocked reader (callers mutating or migrating MUST hold both intra-process
+ * and cross-process locks).
+ * When `$DSH_HOME/import.json` is genuinely `ENOENT` and legacy `$DSH_HOME/session-import-dirs.json`
  * exists, performs a lossless one-way migration into `$DSH_HOME/import.json`.
  */
 async function loadImportConfigUnlocked(
   dshHome: string,
-  options: { readonly persistMigration: boolean },
+  options: { readonly persistMigration: boolean; readonly signal?: AbortSignal },
 ): Promise<ImportConfigFile> {
+  throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
-  if (await fileExistsSafe(configPath)) {
-    const existing = await readImportConfigFileDirectly(configPath)
-    if (existing) return existing
-    return { schemaVersion: 1, sources: [], preferences: {} }
+  const existing = await readImportConfigFileStrict(configPath)
+  if (existing !== null) {
+    return existing
   }
 
-  const migratedSources = await readLegacySavedDirsDirectly(dshHome)
+  const migratedSources = await readLegacySavedDirsStrict(dshHome)
   if (migratedSources !== null) {
     const migrated: ImportConfigFile = {
       schemaVersion: 1,
+      revision: 1,
       sources: migratedSources,
       preferences: {},
     }
     if (options.persistMigration) {
       try {
-        await writeImportConfigAtomic(dshHome, migrated)
-      } catch {
+        await writeImportConfigAtomic(dshHome, migrated, options.signal)
+      } catch (err) {
+        if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'IMPORT_CONFIG_TOO_LARGE')) {
+          throw err
+        }
         // Non-fatal if dshHome is read-only during a pure scan; still return migrated entries in memory.
       }
     }
     return migrated
   }
 
-  return { schemaVersion: 1, sources: [], preferences: {} }
+  return { schemaVersion: 1, revision: 0, sources: [], preferences: {} }
 }
 
 /** Load `$DSH_HOME/import.json`, automatically migrating legacy `$DSH_HOME/session-import-dirs.json` if needed. */
-export async function loadImportConfig(dshHome: string): Promise<ImportConfigFile> {
+export async function loadImportConfig(
+  dshHome: string,
+  options: { readonly signal?: AbortSignal } = {},
+): Promise<ImportConfigFile> {
+  throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
-  if (await fileExistsSafe(configPath)) {
-    const direct = await readImportConfigFileDirectly(configPath)
-    return direct ?? { schemaVersion: 1, sources: [], preferences: {} }
+  const existing = await readImportConfigFileStrict(configPath)
+  if (existing !== null) {
+    return existing
   }
   const legacyPath = savedDirsFilePath(dshHome)
-  if (!(await fileExistsSafe(legacyPath))) {
-    return { schemaVersion: 1, sources: [], preferences: {} }
+  if (!(await fileExistsStrict(legacyPath))) {
+    return { schemaVersion: 1, revision: 0, sources: [], preferences: {} }
   }
   const lockKey = `import-config:${resolve(configPath)}`
-  return await withPathLock(lockKey, () => loadImportConfigUnlocked(dshHome, { persistMigration: true }))
+  return await withPathLock(lockKey, async () => {
+    try {
+      return await withCrossProcessFileLock(
+        dshHome,
+        () => loadImportConfigUnlocked(dshHome, { persistMigration: true, ...(options.signal ? { signal: options.signal } : {}) }),
+        options,
+      )
+    } catch (err) {
+      // If dshHome is read-only so lock file cannot be created, fall back to read-only in-memory migration
+      // while NEVER swallowing corruption/size/abort errors.
+      const code = (err as NodeJS.ErrnoException | null)?.code
+      if (code === 'EROFS' || code === 'EACCES' || code === 'EPERM') {
+        return await loadImportConfigUnlocked(dshHome, { persistMigration: false, ...(options.signal ? { signal: options.signal } : {}) })
+      }
+      throw err
+    }
+  })
 }
 
 export async function updateImportConfigLocked(
   dshHome: string,
   mutator: (current: ImportConfigFile) => ImportConfigFile | Promise<ImportConfigFile>,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<ImportConfigFile> {
+  throwIfAborted(options.signal, 'Update import configuration')
   const lockKey = `import-config:${resolve(importConfigFilePath(dshHome))}`
-  return await withPathLock(lockKey, async () => {
-    const current = await loadImportConfigUnlocked(dshHome, { persistMigration: false })
-    const next = await mutator(current)
-    const normalized: ImportConfigFile = {
-      schemaVersion: 1,
-      sources: next.sources.slice(0, MAX_CUSTOM_SOURCES),
-      preferences: sanitizePreferences(next.preferences),
-    }
-    await writeImportConfigAtomic(dshHome, normalized)
-    return normalized
-  })
+  return await withPathLock(lockKey, async () =>
+    await withCrossProcessFileLock(
+      dshHome,
+      async () => {
+        throwIfAborted(options.signal, 'Update import configuration')
+        const current = await loadImportConfigUnlocked(dshHome, {
+          persistMigration: false,
+          ...(options.signal ? { signal: options.signal } : {}),
+        })
+        const next = await mutator(current)
+        throwIfAborted(options.signal, 'Update import configuration')
+        const normalized: ImportConfigFile = {
+          schemaVersion: 1,
+          revision: Math.max(current.revision, sanitizeRevision(next.revision)) + 1,
+          sources: next.sources.slice(0, MAX_CUSTOM_SOURCES),
+          preferences: sanitizePreferences(next.preferences),
+        }
+        await writeImportConfigAtomic(dshHome, normalized, options.signal)
+        return normalized
+      },
+      options,
+    ),
+  )
 }
 
 export async function upsertCustomSource(
@@ -412,16 +700,19 @@ export async function upsertCustomSource(
     readonly kind?: CustomSourceKind
     readonly label?: string
     readonly enabled?: boolean
+    readonly requireExisting?: boolean
     readonly timeoutMs?: number
     readonly signal?: AbortSignal
     readonly realpathImpl?: typeof realpath
   },
 ): Promise<{ readonly config: ImportConfigFile; readonly entry: CustomSourceEntry }> {
+  throwIfAborted(input.signal, 'Save custom source')
   const kind: CustomSourceKind = input.kind === 'mcp-file' ? 'mcp-file' : 'directory'
   const { displayPath, canonicalPath, compareKeys, isNetworkPath } = await canonicalizeCustomSourcePath(
     input.path,
     kind,
     {
+      ...(input.requireExisting !== undefined ? { requireExisting: input.requireExisting } : {}),
       ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
       ...(input.signal ? { signal: input.signal } : {}),
       ...(input.realpathImpl ? { realpathImpl: input.realpathImpl } : {}),
@@ -431,50 +722,55 @@ export async function upsertCustomSource(
   const keySet = new Set(compareKeys)
   let savedEntry!: CustomSourceEntry
 
-  const config = await updateImportConfigLocked(dshHome, (cur) => {
-    const idx = cur.sources.findIndex(
-      (s) =>
-        s.kind === kind
-        && (keySet.has(normalizePathForCompare(s.canonicalPath)) || keySet.has(normalizePathForCompare(s.displayPath))),
-    )
-    const nextSources = [...cur.sources]
-    if (idx >= 0) {
-      const prev = nextSources[idx]!
-      savedEntry = {
-        id: prev.id,
-        kind,
-        displayPath,
-        canonicalPath,
-        path: canonicalPath,
-        addedAt: prev.addedAt,
-        ...(cleanLabel !== undefined ? { label: cleanLabel } : (prev.label ? { label: prev.label } : {})),
-        enabled: input.enabled ?? true,
-        ...(isNetworkPath ? { isNetworkPath: true } : {}),
+  const config = await updateImportConfigLocked(
+    dshHome,
+    (cur) => {
+      const idx = cur.sources.findIndex(
+        (s) =>
+          s.kind === kind
+          && (keySet.has(normalizePathForCompare(s.canonicalPath)) || keySet.has(normalizePathForCompare(s.displayPath))),
+      )
+      const nextSources = [...cur.sources]
+      if (idx >= 0) {
+        const prev = nextSources[idx]!
+        savedEntry = {
+          id: prev.id,
+          kind,
+          displayPath,
+          canonicalPath,
+          path: canonicalPath,
+          addedAt: prev.addedAt,
+          ...(cleanLabel !== undefined ? { label: cleanLabel } : (prev.label ? { label: prev.label } : {})),
+          enabled: input.enabled ?? true,
+          ...(isNetworkPath ? { isNetworkPath: true } : {}),
+        }
+        nextSources[idx] = savedEntry
+      } else {
+        if (nextSources.length >= MAX_CUSTOM_SOURCES) {
+          throw new SecurityError('SAVED_DIRS_LIMIT', `Maximum of ${MAX_CUSTOM_SOURCES} custom sources reached`)
+        }
+        savedEntry = {
+          id: makeCustomSourceId(kind, canonicalPath),
+          kind,
+          displayPath,
+          canonicalPath,
+          path: canonicalPath,
+          addedAt: Date.now(),
+          ...(cleanLabel ? { label: cleanLabel } : {}),
+          enabled: input.enabled ?? true,
+          ...(isNetworkPath ? { isNetworkPath: true } : {}),
+        }
+        nextSources.push(savedEntry)
       }
-      nextSources[idx] = savedEntry
-    } else {
-      if (nextSources.length >= MAX_CUSTOM_SOURCES) {
-        throw new SecurityError('SAVED_DIRS_LIMIT', `Maximum of ${MAX_CUSTOM_SOURCES} custom sources reached`)
+      return {
+        schemaVersion: 1,
+        revision: cur.revision,
+        sources: nextSources,
+        preferences: cur.preferences,
       }
-      savedEntry = {
-        id: makeCustomSourceId(kind, canonicalPath),
-        kind,
-        displayPath,
-        canonicalPath,
-        path: canonicalPath,
-        addedAt: Date.now(),
-        ...(cleanLabel ? { label: cleanLabel } : {}),
-        enabled: input.enabled ?? true,
-        ...(isNetworkPath ? { isNetworkPath: true } : {}),
-      }
-      nextSources.push(savedEntry)
-    }
-    return {
-      schemaVersion: 1,
-      sources: nextSources,
-      preferences: cur.preferences,
-    }
-  })
+    },
+    { ...(input.signal ? { signal: input.signal } : {}) },
+  )
 
   return { config, entry: savedEntry }
 }
@@ -483,46 +779,191 @@ export async function setCustomSourceEnabled(
   dshHome: string,
   rawPath: string,
   enabled: boolean,
-  options: { readonly kind?: CustomSourceKind; readonly label?: string } = {},
+  options: { readonly kind?: CustomSourceKind; readonly label?: string; readonly signal?: AbortSignal } = {},
 ): Promise<ImportConfigFile> {
-  const { config } = await upsertCustomSource(dshHome, {
-    path: rawPath,
-    kind: options.kind ?? 'directory',
-    enabled,
-    ...(options.label ? { label: options.label } : {}),
-  })
-  return config
+  throwIfAborted(options.signal, 'Toggle custom source')
+  const kind: CustomSourceKind = options.kind ?? 'directory'
+  const cleaned = normalizeUserPath(rawPath, { allowUnc: true, rejectTraversal: true })
+  if (kind === 'mcp-file' && !cleaned.toLowerCase().endsWith('.json')) {
+    throw new SecurityError('INVALID_MCP_FILE', `MCP config file must have a .json extension: ${cleaned}`)
+  }
+
+  // Enabling a source MUST re-verify EVERY component of both the requested path
+  // AND any persisted `displayPath`/`canonicalPath` against post-save symlink replacement (B1).
+  if (enabled) {
+    const verified = await canonicalizeCustomSourcePath(cleaned, kind, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    const keySet = new Set(verified.compareKeys)
+    const cleanLabel = sanitizeLabel(options.label)
+    return await updateImportConfigLocked(
+      dshHome,
+      async (cur) => {
+        const idx = cur.sources.findIndex(
+          (s) =>
+            s.kind === kind
+            && (keySet.has(normalizePathForCompare(s.canonicalPath)) || keySet.has(normalizePathForCompare(s.displayPath))),
+        )
+        const nextSources = [...cur.sources]
+        if (idx >= 0) {
+          const prev = nextSources[idx]!
+          // Re-verify persisted displayPath (prevents enabling a saved entry whose original path became a symlink).
+          if (normalizePathForCompare(prev.displayPath) !== normalizePathForCompare(verified.displayPath)) {
+            await canonicalizeCustomSourcePath(prev.displayPath, kind, {
+              ...(options.signal ? { signal: options.signal } : {}),
+            })
+          }
+          nextSources[idx] = {
+            ...prev,
+            displayPath: prev.displayPath,
+            canonicalPath: verified.canonicalPath,
+            path: verified.canonicalPath,
+            ...(cleanLabel !== undefined ? { label: cleanLabel } : {}),
+            enabled: true,
+            ...(verified.isNetworkPath ? { isNetworkPath: true } : {}),
+          }
+        } else {
+          if (nextSources.length >= MAX_CUSTOM_SOURCES) {
+            throw new SecurityError('SAVED_DIRS_LIMIT', `Maximum of ${MAX_CUSTOM_SOURCES} custom sources reached`)
+          }
+          nextSources.push({
+            id: makeCustomSourceId(kind, verified.canonicalPath),
+            kind,
+            displayPath: verified.displayPath,
+            canonicalPath: verified.canonicalPath,
+            path: verified.canonicalPath,
+            addedAt: Date.now(),
+            ...(cleanLabel ? { label: cleanLabel } : {}),
+            enabled: true,
+            ...(verified.isNetworkPath ? { isNetworkPath: true } : {}),
+          })
+        }
+        return {
+          schemaVersion: 1,
+          revision: cur.revision,
+          sources: nextSources,
+          preferences: cur.preferences,
+        }
+      },
+      { ...(options.signal ? { signal: options.signal } : {}) },
+    )
+  }
+
+  // Disabling: allow disabling an existing saved source even if its target on disk
+  // was subsequently replaced by a symlink; for a brand-new L4 blocklist entry, still reject symlinks.
+  const rawKey = normalizePathForCompare(cleaned)
+  let canonicalKeys: string[] = [rawKey]
+  let verifiedNew:
+    | { readonly displayPath: string; readonly canonicalPath: string; readonly isNetworkPath: boolean }
+    | undefined
+  let symlinkErr: unknown
+  try {
+    const v = await canonicalizeCustomSourcePath(cleaned, kind, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    canonicalKeys = [...v.compareKeys]
+    verifiedNew = v
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
+      throw err
+    }
+    symlinkErr = err
+  }
+  const keySet = new Set(canonicalKeys)
+  const cleanLabel = sanitizeLabel(options.label)
+
+  return await updateImportConfigLocked(
+    dshHome,
+    (cur) => {
+      const idx = cur.sources.findIndex(
+        (s) =>
+          s.kind === kind
+          && (keySet.has(normalizePathForCompare(s.canonicalPath)) || keySet.has(normalizePathForCompare(s.displayPath))),
+      )
+      const nextSources = [...cur.sources]
+      if (idx >= 0) {
+        const prev = nextSources[idx]!
+        nextSources[idx] = {
+          ...prev,
+          ...(cleanLabel !== undefined ? { label: cleanLabel } : {}),
+          enabled: false,
+        }
+      } else {
+        if (symlinkErr) throw symlinkErr
+        if (!verifiedNew) {
+          throw new SecurityError('INVALID_PATH', `Cannot disable unrecognized source: ${cleaned}`)
+        }
+        if (nextSources.length >= MAX_CUSTOM_SOURCES) {
+          throw new SecurityError('SAVED_DIRS_LIMIT', `Maximum of ${MAX_CUSTOM_SOURCES} custom sources reached`)
+        }
+        nextSources.push({
+          id: makeCustomSourceId(kind, verifiedNew.canonicalPath),
+          kind,
+          displayPath: verifiedNew.displayPath,
+          canonicalPath: verifiedNew.canonicalPath,
+          path: verifiedNew.canonicalPath,
+          addedAt: Date.now(),
+          ...(cleanLabel ? { label: cleanLabel } : {}),
+          enabled: false,
+          ...(verifiedNew.isNetworkPath ? { isNetworkPath: true } : {}),
+        })
+      }
+      return {
+        schemaVersion: 1,
+        revision: cur.revision,
+        sources: nextSources,
+        preferences: cur.preferences,
+      }
+    },
+    { ...(options.signal ? { signal: options.signal } : {}) },
+  )
 }
 
 export async function removeCustomSource(
   dshHome: string,
   rawPath: string,
   kind?: CustomSourceKind,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<{ readonly config: ImportConfigFile; readonly removed?: CustomSourceEntry }> {
-  const effectiveKind: CustomSourceKind = kind ?? (rawPath.trim().toLowerCase().endsWith('.json') ? 'mcp-file' : 'directory')
-  const { compareKeys } = await canonicalizeCustomSourcePath(rawPath, effectiveKind)
-  const keySet = new Set(compareKeys)
-  let removed: CustomSourceEntry | undefined
+  throwIfAborted(options.signal, 'Remove custom source')
+  const cleaned = normalizeUserPath(rawPath, { allowUnc: true, rejectTraversal: true })
+  const effectiveKind: CustomSourceKind = kind ?? (cleaned.toLowerCase().endsWith('.json') ? 'mcp-file' : 'directory')
+  const keySet = new Set<string>([normalizePathForCompare(cleaned)])
+  try {
+    const { compareKeys } = await canonicalizeCustomSourcePath(cleaned, effectiveKind, {
+      ...(options.signal ? { signal: options.signal } : {}),
+    })
+    for (const k of compareKeys) keySet.add(k)
+  } catch (err) {
+    if (err instanceof SecurityError && err.code === 'SCAN_ABORTED') throw err
+    // Allow removing an already-persisted entry even if its target on disk became a symlink or wrong file type.
+  }
 
-  const config = await updateImportConfigLocked(dshHome, (cur) => {
-    const kept: CustomSourceEntry[] = []
-    for (const s of cur.sources) {
-      const kindMatches = kind === undefined || s.kind === kind
-      const pathMatches =
-        keySet.has(normalizePathForCompare(s.canonicalPath))
-        || keySet.has(normalizePathForCompare(s.displayPath))
-      if (kindMatches && pathMatches && !removed) {
-        removed = s
-        continue
+  let removed: CustomSourceEntry | undefined
+  const config = await updateImportConfigLocked(
+    dshHome,
+    (cur) => {
+      const kept: CustomSourceEntry[] = []
+      for (const s of cur.sources) {
+        const kindMatches = kind === undefined || s.kind === kind
+        const pathMatches =
+          keySet.has(normalizePathForCompare(s.canonicalPath))
+          || keySet.has(normalizePathForCompare(s.displayPath))
+        if (kindMatches && pathMatches && !removed) {
+          removed = s
+          continue
+        }
+        kept.push(s)
       }
-      kept.push(s)
-    }
-    return {
-      schemaVersion: 1,
-      sources: kept,
-      preferences: cur.preferences,
-    }
-  })
+      return {
+        schemaVersion: 1,
+        revision: cur.revision,
+        sources: kept,
+        preferences: cur.preferences,
+      }
+    },
+    { ...(options.signal ? { signal: options.signal } : {}) },
+  )
 
   return { config, ...(removed ? { removed } : {}) }
 }
@@ -530,15 +971,21 @@ export async function removeCustomSource(
 export async function updateImportPreferences(
   dshHome: string,
   patch: Partial<ImportUserPreferences>,
+  options: { readonly signal?: AbortSignal } = {},
 ): Promise<ImportConfigFile> {
-  return await updateImportConfigLocked(dshHome, (cur) => ({
-    schemaVersion: 1,
-    sources: cur.sources,
-    preferences: sanitizePreferences({
-      ...cur.preferences,
-      ...patch,
+  return await updateImportConfigLocked(
+    dshHome,
+    (cur) => ({
+      schemaVersion: 1,
+      revision: cur.revision,
+      sources: cur.sources,
+      preferences: sanitizePreferences({
+        ...cur.preferences,
+        ...patch,
+      }),
     }),
-  }))
+    options,
+  )
 }
 
 function toSavedDirsFile(config: ImportConfigFile): SavedDirsFile {
@@ -575,6 +1022,7 @@ export async function updateSavedDirsLocked(
     const nextDirSources = parseSourceEntries(nextDirFile.dirs)
     return {
       schemaVersion: 1,
+      revision: cur.revision,
       sources: [...nextDirSources, ...nonDirSources].slice(0, MAX_CUSTOM_SOURCES),
       preferences: cur.preferences,
     }
@@ -584,13 +1032,14 @@ export async function updateSavedDirsLocked(
 
 export async function upsertSavedDir(
   dshHome: string,
-  input: { readonly path: string; readonly label?: string; readonly enabled?: boolean },
+  input: { readonly path: string; readonly label?: string; readonly enabled?: boolean; readonly signal?: AbortSignal },
 ): Promise<SavedDirsFile> {
   const { config } = await upsertCustomSource(dshHome, {
     path: input.path,
     kind: 'directory',
     ...(input.label !== undefined ? { label: input.label } : {}),
     ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+    ...(input.signal ? { signal: input.signal } : {}),
   })
   return toSavedDirsFile(config)
 }
@@ -600,18 +1049,23 @@ export async function setSavedDirEnabled(
   rawPath: string,
   enabled: boolean,
   label?: string,
+  signal?: AbortSignal,
 ): Promise<SavedDirsFile> {
-  return await upsertSavedDir(dshHome, {
-    path: rawPath,
-    enabled,
+  const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, {
+    kind: 'directory',
     ...(label ? { label } : {}),
+    ...(signal ? { signal } : {}),
   })
+  return toSavedDirsFile(updated)
 }
 
 export async function removeSavedDir(
   dshHome: string,
   rawPath: string,
+  signal?: AbortSignal,
 ): Promise<SavedDirsFile> {
-  const { config } = await removeCustomSource(dshHome, rawPath, 'directory')
+  const { config } = await removeCustomSource(dshHome, rawPath, 'directory', {
+    ...(signal ? { signal } : {}),
+  })
   return toSavedDirsFile(config)
 }

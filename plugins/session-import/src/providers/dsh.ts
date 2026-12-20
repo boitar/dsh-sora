@@ -9,7 +9,11 @@
 
 import { realpath } from 'node:fs/promises'
 import { basename, dirname, join, resolve } from 'node:path'
-import { dedupExistingRealDirs } from '../core/discovery.ts'
+import {
+  dedupExistingRealDirs,
+  mergeAutoAndExplicitDirs,
+  type ResolvedProviderRootEntry,
+} from '../core/discovery.ts'
 import {
   decompressZstdBounded,
   readFileBounded,
@@ -153,12 +157,24 @@ async function canonicalComparePath(p: string): Promise<string> {
   }
 }
 
-export async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolveDshRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const candidates: string[] = [join(ctx.dshHome, 'sessions')]
 
@@ -174,9 +190,12 @@ export async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[
   }
 
   if (ctx.extraRootsBySource?.dsh) candidates.push(...ctx.extraRootsBySource.dsh)
-  if (ctx.sharedExtraRoots) candidates.push(...ctx.sharedExtraRoots)
 
-  return await dedupExistingRealDirs(candidates)
+  return await mergeAutoAndExplicitDirs(candidates, ctx.sharedExtraRoots ?? [], probeOpts)
+}
+
+export async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolveDshRootEntries(ctx)).map((r) => r.path)
 }
 
 export const dshProvider: SessionProvider = {
@@ -185,7 +204,7 @@ export const dshProvider: SessionProvider = {
   resolveRoots: resolveDshRoots,
 
   async scan(ctx: ProviderScanContext): Promise<DiscoveredSession[]> {
-    const roots = await resolveDshRoots(ctx)
+    const roots = await resolveDshRootEntries(ctx)
     const activeRoot = ctx.customDir ? undefined : await canonicalComparePath(join(ctx.dshHome, 'sessions'))
     let visited = 0
 
@@ -193,13 +212,17 @@ export const dshProvider: SessionProvider = {
     const bySessionId = new Map<string, { version: number; session: DiscoveredSession }>()
     const seenFiles = new Set<string>()
 
-    for (const rootDir of roots) {
+    for (const { path: rootDir, allowUnc } of roots) {
+      if (ctx.signal?.aborted) break
       const walked = await walkFilesSafelyWithMeta(
         rootDir,
         (_full, name) => name.endsWith('.jsonl') || name.endsWith('.jsonl.zstd'),
         {
+          ...(allowUnc ? { allowUnc: true } : {}),
           ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
           ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
         },
       )
       if (walked.truncated) ctx.onTruncated?.()

@@ -1540,7 +1540,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const [probeBanner, setProbeBanner] = React.useState<string | null>(null)
     const [scanProgress, setScanProgress] = React.useState<ScanProgress | null>(null)
 
-    // v3 appended states & refs (strictly after existing hooks)
+    // v3 appended states & refs (strictly after existing hooks 0..14)
     const [customSources, setCustomSources] = React.useState<readonly CustomSourceEntry[]>([])
     const [canPickFile, setCanPickFile] = React.useState(false)
     const [adderState, setAdderState] = React.useState<'idle' | 'editing' | 'saving'>('idle')
@@ -1557,14 +1557,76 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const mcpAbortRef = React.useRef<AbortController | null>(null)
     const undoTimerRef = React.useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
     const mountedRef = React.useRef<boolean>(true)
+    const skillScanSeqRef = React.useRef<number>(0)
+    const mcpScanSeqRef = React.useRef<number>(0)
+    const configRevisionRef = React.useRef<number>(0)
+    const configQueueRef = React.useRef<Promise<void>>(Promise.resolve())
+    const presetEpochRef = React.useRef<number>(0)
+    const settlePresetRef = React.useRef<SettlePresetId>('7d')
+    const [undoError, setUndoError] = React.useState<string | null>(null)
 
     const getFetch = (): typeof fetch | undefined =>
       (typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function' ? globalThis.fetch : undefined)
+
+    const resolveEffectiveSkillConflict = (
+      itemId: string,
+      overrides: Readonly<Record<string, SkillConflictAction>>,
+      batchDefault: ConflictPolicyPreference,
+    ): SkillConflictAction => overrides[itemId] ?? batchDefault
+
+    const resolveEffectiveMcpConflict = (
+      item: Pick<ScannedMcpItem, 'itemId' | 'status'>,
+      overrides: Readonly<Record<string, McpConflictAction>>,
+      batchDefault: ConflictPolicyPreference,
+    ): McpConflictAction => {
+      if (item.status === 'reserved') {
+        const batchSafe: McpConflictAction = batchDefault === 'rename' ? 'rename' : 'skip'
+        const ov = overrides[item.itemId]
+        return ov === 'rename' || ov === 'skip' ? ov : batchSafe
+      }
+      return overrides[item.itemId] ?? batchDefault
+    }
 
     const stopProgressPolling = () => {
       if (scanPollTimerRef.current !== undefined) {
         clearInterval(scanPollTimerRef.current)
         scanPollTimerRef.current = undefined
+      }
+    }
+
+    const cancelSessionScan = () => {
+      scanSeqRef.current += 1
+      stopProgressPolling()
+      if (scanAbortRef.current) {
+        scanAbortRef.current.abort()
+        scanAbortRef.current = null
+      }
+      const prevSessionScanId = activeScanIdRef.current
+      activeScanIdRef.current = null
+      const fetchFn = getFetch()
+      if (prevSessionScanId && fetchFn) {
+        void fetchFn('./api/dsh-sora/session-import/scan/cancel', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ scanId: prevSessionScanId }),
+        }).catch(() => {})
+      }
+    }
+
+    const cancelSkillScan = () => {
+      skillScanSeqRef.current += 1
+      if (skillAbortRef.current) {
+        skillAbortRef.current.abort()
+        skillAbortRef.current = null
+      }
+    }
+
+    const cancelMcpScan = () => {
+      mcpScanSeqRef.current += 1
+      if (mcpAbortRef.current) {
+        mcpAbortRef.current.abort()
+        mcpAbortRef.current = null
       }
     }
 
@@ -1595,12 +1657,26 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       }
     }, [])
 
-    const applyConfigPayload = (data: {
-      readonly sources?: CustomSourceEntry[]
-      readonly dirs?: SavedDirEntry[]
-      readonly preferences?: ImportUserPreferences
-    }) => {
+    const enqueueConfigMutation = (work: () => Promise<void>): Promise<void> => {
+      const next = configQueueRef.current.then(work, work)
+      configQueueRef.current = next.catch(() => {})
+      return next
+    }
+
+    const applyConfigPayload = (
+      data: {
+        readonly revision?: number
+        readonly sources?: CustomSourceEntry[]
+        readonly dirs?: SavedDirEntry[]
+        readonly preferences?: ImportUserPreferences
+      },
+      options: { readonly applyPreferences?: boolean } = {},
+    ) => {
       if (!mountedRef.current) return
+      if (typeof data.revision === 'number' && Number.isFinite(data.revision)) {
+        if (data.revision < configRevisionRef.current) return
+        configRevisionRef.current = data.revision
+      }
       if (Array.isArray(data.sources)) {
         setCustomSources(data.sources)
         setSavedDirs(toSavedDirEntries(data.sources))
@@ -1620,9 +1696,12 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           })),
         )
       }
-      if (data.preferences && typeof data.preferences === 'object') {
+      if (options.applyPreferences && data.preferences && typeof data.preferences === 'object') {
         const p = data.preferences
-        if (p.settlePreset) setSettlePreset(p.settlePreset)
+        if (p.settlePreset) {
+          settlePresetRef.current = p.settlePreset
+          setSettlePreset(p.settlePreset)
+        }
         if (typeof p.customSettleDays === 'number' && Number.isFinite(p.customSettleDays)) {
           setCustomDaysValue(p.customSettleDays)
           setCustomDaysInput(String(p.customSettleDays))
@@ -1638,6 +1717,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const refreshConfig = async () => {
       const fetchFn = getFetch()
       if (!fetchFn) return
+      const startRevision = configRevisionRef.current
       try {
         const resp = await fetchFn('./api/dsh-sora/session-import/config', {
           method: 'GET',
@@ -1647,12 +1727,14 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         if (resp.ok) {
           const data = (await resp.json()) as {
             ok?: boolean
+            revision?: number
             sources?: CustomSourceEntry[]
             dirs?: SavedDirEntry[]
             preferences?: ImportUserPreferences
           }
           if (data?.ok) {
-            applyConfigPayload(data)
+            if (typeof data.revision !== 'number' && configRevisionRef.current !== startRevision) return
+            applyConfigPayload(data, { applyPreferences: true })
             return
           }
         }
@@ -1663,8 +1745,16 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           headers: { accept: 'application/json' },
         })
         if (!fallback.ok) return
-        const fbData = (await fallback.json()) as { ok?: boolean; dirs?: SavedDirEntry[]; sources?: CustomSourceEntry[] }
-        if (fbData?.ok) applyConfigPayload(fbData)
+        const fbData = (await fallback.json()) as {
+          ok?: boolean
+          revision?: number
+          dirs?: SavedDirEntry[]
+          sources?: CustomSourceEntry[]
+        }
+        if (fbData?.ok) {
+          if (typeof fbData.revision !== 'number' && configRevisionRef.current !== startRevision) return
+          applyConfigPayload(fbData)
+        }
       } catch {
         // Non-fatal
       }
@@ -1673,12 +1763,23 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const persistPreferences = (patch: Partial<ImportUserPreferences>) => {
       const fetchFn = getFetch()
       if (!fetchFn) return
-      void fetchFn('./api/dsh-sora/session-import/config', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ action: 'update-preferences', preferences: patch }),
-      }).catch(() => {})
+      void enqueueConfigMutation(async () => {
+        try {
+          const resp = await fetchFn('./api/dsh-sora/session-import/config', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'update-preferences', preferences: patch }),
+          })
+          if (!resp.ok) return
+          const data = (await resp.json().catch(() => null)) as { ok?: boolean; revision?: number } | null
+          if (data?.ok && typeof data.revision === 'number' && data.revision > configRevisionRef.current) {
+            configRevisionRef.current = data.revision
+          }
+        } catch {
+          // Non-fatal
+        }
+      })
     }
 
     React.useEffect(() => {
@@ -1697,35 +1798,20 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       }
     }, [])
 
-    const bumpScanEpoch = (): number => {
-      scanSeqRef.current += 1
-      abortAllInFlightScans()
-      const prevSessionScanId = activeScanIdRef.current
-      activeScanIdRef.current = null
-      const fetchFn = getFetch()
-      if (prevSessionScanId && fetchFn) {
-        void fetchFn('./api/dsh-sora/session-import/scan/cancel', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ scanId: prevSessionScanId }),
-        }).catch(() => {})
-      }
-      return scanSeqRef.current
-    }
-
     const switchTab = (nextTab: 'sessions' | 'skills' | 'mcp') => {
       if (nextTab === activeTab) return
-      // Switching tabs increments scan epoch & aborts any in-flight scan so stale
-      // slow responses from the prior tab can NEVER overwrite the new tab's state.
-      if (scanning || skillScanning || mcpScanning) {
-        bumpScanEpoch()
+      // Abort ONLY the outgoing tab's in-flight scan so independent per-tab epochs
+      // never cancel a newly active tab or leave any tab stuck busy (I6).
+      if (activeTab === 'sessions' && scanning) {
+        cancelSessionScan()
         setScanning(false)
-        setSkillScanning(false)
-        setMcpScanning(false)
         setScanProgress(null)
-      } else {
-        scanSeqRef.current += 1
+      } else if (activeTab === 'skills' && skillScanning) {
+        cancelSkillScan()
+        setSkillScanning(false)
+      } else if (activeTab === 'mcp' && mcpScanning) {
+        cancelMcpScan()
+        setMcpScanning(false)
       }
       setActiveTabState(nextTab)
       setErrorMsg(null)
@@ -1737,25 +1823,32 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
 
     const cancelCurrentScan = () => {
       const currentTab = activeTab
-      bumpScanEpoch()
-      setScanning(false)
-      setSkillScanning(false)
-      setMcpScanning(false)
-      setScanProgress(null)
+      if (currentTab === 'sessions') {
+        cancelSessionScan()
+        setScanning(false)
+        setScanProgress(null)
+      } else if (currentTab === 'skills') {
+        cancelSkillScan()
+        setSkillScanning(false)
+      } else {
+        cancelMcpScan()
+        setMcpScanning(false)
+      }
       setLastCancelledTab(currentTab)
     }
 
     const runScan = async (overrideCustomDir?: string) => {
       const fetchFn = getFetch()
       if (!fetchFn) return
-      const mySeq = bumpScanEpoch()
+      cancelSessionScan()
+      const mySeq = scanSeqRef.current
       const controller = new AbortController()
       scanAbortRef.current = controller
       const clientScanId = `scan-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`
       activeScanIdRef.current = clientScanId
 
       setScanning(true)
-      setLastCancelledTab(null)
+      setLastCancelledTab((prev) => (prev === 'sessions' ? null : prev))
       setScanProgress({
         scanId: clientScanId,
         phase: 'preparing',
@@ -1766,10 +1859,17 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       })
       setErrorMsg(null)
 
+      // Monotonic poll guards so out-of-order responses never regress displayed progress (N2).
+      let nextPollSeq = 0
+      let appliedPollSeq = 0
+      let maxUpdatedAt = 0
+      let maxScannedFiles = 0
+
       scanPollTimerRef.current = setInterval(() => {
         if (!mountedRef.current || controller.signal.aborted || scanSeqRef.current !== mySeq || activeScanIdRef.current !== clientScanId) {
           return
         }
+        const pollSeq = ++nextPollSeq
         void fetchFn(`./api/dsh-sora/session-import/scan/progress?scanId=${encodeURIComponent(clientScanId)}`, {
           method: 'GET',
           credentials: 'same-origin',
@@ -1778,9 +1878,22 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         })
           .then((r) => (r.ok ? r.json() : null))
           .then((d: { ok?: boolean; progress?: ScanProgress | null } | null) => {
-            if (mountedRef.current && d?.ok && d.progress && scanSeqRef.current === mySeq && activeScanIdRef.current === clientScanId) {
-              setScanProgress(d.progress)
+            if (!mountedRef.current || !d?.ok || !d.progress) return
+            if (scanSeqRef.current !== mySeq || activeScanIdRef.current !== clientScanId) return
+            if (pollSeq < appliedPollSeq) return
+            const p = d.progress
+            if (typeof p.updatedAt === 'number' && p.updatedAt < maxUpdatedAt) return
+            if (
+              p.phase === 'parsing'
+              && typeof p.scannedFiles === 'number'
+              && p.scannedFiles < maxScannedFiles
+            ) {
+              return
             }
+            appliedPollSeq = pollSeq
+            if (typeof p.updatedAt === 'number') maxUpdatedAt = Math.max(maxUpdatedAt, p.updatedAt)
+            if (typeof p.scannedFiles === 'number') maxScannedFiles = Math.max(maxScannedFiles, p.scannedFiles)
+            setScanProgress(p)
           })
           .catch(() => {})
       }, 250)
@@ -1843,11 +1956,12 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const runSkillsScan = async (overrideCustomDir?: string) => {
       const fetchFn = getFetch()
       if (!fetchFn) return
-      const mySeq = bumpScanEpoch()
+      cancelSkillScan()
+      const mySeq = skillScanSeqRef.current
       const controller = new AbortController()
       skillAbortRef.current = controller
       setSkillScanning(true)
-      setLastCancelledTab(null)
+      setLastCancelledTab((prev) => (prev === 'skills' ? null : prev))
       setErrorMsg(null)
       try {
         const dirToUse = overrideCustomDir !== undefined ? safeTrim(overrideCustomDir) : ''
@@ -1859,24 +1973,21 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           signal: controller.signal,
         })
         const data = (await resp.json()) as SkillScanResult & { ok?: boolean; error?: string }
-        if (!mountedRef.current || scanSeqRef.current !== mySeq || controller.signal.aborted) return
+        if (!mountedRef.current || skillScanSeqRef.current !== mySeq || controller.signal.aborted) return
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
         setSkillScanResult(data)
         setSelectedSkillIds(data.items.filter((it) => it.status === 'new').map((it) => it.itemId))
-        const defaults: Record<string, SkillConflictAction> = {}
-        for (const it of data.items) {
-          if (it.status === 'conflict') defaults[it.itemId] = skillDefaultConflict
-        }
-        setSkillConflictActions(defaults)
+        // `skillConflictActions` stores ONLY manual per-item overrides; clear on fresh scan (B5).
+        setSkillConflictActions({})
       } catch (err) {
-        if (!mountedRef.current || scanSeqRef.current !== mySeq || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        if (!mountedRef.current || skillScanSeqRef.current !== mySeq || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
           return
         }
         setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
-        if (mountedRef.current && scanSeqRef.current === mySeq) {
+        if (mountedRef.current && skillScanSeqRef.current === mySeq) {
           skillAbortRef.current = null
           setSkillScanning(false)
         }
@@ -1891,7 +2002,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       try {
         const selections = selectedSkillIds.map((itemId) => ({
           itemId,
-          conflictAction: skillConflictActions[itemId] ?? skillDefaultConflict,
+          conflictAction: resolveEffectiveSkillConflict(itemId, skillConflictActions, skillDefaultConflict),
         }))
         const resp = await fetchFn('./api/dsh-sora/session-import/skills/import', {
           method: 'POST',
@@ -1918,11 +2029,12 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
     const runMcpScan = async (override?: { readonly customDir?: string; readonly customFile?: string }) => {
       const fetchFn = getFetch()
       if (!fetchFn) return
-      const mySeq = bumpScanEpoch()
+      cancelMcpScan()
+      const mySeq = mcpScanSeqRef.current
       const controller = new AbortController()
       mcpAbortRef.current = controller
       setMcpScanning(true)
-      setLastCancelledTab(null)
+      setLastCancelledTab((prev) => (prev === 'mcp' ? null : prev))
       setErrorMsg(null)
       setProbeBanner(null)
       try {
@@ -1940,26 +2052,22 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           signal: controller.signal,
         })
         const data = (await resp.json()) as McpScanResult & { ok?: boolean; error?: string }
-        if (!mountedRef.current || scanSeqRef.current !== mySeq || controller.signal.aborted) return
+        if (!mountedRef.current || mcpScanSeqRef.current !== mySeq || controller.signal.aborted) return
         if (!resp.ok || data.ok === false) {
           throw new Error(data.error ?? `HTTP ${resp.status}`)
         }
         setMcpScanResult(data)
         setSelectedMcpIds(data.items.filter((it) => it.defaultSelected).map((it) => it.itemId))
-        const actions: Record<string, McpConflictAction> = {}
-        for (const it of data.items) {
-          if (it.status === 'conflict') actions[it.itemId] = mcpDefaultConflict
-          if (it.status === 'reserved') actions[it.itemId] = mcpDefaultConflict === 'overwrite' ? 'skip' : mcpDefaultConflict
-        }
-        setMcpConflictActions(actions)
+        // `mcpConflictActions` stores ONLY manual per-item overrides; clear on fresh scan (B5).
+        setMcpConflictActions({})
         setMcpLegacySseOptIn({})
       } catch (err) {
-        if (!mountedRef.current || scanSeqRef.current !== mySeq || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        if (!mountedRef.current || mcpScanSeqRef.current !== mySeq || controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
           return
         }
         setErrorMsg(t(locale, 'errors.scanFailed', { reason: err instanceof Error ? err.message : String(err) }))
       } finally {
-        if (mountedRef.current && scanSeqRef.current === mySeq) {
+        if (mountedRef.current && mcpScanSeqRef.current === mySeq) {
           mcpAbortRef.current = null
           setMcpScanning(false)
         }
@@ -1976,12 +2084,11 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
         const byId = new Map(mcpScanResult.items.map((it) => [it.itemId, it]))
         const selections = selectedMcpIds.map((itemId) => {
           const item = byId.get(itemId)
-          const fallbackAction = item?.status === 'reserved'
-            ? (mcpDefaultConflict === 'rename' ? 'rename' : 'skip')
-            : mcpDefaultConflict
           return {
             itemId,
-            conflictAction: mcpConflictActions[itemId] ?? fallbackAction,
+            conflictAction: item
+              ? resolveEffectiveMcpConflict(item, mcpConflictActions, mcpDefaultConflict)
+              : mcpDefaultConflict,
             ...(item?.legacySse ? { allowLegacySseAsHttp: Boolean(mcpLegacySseOptIn[itemId]) } : {}),
           }
         })
@@ -2085,99 +2192,126 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       const fetchFn = getFetch()
       if (!fetchFn || adderState === 'saving') return
       if (!adderClientValidation.valid) return
+      const kindToSave = adderKind
+      const pathToSave = adderClientValidation.normalized
       setAdderState('saving')
       setAdderServerError(null)
-      try {
-        const resp = await fetchFn('./api/dsh-sora/session-import/config', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            action: 'add-source',
-            kind: adderKind,
-            path: adderClientValidation.normalized,
-            enabled: true,
-            validate: true,
-          }),
-        })
-        const data = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean
-          sources?: CustomSourceEntry[]
-          dirs?: SavedDirEntry[]
-          error?: string
-        }
-        if (!mountedRef.current) return
-        if (!resp.ok || data.ok === false) {
-          setAdderServerError(data.error ?? `HTTP ${resp.status}`)
+      await enqueueConfigMutation(async () => {
+        try {
+          const resp = await fetchFn('./api/dsh-sora/session-import/config', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: 'add-source',
+              kind: kindToSave,
+              path: pathToSave,
+              enabled: true,
+              validate: true,
+            }),
+          })
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean
+            revision?: number
+            sources?: CustomSourceEntry[]
+            dirs?: SavedDirEntry[]
+            error?: string
+          }
+          if (!mountedRef.current) return
+          if (!resp.ok || data.ok === false) {
+            setAdderServerError(data.error ?? `HTTP ${resp.status}`)
+            setAdderState('editing')
+            return
+          }
+          applyConfigPayload(data)
+          setAdderPath('')
+          setAdderServerError(null)
+          setAdderState('idle')
+          setUndoRemovedSource(null)
+          setUndoError(null)
+          clearTimeout(undoTimerRef.current)
+        } catch (err) {
+          if (!mountedRef.current) return
+          setAdderServerError(err instanceof Error ? err.message : String(err))
           setAdderState('editing')
-          return
         }
-        applyConfigPayload(data)
-        setAdderPath('')
-        setAdderServerError(null)
-        setAdderState('idle')
-        setUndoRemovedSource(null)
-        clearTimeout(undoTimerRef.current)
-      } catch (err) {
-        if (!mountedRef.current) return
-        setAdderServerError(err instanceof Error ? err.message : String(err))
-        setAdderState('editing')
-      }
+      })
     }
 
     const handleToggleCustomSource = async (entry: CustomSourceEntry) => {
       const fetchFn = getFetch()
       if (!fetchFn) return
-      try {
-        const resp = await fetchFn('./api/dsh-sora/session-import/config', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            action: 'toggle-source',
-            kind: entry.kind,
-            path: entry.displayPath,
-            enabled: !entry.enabled,
-          }),
-        })
-        const data = (await resp.json().catch(() => ({}))) as { ok?: boolean; sources?: CustomSourceEntry[]; dirs?: SavedDirEntry[] }
-        if (mountedRef.current && resp.ok && data?.ok) applyConfigPayload(data)
-      } catch {
-        // Non-fatal
-      }
+      await enqueueConfigMutation(async () => {
+        try {
+          const resp = await fetchFn('./api/dsh-sora/session-import/config', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: 'toggle-source',
+              kind: entry.kind,
+              path: entry.displayPath,
+              enabled: !entry.enabled,
+            }),
+          })
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean
+            revision?: number
+            sources?: CustomSourceEntry[]
+            dirs?: SavedDirEntry[]
+            error?: string
+          }
+          if (!mountedRef.current) return
+          if (resp.ok && data?.ok) {
+            applyConfigPayload(data)
+          } else if (data?.error) {
+            setErrorMsg(data.error)
+          }
+        } catch {
+          // Non-fatal
+        }
+      })
     }
 
     const handleRemoveCustomSource = async (entry: CustomSourceEntry) => {
       const fetchFn = getFetch()
       if (!fetchFn) return
-      try {
-        const resp = await fetchFn('./api/dsh-sora/session-import/config', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            action: 'remove-source',
-            kind: entry.kind,
-            path: entry.displayPath,
-          }),
-        })
-        const data = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean
-          removed?: CustomSourceEntry
-          sources?: CustomSourceEntry[]
-          dirs?: SavedDirEntry[]
+      await enqueueConfigMutation(async () => {
+        try {
+          const resp = await fetchFn('./api/dsh-sora/session-import/config', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: 'remove-source',
+              kind: entry.kind,
+              path: entry.displayPath,
+            }),
+          })
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean
+            revision?: number
+            removed?: CustomSourceEntry
+            sources?: CustomSourceEntry[]
+            dirs?: SavedDirEntry[]
+            error?: string
+          }
+          if (!mountedRef.current || !resp.ok || !data?.ok) return
+          applyConfigPayload(data)
+          const removed = data.removed ?? entry
+          setUndoError(null)
+          setUndoRemovedSource(removed)
+          clearTimeout(undoTimerRef.current)
+          undoTimerRef.current = setTimeout(() => {
+            if (mountedRef.current) {
+              setUndoRemovedSource(null)
+              setUndoError(null)
+            }
+          }, 10_000)
+        } catch {
+          // Non-fatal
         }
-        if (!mountedRef.current || !resp.ok || !data?.ok) return
-        applyConfigPayload(data)
-        const removed = data.removed ?? entry
-        setUndoRemovedSource(removed)
-        clearTimeout(undoTimerRef.current)
-        undoTimerRef.current = setTimeout(() => {
-          if (mountedRef.current) setUndoRemovedSource(null)
-        }, 10_000)
-      } catch {
-        // Non-fatal
-      }
+      })
     }
 
     const handleUndoRemoveSource = async () => {
@@ -2185,29 +2319,44 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       if (!fetchFn || !undoRemovedSource) return
       const toRestore = undoRemovedSource
       clearTimeout(undoTimerRef.current)
-      setUndoRemovedSource(null)
-      try {
-        const resp = await fetchFn('./api/dsh-sora/session-import/config', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            action: 'add-source',
-            kind: toRestore.kind,
-            path: toRestore.displayPath,
-            ...(toRestore.label ? { label: toRestore.label } : {}),
-            enabled: toRestore.enabled,
-          }),
-        })
-        const data = (await resp.json().catch(() => ({}))) as {
-          ok?: boolean
-          sources?: CustomSourceEntry[]
-          dirs?: SavedDirEntry[]
+      setUndoError(null)
+      await enqueueConfigMutation(async () => {
+        try {
+          const resp = await fetchFn('./api/dsh-sora/session-import/config', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              action: 'add-source',
+              kind: toRestore.kind,
+              path: toRestore.displayPath,
+              ...(toRestore.label ? { label: toRestore.label } : {}),
+              enabled: toRestore.enabled,
+            }),
+          })
+          const data = (await resp.json().catch(() => ({}))) as {
+            ok?: boolean
+            revision?: number
+            sources?: CustomSourceEntry[]
+            dirs?: SavedDirEntry[]
+            error?: string
+          }
+          if (!mountedRef.current) return
+          if (!resp.ok || !data?.ok) {
+            // Keep Undo strip active & retryable on restoration failure (I7).
+            setUndoRemovedSource(toRestore)
+            setUndoError(t(locale, 'sources.undoFailed', { reason: data?.error ?? `HTTP ${resp.status}` }))
+            return
+          }
+          applyConfigPayload(data)
+          setUndoRemovedSource(null)
+          setUndoError(null)
+        } catch (err) {
+          if (!mountedRef.current) return
+          setUndoRemovedSource(toRestore)
+          setUndoError(t(locale, 'sources.undoFailed', { reason: err instanceof Error ? err.message : String(err) }))
         }
-        if (mountedRef.current && resp.ok && data?.ok) applyConfigPayload(data)
-      } catch {
-        // Non-fatal
-      }
+      })
     }
 
     const toggleDupExpanded = (id: string) => {
@@ -2357,17 +2506,36 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
       setRowOverrides((prev) => toggleRowSettleOverride(prev, key, decision.defaultDisposition, decision.disposition))
     }, [])
 
+    const selectSettlePreset = (preset: SettlePresetId) => {
+      // Cancel pending custom-days debounce & bump preset epoch immediately so a stale
+      // timer can never overwrite the newly selected preset (I8).
+      clearTimeout(daysTimer.current)
+      daysTimer.current = undefined
+      presetEpochRef.current += 1
+      settlePresetRef.current = preset
+      setDaysPending(false)
+      setSettlePreset(preset)
+      if (preset !== 'custom') {
+        persistPreferences({ settlePreset: preset })
+      }
+    }
+
     const handleCustomDaysChange = (raw: string) => {
       clearTimeout(daysTimer.current)
+      daysTimer.current = undefined
       const parsed = parseCustomSettleDays(raw)
       if (!parsed.ok) {
         setCustomDaysInput(raw)
         setDaysPending(false)
         return
       }
+      const myEpoch = presetEpochRef.current
       setDaysPending(true)
       daysTimer.current = setTimeout(() => {
-        if (!mountedRef.current) return
+        daysTimer.current = undefined
+        if (!mountedRef.current || presetEpochRef.current !== myEpoch || settlePresetRef.current !== 'custom') {
+          return
+        }
         setCustomDaysInput(raw)
         setCustomDaysValue(parsed.days)
         setDaysPending(false)
@@ -2746,15 +2914,26 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
           ),
         ),
 
-        // Undo removal strip
+        // Undo removal strip (retains retryable state & inline error on restore failure, I7)
         undoRemovedSource
           ? React.createElement(
               'div',
               { className: 'dsh-si-undo-bar', 'data-custom-source-undo': 'true', role: 'status' },
               React.createElement(
-                'span',
-                null,
-                t(locale, 'sources.removedUndo', { path: undoRemovedSource.displayPath }),
+                'div',
+                { style: { display: 'flex', flexDirection: 'column', gap: '2px' } },
+                React.createElement(
+                  'span',
+                  null,
+                  t(locale, 'sources.removedUndo', { path: undoRemovedSource.displayPath }),
+                ),
+                undoError
+                  ? React.createElement(
+                      'span',
+                      { className: 'dsh-si-inline-err', 'data-custom-undo-error': 'true', role: 'alert' },
+                      undoError,
+                    )
+                  : null,
               ),
               React.createElement(
                 'button',
@@ -2846,12 +3025,7 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                       className: 'dsh-si-pill',
                       'data-settle-preset': preset,
                       'data-active': settlePreset === preset ? 'true' : undefined,
-                      onClick: () => {
-                        setSettlePreset(preset)
-                        if (preset !== 'custom') {
-                          persistPreferences({ settlePreset: preset })
-                        }
-                      },
+                      onClick: () => selectSettlePreset(preset),
                     },
                     t(locale, `policy.preset.${preset}` as SessionImportLocaleKey),
                   ),
@@ -2958,28 +3132,18 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
 
       const isSkillTab = activeTab === 'skills'
       const currentConflict = isSkillTab ? skillDefaultConflict : mcpDefaultConflict
+      const manualConflictOverrideCount = isSkillTab
+        ? Object.keys(skillConflictActions).length
+        : Object.keys(mcpConflictActions).length
+      // Batch conflict default is strictly separated from per-item manual overrides (B5):
+      // switching batch policy NEVER overwrites items the user manually configured.
       const onChangeConflict = (nextPolicy: ConflictPolicyPreference) => {
         if (isSkillTab) {
           setSkillDefaultConflict(nextPolicy)
           persistPreferences({ skillConflictAction: nextPolicy })
-          if (skillScanResult) {
-            const nextMap: Record<string, SkillConflictAction> = {}
-            for (const it of skillScanResult.items) {
-              if (it.status === 'conflict') nextMap[it.itemId] = nextPolicy
-            }
-            setSkillConflictActions(nextMap)
-          }
         } else {
           setMcpDefaultConflict(nextPolicy)
           persistPreferences({ mcpConflictAction: nextPolicy })
-          if (mcpScanResult) {
-            const nextMap: Record<string, McpConflictAction> = {}
-            for (const it of mcpScanResult.items) {
-              if (it.status === 'conflict') nextMap[it.itemId] = nextPolicy
-              if (it.status === 'reserved') nextMap[it.itemId] = nextPolicy === 'rename' ? 'rename' : 'skip'
-            }
-            setMcpConflictActions(nextMap)
-          }
         }
       }
 
@@ -3015,6 +3179,35 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                   t(locale, `skills.conflict.${opt}` as SessionImportLocaleKey),
                 ),
               ),
+              manualConflictOverrideCount > 0
+                ? React.createElement(
+                    'span',
+                    {
+                      className: 'dsh-si-override-chip',
+                      'data-conflict-override-summary': isSkillTab ? 'skills' : 'mcp',
+                    },
+                    React.createElement(
+                      'span',
+                      null,
+                      t(locale, 'policy.overridesNotice', { count: manualConflictOverrideCount }),
+                    ),
+                    React.createElement('span', null, '·'),
+                    React.createElement(
+                      'button',
+                      {
+                        type: 'button',
+                        ...(isSkillTab
+                          ? { 'data-skill-reset-overrides': 'true' }
+                          : { 'data-mcp-reset-overrides': 'true' }),
+                        onClick: () => {
+                          if (isSkillTab) setSkillConflictActions({})
+                          else setMcpConflictActions({})
+                        },
+                      },
+                      t(locale, 'policy.resetOverrides'),
+                    ),
+                  )
+                : null,
             ),
             React.createElement('div', { className: 'dsh-si-policy-hint' }, t(locale, 'policy.conflictHint')),
           ),
@@ -3210,18 +3403,35 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                             ),
                             item.status === 'conflict'
                               ? React.createElement(
-                                  'select',
-                                  {
-                                    className: 'dsh-si-select',
-                                    value: skillConflictActions[item.itemId] ?? skillDefaultConflict,
-                                    onChange: (e: Event) => {
-                                      const nextVal = (e.target as HTMLSelectElement).value as SkillConflictAction
-                                      setSkillConflictActions((prev) => ({ ...prev, [item.itemId]: nextVal }))
+                                  'div',
+                                  { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+                                  React.createElement(
+                                    'select',
+                                    {
+                                      className: 'dsh-si-select',
+                                      'data-skill-conflict-select': item.targetName,
+                                      value: resolveEffectiveSkillConflict(item.itemId, skillConflictActions, skillDefaultConflict),
+                                      onChange: (e: Event) => {
+                                        const nextVal = (e.target as HTMLSelectElement).value as SkillConflictAction
+                                        setSkillConflictActions((prev) => {
+                                          const next = { ...prev }
+                                          if (nextVal === skillDefaultConflict) delete next[item.itemId]
+                                          else next[item.itemId] = nextVal
+                                          return next
+                                        })
+                                      },
                                     },
-                                  },
-                                  React.createElement('option', { value: 'skip' }, t(locale, 'skills.conflict.skip')),
-                                  React.createElement('option', { value: 'rename' }, t(locale, 'skills.conflict.rename')),
-                                  React.createElement('option', { value: 'overwrite' }, t(locale, 'skills.conflict.overwrite')),
+                                    React.createElement('option', { value: 'skip' }, t(locale, 'skills.conflict.skip')),
+                                    React.createElement('option', { value: 'rename' }, t(locale, 'skills.conflict.rename')),
+                                    React.createElement('option', { value: 'overwrite' }, t(locale, 'skills.conflict.overwrite')),
+                                  ),
+                                  skillConflictActions[item.itemId] !== undefined
+                                    ? React.createElement(
+                                        'span',
+                                        { className: 'dsh-si-badge', 'data-tone': 'create', 'data-conflict-manual': item.targetName },
+                                        t(locale, 'disposition.manualTag'),
+                                      )
+                                    : null,
                                 )
                               : null,
                           ),
@@ -3518,19 +3728,42 @@ function createSessionImportSettingsSection(ctx: ClientPluginContext, bridge: De
                               : null,
                             item.status === 'conflict' || item.status === 'reserved'
                               ? React.createElement(
-                                  'select',
-                                  {
-                                    className: 'dsh-si-select',
-                                    value: mcpConflictActions[item.itemId] ?? (item.status === 'reserved' ? 'skip' : mcpDefaultConflict),
-                                    onChange: (e: Event) => {
-                                      const nextVal = (e.target as HTMLSelectElement).value as McpConflictAction
-                                      setMcpConflictActions((prev) => ({ ...prev, [item.itemId]: nextVal }))
+                                  'div',
+                                  { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+                                  React.createElement(
+                                    'select',
+                                    {
+                                      className: 'dsh-si-select',
+                                      'data-mcp-conflict-select': item.targetName,
+                                      value: resolveEffectiveMcpConflict(item, mcpConflictActions, mcpDefaultConflict),
+                                      onChange: (e: Event) => {
+                                        const rawVal = (e.target as HTMLSelectElement).value as McpConflictAction
+                                        const nextVal: McpConflictAction = item.status === 'reserved' && rawVal === 'overwrite'
+                                          ? 'skip'
+                                          : rawVal
+                                        const batchEff: McpConflictAction = item.status === 'reserved'
+                                          ? (mcpDefaultConflict === 'rename' ? 'rename' : 'skip')
+                                          : mcpDefaultConflict
+                                        setMcpConflictActions((prev) => {
+                                          const next = { ...prev }
+                                          if (nextVal === batchEff) delete next[item.itemId]
+                                          else next[item.itemId] = nextVal
+                                          return next
+                                        })
+                                      },
                                     },
-                                  },
-                                  React.createElement('option', { value: 'skip' }, t(locale, 'skills.conflict.skip')),
-                                  React.createElement('option', { value: 'rename' }, t(locale, 'skills.conflict.rename')),
-                                  item.status === 'conflict'
-                                    ? React.createElement('option', { value: 'overwrite' }, t(locale, 'skills.conflict.overwrite'))
+                                    React.createElement('option', { value: 'skip' }, t(locale, 'skills.conflict.skip')),
+                                    React.createElement('option', { value: 'rename' }, t(locale, 'skills.conflict.rename')),
+                                    item.status === 'conflict'
+                                      ? React.createElement('option', { value: 'overwrite' }, t(locale, 'skills.conflict.overwrite'))
+                                      : null,
+                                  ),
+                                  mcpConflictActions[item.itemId] !== undefined
+                                    ? React.createElement(
+                                        'span',
+                                        { className: 'dsh-si-badge', 'data-tone': 'create', 'data-conflict-manual': item.targetName },
+                                        t(locale, 'disposition.manualTag'),
+                                      )
                                     : null,
                                 )
                               : null,

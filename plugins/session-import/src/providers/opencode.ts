@@ -16,9 +16,11 @@ import { DatabaseSync } from 'node:sqlite'
 import {
   dedupExistingRealDirs,
   dedupExistingRealFiles,
+  mergeAutoAndExplicitDirs,
+  type ResolvedProviderRootEntry,
 } from '../core/discovery.ts'
 import {
-  getEnvCaseInsensitive,
+  getSafeAutoEnvPath,
   isValidSqliteFile,
   SecurityError,
   verifySqliteFileForRead,
@@ -26,6 +28,7 @@ import {
   type ExpectedFileIdentity,
   type VerifiedSqliteFile,
 } from '../core/security.ts'
+import { normalizePathForCompare } from '../core/workspace-match.ts'
 import type {
   DiscoveredSession,
   NormalizedMessage,
@@ -83,80 +86,119 @@ function buildColumnSelect(cols: ReadonlySet<string>, wanted: readonly string[],
   return selected.join(', ')
 }
 
-export async function resolveOpenCodeRoots(ctx: ProviderScanContext): Promise<string[]> {
+async function resolveOpenCodeRootEntries(ctx: ProviderScanContext): Promise<ResolvedProviderRootEntry[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.resolvedRoots) {
-    return [...ctx.resolvedRoots]
+    if (ctx.customDir) {
+      return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: true }))
+    }
+    const explicitDirs = ctx.sharedExtraRoots && ctx.sharedExtraRoots.length > 0
+      ? await dedupExistingRealDirs(ctx.sharedExtraRoots, { ...probeOpts, allowUnc: true })
+      : []
+    const explicitKeys = new Set(explicitDirs.map(normalizePathForCompare))
+    return ctx.resolvedRoots.map((p) => ({ path: p, allowUnc: explicitKeys.has(normalizePathForCompare(p)) }))
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
+    const dirs = await dedupExistingRealDirs([ctx.customDir], { ...probeOpts, allowUnc: true })
+    return dirs.map((p) => ({ path: p, allowUnc: true }))
   }
   const directFiles: string[] = []
   const dirCandidates: string[] = []
 
-  const envDb = getEnvCaseInsensitive(ctx.env, 'OPENCODE_DB')
+  const envDb = getSafeAutoEnvPath(ctx.env, 'OPENCODE_DB')
   if (envDb) directFiles.push(envDb)
 
-  const envData = getEnvCaseInsensitive(ctx.env, 'OPENCODE_DATA')
+  const envData = getSafeAutoEnvPath(ctx.env, 'OPENCODE_DATA')
   if (envData) directFiles.push(join(envData, 'opencode.db'))
-  const envDataDir = getEnvCaseInsensitive(ctx.env, 'OPENCODE_DATA_DIR')
+  const envDataDir = getSafeAutoEnvPath(ctx.env, 'OPENCODE_DATA_DIR')
   if (envDataDir) directFiles.push(join(envDataDir, 'opencode.db'))
 
-  const xdgData = getEnvCaseInsensitive(ctx.env, 'XDG_DATA_HOME')
+  const xdgData = getSafeAutoEnvPath(ctx.env, 'XDG_DATA_HOME')
   if (xdgData) directFiles.push(join(xdgData, 'opencode', 'opencode.db'))
 
   directFiles.push(join(ctx.homeDir, '.local', 'share', 'opencode', 'opencode.db'))
 
-  const localAppData = getEnvCaseInsensitive(ctx.env, 'LOCALAPPDATA')
+  const localAppData = getSafeAutoEnvPath(ctx.env, 'LOCALAPPDATA')
   if (localAppData) directFiles.push(join(localAppData, 'opencode', 'opencode.db'))
-  const appData = getEnvCaseInsensitive(ctx.env, 'APPDATA')
+  const appData = getSafeAutoEnvPath(ctx.env, 'APPDATA')
   if (appData) directFiles.push(join(appData, 'opencode', 'opencode.db'))
 
   for (const extra of ctx.extraRootsBySource?.opencode ?? []) {
     if (extra.toLowerCase().endsWith('.db')) directFiles.push(extra)
     else dirCandidates.push(extra)
   }
-  if (ctx.sharedExtraRoots) dirCandidates.push(...ctx.sharedExtraRoots)
 
-  const existingFiles = await dedupExistingRealFiles(directFiles)
-  const existingDirs = await dedupExistingRealDirs(dirCandidates)
-  return [...existingFiles, ...existingDirs]
+  const existingFiles = await dedupExistingRealFiles(directFiles, { ...probeOpts, allowUnc: false })
+  const existingDirs = await mergeAutoAndExplicitDirs(dirCandidates, ctx.sharedExtraRoots ?? [], probeOpts)
+  return [
+    ...existingFiles.map((p) => ({ path: p, allowUnc: false })),
+    ...existingDirs,
+  ]
+}
+
+export async function resolveOpenCodeRoots(ctx: ProviderScanContext): Promise<string[]> {
+  return (await resolveOpenCodeRootEntries(ctx)).map((r) => r.path)
 }
 
 async function resolveOpenCodeDbs(ctx: ProviderScanContext): Promise<string[]> {
+  const probeOpts = {
+    ...(ctx.signal ? { signal: ctx.signal } : {}),
+    ...(ctx.fsOps ? { fsOps: ctx.fsOps } : {}),
+  }
   if (ctx.customDir) {
     const walked = await walkFilesSafelyWithMeta(
       ctx.customDir,
       (_full, name) => name === 'opencode.db' || name.endsWith('.db'),
       {
+        allowUnc: true,
         ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
         ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
-        ...(ctx.signal ? { signal: ctx.signal } : {}),
+        ...probeOpts,
       },
     )
     if (walked.truncated) ctx.onTruncated?.()
-    return await dedupExistingRealFiles(walked.files)
+    return await dedupExistingRealFiles(walked.files, { ...probeOpts, allowUnc: true })
   }
-  const roots = await resolveOpenCodeRoots(ctx)
-  const files: string[] = []
-  for (const r of roots) {
+  const roots = await resolveOpenCodeRootEntries(ctx)
+  const autoFiles: string[] = []
+  const explicitFiles: string[] = []
+  for (const { path: r, allowUnc } of roots) {
     if (ctx.signal?.aborted) break
     if (r.toLowerCase().endsWith('.db')) {
-      files.push(r)
+      if (allowUnc) explicitFiles.push(r)
+      else autoFiles.push(r)
     } else {
       const walked = await walkFilesSafelyWithMeta(
         r,
         (_full, name) => name === 'opencode.db' || name.endsWith('.db'),
         {
+          ...(allowUnc ? { allowUnc: true } : {}),
           ...(ctx.walkMaxFiles !== undefined ? { maxFiles: ctx.walkMaxFiles } : {}),
           ...(ctx.walkDeadlineMs !== undefined ? { deadlineMs: ctx.walkDeadlineMs } : {}),
-          ...(ctx.signal ? { signal: ctx.signal } : {}),
+          ...probeOpts,
         },
       )
       if (walked.truncated) ctx.onTruncated?.()
-      files.push(...walked.files)
+      if (allowUnc) explicitFiles.push(...walked.files)
+      else autoFiles.push(...walked.files)
     }
   }
-  return await dedupExistingRealFiles(files)
+  const verifiedAuto = await dedupExistingRealFiles(autoFiles, { ...probeOpts, allowUnc: false })
+  const verifiedExplicit = explicitFiles.length > 0
+    ? await dedupExistingRealFiles(explicitFiles, { ...probeOpts, allowUnc: true })
+    : []
+  const seen = new Set<string>()
+  const merged: string[] = []
+  for (const f of [...verifiedAuto, ...verifiedExplicit]) {
+    const k = normalizePathForCompare(f)
+    if (seen.has(k)) continue
+    seen.add(k)
+    merged.push(f)
+  }
+  return merged
 }
 
 interface OpenCodeSchema {
