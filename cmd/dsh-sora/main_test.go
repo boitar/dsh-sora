@@ -289,3 +289,20 @@ func TestStopFailureBlocksMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestBuildOpenFileDialogOptionsMCPJSON(t *testing.T) {
+	spec, ok := proxy.ResolvePickFileSpec(proxy.PickFilePurposeMCPJSON)
+	if !ok {
+		t.Fatalf("expected %q to resolve", proxy.PickFilePurposeMCPJSON)
+	}
+	opts := buildOpenFileDialogOptions(nil, spec)
+	if opts.Directory {
+		t.Fatalf("expected Directory=false for file picker")
+	}
+	if opts.Title != spec.Title || opts.Title == "" {
+		t.Fatalf("unexpected dialog title: %q", opts.Title)
+	}
+	if len(opts.Filters) != 1 || !reflect.DeepEqual(opts.Filters[0].Extensions, []string{"json"}) {
+		t.Fatalf("unexpected dialog filters: %+v", opts.Filters)
+	}
+}

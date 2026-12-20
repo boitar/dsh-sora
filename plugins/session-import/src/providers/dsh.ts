@@ -158,7 +158,7 @@ export async function resolveDshRoots(ctx: ProviderScanContext): Promise<string[
     return [...ctx.resolvedRoots]
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
   }
   const candidates: string[] = [join(ctx.dshHome, 'sessions')]
 

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -13,10 +14,12 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/boitar/dsh-sora/internal/config"
 	"github.com/boitar/dsh-sora/internal/credentials"
@@ -33,7 +36,41 @@ const (
 	// BridgeHeaderName is a non-simple custom header required by same-origin DSH
 	// frontend plugins when bootstrapping the desktop shell CSRF token.
 	BridgeHeaderName = "X-DSH-Sora-Bridge"
+	// PickFilePurposeMCPJSON is the sole allowlisted purpose for /__dsh_sora/api/pick-file.
+	PickFilePurposeMCPJSON = "mcp-json"
+
+	maxPickerRequestBodyBytes = 4 * 1024
+	maxPickerTitleRunes       = 256
 )
+
+// ErrDialogCancelled may be returned by PickDirectory / PickFile callbacks when
+// the user explicitly dismisses the native dialog without selecting a path.
+var ErrDialogCancelled = errors.New("dialog cancelled")
+
+// PickFileSpec describes server-owned native file dialog parameters mapped from
+// an allowlisted purpose identifier. Client payloads never supply title or filters.
+type PickFileSpec struct {
+	Purpose    string
+	Title      string
+	FilterName string
+	Extensions []string
+}
+
+// ResolvePickFileSpec maps an allowlisted pick-file purpose to its immutable
+// server-owned dialog specification.
+func ResolvePickFileSpec(purpose string) (PickFileSpec, bool) {
+	switch strings.TrimSpace(purpose) {
+	case PickFilePurposeMCPJSON:
+		return PickFileSpec{
+			Purpose:    PickFilePurposeMCPJSON,
+			Title:      "选择 MCP 配置文件 (.json)",
+			FilterName: "JSON 配置文件",
+			Extensions: []string{"json"},
+		}, true
+	default:
+		return PickFileSpec{}, false
+	}
+}
 
 // Options configures the local authenticating loopback proxy.
 type Options struct {
@@ -43,6 +80,8 @@ type Options struct {
 	PreferredPort int
 	// PickDirectory bridges /__dsh_sora/api/pick-directory to a native folder dialog.
 	PickDirectory func(ctx context.Context, title string) (string, error)
+	// PickFile bridges /__dsh_sora/api/pick-file to a native file dialog for allowlisted purposes.
+	PickFile func(ctx context.Context, spec PickFileSpec) (string, error)
 	// FixedDrives overrides fixed-drive probing for /__dsh_sora/api/bridge-config (tests).
 	FixedDrives func() []string
 	// OnConfigSaved is invoked asynchronously after setup writes credentials & provider patch.
@@ -74,6 +113,9 @@ type Server struct {
 	dshHomeApplying bool
 	dshHomeOps      map[string]map[string]string
 	dshHomeOrder    []string
+
+	dialogMu   sync.Mutex
+	dialogBusy bool
 }
 
 // Start creates and starts the loopback reverse proxy. If opts.TokenURL is
@@ -367,6 +409,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			"canChangeDshHome": s.opts.AppConfig.CanChangeDSHHome,
 			"capabilities": map[string]bool{
 				"pickDirectory": s.opts.PickDirectory != nil,
+				"pickFile":      s.opts.PickFile != nil,
 				"manageDshHome": s.opts.ManageDSHHome != nil,
 			},
 			"fixedDrives": fixedDrives,
@@ -494,27 +537,66 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
 		if !s.validateCSRF(r) {
 			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
+		}
+		var body struct {
+			Title string `json:"title"`
+		}
+		if err := decodeStrictJSONObject(r.Body, maxPickerRequestBodyBytes, &body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validatePickerTitle(body.Title); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		if s.opts.PickDirectory == nil {
 			writeJSONError(w, http.StatusNotImplemented, "native directory picker is not available in this mode")
 			return
 		}
-		var body struct {
-			Title string `json:"title"`
-		}
-		_ = json.NewDecoder(io.LimitReader(r.Body, 8*1024)).Decode(&body)
-		selected, err := s.opts.PickDirectory(r.Context(), body.Title)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+		title := strings.TrimSpace(body.Title)
+		s.serveNativePicker(w, r, nil, func(ctx context.Context) (string, error) {
+			return s.opts.PickDirectory(ctx, title)
+		})
+		return
+
+	case "/__dsh_sora/api/pick-file":
+		if r.Method != http.MethodPost {
+			writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":       true,
-			"canceled": selected == "",
-			"path":     selected,
+		if !s.validateSameOriginBridge(r) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: same-origin bridge header required")
+			return
+		}
+		if !s.validateCSRF(r) {
+			writeJSONError(w, http.StatusForbidden, "invalid or missing CSRF token")
+			return
+		}
+		var body struct {
+			Purpose string `json:"purpose"`
+		}
+		if err := decodeStrictJSONObject(r.Body, maxPickerRequestBodyBytes, &body); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		spec, ok := ResolvePickFileSpec(body.Purpose)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "unsupported or missing pick-file purpose")
+			return
+		}
+		if s.opts.PickFile == nil {
+			writeJSONError(w, http.StatusNotImplemented, "native file picker is not available in this mode")
+			return
+		}
+		s.serveNativePicker(w, r, spec.Extensions, func(ctx context.Context) (string, error) {
+			return s.opts.PickFile(ctx, spec)
 		})
 		return
 
@@ -914,4 +996,148 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
+}
+
+func (s *Server) tryAcquireDialog() bool {
+	s.dialogMu.Lock()
+	defer s.dialogMu.Unlock()
+	if s.dialogBusy {
+		return false
+	}
+	s.dialogBusy = true
+	return true
+}
+
+func (s *Server) releaseDialog() {
+	s.dialogMu.Lock()
+	s.dialogBusy = false
+	s.dialogMu.Unlock()
+}
+
+type nativePickerOutcome struct {
+	path string
+	err  error
+}
+
+func (s *Server) serveNativePicker(
+	w http.ResponseWriter,
+	r *http.Request,
+	allowedExts []string,
+	run func(ctx context.Context) (string, error),
+) {
+	if !s.tryAcquireDialog() {
+		writeJSONError(w, http.StatusConflict, "another native picker dialog is already open")
+		return
+	}
+
+	resCh := make(chan nativePickerOutcome, 1)
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(s.releaseDialog)
+	}
+
+	go func() {
+		var out nativePickerOutcome
+		defer func() {
+			if rec := recover(); rec != nil {
+				out = nativePickerOutcome{err: fmt.Errorf("native picker panic: %v", rec)}
+			}
+			release()
+			resCh <- out
+		}()
+		out.path, out.err = run(r.Context())
+	}()
+
+	select {
+	case <-r.Context().Done():
+		// Client disconnected or cancelled request: discard late picker result.
+		// The picker goroutine always releases dialogBusy when the OS dialog closes.
+		return
+	case out := <-resCh:
+		if r.Context().Err() != nil {
+			return
+		}
+		if out.err != nil {
+			if errors.Is(out.err, ErrDialogCancelled) {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"ok":        true,
+					"cancelled": true,
+					"canceled":  true,
+					"path":      "",
+				})
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, out.err.Error())
+			return
+		}
+		selected := strings.TrimSpace(out.path)
+		if selected == "" {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok":        true,
+				"cancelled": true,
+				"canceled":  true,
+				"path":      "",
+			})
+			return
+		}
+		if len(allowedExts) > 0 && !matchesAllowedExtension(selected, allowedExts) {
+			writeJSONError(w, http.StatusBadRequest, "selected file extension is not permitted for this purpose")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"cancelled": false,
+			"canceled":  false,
+			"path":      selected,
+		})
+	}
+}
+
+func decodeStrictJSONObject(r io.Reader, maxBytes int64, dst any) error {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return errors.New("failed to read JSON payload")
+	}
+	if int64(len(raw)) > maxBytes {
+		return errors.New("request body exceeds maximum allowed size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("invalid JSON object payload")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return errors.New("invalid JSON payload")
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return errors.New("unexpected trailing content in JSON payload")
+	}
+	return nil
+}
+
+func validatePickerTitle(title string) error {
+	if utf8.RuneCountInString(title) > maxPickerTitleRunes {
+		return errors.New("picker title exceeds maximum length")
+	}
+	for _, r := range title {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("picker title must not contain control characters")
+		}
+	}
+	return nil
+}
+
+func matchesAllowedExtension(path string, allowedExts []string) bool {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(strings.TrimSpace(path))), ".")
+	if ext == "" {
+		return false
+	}
+	for _, a := range allowedExts {
+		if strings.TrimPrefix(strings.ToLower(strings.TrimSpace(a)), ".") == ext {
+			return true
+		}
+	}
+	return false
 }

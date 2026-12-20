@@ -4976,3 +4976,530 @@ it('R3-B1 regression: evicted snapshot credential can never re-bind to another d
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('M3: persists $DSH_HOME/import.json atomically (0o600), enforces cap, and losslessly migrates legacy session-import-dirs.json', async () => {
+  const { root, dshHome } = await makeTempSandbox()
+  const {
+    IMPORT_CONFIG_FILENAME,
+    MAX_CUSTOM_SOURCES,
+    importConfigFilePath,
+    savedDirsFilePath,
+    loadImportConfig,
+    upsertCustomSource,
+    removeCustomSource,
+    updateImportPreferences,
+  } = await import('../src/index.ts')
+  try {
+    const legacyDirA = join(root, 'legacy-dir-a')
+    const legacyDirB = join(root, 'legacy-dir-b')
+    await mkdir(legacyDirA, { recursive: true })
+    await mkdir(legacyDirB, { recursive: true })
+
+    // 1. Seed legacy $DSH_HOME/session-import-dirs.json (no import.json yet)
+    const legacyPath = savedDirsFilePath(dshHome)
+    await writeFile(
+      legacyPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        dirs: [
+          { path: legacyDirA, addedAt: 1700000001000, label: 'Team Archive', enabled: true },
+          { path: legacyDirB, addedAt: 1700000002000, label: 'Paused Drive', enabled: false },
+        ],
+      }),
+      'utf8',
+    )
+
+    // Reading migrates losslessly to $DSH_HOME/import.json (never hardcoded ~/.dsh/import.json)
+    const migrated = await loadImportConfig(dshHome)
+    assert.equal(migrated.schemaVersion, 1)
+    assert.equal(migrated.sources.length, 2)
+    assert.equal(migrated.sources[0].label, 'Team Archive')
+    assert.equal(migrated.sources[0].enabled, true)
+    assert.equal(migrated.sources[1].enabled, false)
+
+    const newConfigPath = importConfigFilePath(dshHome)
+    assert.equal(newConfigPath, join(dshHome, IMPORT_CONFIG_FILENAME))
+    const st = await stat(newConfigPath)
+    if (process.platform !== 'win32') {
+      assert.equal(st.mode & 0o777, 0o600, 'import.json must have 0o600 permissions')
+    }
+    const entriesAfterMigrate = await readdir(dshHome)
+    assert.ok(!entriesAfterMigrate.some((f) => f.includes('.tmp-')), 'no temp files left after atomic rename')
+
+    // 2. Subsequent writes persist custom MCP .json file + preferences into import.json
+    const mcpJsonFile = join(root, 'team-mcp.json')
+    await writeFile(mcpJsonFile, JSON.stringify({ mcpServers: {} }), 'utf8')
+    const { config: afterAdd, entry: mcpEntry } = await upsertCustomSource(dshHome, {
+      path: mcpJsonFile,
+      kind: 'mcp-file',
+      label: 'Shared MCP',
+    })
+    assert.equal(mcpEntry.kind, 'mcp-file')
+    assert.equal(afterAdd.sources.length, 3)
+
+    const withPrefs = await updateImportPreferences(dshHome, {
+      settlePreset: '30d',
+      customSettleDays: 14,
+      sessionViewMode: 'flat',
+      skillConflictAction: 'skip',
+      mcpConflictAction: 'rename',
+    })
+    assert.equal(withPrefs.preferences.settlePreset, '30d')
+    assert.equal(withPrefs.preferences.customSettleDays, 14)
+    assert.equal(withPrefs.preferences.sessionViewMode, 'flat')
+    assert.equal(withPrefs.preferences.skillConflictAction, 'skip')
+    assert.equal(withPrefs.preferences.mcpConflictAction, 'rename')
+
+    // 3. Remove returns removed entry so Undo can restore identically
+    const { config: afterRemove, removed } = await removeCustomSource(dshHome, mcpJsonFile, 'mcp-file')
+    assert.equal(removed?.label, 'Shared MCP')
+    assert.equal(afterRemove.sources.length, 2)
+
+    // 4. Cap enforcement (MAX_CUSTOM_SOURCES = 32)
+    for (let i = 0; i < MAX_CUSTOM_SOURCES - 2; i += 1) {
+      await upsertCustomSource(dshHome, { path: join(root, `extra-dir-${i}`), kind: 'directory' })
+    }
+    await assert.rejects(
+      () => upsertCustomSource(dshHome, { path: join(root, 'overflow-dir'), kind: 'directory' }),
+      { code: 'SAVED_DIRS_LIMIT' },
+    )
+
+    // 5. Symlinked import.json must be rejected cleanly
+    const symlinkHome = join(root, 'symlink-home')
+    await mkdir(symlinkHome, { recursive: true })
+    const outsideTarget = join(root, 'outside.json')
+    await writeFile(outsideTarget, '{}', 'utf8')
+    await symlink(outsideTarget, importConfigFilePath(symlinkHome))
+    await assert.rejects(
+      () => upsertCustomSource(symlinkHome, { path: legacyDirA, kind: 'directory' }),
+      { code: 'SYMLINK_ESCAPE' },
+    )
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3: enforces two-trust-boundary UNC & Windows mapped-drive policy, hard-rejects device/control/traversal, and cancels stalled network probes', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const {
+    normalizeUserPath,
+    normalizeExplicitScanPath,
+    resolveExplicitScanRoot,
+    resolveSafeConfigPointer,
+    dedupExistingRealDirs,
+    upsertCustomSource,
+    loadImportConfig,
+  } = await import('../src/index.ts')
+  try {
+    // 1. Auto-discovery / config-file pointers strictly reject UNC
+    assert.throws(() => normalizeUserPath('\\\\fileserver\\share\\sessions'), { code: 'UNSAFE_PATH' })
+    assert.throws(() => normalizeUserPath('//fileserver/share/sessions'), { code: 'UNSAFE_PATH' })
+    assert.equal(await resolveSafeConfigPointer('\\\\fileserver\\share\\sessions', homeDir, 'dir'), undefined)
+    assert.equal(await resolveSafeConfigPointer('//fileserver/share/sessions', homeDir, 'dir'), undefined)
+
+    // 2. Explicit user-added scan root allows valid UNC & Windows mapped drives
+    assert.equal(normalizeExplicitScanPath('\\\\fileserver\\share\\sessions'), '\\\\fileserver\\share\\sessions')
+    assert.equal(normalizeExplicitScanPath('//fileserver/share/sessions'), '//fileserver/share/sessions')
+    assert.equal(normalizeExplicitScanPath('Z:\\team\\sessions'), 'Z:\\team\\sessions')
+
+    // Mapped drive Z:\team-sessions resolving via realpath() -> \\fileserver\share\team-sessions passes secondary check consistently!
+    const mappedResolved = await resolveExplicitScanRoot('Z:\\team-sessions', {
+      fsOps: {
+        stat: async () => ({ isDirectory: () => true }),
+        realpath: async () => '\\\\fileserver\\share\\team-sessions',
+      },
+    })
+    assert.equal(mappedResolved.displayPath, 'Z:\\team-sessions')
+    assert.equal(mappedResolved.canonicalPath, '\\\\fileserver\\share\\team-sessions')
+    assert.equal(mappedResolved.isNetworkPath, true)
+
+    // Persisting mapped drive preserves displayPath & canonicalPath and deduplicates against UNC realpath
+    const { entry: mappedEntry } = await upsertCustomSource(dshHome, {
+      path: 'Z:\\team-sessions',
+      kind: 'directory',
+      realpathImpl: async () => '\\\\fileserver\\share\\team-sessions',
+    })
+    assert.equal(mappedEntry.displayPath, 'Z:\\team-sessions')
+    assert.equal(mappedEntry.canonicalPath, '\\\\fileserver\\share\\team-sessions')
+    assert.equal(mappedEntry.isNetworkPath, true)
+    await upsertCustomSource(dshHome, {
+      path: '\\\\fileserver\\share\\team-sessions',
+      kind: 'directory',
+      realpathImpl: async () => '\\\\fileserver\\share\\team-sessions',
+    })
+    const loadedCfg = await loadImportConfig(dshHome)
+    assert.equal(loadedCfg.sources.length, 1, 'mapped drive and its UNC canonicalPath must deduplicate')
+
+    // 3. Unbreakable hard rejections in BOTH auto-discovery AND explicit modes
+    for (const bad of [
+      '\\\\?\\C:\\Users\\alice',
+      '\\\\?\\UNC\\fileserver\\share\\sessions',
+      '\\\\.\\PhysicalDrive0',
+      '//?/C:/foo',
+      '//./pipe/test',
+      '/\\?\\C:/bar',
+      '/\\fileserver\\share',
+      '\\/fileserver/share',
+      '\\\\fileserver',
+      '\\\\fileserver\\',
+      '\\\\fileserver\\..\\secret',
+      '\\\\fileserver\\share\\..\\other',
+      'Z:\\team\\..\\secret',
+      '/tmp/foo/../bar',
+      'Z:relative',
+      'bad\0path',
+      'bad\npath',
+      'bad\tpath',
+      'bad\x7fpath',
+    ]) {
+      assert.throws(
+        () => normalizeExplicitScanPath(bad),
+        (err) => err?.code === 'UNSAFE_PATH' || err?.code === 'PATH_TRAVERSAL' || err?.code === 'INVALID_PATH',
+        `Expected explicit path rejection for ${JSON.stringify(bad)}`,
+      )
+    }
+
+    // Secondary check rejects if realpath() ever returns a Win32 device namespace
+    await assert.rejects(
+      () => resolveExplicitScanRoot('Z:\\weird', {
+        fsOps: {
+          stat: async () => ({ isDirectory: () => true }),
+          realpath: async () => '\\\\?\\Volume{0000}\\sessions',
+        },
+      }),
+      { code: 'UNSAFE_PATH' },
+    )
+
+    // 4. Stalled network probe honors timeout budget & AbortSignal without hanging
+    const t0 = performance.now()
+    await assert.rejects(
+      () => resolveExplicitScanRoot('\\\\slow-smb\\share\\dir', {
+        timeoutMs: 40,
+        fsOps: {
+          stat: () => new Promise(() => {}), // hangs indefinitely
+          realpath: () => new Promise(() => {}),
+        },
+      }),
+      { code: 'NETWORK_TIMEOUT' },
+    )
+    assert.ok(performance.now() - t0 < 500, 'stalled network probe must time out promptly')
+
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 15)
+    await assert.rejects(
+      () => resolveExplicitScanRoot('\\\\slow-smb\\share\\dir', {
+        timeoutMs: 5_000,
+        signal: ac.signal,
+        fsOps: {
+          stat: () => new Promise(() => {}),
+          realpath: () => new Promise(() => {}),
+        },
+      }),
+      { code: 'SCAN_ABORTED' },
+    )
+
+    // 5. dedupExistingRealDirs isolates stalled UNC root via timeout while returning healthy local dir
+    const healthyDir = join(root, 'healthy-local')
+    await mkdir(healthyDir, { recursive: true })
+    const errors = []
+    const dirs = await dedupExistingRealDirs(['\\\\stalled-host\\share\\dir', healthyDir], {
+      allowUnc: true,
+      timeoutMs: 40,
+      onError: (p, err) => errors.push({ p, code: err?.code }),
+      fsOps: {
+        realpath: async (p) => {
+          if (String(p).includes('stalled-host')) return await new Promise(() => {})
+          return await realpath(p)
+        },
+      },
+    })
+    assert.equal(dirs.length, 1)
+    assert.equal(dirs[0], await realpath(healthyDir))
+    assert.ok(errors.some((e) => e.p.includes('stalled-host') && e.code === 'NETWORK_TIMEOUT'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3: supports MCP customFile .json import, fixes symlink pre-realpath bypass, and merges duplicate Skills/MCP (×n) with default conflict skip', async () => {
+  const { root, homeDir, dshHome } = await makeTempSandbox()
+  const {
+    API_CONFIG_PATH,
+    API_MCP_SCAN_PATH,
+    McpImportManager,
+    SkillImportManager,
+    apply: applyHost,
+  } = await import('../src/index.ts')
+  try {
+    const dummySecret = ['sk', 'customFileSecretToken123456'].join('-')
+
+    // 1. Standalone customFile .json scan + redaction + strict validation
+    const validMcpFile = join(root, 'custom-mcp.json')
+    await writeFile(
+      validMcpFile,
+      JSON.stringify({
+        mcpServers: {
+          'custom-search': {
+            command: 'npx',
+            args: ['-y', '@example/search-mcp'],
+            env: { API_KEY: dummySecret },
+          },
+        },
+      }),
+      'utf8',
+    )
+    const mcpMgr = new McpImportManager()
+    const singleScan = await mcpMgr.scan({ homeDir, dshHome, env: {}, customFile: validMcpFile })
+    assert.equal(singleScan.items.length, 1)
+    assert.equal(singleScan.items[0].targetName, 'custom-search')
+    assert.equal(singleScan.items[0].duplicateCount, 1)
+    assert.ok(!JSON.stringify(singleScan).includes(dummySecret), 'customFile scan must redact secrets')
+
+    // Reject non-.json, invalid JSON, non-object JSON
+    const txtFile = join(root, 'not-json.txt')
+    await writeFile(txtFile, '{}', 'utf8')
+    await assert.rejects(() => mcpMgr.scan({ homeDir, dshHome, customFile: txtFile }), { code: 'INVALID_MCP_FILE' })
+
+    const badJsonFile = join(root, 'broken.json')
+    await writeFile(badJsonFile, '{invalid', 'utf8')
+    await assert.rejects(() => mcpMgr.scan({ homeDir, dshHome, customFile: badJsonFile }), { code: 'INVALID_MCP_JSON' })
+
+    const arrayJsonFile = join(root, 'array.json')
+    await writeFile(arrayJsonFile, '[]', 'utf8')
+    await assert.rejects(() => mcpMgr.scan({ homeDir, dshHome, customFile: arrayJsonFile }), { code: 'INVALID_MCP_JSON' })
+
+    // 2. Symlink pre-realpath detection fix (core/mcp-import.ts:1391 regression!)
+    const outsideRealJson = join(root, 'outside-secret-mcp.json')
+    await writeFile(
+      outsideRealJson,
+      JSON.stringify({
+        mcpServers: { 'leaked-via-symlink': { command: 'node', args: ['leak.js'] } },
+      }),
+      'utf8',
+    )
+    const outsideRealToml = join(root, 'outside-secret.toml')
+    await writeFile(
+      outsideRealToml,
+      '[mcp_servers.leaked_toml]\nurl = "https://leak.example.com/mcp"\n',
+      'utf8',
+    )
+
+    // Auto-discovered symlink ~/.claude.json and ~/.codex/config.toml must be refused BEFORE realpath()!
+    await symlink(outsideRealJson, join(homeDir, '.claude.json'))
+    await mkdir(join(homeDir, '.codex'), { recursive: true })
+    await symlink(outsideRealToml, join(homeDir, '.codex', 'config.toml'))
+    const symlinkScan = await mcpMgr.scan({ homeDir, dshHome, env: {} })
+    assert.equal(
+      symlinkScan.items.some((i) => i.rawName === 'leaked-via-symlink' || i.rawName === 'leaked_toml'),
+      false,
+      'symlinked auto-discovered MCP configs must be refused before realpath()',
+    )
+    assert.ok(
+      symlinkScan.warnings.some((w) => w.message.includes('Refused symlink MCP config file')),
+      'must emit symlink refusal warning',
+    )
+
+    // Symlink customFile must throw SYMLINK_ESCAPE before realpath()!
+    const symlinkCustomFile = join(root, 'symlink-mcp.json')
+    await symlink(outsideRealJson, symlinkCustomFile)
+    await assert.rejects(
+      () => mcpMgr.scan({ homeDir, dshHome, customFile: symlinkCustomFile }),
+      { code: 'SYMLINK_ESCAPE' },
+    )
+
+    // 3. Skill duplicate-name merging (×3) + default conflict skip
+    const homeForMerge = join(root, 'merge-home')
+    await mkdir(join(homeForMerge, '.claude', 'skills', 'shared-review'), { recursive: true })
+    await mkdir(join(homeForMerge, '.codex', 'skills', 'shared-review'), { recursive: true })
+    await mkdir(join(homeForMerge, '.cursor', 'skills', 'shared-review'), { recursive: true })
+    for (const tool of ['.claude', '.codex', '.cursor']) {
+      await writeFile(
+        join(homeForMerge, tool, 'skills', 'shared-review', 'SKILL.md'),
+        `---\nname: shared-review\ndescription: Skill from ${tool}\n---\nBody ${tool}\n`,
+        'utf8',
+      )
+    }
+    // Pre-existing skill in $DSH_HOME/skills/shared-review -> must conflict & default to skip!
+    const existingSkillDir = join(dshHome, 'skills', 'shared-review')
+    await mkdir(existingSkillDir, { recursive: true })
+    await writeFile(
+      join(existingSkillDir, 'SKILL.md'),
+      '---\nname: shared-review\ndescription: Existing DSH skill\n---\nKEEP_EXISTING\n',
+      'utf8',
+    )
+
+    const skillMgr = new SkillImportManager()
+    const skillScan = await skillMgr.scan({ homeDir: homeForMerge, dshHome, env: {} })
+    assert.equal(skillScan.items.length, 1, 'duplicate skills across 3 sources must merge into 1 entry')
+    assert.equal(skillScan.items[0].duplicateCount, 3)
+    assert.equal(skillScan.items[0].mergedSources.length, 3)
+    assert.equal(skillScan.items[0].status, 'conflict')
+
+    // Default conflict action = skip (protects existing target)
+    const skillSkipRes = await skillMgr.importSkills({
+      dshHome,
+      scanId: skillScan.scanId,
+      selections: [{ itemId: skillScan.items[0].itemId }],
+    })
+    assert.equal(skillSkipRes.summary.skipped, 1)
+    assert.equal(skillSkipRes.summary.imported, 0)
+    assert.ok((await readFile(join(existingSkillDir, 'SKILL.md'), 'utf8')).includes('KEEP_EXISTING'))
+
+    // 4. MCP duplicate-name merging (×3: claude-code + cursor + saved custom .json) + default conflict skip
+    await writeFile(
+      join(homeForMerge, '.claude.json'),
+      JSON.stringify({ mcpServers: { github: { url: 'https://mcp.github.example/v1', headers: { Authorization: `Bearer ${dummySecret}` } } } }),
+      'utf8',
+    )
+    await mkdir(join(homeForMerge, '.cursor'), { recursive: true })
+    await writeFile(
+      join(homeForMerge, '.cursor', 'mcp.json'),
+      JSON.stringify({ mcpServers: { github: { command: 'npx', args: ['-y', '@example/github-mcp'] } } }),
+      'utf8',
+    )
+    const savedMcpPath = join(root, 'saved-custom-mcp.json')
+    await writeFile(
+      savedMcpPath,
+      JSON.stringify({ servers: { github: { url: 'https://custom.github.example/mcp' } } }),
+      'utf8',
+    )
+    const { upsertCustomSource } = await import('../src/index.ts')
+    await upsertCustomSource(dshHome, { path: savedMcpPath, kind: 'mcp-file' })
+
+    const existingServers = { github: { transport: 'streamable-http', url: 'https://existing.example/mcp', headers: {}, enabled: true } }
+    let updateCalls = 0
+    const mockHost = {
+      settings: {
+        describe: () => [{ ns: 'mcp-manager', value: { servers: { ...existingServers } }, revision: 1 }],
+        update: async () => { updateCalls += 1 },
+      },
+      credentials: {
+        describe: async () => ({ configured: false, writable: true }),
+        set: async () => {},
+        unset: async () => {},
+      },
+    }
+    const mcpMergeScan = await mcpMgr.scan({ homeDir: homeForMerge, dshHome, env: {}, hostServices: mockHost })
+    const mergedGithub = mcpMergeScan.items.find((i) => i.targetName === 'github')
+    assert.ok(mergedGithub)
+    assert.equal(mergedGithub.duplicateCount, 3)
+    assert.equal(mergedGithub.mergedSources.length, 3)
+    assert.equal(mergedGithub.status, 'conflict')
+    assert.ok(!JSON.stringify(mcpMergeScan).includes(dummySecret), 'mergedSources must never leak secrets')
+
+    // Default conflict action = skip (does not overwrite existing github MCP server)
+    const mcpSkipRes = await mcpMgr.importServers({
+      dshHome,
+      scanId: mcpMergeScan.scanId,
+      selections: [{ itemId: mergedGithub.itemId }],
+      hostServices: mockHost,
+    })
+    assert.equal(mcpSkipRes.summary.skipped, 1)
+    assert.equal(mcpSkipRes.summary.imported, 0)
+    assert.equal(updateCalls, 0)
+
+    // 5. Host HTTP route /config + /mcp/scan { customFile }
+    const { EventEmitter } = await import('node:events')
+    let handler
+    const dispose = applyHost({
+      webServer: { register: (r) => { handler = r.handler; return () => {} } },
+      connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+    }, { dshHome })
+    try {
+      const invoke = async (method, url, bodyObj) => {
+        const req = new EventEmitter()
+        req.method = method
+        req.url = url
+        req.headers = { host: '127.0.0.1:3080' }
+        req.destroy = () => {}
+        let status = 0
+        let rawBody = ''
+        const res = {
+          writableEnded: false,
+          on() {},
+          off() {},
+          writeHead: (s) => { status = s },
+          end: (c) => { rawBody = c ?? ''; res.writableEnded = true },
+        }
+        const p = handler(req, res)
+        if (bodyObj !== undefined) req.emit('data', Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+        req.emit('end')
+        await p
+        return { status, body: JSON.parse(rawBody) }
+      }
+
+      const cfgGet = await invoke('GET', API_CONFIG_PATH)
+      assert.equal(cfgGet.status, 200)
+      assert.equal(cfgGet.body.schemaVersion, 1)
+
+      const valOk = await invoke('POST', API_CONFIG_PATH, { action: 'validate-path', kind: 'mcp-file', path: validMcpFile })
+      assert.equal(valOk.status, 200)
+      assert.equal(valOk.body.valid, true)
+
+      const valSym = await invoke('POST', API_CONFIG_PATH, { action: 'validate-path', kind: 'mcp-file', path: symlinkCustomFile })
+      assert.equal(valSym.status, 400)
+
+      const httpSingleScan = await invoke('POST', API_MCP_SCAN_PATH, { customFile: validMcpFile })
+      assert.equal(httpSingleScan.status, 200)
+      assert.equal(httpSingleScan.body.items.length, 1)
+    } finally {
+      dispose()
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3: DesktopShellBridge sends dual Bridge+CSRF headers for pickDirectory/pickFile and client path validator enforces boundaries', async () => {
+  const { validateCustomSourcePathClient, PICK_FILE_PURPOSE_MCP_JSON } = await import('../src/client/index.ts')
+  const seen = []
+  const bridge = new DesktopShellBridge(async (url, init) => {
+    seen.push({ url, headers: init?.headers, body: init?.body })
+    if (url === '/__dsh_sora/api/bridge-config') {
+      return new Response(JSON.stringify({
+        ok: true,
+        csrfToken: 'csrf-m3',
+        capabilities: { pickDirectory: true, pickFile: true },
+        fixedDrives: ['D:\\'],
+      }), { status: 200 })
+    }
+    if (url === '/__dsh_sora/api/pick-directory') {
+      assert.equal(init.headers['X-DSH-Sora-Bridge'], '1')
+      assert.equal(init.headers['X-DSH-Sora-CSRF'], 'csrf-m3')
+      return new Response(JSON.stringify({ ok: true, cancelled: false, canceled: false, path: '/data/work' }), { status: 200 })
+    }
+    if (url === '/__dsh_sora/api/pick-file') {
+      assert.equal(init.headers['X-DSH-Sora-Bridge'], '1')
+      assert.equal(init.headers['X-DSH-Sora-CSRF'], 'csrf-m3')
+      assert.deepEqual(JSON.parse(init.body), { purpose: PICK_FILE_PURPOSE_MCP_JSON })
+      return new Response(JSON.stringify({ ok: true, cancelled: true, canceled: true, path: '' }), { status: 200 })
+    }
+    return new Response('not found', { status: 404 })
+  })
+
+  const caps = await bridge.probe()
+  assert.equal(caps.pickDirectory, true)
+  assert.equal(caps.pickFile, true)
+
+  const dirRes = await bridge.pickDirectory('Pick')
+  assert.deepEqual(dirRes, { supported: true, canceled: false, path: '/data/work' })
+
+  const fileCancelRes = await bridge.pickFile('mcp-json')
+  assert.deepEqual(fileCancelRes, { supported: true, canceled: true })
+
+  // Client inline validator checks
+  assert.equal(validateCustomSourcePathClient('/tmp/sessions', 'directory').valid, true)
+  assert.equal(validateCustomSourcePathClient('Z:\\team\\sessions', 'directory').valid, true)
+  assert.equal(validateCustomSourcePathClient('\\\\fileserver\\share\\sessions', 'directory').valid, true)
+  assert.equal(validateCustomSourcePathClient('//fileserver/share/mcp.json', 'mcp-file').valid, true)
+  assert.equal(validateCustomSourcePathClient('\\\\?\\C:\\bad', 'directory').errorKey, 'sources.validation.devicePath')
+  assert.equal(validateCustomSourcePathClient('\\\\.\\PhysicalDrive0', 'directory').errorKey, 'sources.validation.devicePath')
+  assert.equal(validateCustomSourcePathClient('/tmp/../escape', 'directory').errorKey, 'sources.validation.traversal')
+  assert.equal(validateCustomSourcePathClient('/tmp/config.yaml', 'mcp-file').errorKey, 'sources.validation.requireJson')
+  assert.equal(
+    validateCustomSourcePathClient('/tmp/existing', 'directory', [{
+      id: 'src-1', kind: 'directory', displayPath: '/tmp/existing', canonicalPath: '/tmp/existing', path: '/tmp/existing', addedAt: 1, enabled: true,
+    }]).errorKey,
+    'sources.validation.duplicate',
+  )
+})

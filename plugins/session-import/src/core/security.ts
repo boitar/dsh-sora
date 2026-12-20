@@ -20,6 +20,8 @@ export const DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024 // 64 MiB
 export const DEFAULT_MAX_JSONL_RECORDS = 200_000
 export const DEFAULT_WALK_MAX_FILES = 5_000
 export const DEFAULT_WALK_DEADLINE_MS = 8_000
+export const DEFAULT_NETWORK_PROBE_TIMEOUT_MS = 3_000
+export const DEFAULT_MAX_MCP_CONFIG_BYTES = 2 * 1024 * 1024 // 2 MiB
 export const DEFAULT_WALK_BLACKLIST_DIRS: ReadonlySet<string> = new Set([
   'node_modules',
   '.git',
@@ -67,17 +69,51 @@ export function getEnvCaseInsensitive(
   return undefined
 }
 
+export interface NormalizeUserPathOptions {
+  /**
+   * Only set `true` for explicitly user-added / user-selected read-only scan roots.
+   * Auto-discovery and config-file indirect pointers MUST keep the default `false`.
+   */
+  readonly allowUnc?: boolean
+  /** Reject any `..` traversal segment in the supplied path. */
+  readonly rejectTraversal?: boolean
+}
+
+const ASCII_CONTROL_CHARS_RE = /[\x01-\x1f\x7f]/
+const INVALID_UNC_SEGMENT_CHARS_RE = /[<>:"|?*]/
+
+/** Return true when `rawPath` is a valid-prefix UNC share path (`\\server\share` or `//server/share`, never device namespaces). */
+export function isUncPath(rawPath: string): boolean {
+  if (typeof rawPath !== 'string') return false
+  const trimmed = rawPath.trim()
+  if (!(trimmed.startsWith('\\\\') || trimmed.startsWith('//'))) return false
+  const normalizedSlashes = trimmed.replace(/\//g, '\\')
+  if (/^\\\\[?.](?:\\|$)/.test(normalizedSlashes)) return false
+  return true
+}
+
 /**
  * Validate and normalize a user-supplied filesystem path.
- * Strictly rejects:
- * - empty strings or NUL bytes
- * - Win32 device namespace paths (`\\?\...`, `\\.\...`, `//?/...`, `//./...`)
- * - UNC network share paths (`\\server\share`, `//server/share`)
+ * Strictly rejects across ALL trust boundaries:
+ * - empty strings, NUL bytes, or ASCII control characters (`0x01-0x1f`, `0x7f`)
+ * - Win32 device namespace paths (`\\?\...`, `\\.\...`, `//?/...`, `//./...`, mixed slashes)
+ * - mixed leading UNC separators (`/\server\share`, `\/server/share`)
  * - bare or drive-relative Windows drive prefixes (`D:`, `D:foo` — requires `D:\` or `D:/`)
+ *
+ * Trust boundary separation:
+ * - Default (`allowUnc: false`): rejects ALL UNC network share paths (for auto-discovery & config pointers).
+ * - Explicit scan roots (`allowUnc: true`): allows well-formed UNC share paths (`\\server\share\...`,
+ *   `//server/share/...`) while rejecting incomplete UNC roots, invalid host/share chars, and `..` traversal.
  */
-export function normalizeUserPath(rawPath: string): string {
+export function normalizeUserPath(
+  rawPath: string,
+  options: NormalizeUserPathOptions = {},
+): string {
   if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
     throw new SecurityError('INVALID_PATH', 'Path must be a non-empty string without NUL bytes')
+  }
+  if (ASCII_CONTROL_CHARS_RE.test(rawPath)) {
+    throw new SecurityError('UNSAFE_PATH', 'Path must not contain control characters')
   }
   const trimmed = rawPath.trim()
   if (trimmed.length === 0) {
@@ -90,12 +126,126 @@ export function normalizeUserPath(rawPath: string): string {
     throw new SecurityError('UNSAFE_PATH', `Refusing Win32 device path: ${trimmed}`)
   }
   if (normalizedSlashes.startsWith('\\\\')) {
-    throw new SecurityError('UNSAFE_PATH', `Refusing UNC network path: ${trimmed}`)
+    // Reject mixed leading separators like `/\server\share` or `\/server/share` even in explicit mode.
+    const consistentPrefix = trimmed.startsWith('\\\\') || trimmed.startsWith('//')
+    if (!consistentPrefix) {
+      throw new SecurityError('UNSAFE_PATH', `Refusing malformed network path: ${trimmed}`)
+    }
+    if (!options.allowUnc) {
+      throw new SecurityError('UNSAFE_PATH', `Refusing UNC network path: ${trimmed}`)
+    }
+    const uncBody = normalizedSlashes.slice(2).replace(/\\+$/, '')
+    const parts = uncBody.split('\\')
+    if (parts.length < 2) {
+      throw new SecurityError('UNSAFE_PATH', `UNC path must specify both server and share: ${trimmed}`)
+    }
+    const server = parts[0] ?? ''
+    const share = parts[1] ?? ''
+    if (
+      server.length === 0
+      || server === '.'
+      || server === '..'
+      || server === '?'
+      || INVALID_UNC_SEGMENT_CHARS_RE.test(server)
+    ) {
+      throw new SecurityError('UNSAFE_PATH', `Invalid UNC server name in path: ${trimmed}`)
+    }
+    if (
+      share.length === 0
+      || share === '.'
+      || share === '..'
+      || INVALID_UNC_SEGMENT_CHARS_RE.test(share)
+    ) {
+      throw new SecurityError('UNSAFE_PATH', `Invalid UNC share name in path: ${trimmed}`)
+    }
+    for (let i = 2; i < parts.length; i += 1) {
+      const seg = parts[i] ?? ''
+      if (seg.length === 0) continue
+      if (seg === '..') {
+        throw new SecurityError('PATH_TRAVERSAL', `Refusing traversal segment in UNC path: ${trimmed}`)
+      }
+      if (INVALID_UNC_SEGMENT_CHARS_RE.test(seg)) {
+        throw new SecurityError('UNSAFE_PATH', `Invalid character in UNC path: ${trimmed}`)
+      }
+    }
+    return trimmed
   }
   if (/^[A-Za-z]:(?!\\)/.test(normalizedSlashes)) {
     throw new SecurityError('UNSAFE_PATH', `Windows drive path must include root separator (e.g. D:\\): ${trimmed}`)
   }
+  if (options.rejectTraversal) {
+    const segments = trimmed.split(/[/\\]/)
+    if (segments.includes('..')) {
+      throw new SecurityError('PATH_TRAVERSAL', `Refusing path traversal segment: ${trimmed}`)
+    }
+  }
   return trimmed
+}
+
+/** Validate an explicitly user-added/user-selected read-only scan path (allows valid UNC, forbids device paths & traversal). */
+export function normalizeExplicitScanPath(rawPath: string): string {
+  return normalizeUserPath(rawPath, { allowUnc: true, rejectTraversal: true })
+}
+
+/**
+ * Execute an async filesystem/network probe with an explicit timeout budget and
+ * AbortSignal cancellation so stalled SMB/UNC mounts can never hang the host.
+ */
+export async function runWithTimeoutAndAbort<T>(
+  work: (signal: AbortSignal) => Promise<T>,
+  options: {
+    readonly timeoutMs: number
+    readonly signal?: AbortSignal
+    readonly label?: string
+  },
+): Promise<T> {
+  if (options.signal?.aborted) {
+    throw new SecurityError('SCAN_ABORTED', `${options.label ?? 'Operation'} cancelled`)
+  }
+  const timeoutMs = Math.max(1, options.timeoutMs)
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onExternalAbort: (() => void) | undefined
+
+  const workPromise = Promise.resolve().then(() => work(controller.signal))
+  // Prevent unhandled rejections if timeout/abort settles the race before work finishes.
+  workPromise.catch(() => {})
+
+  try {
+    return await Promise.race<T>([
+      workPromise,
+      new Promise<T>((_res, rej) => {
+        timer = setTimeout(() => {
+          controller.abort()
+          rej(new SecurityError(
+            'NETWORK_TIMEOUT',
+            `${options.label ?? 'Network path probe'} timed out after ${timeoutMs}ms`,
+          ))
+        }, timeoutMs)
+        if (typeof timer.unref === 'function') timer.unref()
+      }),
+      ...(options.signal
+        ? [
+            new Promise<T>((_res, rej) => {
+              onExternalAbort = () => {
+                controller.abort()
+                rej(new SecurityError('SCAN_ABORTED', `${options.label ?? 'Operation'} cancelled`))
+              }
+              if (options.signal!.aborted) {
+                onExternalAbort()
+                return
+              }
+              options.signal!.addEventListener('abort', onExternalAbort, { once: true })
+            }),
+          ]
+        : []),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+    if (onExternalAbort && options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort)
+    }
+  }
 }
 
 const activePathLocks = new Map<string, Promise<unknown>>()
@@ -308,23 +458,198 @@ export async function assertSafeSubpath(rootDir: string, candidatePath: string):
   return (await assertSafeSubpathInternal(rootDir, candidatePath)).safePath
 }
 
-/** Validate a user-supplied custom scan root (no NUL/UNC/device/bare-drive paths, must be an existing directory). */
-export async function assertSafeScanRoot(dirPath: string): Promise<string> {
+export interface SafeScanRootOptions {
+  readonly allowUnc?: boolean
+  readonly rejectTraversal?: boolean
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly fsOps?: {
+    readonly stat?: typeof stat
+    readonly lstat?: typeof lstat
+    readonly realpath?: typeof realpath
+  }
+}
+
+export interface ResolvedExplicitScanRoot {
+  readonly displayPath: string
+  readonly canonicalPath: string
+  readonly isNetworkPath: boolean
+}
+
+export interface ResolvedMcpConfigFile {
+  readonly displayPath: string
+  readonly canonicalPath: string
+  readonly isNetworkPath: boolean
+  readonly size: number
+}
+
+function resolveLookupTarget(cleaned: string): string {
+  // Preserve UNC paths verbatim so POSIX `path.resolve` never prepends cwd in cross-platform checks.
+  return isUncPath(cleaned) ? cleaned : resolve(cleaned)
+}
+
+/**
+ * Validate an explicitly user-added/user-selected read-only scan directory:
+ * - Permits valid UNC shares and Windows mapped drives (including post-`realpath()` UNC targets)
+ * - Always hard-rejects Win32 device namespaces (`\\?\`, `\\.\`), NUL, control chars, and `..` traversal
+ * - Executes `stat` + `realpath` under an explicit timeout + `AbortSignal` budget
+ * - Preserves both `displayPath` (for UI) and `canonicalPath` (for deduplication)
+ */
+export async function resolveExplicitScanRoot(
+  dirPath: string,
+  options: Omit<SafeScanRootOptions, 'allowUnc'> = {},
+): Promise<ResolvedExplicitScanRoot> {
   let cleaned: string
   try {
-    cleaned = normalizeUserPath(dirPath)
+    cleaned = normalizeUserPath(dirPath, { allowUnc: true, rejectTraversal: true })
   } catch (err) {
-    if (err instanceof SecurityError && err.code === 'UNSAFE_PATH') {
+    if (err instanceof SecurityError && (err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
       throw err
     }
     throw new SecurityError('INVALID_SCAN_ROOT', err instanceof Error ? err.message : 'Scan directory path is invalid')
   }
-  const normalized = resolve(cleaned)
-  const st = await stat(normalized)
-  if (!st.isDirectory()) {
-    throw new SecurityError('NOT_A_DIRECTORY', `Scan path is not a directory: ${normalized}`)
+
+  const inputIsUnc = isUncPath(cleaned)
+  const lookupTarget = resolveLookupTarget(cleaned)
+  const statFn = options.fsOps?.stat ?? stat
+  const realpathFn = options.fsOps?.realpath ?? realpath
+  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+
+  const probed = await runWithTimeoutAndAbort(
+    async () => {
+      const st = await statFn(lookupTarget)
+      if (!st.isDirectory()) {
+        throw new SecurityError('NOT_A_DIRECTORY', `Scan path is not a directory: ${lookupTarget}`)
+      }
+      const real = await realpathFn(lookupTarget)
+      // Secondary security check on the post-realpath target (handles mapped drive -> UNC consistently
+      // while still hard-rejecting Win32 device namespaces or control characters).
+      const canonical = normalizeUserPath(real, { allowUnc: true, rejectTraversal: true })
+      return canonical
+    },
+    {
+      timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+      label: `Scan root probe (${cleaned})`,
+    },
+  )
+
+  return {
+    displayPath: cleaned,
+    canonicalPath: probed,
+    isNetworkPath: inputIsUnc || isUncPath(probed),
   }
-  return await realpath(normalized)
+}
+
+/**
+ * Validate an explicitly user-selected/user-entered single MCP `.json` config file:
+ * - Enforces `.json` suffix, explicit path safety (allows valid UNC & mapped drives, rejects device paths/traversal)
+ * - Runs `lstat()` BEFORE `realpath()` so symlinks are caught and rejected before target resolution
+ * - Re-validates the resolved `realpath()` target against the same explicit security boundary
+ * - Executes under an explicit timeout + `AbortSignal` budget
+ */
+export async function assertSafeMcpConfigFile(
+  filePath: string,
+  options: SafeScanRootOptions & { readonly maxBytes?: number } = {},
+): Promise<ResolvedMcpConfigFile> {
+  const allowUnc = options.allowUnc ?? true
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_MCP_CONFIG_BYTES
+  let cleaned: string
+  try {
+    cleaned = normalizeUserPath(filePath, { allowUnc, rejectTraversal: true })
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
+      throw err
+    }
+    throw new SecurityError('INVALID_MCP_FILE', err instanceof Error ? err.message : 'MCP config file path is invalid')
+  }
+  if (!cleaned.toLowerCase().endsWith('.json')) {
+    throw new SecurityError('INVALID_MCP_FILE', `MCP config file must have a .json extension: ${cleaned}`)
+  }
+
+  const inputIsUnc = isUncPath(cleaned)
+  const lookupTarget = resolveLookupTarget(cleaned)
+  const lstatFn = options.fsOps?.lstat ?? lstat
+  const realpathFn = options.fsOps?.realpath ?? realpath
+  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+
+  const probed = await runWithTimeoutAndAbort(
+    async () => {
+      // CRITICAL: Always call lstat() BEFORE realpath() so symlinks are detected on the original path!
+      const lst = await lstatFn(lookupTarget)
+      if (lst.isSymbolicLink()) {
+        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink MCP config file: ${cleaned}`)
+      }
+      if (!lst.isFile()) {
+        throw new SecurityError('NOT_A_FILE', `MCP config path is not a regular file: ${cleaned}`)
+      }
+      if (lst.size > maxBytes) {
+        throw new SecurityError(
+          'FILE_TOO_LARGE',
+          `MCP config file exceeds safety size limit (${lst.size} > ${maxBytes} bytes): ${cleaned}`,
+        )
+      }
+      const real = await realpathFn(lookupTarget)
+      const canonical = normalizeUserPath(real, { allowUnc, rejectTraversal: true })
+      return { canonical, size: lst.size }
+    },
+    {
+      timeoutMs,
+      ...(options.signal ? { signal: options.signal } : {}),
+      label: `MCP file probe (${cleaned})`,
+    },
+  )
+
+  return {
+    displayPath: cleaned,
+    canonicalPath: probed.canonical,
+    isNetworkPath: inputIsUnc || isUncPath(probed.canonical),
+    size: probed.size,
+  }
+}
+
+/** Validate a scan root directory (rejects UNC by default; set `allowUnc: true` ONLY for explicit user-added roots). */
+export async function assertSafeScanRoot(
+  dirPath: string,
+  options: SafeScanRootOptions = {},
+): Promise<string> {
+  const allowUnc = Boolean(options.allowUnc)
+  const rejectTraversal = Boolean(options.rejectTraversal ?? allowUnc)
+  let cleaned: string
+  try {
+    cleaned = normalizeUserPath(dirPath, { allowUnc, rejectTraversal })
+  } catch (err) {
+    if (err instanceof SecurityError && (err.code === 'UNSAFE_PATH' || err.code === 'PATH_TRAVERSAL')) {
+      throw err
+    }
+    throw new SecurityError('INVALID_SCAN_ROOT', err instanceof Error ? err.message : 'Scan directory path is invalid')
+  }
+  const lookupTarget = resolveLookupTarget(cleaned)
+  const statFn = options.fsOps?.stat ?? stat
+  const realpathFn = options.fsOps?.realpath ?? realpath
+
+  const probe = async (): Promise<string> => {
+    const st = await statFn(lookupTarget)
+    if (!st.isDirectory()) {
+      throw new SecurityError('NOT_A_DIRECTORY', `Scan path is not a directory: ${lookupTarget}`)
+    }
+    const real = await realpathFn(lookupTarget)
+    // Secondary post-realpath validation keeps mapped-drive -> UNC consistent with trust boundary.
+    return normalizeUserPath(real, { allowUnc, rejectTraversal })
+  }
+
+  if (options.timeoutMs !== undefined || options.signal !== undefined || isUncPath(cleaned)) {
+    return await runWithTimeoutAndAbort(
+      () => probe(),
+      {
+        timeoutMs: options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+        label: `Scan root probe (${cleaned})`,
+      },
+    )
+  }
+
+  return await probe()
 }
 
 /** Validate and encode a session ID into a safe single directory component. */
@@ -1020,6 +1345,10 @@ export interface WalkFilesOptions {
   readonly deadlineMs?: number
   readonly blacklistDirs?: ReadonlySet<string>
   readonly signal?: AbortSignal
+  /** Set `true` ONLY when walking an explicitly user-added/selected root (allows UNC & mapped drives). */
+  readonly allowUnc?: boolean
+  /** Explicit network root probe timeout budget in milliseconds. */
+  readonly probeTimeoutMs?: number
   /** Test-only hook invoked after directory enumeration finishes and before batch `lstat`. */
   readonly onBeforeBatchStat?: () => void | Promise<void>
 }
@@ -1075,7 +1404,11 @@ export async function walkFilesSafelyWithMeta(
 ): Promise<WalkFilesResult> {
   let realRoot: string
   try {
-    realRoot = await assertSafeScanRoot(rootDir)
+    realRoot = await assertSafeScanRoot(rootDir, {
+      ...(options.allowUnc ? { allowUnc: true, rejectTraversal: true } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.probeTimeoutMs !== undefined ? { timeoutMs: options.probeTimeoutMs } : {}),
+    })
   } catch {
     return { files: [], truncated: false }
   }
@@ -1185,7 +1518,11 @@ export async function walkDirectoryTreeShared(
 ): Promise<SharedWalkResult> {
   let realRoot: string
   try {
-    realRoot = await assertSafeScanRoot(rootDir)
+    realRoot = await assertSafeScanRoot(rootDir, {
+      ...(options.allowUnc ? { allowUnc: true, rejectTraversal: true } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+      ...(options.probeTimeoutMs !== undefined ? { timeoutMs: options.probeTimeoutMs } : {}),
+    })
   } catch {
     return { realRoot: resolve(rootDir), files: [], verifiedRealDirs: new Set(), truncated: false }
   }

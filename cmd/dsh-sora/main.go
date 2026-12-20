@@ -199,6 +199,22 @@ func executeDSHHomeTransition(req proxy.DSHHomeApplyRequest, deps dshHomeTransit
 	return nil
 }
 
+func buildOpenFileDialogOptions(parent *mygo.Window, spec proxy.PickFileSpec) mygo.OpenDialogOptions {
+	var filters []mygo.FileFilter
+	if len(spec.Extensions) > 0 {
+		filters = []mygo.FileFilter{{
+			Name:       spec.FilterName,
+			Extensions: append([]string(nil), spec.Extensions...),
+		}}
+	}
+	return mygo.OpenDialogOptions{
+		Parent:    parent,
+		Title:     spec.Title,
+		Directory: false,
+		Filters:   filters,
+	}
+}
+
 func main() {
 	// Internal stdio rootfs helper mode: exit before touching single-instance locks,
 	// Cocoa/WebView/tray initialization, or local proxy setup so there is zero Dock
@@ -383,6 +399,19 @@ func main() {
 				Title:     title,
 				Directory: true,
 			})
+			if err != nil {
+				return "", err
+			}
+			if len(paths) == 0 {
+				return "", nil
+			}
+			return paths[0], nil
+		},
+		PickFile: func(ctx context.Context, spec proxy.PickFileSpec) (string, error) {
+			focusMu.RLock()
+			parent := mainWin
+			focusMu.RUnlock()
+			paths, err := mygo.Dialog.Open(buildOpenFileDialogOptions(parent, spec))
 			if err != nil {
 				return "", err
 			}

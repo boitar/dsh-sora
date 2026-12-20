@@ -24,8 +24,9 @@ import { lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from 'no
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import { dedupExistingRealDirs, listOmpProfileDirs } from './discovery.ts'
-import { loadSavedDirs } from './saved-dirs.ts'
+import { loadImportConfig } from './saved-dirs.ts'
 import {
+  DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
   SecurityError,
   assertSafeScanRoot,
   ensureSafeWriteTarget,
@@ -58,6 +59,16 @@ export type SkillSourceId =
 export type SkillItemStatus = 'new' | 'conflict' | 'already_loaded' | 'invalid'
 export type SkillConflictAction = 'skip' | 'overwrite' | 'rename'
 
+export interface SkillSourceOccurrence {
+  readonly itemId: string
+  readonly source: SkillSourceId
+  readonly sourceDir: string
+  readonly status: SkillItemStatus
+  readonly fileCount: number
+  readonly totalBytes: number
+  readonly description: string
+}
+
 export interface ScannedSkillItem {
   readonly itemId: string
   readonly source: SkillSourceId
@@ -70,6 +81,10 @@ export interface ScannedSkillItem {
   readonly migratedKeys: readonly string[]
   readonly fileCount: number
   readonly totalBytes: number
+  /** Number of scanned sources sharing this normalized `targetName` (`>= 1`). */
+  readonly duplicateCount: number
+  /** All occurrences sharing this `targetName`. */
+  readonly mergedSources: readonly SkillSourceOccurrence[]
 }
 
 export interface SkillScanWarning {
@@ -557,6 +572,8 @@ export interface ScanSkillsOptions {
   readonly homeDir?: string
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly customDir?: string
+  readonly signal?: AbortSignal
+  readonly networkProbeTimeoutMs?: number
 }
 
 export interface ImportSkillsOptions {
@@ -627,8 +644,15 @@ export class SkillImportManager {
       addRoot('agents-native', nr, true)
     }
 
+    const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+
     if (options.customDir) {
-      const safeCustom = await assertSafeScanRoot(options.customDir)
+      const safeCustom = await assertSafeScanRoot(options.customDir, {
+        allowUnc: true,
+        rejectTraversal: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs: probeTimeoutMs,
+      })
       addRoot('custom', safeCustom, false)
     } else {
       const sourceDefs: Array<{ source: SkillSourceId; candidates: string[] }> = [
@@ -697,12 +721,30 @@ export class SkillImportManager {
         for (const d of dirs) addRoot(def.source, d, false)
       }
 
-      // Include enabled L3 saved directories
-      const saved = await loadSavedDirs(dshHome)
-      const enabledSaved = await dedupExistingRealDirs(saved.dirs.filter((d) => d.enabled).map((d) => d.path))
+      // Include enabled L3 custom directories from `$DSH_HOME/import.json`
+      const importCfg = await loadImportConfig(dshHome)
+      const enabledSaved = await dedupExistingRealDirs(
+        importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.canonicalPath),
+        {
+          allowUnc: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+          timeoutMs: probeTimeoutMs,
+          onError: (rawPath, err) => {
+            warnings.push({
+              source: 'custom',
+              path: rawPath,
+              message: err instanceof Error ? err.message : String(err),
+            })
+          },
+        },
+      )
       for (const sd of enabledSaved) {
         addRoot('custom', sd, false)
-        const nested = await dedupExistingRealDirs([join(sd, 'skills')])
+        const nested = await dedupExistingRealDirs([join(sd, 'skills')], {
+          allowUnc: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+          timeoutMs: probeTimeoutMs,
+        })
         for (const nd of nested) addRoot('custom', nd, false)
       }
     }
@@ -752,18 +794,31 @@ export class SkillImportManager {
         status = 'new'
       }
 
+      const targetName = norm.targetName || normalizeSkillName(fallbackDirName)
+      const selfOccurrence: SkillSourceOccurrence = {
+        itemId,
+        source,
+        sourceDir: skillDir,
+        status,
+        fileCount: measured.fileCount,
+        totalBytes: measured.totalBytes,
+        description: norm.description,
+      }
+
       itemsMap.set(itemId, {
         itemId,
         source,
         sourceDir: skillDir,
         rawName: norm.rawName,
-        targetName: norm.targetName || normalizeSkillName(fallbackDirName),
+        targetName,
         description: norm.description,
         status,
         ...(invalidReason ? { invalidReason } : {}),
         migratedKeys: norm.migratedKeys,
         fileCount: measured.fileCount,
         totalBytes: measured.totalBytes,
+        duplicateCount: 1,
+        mergedSources: [selfOccurrence],
         ...(norm.normalizedContent ? { normalizedSkillMd: norm.normalizedContent } : {}),
       })
     }
@@ -806,6 +861,63 @@ export class SkillImportManager {
       }
     }
 
+    // Merge duplicate skills sharing the same valid `targetName` across sources (`×n`),
+    // keeping every raw `itemId` addressable in the server-side scan cache.
+    const statusRank: Readonly<Record<SkillItemStatus, number>> = {
+      already_loaded: 0,
+      new: 1,
+      conflict: 2,
+      invalid: 3,
+    }
+    const sourceRank: Readonly<Record<SkillSourceId, number>> = {
+      'agents-native': 0,
+      'claude-code': 1,
+      'codex': 2,
+      'cursor': 3,
+      'opencode': 4,
+      'pi': 5,
+      'omp': 6,
+      'antigravity': 7,
+      'custom': 8,
+    }
+
+    const groupedByKey = new Map<string, InternalSkillCandidate[]>()
+    for (const candidate of itemsMap.values()) {
+      const groupKey = candidate.targetName && SKILL_NAME_RE.test(candidate.targetName)
+        ? candidate.targetName
+        : `__invalid:${candidate.itemId}`
+      const list = groupedByKey.get(groupKey) ?? []
+      list.push(candidate)
+      groupedByKey.set(groupKey, list)
+    }
+
+    const mergedPublicItems: ScannedSkillItem[] = []
+    for (const group of groupedByKey.values()) {
+      group.sort((a, b) =>
+        (statusRank[a.status] ?? 9) - (statusRank[b.status] ?? 9)
+        || (sourceRank[a.source] ?? 99) - (sourceRank[b.source] ?? 99)
+        || a.sourceDir.localeCompare(b.sourceDir),
+      )
+      const primary = group[0]!
+      const occurrences: SkillSourceOccurrence[] = group.map((g) => ({
+        itemId: g.itemId,
+        source: g.source,
+        sourceDir: g.sourceDir,
+        status: g.status,
+        fileCount: g.fileCount,
+        totalBytes: g.totalBytes,
+        description: g.description,
+      }))
+      const updatedPrimary: InternalSkillCandidate = {
+        ...primary,
+        duplicateCount: occurrences.length,
+        mergedSources: occurrences,
+      }
+      itemsMap.set(primary.itemId, updatedPrimary)
+      const { normalizedSkillMd: _omit, ...pub } = updatedPrimary
+      mergedPublicItems.push(pub)
+    }
+
     const scanId = randomUUID()
     this.scans.set(scanId, {
       createdAt: Date.now(),
@@ -813,11 +925,9 @@ export class SkillImportManager {
       items: itemsMap,
     })
 
-    const publicItems: ScannedSkillItem[] = [...itemsMap.values()]
-      .map(({ normalizedSkillMd: _omit, ...pub }) => pub)
-      .sort((a, b) => a.targetName.localeCompare(b.targetName) || a.source.localeCompare(b.source))
+    mergedPublicItems.sort((a, b) => a.targetName.localeCompare(b.targetName) || a.source.localeCompare(b.source))
 
-    return { scanId, items: publicItems, warnings }
+    return { scanId, items: mergedPublicItems, warnings }
   }
 
   async importSkills(options: ImportSkillsOptions): Promise<SkillImportBatchResult> {

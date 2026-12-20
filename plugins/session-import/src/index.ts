@@ -28,12 +28,27 @@ import {
   type McpImportSelection,
 } from './core/mcp-import.ts'
 import {
+  loadImportConfig,
   loadSavedDirs,
+  removeCustomSource,
   removeSavedDir,
+  setCustomSourceEnabled,
   setSavedDirEnabled,
+  updateImportPreferences,
+  upsertCustomSource,
   upsertSavedDir,
+  type CustomSourceKind,
+  type ImportUserPreferences,
 } from './core/saved-dirs.ts'
-import { DEFAULT_MAX_FILE_BYTES } from './core/security.ts'
+import {
+  assertSafeMcpConfigFile,
+  DEFAULT_MAX_FILE_BYTES,
+  DEFAULT_MAX_MCP_CONFIG_BYTES,
+  readFileBounded,
+  resolveExplicitScanRoot,
+  SecurityError,
+} from './core/security.ts'
+import { parseJsonc } from './core/parsers.ts'
 import {
   isValidIsoUtcString,
   resolveSettledAtIso,
@@ -213,6 +228,7 @@ export const API_SCAN_PROGRESS_PATH = `${API_PREFIX_PATH}/scan/progress`
 export const API_SCAN_CANCEL_PATH = `${API_PREFIX_PATH}/scan/cancel`
 export const API_IMPORT_PATH = `${API_PREFIX_PATH}/import`
 export const API_SAVED_DIRS_PATH = `${API_PREFIX_PATH}/saved-dirs`
+export const API_CONFIG_PATH = `${API_PREFIX_PATH}/config`
 export const API_SKILLS_SCAN_PATH = `${API_PREFIX_PATH}/skills/scan`
 export const API_SKILLS_IMPORT_PATH = `${API_PREFIX_PATH}/skills/import`
 export const API_MCP_SCAN_PATH = `${API_PREFIX_PATH}/mcp/scan`
@@ -903,8 +919,130 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
   }
 
   const handleGetSavedDirs = async () => {
-    const data = await loadSavedDirs(dshHome)
-    return { ok: true, dirs: data.dirs }
+    const cfg = await loadImportConfig(dshHome)
+    const dirs = cfg.sources
+      .filter((s) => s.kind === 'directory')
+      .map((s) => ({
+        path: s.canonicalPath,
+        displayPath: s.displayPath,
+        canonicalPath: s.canonicalPath,
+        kind: s.kind,
+        addedAt: s.addedAt,
+        ...(s.label ? { label: s.label } : {}),
+        enabled: s.enabled,
+        ...(s.isNetworkPath ? { isNetworkPath: true } : {}),
+      }))
+    return { ok: true, schemaVersion: cfg.schemaVersion, dirs, sources: cfg.sources, preferences: cfg.preferences }
+  }
+
+  const validateCustomSourcePath = async (
+    rawPath: string,
+    kind: CustomSourceKind,
+    signal?: AbortSignal,
+  ): Promise<{ readonly displayPath: string; readonly canonicalPath: string; readonly isNetworkPath: boolean }> => {
+    if (kind === 'mcp-file') {
+      const checked = await assertSafeMcpConfigFile(rawPath, {
+        allowUnc: true,
+        ...(signal ? { signal } : {}),
+        maxBytes: DEFAULT_MAX_MCP_CONFIG_BYTES,
+      })
+      const buf = await readFileBounded(checked.canonicalPath, DEFAULT_MAX_MCP_CONFIG_BYTES)
+      let parsed: unknown
+      try {
+        parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
+      } catch (err) {
+        throw new SecurityError(
+          'INVALID_MCP_JSON',
+          `Invalid JSON in MCP config file: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new SecurityError('INVALID_MCP_JSON', 'MCP config JSON root must be an object')
+      }
+      return {
+        displayPath: checked.displayPath,
+        canonicalPath: checked.canonicalPath,
+        isNetworkPath: checked.isNetworkPath,
+      }
+    }
+    return await resolveExplicitScanRoot(rawPath, {
+      ...(signal ? { signal } : {}),
+    })
+  }
+
+  const handleGetConfig = async () => handleGetSavedDirs()
+
+  const handleMutateConfig = async (body: Record<string, unknown>, signal?: AbortSignal) => {
+    const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : ''
+    const kind: CustomSourceKind = body.kind === 'mcp-file' ? 'mcp-file' : 'directory'
+    const rawPath = typeof body.path === 'string' ? body.path : ''
+    const label = typeof body.label === 'string' ? body.label : undefined
+
+    if (action === 'validate-path') {
+      const validated = await validateCustomSourcePath(rawPath, kind, signal)
+      return { ok: true, valid: true, ...validated }
+    }
+    if (action === 'add-source' || action === 'upsert-source') {
+      if (body.validate === true) {
+        await validateCustomSourcePath(rawPath, kind, signal)
+      }
+      const enabled = body.enabled !== false
+      const { config: updated, entry } = await upsertCustomSource(dshHome, {
+        path: rawPath,
+        kind,
+        enabled,
+        ...(label ? { label } : {}),
+        ...(signal ? { signal } : {}),
+      })
+      return {
+        ok: true,
+        entry,
+        schemaVersion: updated.schemaVersion,
+        sources: updated.sources,
+        dirs: updated.sources.filter((s) => s.kind === 'directory'),
+        preferences: updated.preferences,
+      }
+    }
+    if (action === 'remove-source') {
+      const explicitKind = body.kind === 'mcp-file' || body.kind === 'directory' ? kind : undefined
+      const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, explicitKind)
+      return {
+        ok: true,
+        ...(removed ? { removed } : {}),
+        schemaVersion: updated.schemaVersion,
+        sources: updated.sources,
+        dirs: updated.sources.filter((s) => s.kind === 'directory'),
+        preferences: updated.preferences,
+      }
+    }
+    if (action === 'toggle-source') {
+      const enabled = body.enabled !== false
+      const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, {
+        kind,
+        ...(label ? { label } : {}),
+      })
+      return {
+        ok: true,
+        schemaVersion: updated.schemaVersion,
+        sources: updated.sources,
+        dirs: updated.sources.filter((s) => s.kind === 'directory'),
+        preferences: updated.preferences,
+      }
+    }
+    if (action === 'update-preferences') {
+      const rawPrefs = body.preferences && typeof body.preferences === 'object' && !Array.isArray(body.preferences)
+        ? (body.preferences as Partial<ImportUserPreferences>)
+        : {}
+      const updated = await updateImportPreferences(dshHome, rawPrefs)
+      return {
+        ok: true,
+        schemaVersion: updated.schemaVersion,
+        sources: updated.sources,
+        dirs: updated.sources.filter((s) => s.kind === 'directory'),
+        preferences: updated.preferences,
+      }
+    }
+    throw new HttpBodyError(400, `Unsupported import config action: ${action}`)
   }
 
   const resolveMcpHostServices = (sourceCtx?: CordisHostContext): McpHostServices => {
@@ -916,13 +1054,14 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     }
   }
 
-  const handleSkillsScan = async (body: Record<string, unknown>) => {
+  const handleSkillsScan = async (body: Record<string, unknown>, signal?: AbortSignal) => {
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
       : undefined
     const res = await skillManager.scan({
       dshHome,
       ...(customDir ? { customDir } : {}),
+      ...(signal ? { signal } : {}),
     })
     return { ok: true, ...res }
   }
@@ -952,14 +1091,19 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     return { ok: true, ...res }
   }
 
-  const handleMcpScan = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext) => {
+  const handleMcpScan = async (body: Record<string, unknown>, sourceCtx?: CordisHostContext, signal?: AbortSignal) => {
     const customDir = typeof body.customDir === 'string' && body.customDir.trim().length > 0
       ? body.customDir.trim()
+      : undefined
+    const customFile = typeof body.customFile === 'string' && body.customFile.trim().length > 0
+      ? body.customFile.trim()
       : undefined
     const res = await mcpImportManager.scan({
       dshHome,
       hostServices: resolveMcpHostServices(sourceCtx),
       ...(customDir ? { customDir } : {}),
+      ...(customFile ? { customFile } : {}),
+      ...(signal ? { signal } : {}),
     })
     return { ok: true, ...res }
   }
@@ -1014,14 +1158,39 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
     const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : 'add'
     const rawPath = typeof body.path === 'string' ? body.path : ''
     const label = typeof body.label === 'string' ? body.label : undefined
+    const kind: CustomSourceKind = body.kind === 'mcp-file' ? 'mcp-file' : 'directory'
+    if (kind === 'mcp-file') {
+      if (action === 'remove' || action === 'delete') {
+        const { config: updated, removed } = await removeCustomSource(dshHome, rawPath, 'mcp-file')
+        return { ok: true, ...(removed ? { removed } : {}), dirs: updated.sources.filter((s) => s.kind === 'directory'), sources: updated.sources }
+      }
+      if (action === 'toggle' || action === 'set-enabled') {
+        const enabled = body.enabled !== false
+        const updated = await setCustomSourceEnabled(dshHome, rawPath, enabled, { kind: 'mcp-file', ...(label ? { label } : {}) })
+        return { ok: true, dirs: updated.sources.filter((s) => s.kind === 'directory'), sources: updated.sources }
+      }
+      if (action === 'add' || action === 'upsert') {
+        const enabled = body.enabled !== false
+        const { config: updated, entry } = await upsertCustomSource(dshHome, {
+          path: rawPath,
+          kind: 'mcp-file',
+          enabled,
+          ...(label ? { label } : {}),
+        })
+        return { ok: true, entry, dirs: updated.sources.filter((s) => s.kind === 'directory'), sources: updated.sources }
+      }
+      throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
+    }
     if (action === 'remove' || action === 'delete') {
       const updated = await removeSavedDir(dshHome, rawPath)
-      return { ok: true, dirs: updated.dirs }
+      const cfg = await loadImportConfig(dshHome)
+      return { ok: true, dirs: updated.dirs, sources: cfg.sources }
     }
     if (action === 'toggle' || action === 'set-enabled') {
       const enabled = body.enabled !== false
       const updated = await setSavedDirEnabled(dshHome, rawPath, enabled, label)
-      return { ok: true, dirs: updated.dirs }
+      const cfg = await loadImportConfig(dshHome)
+      return { ok: true, dirs: updated.dirs, sources: cfg.sources }
     }
     if (action === 'add' || action === 'upsert') {
       const enabled = body.enabled !== false
@@ -1030,7 +1199,8 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
         enabled,
         ...(label ? { label } : {}),
       })
-      return { ok: true, dirs: updated.dirs }
+      const cfg = await loadImportConfig(dshHome)
+      return { ok: true, dirs: updated.dirs, sources: cfg.sources }
     }
     throw new HttpBodyError(400, `Unsupported saved-dirs action: ${action}`)
   }
@@ -1152,6 +1322,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 200, await handleGetSavedDirs())
             return
           }
+          if (req.method === 'GET' && pathname === API_CONFIG_PATH) {
+            sendJson(res, 200, await handleGetConfig())
+            return
+          }
           if (req.method === 'GET' && pathname === API_SCAN_PROGRESS_PATH) {
             const scanId = parsedUrl.searchParams.get('scanId') ?? undefined
             sendJson(res, 200, handleGetScanProgress(scanId))
@@ -1162,18 +1336,21 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             return
           }
           const body = await readJsonBody(req, MAX_API_BODY_BYTES, bodyReadTimeoutMs)
-          if (pathname === API_SCAN_PATH) {
+          const runWithClientAbort = async <T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> => {
             const reqAbort = new AbortController()
             const onResClose = (): void => {
               if (!res.writableEnded) reqAbort.abort()
             }
             if (typeof res.on === 'function') res.on('close', onResClose)
             try {
-              sendJson(res, 200, await handleScan(body, wsCtx, reqAbort.signal))
+              return await fn(reqAbort.signal)
             } finally {
               if (typeof res.off === 'function') res.off('close', onResClose)
               else if (typeof res.removeListener === 'function') res.removeListener('close', onResClose)
             }
+          }
+          if (pathname === API_SCAN_PATH) {
+            sendJson(res, 200, await runWithClientAbort((sig) => handleScan(body, wsCtx, sig)))
             return
           }
           if (pathname === API_SCAN_CANCEL_PATH) {
@@ -1188,8 +1365,12 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             sendJson(res, 200, await handleMutateSavedDirs(body))
             return
           }
+          if (pathname === API_CONFIG_PATH) {
+            sendJson(res, 200, await runWithClientAbort((sig) => handleMutateConfig(body, sig)))
+            return
+          }
           if (pathname === API_SKILLS_SCAN_PATH) {
-            sendJson(res, 200, await handleSkillsScan(body))
+            sendJson(res, 200, await runWithClientAbort((sig) => handleSkillsScan(body, sig)))
             return
           }
           if (pathname === API_SKILLS_IMPORT_PATH) {
@@ -1197,7 +1378,7 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
             return
           }
           if (pathname === API_MCP_SCAN_PATH) {
-            sendJson(res, 200, await handleMcpScan(body, wsCtx))
+            sendJson(res, 200, await runWithClientAbort((sig) => handleMcpScan(body, wsCtx, sig)))
             return
           }
           if (pathname === API_MCP_IMPORT_PATH) {
@@ -1350,8 +1531,10 @@ export function apply(ctx: CordisHostContext, config: SessionImportPluginConfig 
 
       registerLegacy('GET', `${API_PREFIX_PATH}/health`, async () => ({ ok: true, plugin: name }), false)
       registerLegacy('GET', API_SAVED_DIRS_PATH, async () => await handleGetSavedDirs(), false)
+      registerLegacy('GET', API_CONFIG_PATH, async () => await handleGetConfig(), false)
       registerLegacy('GET', API_SCAN_PROGRESS_PATH, async () => handleGetScanProgress(), false)
       registerLegacy('POST', API_SAVED_DIRS_PATH, (body) => handleMutateSavedDirs(body))
+      registerLegacy('POST', API_CONFIG_PATH, (body) => handleMutateConfig(body))
       registerLegacy('POST', API_SCAN_PATH, (body) => handleScan(body, ctx))
       registerLegacy('POST', API_SCAN_CANCEL_PATH, async (body) => handleCancelScan(body))
       registerLegacy('POST', API_IMPORT_PATH, (body) => handleImport(body, ctx))

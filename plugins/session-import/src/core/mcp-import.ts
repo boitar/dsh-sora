@@ -31,12 +31,17 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { dedupExistingRealDirs, listOmpProfileDirs } from './discovery.ts'
 import { parseJsonc, parseTomlMcp } from './parsers.ts'
-import { loadSavedDirs } from './saved-dirs.ts'
+import { loadImportConfig } from './saved-dirs.ts'
 import {
+  DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
   SecurityError,
+  assertSafeMcpConfigFile,
   assertSafeScanRoot,
   getEnvCaseInsensitive,
+  isUncPath,
+  normalizeUserPath,
   readFileBounded,
+  runWithTimeoutAndAbort,
   withPathLock,
 } from './security.ts'
 import { normalizePathForCompare } from './workspace-match.ts'
@@ -138,6 +143,16 @@ export interface McpHostServices {
   readonly mcpManager?: DshMcpManagerLike
 }
 
+export interface McpSourceOccurrence {
+  readonly itemId: string
+  readonly source: McpSourceId
+  readonly sourceFile: string
+  readonly rawName: string
+  readonly transport: McpTransportKind
+  readonly status: 'new' | 'conflict' | 'reserved' | 'blocked'
+  readonly sourceDisabled: boolean
+}
+
 export interface ScannedMcpItem {
   readonly itemId: string
   readonly source: McpSourceId
@@ -154,6 +169,10 @@ export interface ScannedMcpItem {
   readonly missingEnvVars: readonly string[]
   readonly unsupportedTemplates: readonly string[]
   readonly credentialRefs: readonly string[]
+  /** Number of scanned sources sharing this normalized `targetName` (`>= 1`). */
+  readonly duplicateCount: number
+  /** All occurrences sharing this `targetName` (contains zero plaintext secrets). */
+  readonly mergedSources: readonly McpSourceOccurrence[]
   readonly preview: {
     readonly command?: string
     readonly args?: readonly string[]
@@ -1082,6 +1101,7 @@ function parseGenericMcpServerMap(
   const entries: RawExternalMcpEntry[] = []
 
   for (const [rawName, val] of Object.entries(serversMap as Record<string, unknown>)) {
+    if (rawName === '__proto__' || rawName === 'constructor' || rawName === 'prototype') continue
     if (!val || typeof val !== 'object' || Array.isArray(val)) continue
     const rec = val as Record<string, unknown>
 
@@ -1147,7 +1167,7 @@ function parseGenericMcpServerMap(
 
 async function readExistingConfigFile(filePath: string): Promise<string | undefined> {
   try {
-    const abs = resolve(filePath)
+    const abs = isUncPath(filePath) ? filePath : resolve(filePath)
     const lst = await lstat(abs)
     if (lst.isSymbolicLink() || !lst.isFile()) return undefined
     const buf = await readFileBounded(abs, MAX_MCP_CONFIG_BYTES)
@@ -1318,6 +1338,10 @@ export interface ScanMcpOptions {
   readonly homeDir?: string
   readonly env?: Readonly<Record<string, string | undefined>>
   readonly customDir?: string
+  /** Explicit user-selected or user-entered single MCP `.json` file path. */
+  readonly customFile?: string
+  readonly signal?: AbortSignal
+  readonly networkProbeTimeoutMs?: number
   readonly hostServices?: McpHostServices
 }
 
@@ -1380,18 +1404,69 @@ export class McpImportManager {
 
     const rawEntries: RawExternalMcpEntry[] = []
     const seenConfigFiles = new Set<string>()
+    const probeTimeoutMs = options.networkProbeTimeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
+
+    const inspectNonSymlinkConfigFile = async (
+      source: McpSourceId,
+      filePath: string,
+      isExplicit: boolean,
+    ): Promise<string | undefined> => {
+      if (options.signal?.aborted) return undefined
+      const absPath = isUncPath(filePath) ? filePath : resolve(filePath)
+      let lst
+      try {
+        lst = await runWithTimeoutAndAbort(
+          () => lstat(absPath),
+          {
+            timeoutMs: probeTimeoutMs,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Inspect MCP config (${absPath})`,
+          },
+        )
+      } catch (err) {
+        if (err instanceof SecurityError && err.code === 'NETWORK_TIMEOUT') {
+          warnings.push({ source, path: absPath, message: err.message })
+        }
+        return undefined
+      }
+      // CRITICAL: Check lstat().isSymbolicLink() BEFORE calling realpath() so symlinks
+      // on the original config path are always detected and refused.
+      if (lst.isSymbolicLink()) {
+        warnings.push({
+          source,
+          path: absPath,
+          message: `Refused symlink MCP config file: ${absPath}`,
+        })
+        return undefined
+      }
+      if (!lst.isFile()) return undefined
+
+      try {
+        const real = await runWithTimeoutAndAbort(
+          () => realpath(absPath),
+          {
+            timeoutMs: probeTimeoutMs,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Resolve MCP config (${absPath})`,
+          },
+        )
+        return normalizeUserPath(real, { allowUnc: isExplicit, rejectTraversal: isExplicit })
+      } catch (err) {
+        if (err instanceof SecurityError) {
+          warnings.push({ source, path: absPath, message: err.message })
+        }
+        return undefined
+      }
+    }
 
     const loadJsonConfig = async (
       source: McpSourceId,
       filePath: string,
       extractor: (parsed: Record<string, unknown>, realFile: string) => RawExternalMcpEntry[],
+      isExplicit = false,
     ): Promise<void> => {
-      let realFile: string
-      try {
-        realFile = await realpath(resolve(filePath))
-      } catch {
-        return
-      }
+      const realFile = await inspectNonSymlinkConfigFile(source, filePath, isExplicit)
+      if (!realFile) return
       const key = `${source}:${normalizePathForCompare(realFile)}`
       if (seenConfigFiles.has(key)) return
       seenConfigFiles.add(key)
@@ -1416,13 +1491,10 @@ export class McpImportManager {
       source: McpSourceId,
       filePath: string,
       extractor: (parsed: Record<string, unknown>, realFile: string) => RawExternalMcpEntry[],
+      isExplicit = false,
     ): Promise<void> => {
-      let realFile: string
-      try {
-        realFile = await realpath(resolve(filePath))
-      } catch {
-        return
-      }
+      const realFile = await inspectNonSymlinkConfigFile(source, filePath, isExplicit)
+      if (!realFile) return
       const key = `${source}:${normalizePathForCompare(realFile)}`
       if (seenConfigFiles.has(key)) return
       seenConfigFiles.add(key)
@@ -1462,26 +1534,80 @@ export class McpImportManager {
     const extractOpenCodeMcp = (parsed: Record<string, unknown>, realFile: string) =>
       parseGenericMcpServerMap('opencode', realFile, parsed.mcp ?? parsed.mcpServers)
 
+    const extractCustomMcpJson = (parsed: Record<string, unknown>, realFile: string): RawExternalMcpEntry[] => {
+      const disabled = new Set(toStringArray(parsed.disabledServers))
+      const out: RawExternalMcpEntry[] = []
+      const seenRaw = new Set<string>()
+      const pushUnique = (entries: RawExternalMcpEntry[]) => {
+        for (const entry of entries) {
+          const k = `${entry.rawName}:${entry.transport}:${entry.command ?? ''}:${entry.url ?? ''}`
+          if (seenRaw.has(k)) continue
+          seenRaw.add(k)
+          out.push({ ...entry, source: 'custom' })
+        }
+      }
+      if (parsed.mcpServers) pushUnique(parseGenericMcpServerMap('custom', realFile, parsed.mcpServers, disabled))
+      if (parsed.servers) pushUnique(parseGenericMcpServerMap('custom', realFile, parsed.servers, disabled))
+      if (parsed.mcp) pushUnique(parseGenericMcpServerMap('custom', realFile, parsed.mcp, disabled))
+      if (parsed.projects && typeof parsed.projects === 'object' && !Array.isArray(parsed.projects)) {
+        for (const projVal of Object.values(parsed.projects as Record<string, unknown>)) {
+          if (projVal && typeof projVal === 'object' && !Array.isArray(projVal)) {
+            pushUnique(parseGenericMcpServerMap('custom', realFile, (projVal as Record<string, unknown>).mcpServers, disabled))
+          }
+        }
+      }
+      return out
+    }
+
     const extractCodexToml = (parsed: Record<string, unknown>, realFile: string) =>
       parseGenericMcpServerMap('codex', realFile, parsed.mcp_servers)
 
-    if (options.customDir) {
-      const safeCustom = await assertSafeScanRoot(options.customDir)
+    if (options.customFile) {
+      const safeFile = await assertSafeMcpConfigFile(options.customFile, {
+        allowUnc: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs: probeTimeoutMs,
+        maxBytes: MAX_MCP_CONFIG_BYTES,
+      })
+      const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES)
+      let parsed: unknown
+      try {
+        parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
+      } catch (err) {
+        throw new SecurityError(
+          'INVALID_MCP_JSON',
+          `Invalid JSON in MCP config file: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new SecurityError('INVALID_MCP_JSON', 'MCP config JSON root must be an object')
+      }
+      rawEntries.push(...extractCustomMcpJson(parsed as Record<string, unknown>, safeFile.canonicalPath))
+    } else if (options.customDir) {
+      const safeCustom = await assertSafeScanRoot(options.customDir, {
+        allowUnc: true,
+        rejectTraversal: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        timeoutMs: probeTimeoutMs,
+      })
       await loadJsonConfig('custom', join(safeCustom, '.claude.json'), (p, f) =>
         extractClaudeJson(p, f).map((e) => ({ ...e, source: 'custom' })),
+        true,
       )
-      await loadJsonConfig('custom', join(safeCustom, 'mcp.json'), extractPiStyleMcpJson('custom'))
-      await loadJsonConfig('custom', join(safeCustom, 'mcp_config.json'), extractPiStyleMcpJson('custom'))
+      await loadJsonConfig('custom', join(safeCustom, 'mcp.json'), extractPiStyleMcpJson('custom'), true)
+      await loadJsonConfig('custom', join(safeCustom, 'mcp_config.json'), extractPiStyleMcpJson('custom'), true)
       await loadJsonConfig('custom', join(safeCustom, 'opencode.json'), (p, f) =>
         extractOpenCodeMcp(p, f).map((e) => ({ ...e, source: 'custom' })),
+        true,
       )
       await loadJsonConfig('custom', join(safeCustom, 'opencode.jsonc'), (p, f) =>
         extractOpenCodeMcp(p, f).map((e) => ({ ...e, source: 'custom' })),
+        true,
       )
       await loadTomlConfig('custom', join(safeCustom, 'config.toml'), (p, f) => [
         ...parseGenericMcpServerMap('custom', f, p.mcp_servers),
         ...parseGenericMcpServerMap('custom', f, p.mcp),
-      ])
+      ], true)
     } else {
       // 1. Claude Code
       await loadJsonConfig('claude-code', join(homeDir, '.claude.json'), extractClaudeJson)
@@ -1541,12 +1667,55 @@ export class McpImportManager {
       await loadJsonConfig('antigravity', join(homeDir, '.gemini', 'config', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
       await loadJsonConfig('antigravity', join(homeDir, '.gemini', 'antigravity', 'mcp_config.json'), extractPiStyleMcpJson('antigravity'))
 
-      // Also check enabled L3 saved directories for MCP config files
-      const saved = await loadSavedDirs(dshHome)
-      const enabledSaved = await dedupExistingRealDirs(saved.dirs.filter((d) => d.enabled).map((d) => d.path))
-      for (const sd of enabledSaved) {
-        await loadJsonConfig('custom', join(sd, 'mcp.json'), extractPiStyleMcpJson('custom'))
-        await loadJsonConfig('custom', join(sd, 'mcp_config.json'), extractPiStyleMcpJson('custom'))
+      // 9. Persisted L3 custom sources from `$DSH_HOME/import.json` (both directories and single MCP `.json` files)
+      const importCfg = await loadImportConfig(dshHome)
+      const enabledCustomDirs = await dedupExistingRealDirs(
+        importCfg.sources.filter((s) => s.enabled && s.kind === 'directory').map((s) => s.canonicalPath),
+        {
+          allowUnc: true,
+          ...(options.signal ? { signal: options.signal } : {}),
+          timeoutMs: probeTimeoutMs,
+          onError: (rawPath, err) => {
+            warnings.push({
+              source: 'custom',
+              path: rawPath,
+              message: err instanceof Error ? err.message : String(err),
+            })
+          },
+        },
+      )
+      for (const sd of enabledCustomDirs) {
+        await loadJsonConfig('custom', join(sd, 'mcp.json'), extractPiStyleMcpJson('custom'), true)
+        await loadJsonConfig('custom', join(sd, 'mcp_config.json'), extractPiStyleMcpJson('custom'), true)
+        await loadJsonConfig('custom', join(sd, '.claude.json'), (p, f) =>
+          extractClaudeJson(p, f).map((e) => ({ ...e, source: 'custom' })),
+          true,
+        )
+      }
+      for (const customFileSource of importCfg.sources.filter((s) => s.enabled && s.kind === 'mcp-file')) {
+        if (options.signal?.aborted) break
+        try {
+          const safeFile = await assertSafeMcpConfigFile(customFileSource.canonicalPath, {
+            allowUnc: true,
+            ...(options.signal ? { signal: options.signal } : {}),
+            timeoutMs: probeTimeoutMs,
+            maxBytes: MAX_MCP_CONFIG_BYTES,
+          })
+          const key = `custom:${normalizePathForCompare(safeFile.canonicalPath)}`
+          if (seenConfigFiles.has(key)) continue
+          seenConfigFiles.add(key)
+          const buf = await readFileBounded(safeFile.canonicalPath, MAX_MCP_CONFIG_BYTES)
+          const parsed = parseJsonc<Record<string, unknown>>(buf.toString('utf8'))
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            rawEntries.push(...extractCustomMcpJson(parsed, safeFile.canonicalPath))
+          }
+        } catch (err) {
+          warnings.push({
+            source: 'custom',
+            path: customFileSource.displayPath,
+            message: err instanceof Error ? err.message : String(err),
+          })
+        }
       }
     }
 
@@ -1631,6 +1800,16 @@ export class McpImportManager {
       const defaultEnabled = raw.transport === 'stdio' || legacySse ? false : !raw.sourceDisabled
       const defaultSelected = !legacySse && status === 'new' && !raw.sourceDisabled
 
+      const selfOccurrence: McpSourceOccurrence = {
+        itemId,
+        source: raw.source,
+        sourceFile: raw.sourceFile,
+        rawName: raw.rawName,
+        transport: raw.transport,
+        status,
+        sourceDisabled: raw.sourceDisabled,
+      }
+
       itemsMap.set(itemId, {
         itemId,
         source: raw.source,
@@ -1647,9 +1826,66 @@ export class McpImportManager {
         missingEnvVars,
         unsupportedTemplates,
         credentialRefs: Object.keys(tracker.secretsByRef).sort(),
+        duplicateCount: 1,
+        mergedSources: [selfOccurrence],
         preview,
         secretsByRef: tracker.secretsByRef,
       })
+    }
+
+    // Merge duplicate MCP entries sharing the same normalized `targetName` across sources (`×n`),
+    // while keeping every occurrence's `itemId` addressable in the server-side scan cache.
+    const sourceRank: Readonly<Record<McpSourceId, number>> = {
+      'custom': 0,
+      'claude-code': 1,
+      'codex': 2,
+      'cursor': 3,
+      'opencode': 4,
+      'pi': 5,
+      'pi-desktop': 6,
+      'omp': 7,
+      'antigravity': 8,
+    }
+    const groupedByName = new Map<string, InternalMcpCandidate[]>()
+    for (const candidate of itemsMap.values()) {
+      const list = groupedByName.get(candidate.targetName) ?? []
+      list.push(candidate)
+      groupedByName.set(candidate.targetName, list)
+    }
+
+    const mergedPublicItems: ScannedMcpItem[] = []
+    for (const group of groupedByName.values()) {
+      group.sort((a, b) => {
+        const aBlocked = a.status === 'blocked' ? 1 : 0
+        const bBlocked = b.status === 'blocked' ? 1 : 0
+        if (aBlocked !== bBlocked) return aBlocked - bBlocked
+        const aSse = a.legacySse ? 1 : 0
+        const bSse = b.legacySse ? 1 : 0
+        if (aSse !== bSse) return aSse - bSse
+        const aDis = a.sourceDisabled ? 1 : 0
+        const bDis = b.sourceDisabled ? 1 : 0
+        if (aDis !== bDis) return aDis - bDis
+        return (sourceRank[a.source] ?? 99) - (sourceRank[b.source] ?? 99)
+          || a.sourceFile.localeCompare(b.sourceFile)
+      })
+      const primary = group[0]!
+      const occurrences: McpSourceOccurrence[] = group.map((g) => ({
+        itemId: g.itemId,
+        source: g.source,
+        sourceFile: g.sourceFile,
+        rawName: g.rawName,
+        transport: g.transport,
+        status: g.status,
+        sourceDisabled: g.sourceDisabled,
+      }))
+      const updatedPrimary: InternalMcpCandidate = {
+        ...primary,
+        duplicateCount: occurrences.length,
+        mergedSources: occurrences,
+      }
+      itemsMap.set(primary.itemId, updatedPrimary)
+      const { secretsByRef: _secrets, ...pub } = updatedPrimary
+      mergedPublicItems.push(pub)
     }
 
     const scanId = randomUUID()
@@ -1660,11 +1896,9 @@ export class McpImportManager {
     })
 
     // Strictly strip `secretsByRef` from public scan response (ZERO plaintext secrets to frontend!).
-    const publicItems: ScannedMcpItem[] = [...itemsMap.values()]
-      .map(({ secretsByRef: _secrets, ...pub }) => pub)
-      .sort((a, b) => a.targetName.localeCompare(b.targetName) || a.source.localeCompare(b.source))
+    mergedPublicItems.sort((a, b) => a.targetName.localeCompare(b.targetName) || a.source.localeCompare(b.source))
 
-    return { scanId, items: publicItems, warnings }
+    return { scanId, items: mergedPublicItems, warnings }
   }
 
   async importServers(options: ImportMcpOptions): Promise<McpImportBatchResult> {

@@ -193,6 +193,7 @@ func TestProxyCookieExchangeSSEWebSocketAndSecurityGuards(t *testing.T) {
 
 	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/pick-directory", strings.NewReader(`{"title":"Select"}`))
 	pickReq.Header.Set("Content-Type", "application/json")
+	pickReq.Header.Set(BridgeHeaderName, "1")
 	pickReq.Header.Set(CSRFHeaderName, srv.CSRFToken())
 	pickResp, err := http.DefaultClient.Do(pickReq)
 	if err != nil {
@@ -550,6 +551,7 @@ func TestBridgeConfigCSRFBootstrapAndGuards(t *testing.T) {
 	// 6. Bootstrapped CSRF token unlocks POST /__dsh_sora/api/pick-directory.
 	pickReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/pick-directory", strings.NewReader(`{"title":"Import"}`))
 	pickReq.Header.Set("Content-Type", "application/json")
+	pickReq.Header.Set(BridgeHeaderName, "1")
 	pickReq.Header.Set(CSRFHeaderName, cfgBody.CSRFToken)
 	pickResp, err := http.DefaultClient.Do(pickReq)
 	if err != nil {
@@ -851,5 +853,279 @@ func TestFilterFixedDrivesAndBridgeConfigContract(t *testing.T) {
 	_, _ = rawBuf.ReadFrom(resp2.Body)
 	if !strings.Contains(rawBuf.String(), `"fixedDrives":[]`) {
 		t.Fatalf("expected non-null empty JSON array for fixedDrives on non-Windows, got: %s", rawBuf.String())
+	}
+}
+
+func TestPickFileAndUnifiedPickerBridgeHardening(t *testing.T) {
+	backend := newMockDSHBackend(t)
+	defer backend.Close()
+
+	cfg, _ := config.Defaults()
+	cfg.DSHHome = t.TempDir()
+
+	var (
+		mu              sync.Mutex
+		lastSpec        PickFileSpec
+		dirHandler      func(ctx context.Context, title string) (string, error)
+		fileHandler     func(ctx context.Context, spec PickFileSpec) (string, error)
+	)
+	dirHandler = func(ctx context.Context, title string) (string, error) {
+		return "/tmp/picked-dir", nil
+	}
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) {
+		mu.Lock()
+		lastSpec = spec
+		mu.Unlock()
+		return "/tmp/mcp_config.json", nil
+	}
+
+	srv, err := Start(context.Background(), Options{
+		AppConfig:  cfg,
+		BackendURL: backend.URL,
+		TokenURL:   backend.URL + "/?token=boot-token-abc123",
+		PickDirectory: func(ctx context.Context, title string) (string, error) {
+			mu.Lock()
+			h := dirHandler
+			mu.Unlock()
+			return h(ctx, title)
+		},
+		PickFile: func(ctx context.Context, spec PickFileSpec) (string, error) {
+			mu.Lock()
+			h := fileHandler
+			mu.Unlock()
+			return h(ctx, spec)
+		},
+	})
+	if err != nil {
+		t.Fatalf("proxy.Start() error = %v", err)
+	}
+	defer srv.Close(context.Background())
+
+	doReq := func(ctx context.Context, method, path, body string, withBridge, withCSRF bool) (*http.Response, map[string]any) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, srv.BaseURL()+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if withBridge {
+			req.Header.Set(BridgeHeaderName, "1")
+		}
+		if withCSRF {
+			req.Header.Set(CSRFHeaderName, srv.CSRFToken())
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		var decoded map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&decoded)
+		return resp, decoded
+	}
+
+	// 1. bridge-config exposes capabilities.pickFile: true
+	cfgReq, _ := http.NewRequest(http.MethodGet, srv.BaseURL()+"/__dsh_sora/api/bridge-config", nil)
+	cfgReq.Header.Set(BridgeHeaderName, "1")
+	cfgResp, err := http.DefaultClient.Do(cfgReq)
+	if err != nil {
+		t.Fatalf("GET bridge-config: %v", err)
+	}
+	var cfgPayload struct {
+		OK           bool            `json:"ok"`
+		Capabilities map[string]bool `json:"capabilities"`
+	}
+	if err := json.NewDecoder(cfgResp.Body).Decode(&cfgPayload); err != nil {
+		cfgResp.Body.Close()
+		t.Fatalf("decode bridge-config: %v", err)
+	}
+	cfgResp.Body.Close()
+	if cfgResp.StatusCode != http.StatusOK || !cfgPayload.Capabilities["pickFile"] || !cfgPayload.Capabilities["pickDirectory"] {
+		t.Fatalf("expected pickFile & pickDirectory true in bridge-config, got %+v", cfgPayload)
+	}
+
+	// 2. Auth guards on BOTH pick-directory and pick-file: require X-DSH-Sora-Bridge: 1 AND X-DSH-Sora-CSRF
+	for _, ep := range []struct {
+		path string
+		body string
+	}{
+		{"/__dsh_sora/api/pick-directory", `{"title":"Dir"}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`},
+	} {
+		if resp, _ := doReq(context.Background(), http.MethodPost, ep.path, ep.body, false, true); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s missing Bridge header = %d, want 403", ep.path, resp.StatusCode)
+		}
+		if resp, _ := doReq(context.Background(), http.MethodPost, ep.path, ep.body, true, false); resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s missing CSRF header = %d, want 403", ep.path, resp.StatusCode)
+		}
+		wrongReq, _ := http.NewRequest(http.MethodPost, srv.BaseURL()+ep.path, strings.NewReader(ep.body))
+		wrongReq.Header.Set(BridgeHeaderName, "1")
+		wrongReq.Header.Set(CSRFHeaderName, "wrong-token")
+		wrongResp, err := http.DefaultClient.Do(wrongReq)
+		if err != nil {
+			t.Fatalf("%s wrong CSRF request error: %v", ep.path, err)
+		}
+		wrongResp.Body.Close()
+		if wrongResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s wrong CSRF = %d, want 403", ep.path, wrongResp.StatusCode)
+		}
+	}
+
+	// 3. Strict JSON validation + allowlisted purpose on pick-file & pick-directory
+	badPayloads := []struct {
+		path string
+		body string
+	}{
+		{"/__dsh_sora/api/pick-file", `{}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":""}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"arbitrary-file"}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json","title":"Evil","filters":["*"]}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json","path":"/etc/passwd"}`},
+		{"/__dsh_sora/api/pick-file", `{bad json`},
+		{"/__dsh_sora/api/pick-file", `null`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}{"extra":1}`},
+		{"/__dsh_sora/api/pick-file", `{"purpose":"` + strings.Repeat("a", 5000) + `"}`},
+		{"/__dsh_sora/api/pick-directory", `{bad json`},
+		{"/__dsh_sora/api/pick-directory", `{"title":"Ok","extraField":true}`},
+		{"/__dsh_sora/api/pick-directory", `{"title":"` + strings.Repeat("x", 5000) + `"}`},
+		{"/__dsh_sora/api/pick-directory", `{"title":"bad\ntitle"}`},
+	}
+	for _, tc := range badPayloads {
+		resp, _ := doReq(context.Background(), http.MethodPost, tc.path, tc.body, true, true)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s payload %q status = %d, want 400", tc.path, tc.body[:min(len(tc.body), 48)], resp.StatusCode)
+		}
+	}
+
+	// 4. Valid pick-file with purpose="mcp-json" uses server-owned title & json filter
+	okResp, okBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if okResp.StatusCode != http.StatusOK || okBody["ok"] != true || okBody["path"] != "/tmp/mcp_config.json" || okBody["cancelled"] != false {
+		t.Fatalf("unexpected pick-file response: status=%d body=%+v", okResp.StatusCode, okBody)
+	}
+	mu.Lock()
+	gotSpec := lastSpec
+	mu.Unlock()
+	if gotSpec.Purpose != PickFilePurposeMCPJSON || len(gotSpec.Extensions) != 1 || gotSpec.Extensions[0] != "json" || gotSpec.Title == "" {
+		t.Fatalf("unexpected server-mapped PickFileSpec: %+v", gotSpec)
+	}
+
+	// 5. User-cancelled dialog returns clean 200 { ok: true, cancelled: true, canceled: true } (not 500)
+	mu.Lock()
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return "", nil }
+	mu.Unlock()
+	cancelResp, cancelBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if cancelResp.StatusCode != http.StatusOK || cancelBody["ok"] != true || cancelBody["cancelled"] != true || cancelBody["canceled"] != true {
+		t.Fatalf("empty cancel response mismatch: status=%d body=%+v", cancelResp.StatusCode, cancelBody)
+	}
+	mu.Lock()
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return "", ErrDialogCancelled }
+	mu.Unlock()
+	cancelResp2, cancelBody2 := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if cancelResp2.StatusCode != http.StatusOK || cancelBody2["ok"] != true || cancelBody2["cancelled"] != true {
+		t.Fatalf("ErrDialogCancelled response mismatch: status=%d body=%+v", cancelResp2.StatusCode, cancelBody2)
+	}
+
+	// 6. Single-concurrency dialog mutex: concurrent pick-directory and pick-file get 409 Conflict
+	entered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	mu.Lock()
+	dirHandler = func(ctx context.Context, title string) (string, error) {
+		close(entered)
+		<-releaseFirst
+		return "/tmp/first-dir", nil
+	}
+	mu.Unlock()
+
+	firstDone := make(chan int, 1)
+	go func() {
+		r, b := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-directory", `{"title":"First"}`, true, true)
+		if b["path"] != "/tmp/first-dir" {
+			t.Errorf("first picker path = %v, want /tmp/first-dir", b["path"])
+		}
+		firstDone <- r.StatusCode
+	}()
+
+	<-entered
+	conflictDirResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-directory", `{"title":"Second"}`, true, true)
+	if conflictDirResp.StatusCode != http.StatusConflict {
+		t.Fatalf("concurrent pick-directory status = %d, want 409", conflictDirResp.StatusCode)
+	}
+	conflictFileResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if conflictFileResp.StatusCode != http.StatusConflict {
+		t.Fatalf("concurrent pick-file while dir open status = %d, want 409", conflictFileResp.StatusCode)
+	}
+	close(releaseFirst)
+	if code := <-firstDone; code != http.StatusOK {
+		t.Fatalf("first picker status = %d, want 200", code)
+	}
+
+	// 7. Client request cancellation (r.Context().Done()): discards late result & releases mutex cleanly
+	cancelEntered := make(chan struct{})
+	lateFinish := make(chan struct{})
+	lateReturned := make(chan struct{})
+	mu.Lock()
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) {
+		close(cancelEntered)
+		<-lateFinish
+		defer close(lateReturned)
+		return "/tmp/late.json", nil
+	}
+	mu.Unlock()
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	clientReq, _ := http.NewRequestWithContext(reqCtx, http.MethodPost, srv.BaseURL()+"/__dsh_sora/api/pick-file", strings.NewReader(`{"purpose":"mcp-json"}`))
+	clientReq.Header.Set("Content-Type", "application/json")
+	clientReq.Header.Set(BridgeHeaderName, "1")
+	clientReq.Header.Set(CSRFHeaderName, srv.CSRFToken())
+	reqErrCh := make(chan error, 1)
+	go func() {
+		r, err := http.DefaultClient.Do(clientReq)
+		if r != nil {
+			r.Body.Close()
+		}
+		reqErrCh <- err
+	}()
+
+	<-cancelEntered
+	cancelReq()
+	if err := <-reqErrCh; err == nil {
+		t.Fatalf("expected cancelled client request to return error")
+	}
+	// Release the underlying OS dialog and verify mutex is freed cleanly with zero deadlock
+	close(lateFinish)
+	<-lateReturned
+	time.Sleep(15 * time.Millisecond)
+
+	mu.Lock()
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return "/tmp/recovered.json", nil }
+	mu.Unlock()
+	afterCancelResp, afterCancelBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if afterCancelResp.StatusCode != http.StatusOK || afterCancelBody["path"] != "/tmp/recovered.json" {
+		t.Fatalf("picker after client cancel failed (possible mutex leak): status=%d body=%+v", afterCancelResp.StatusCode, afterCancelBody)
+	}
+
+	// 8. Picker panic releases mutex cleanly (never deadlocks subsequent requests)
+	mu.Lock()
+	dirHandler = func(ctx context.Context, title string) (string, error) { panic("dialog boom") }
+	mu.Unlock()
+	panicResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-directory", `{"title":"Boom"}`, true, true)
+	if panicResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("panicking picker status = %d, want 500", panicResp.StatusCode)
+	}
+	mu.Lock()
+	dirHandler = func(ctx context.Context, title string) (string, error) { return "/tmp/after-panic", nil }
+	mu.Unlock()
+	afterPanicResp, afterPanicBody := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-directory", `{"title":"Ok"}`, true, true)
+	if afterPanicResp.StatusCode != http.StatusOK || afterPanicBody["path"] != "/tmp/after-panic" {
+		t.Fatalf("picker after panic failed: status=%d body=%+v", afterPanicResp.StatusCode, afterPanicBody)
+	}
+
+	// 9. pick-file rejects non-.json selected file path with 400
+	mu.Lock()
+	fileHandler = func(ctx context.Context, spec PickFileSpec) (string, error) { return "/tmp/secrets.txt", nil }
+	mu.Unlock()
+	badExtResp, _ := doReq(context.Background(), http.MethodPost, "/__dsh_sora/api/pick-file", `{"purpose":"mcp-json"}`, true, true)
+	if badExtResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("non-json selected path status = %d, want 400", badExtResp.StatusCode)
 	}
 }

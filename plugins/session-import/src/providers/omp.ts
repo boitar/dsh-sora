@@ -33,7 +33,7 @@ export async function resolveOmpRoots(ctx: ProviderScanContext): Promise<string[
     return [...ctx.resolvedRoots]
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
   }
   const candidates: string[] = []
   const envSessionDir = getEnvCaseInsensitive(ctx.env, 'OMP_SESSION_DIR')

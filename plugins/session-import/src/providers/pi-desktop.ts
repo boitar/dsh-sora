@@ -54,7 +54,7 @@ export async function resolvePiDesktopRoots(ctx: ProviderScanContext): Promise<s
     return [...ctx.resolvedRoots]
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
   }
   const directFiles: string[] = []
   const explicit = getEnvCaseInsensitive(ctx.env, 'PI_DESKTOP_DB')

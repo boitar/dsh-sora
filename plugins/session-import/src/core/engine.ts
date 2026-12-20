@@ -115,6 +115,7 @@ export interface EngineScanOptions {
   readonly fixedDrives?: readonly string[]
   readonly driveRootMapper?: (driveRoot: string) => string | undefined
   readonly driveProbeTimeoutMs?: number
+  readonly networkProbeTimeoutMs?: number
   readonly maxFileBytes?: number
   readonly walkMaxFiles?: number
   readonly walkDeadlineMs?: number
@@ -287,7 +288,12 @@ export class SessionImportEngine {
 
     let safeCustomDir: string | undefined
     if (options.customDir !== undefined) {
-      safeCustomDir = await assertSafeScanRoot(options.customDir)
+      safeCustomDir = await assertSafeScanRoot(options.customDir, {
+        allowUnc: true,
+        rejectTraversal: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+        ...(options.networkProbeTimeoutMs !== undefined ? { timeoutMs: options.networkProbeTimeoutMs } : {}),
+      })
     }
 
     const enabledSources = options.sources && options.sources.length > 0
@@ -382,6 +388,7 @@ export class SessionImportEngine {
         maxFileBytes,
         ...(options.walkMaxFiles !== undefined ? { walkMaxFiles: options.walkMaxFiles } : {}),
         ...(options.walkDeadlineMs !== undefined ? { walkDeadlineMs: options.walkDeadlineMs } : {}),
+        ...(options.networkProbeTimeoutMs !== undefined ? { networkProbeTimeoutMs: options.networkProbeTimeoutMs } : {}),
         existingWorkspaces: [...(options.existingWorkspaces ?? [])],
       }
 

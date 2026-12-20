@@ -88,7 +88,7 @@ export async function resolveOpenCodeRoots(ctx: ProviderScanContext): Promise<st
     return [...ctx.resolvedRoots]
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
   }
   const directFiles: string[] = []
   const dirCandidates: string[] = []

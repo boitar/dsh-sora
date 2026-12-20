@@ -253,7 +253,7 @@ export async function resolveClaudeRoots(ctx: ProviderScanContext): Promise<stri
     return [...ctx.resolvedRoots]
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
   }
   const candidates: string[] = []
   const envConfigDir = getEnvCaseInsensitive(ctx.env, 'CLAUDE_CONFIG_DIR')

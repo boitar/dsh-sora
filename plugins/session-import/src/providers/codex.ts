@@ -252,7 +252,7 @@ export async function resolveCodexRoots(ctx: ProviderScanContext): Promise<strin
     return [...ctx.resolvedRoots]
   }
   if (ctx.customDir) {
-    return await dedupExistingRealDirs([ctx.customDir])
+    return await dedupExistingRealDirs([ctx.customDir], { allowUnc: true, ...(ctx.signal ? { signal: ctx.signal } : {}) })
   }
   const candidates: string[] = []
   const envCodexHome = getEnvCaseInsensitive(ctx.env, 'CODEX_HOME')

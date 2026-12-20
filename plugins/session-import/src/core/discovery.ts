@@ -14,9 +14,12 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve } from 'node:path'
 import {
+  DEFAULT_NETWORK_PROBE_TIMEOUT_MS,
   getEnvCaseInsensitive,
+  isUncPath,
   normalizeUserPath,
   readFileBounded,
+  runWithTimeoutAndAbort,
 } from './security.ts'
 import type { SavedDirEntry } from './saved-dirs.ts'
 import type { ImportSourceId } from './types.ts'
@@ -484,27 +487,62 @@ export function partitionSavedDirs(dirs: readonly SavedDirEntry[]): {
   return { enabledPaths, disabledKeys }
 }
 
-/** Normalize and deduplicate candidate existing directories via `realpath` (no symlink roots). */
-export async function dedupExistingRealDirs(candidates: readonly string[]): Promise<string[]> {
+export interface DedupDirsOptions {
+  /** Set `true` ONLY for explicitly user-added/selected custom scan roots (never for auto-discovery). */
+  readonly allowUnc?: boolean
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly onError?: (rawPath: string, error: unknown) => void
+  readonly fsOps?: {
+    readonly realpath?: typeof realpath
+    readonly lstat?: typeof lstat
+  }
+}
+
+/** Normalize and deduplicate candidate existing directories via `realpath` (rejects UNC by default). */
+export async function dedupExistingRealDirs(
+  candidates: readonly string[],
+  options: DedupDirsOptions = {},
+): Promise<string[]> {
+  const allowUnc = Boolean(options.allowUnc)
+  const realpathFn = options.fsOps?.realpath ?? realpath
+  const lstatFn = options.fsOps?.lstat ?? lstat
+  const timeoutMs = options.timeoutMs ?? DEFAULT_NETWORK_PROBE_TIMEOUT_MS
   const seen = new Set<string>()
   const result: string[] = []
   for (const raw of candidates) {
+    if (options.signal?.aborted) break
     if (!raw || typeof raw !== 'string') continue
     let cleaned: string
     try {
-      cleaned = normalizeUserPath(raw)
-    } catch {
+      cleaned = normalizeUserPath(raw, { allowUnc, rejectTraversal: allowUnc })
+    } catch (err) {
+      options.onError?.(raw, err)
       continue
     }
     try {
-      const real = await realpath(resolve(cleaned))
-      const lst = await lstat(real)
-      if (!lst.isDirectory()) continue
+      const lookupTarget = isUncPath(cleaned) ? cleaned : resolve(cleaned)
+      const probe = async (): Promise<string | undefined> => {
+        const real = await realpathFn(lookupTarget)
+        const validated = normalizeUserPath(real, { allowUnc, rejectTraversal: allowUnc })
+        const lst = await lstatFn(validated)
+        if (!lst.isDirectory()) return undefined
+        return validated
+      }
+      const real = (allowUnc || options.signal || options.timeoutMs !== undefined)
+        ? await runWithTimeoutAndAbort(() => probe(), {
+            timeoutMs,
+            ...(options.signal ? { signal: options.signal } : {}),
+            label: `Probe directory (${cleaned})`,
+          })
+        : await probe()
+      if (!real) continue
       const key = normalizePathForCompare(real)
       if (seen.has(key)) continue
       seen.add(key)
       result.push(real)
-    } catch {
+    } catch (err) {
+      options.onError?.(raw, err)
       continue
     }
   }
