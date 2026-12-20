@@ -42,6 +42,7 @@ import {
   getEnvCaseInsensitive,
   getSafeAutoEnvPath,
   isUncPath,
+  raceWithAbortAndDeadline,
   readFileBounded,
   resolveEffectiveDshHome,
   sanitizeAutoBaseDir,
@@ -424,11 +425,143 @@ function redactUnsupportedTemplateDiagnostic(rawToken: string): string {
   return '${<unsupported>}'
 }
 
+const MAX_SUBST_NEST_DEPTH = 32
+
+function scanBacktickEnd(str: string, startIdx: number): number {
+  const n = str.length
+  let idx = startIdx
+  while (idx < n) {
+    const ch = str[idx]
+    if (ch === '\\' && idx + 1 < n) {
+      idx += 2
+      continue
+    }
+    if (ch === '`') {
+      return idx + 1
+    }
+    idx += 1
+  }
+  // Unclosed backtick: fail-closed and redact to end of string.
+  return n
+}
+
+function scanArithSubstEnd(str: string, startIdx: number, depth: number): number {
+  const n = str.length
+  if (depth > MAX_SUBST_NEST_DEPTH) return n
+  let idx = startIdx
+  let parenDepth = 2
+  let quote: "'" | '"' | null = null
+  while (idx < n && parenDepth > 0) {
+    const ch = str[idx]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      idx += 1
+      continue
+    }
+    if (ch === '\\' && idx + 1 < n) {
+      idx += 2
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '"') {
+        quote = null
+        idx += 1
+      } else if (ch === '$' && str[idx + 1] === '(' && str[idx + 2] === '(') {
+        idx = scanArithSubstEnd(str, idx + 3, depth + 1)
+      } else if (ch === '$' && str[idx + 1] === '(') {
+        idx = scanCommandSubstEnd(str, idx + 2, depth + 1)
+      } else if (ch === '`') {
+        idx = scanBacktickEnd(str, idx + 1)
+      } else {
+        idx += 1
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      idx += 1
+    } else if (ch === '$' && str[idx + 1] === '(' && str[idx + 2] === '(') {
+      idx = scanArithSubstEnd(str, idx + 3, depth + 1)
+    } else if (ch === '$' && str[idx + 1] === '(') {
+      idx = scanCommandSubstEnd(str, idx + 2, depth + 1)
+    } else if (ch === '`') {
+      idx = scanBacktickEnd(str, idx + 1)
+    } else if (ch === '(') {
+      parenDepth += 1
+      idx += 1
+    } else if (ch === ')') {
+      parenDepth -= 1
+      idx += 1
+    } else {
+      idx += 1
+    }
+  }
+  return parenDepth === 0 && quote === null ? idx : n
+}
+
+function scanCommandSubstEnd(str: string, startIdx: number, depth: number): number {
+  const n = str.length
+  if (depth > MAX_SUBST_NEST_DEPTH) return n
+  let idx = startIdx
+  let parenDepth = 1
+  let quote: "'" | '"' | null = null
+  while (idx < n && parenDepth > 0) {
+    const ch = str[idx]
+    if (quote === "'") {
+      // Single-quoted literal: no escape, no expansion, ends at next `'`
+      if (ch === "'") quote = null
+      idx += 1
+      continue
+    }
+    if (ch === '\\' && idx + 1 < n) {
+      idx += 2
+      continue
+    }
+    if (quote === '"') {
+      // Double-quoted POSIX shell context: nested `$(...)`, `$((...))`, and backticks
+      // each open a fresh nested lexical scope so inner quotes never close outer `"`.
+      if (ch === '"') {
+        quote = null
+        idx += 1
+      } else if (ch === '$' && str[idx + 1] === '(' && str[idx + 2] === '(') {
+        idx = scanArithSubstEnd(str, idx + 3, depth + 1)
+      } else if (ch === '$' && str[idx + 1] === '(') {
+        idx = scanCommandSubstEnd(str, idx + 2, depth + 1)
+      } else if (ch === '`') {
+        idx = scanBacktickEnd(str, idx + 1)
+      } else {
+        idx += 1
+      }
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      idx += 1
+    } else if (ch === '$' && str[idx + 1] === '(' && str[idx + 2] === '(') {
+      idx = scanArithSubstEnd(str, idx + 3, depth + 1)
+    } else if (ch === '$' && str[idx + 1] === '(') {
+      idx = scanCommandSubstEnd(str, idx + 2, depth + 1)
+    } else if (ch === '`') {
+      idx = scanBacktickEnd(str, idx + 1)
+    } else if (ch === '(') {
+      parenDepth += 1
+      idx += 1
+    } else if (ch === ')') {
+      parenDepth -= 1
+      idx += 1
+    } else {
+      idx += 1
+    }
+  }
+  // Fail-closed: any unclosed quote or parenthesis redacts through the end of string.
+  return parenDepth === 0 && quote === null ? idx : n
+}
+
 /**
  * Scan and redact shell command/arithmetic substitutions (`$((...))`, `$(...)`, and
- * backticks `` `...` ``) with balanced nested parentheses and fail-closed unclosed
- * handling so plaintext payloads inside shell substitutions are ALWAYS blocked and
- * NEVER echoed in `unsupportedTemplates` or `preview` fields (B3).
+ * backticks `` `...` ``) using a recursive POSIX quote-aware scanner with fail-closed
+ * unclosed/over-nested handling so nested quotes like `$(echo "$(echo fixtureText)")`
+ * NEVER leak plaintext into `unsupportedTemplates` or `preview` fields (B3).
  */
 function redactCommandSubstitutions(value: string, tracker: SanitizeTracker): string {
   if (!value.includes('$(') && !value.includes('`')) {
@@ -438,79 +571,102 @@ function redactCommandSubstitutions(value: string, tracker: SanitizeTracker): st
   let i = 0
   const n = value.length
   while (i < n) {
-    // 1. Arithmetic expansion `$((...))`
     if (value[i] === '$' && value[i + 1] === '(' && value[i + 2] === '(') {
-      let depth = 2
-      let j = i + 3
-      while (j < n && depth > 0) {
-        const ch = value[j]
-        if (ch === '\\' && j + 1 < n) {
-          j += 2
-          continue
-        }
-        if (ch === '(') depth += 1
-        else if (ch === ')') depth -= 1
-        j += 1
-      }
+      const end = scanArithSubstEnd(value, i + 3, 1)
       tracker.unsupportedTemplates.add('$((<redacted>))')
       out += '$((<redacted>))'
-      i = j
+      i = end
       continue
     }
-
-    // 2. Command substitution `$(...)` with balanced nested parentheses & quoted string handling
     if (value[i] === '$' && value[i + 1] === '(') {
-      let depth = 1
-      let j = i + 2
-      let quote: "'" | '"' | null = null
-      while (j < n && depth > 0) {
-        const ch = value[j]
-        if (quote !== "'" && ch === '\\' && j + 1 < n) {
-          j += 2
-          continue
-        }
-        if (quote !== null) {
-          if (ch === quote) quote = null
-        } else if (ch === "'" || ch === '"') {
-          quote = ch
-        } else if (ch === '(') {
-          depth += 1
-        } else if (ch === ')') {
-          depth -= 1
-        }
-        j += 1
-      }
+      const end = scanCommandSubstEnd(value, i + 2, 1)
       tracker.unsupportedTemplates.add('$(<redacted>)')
       out += '$(<redacted>)'
-      i = j
+      i = end
       continue
     }
-
-    // 3. Backtick command substitution `` `...` ``
     if (value[i] === '`') {
-      let j = i + 1
-      while (j < n) {
-        const ch = value[j]
-        if (ch === '\\' && j + 1 < n) {
-          j += 2
-          continue
-        }
-        if (ch === '`') {
-          j += 1
-          break
-        }
-        j += 1
-      }
+      const end = scanBacktickEnd(value, i + 1)
       tracker.unsupportedTemplates.add('`<redacted>`')
       out += '`<redacted>`'
-      i = j
+      i = end
       continue
     }
-
     out += value[i]
     i += 1
   }
   return out
+}
+
+/**
+ * Validate and redact map keys (`env`, `headers`, `env_http_headers`, or server names):
+ * any command substitution, arithmetic expansion, backtick, or `${...}` template syntax
+ * inside a key marks the item blocked (`unsupported_template`) and replaces the key with
+ * a safe redacted form so plaintext never leaks in responses or Chromium UI (B3).
+ */
+function sanitizeMcpMapKey(
+  rawKey: string,
+  tracker: SanitizeTracker,
+): { readonly key: string; readonly tainted: boolean } {
+  let out = redactCommandSubstitutions(rawKey, tracker)
+  let tainted = out !== rawKey
+
+  // In key position, ANY `${...}` (even `${env:FOO}` or `${credential:BAR}`) is unsupported.
+  out = out.replace(TEMPLATE_SUSPECT_RE, (token) => {
+    tainted = true
+    const safeDiag = redactUnsupportedTemplateDiagnostic(token)
+    tracker.unsupportedTemplates.add(safeDiag)
+    return safeDiag
+  })
+  // Fail-closed on unclosed `${...` after the last closed `}` in key position.
+  const tailStart = out.lastIndexOf('}') + 1
+  const relUnclosed = out.slice(tailStart).indexOf('${')
+  if (relUnclosed >= 0) {
+    tainted = true
+    tracker.unsupportedTemplates.add('${<unsupported>}')
+    out = `${out.slice(0, tailStart + relUnclosed)}\${<unsupported>}`
+  }
+  return { key: out, tainted }
+}
+
+/**
+ * Validate an env-var reference field (`env_http_headers` values or `bearer_token_env_var`):
+ * must strictly match `CREDENTIAL_REF_RE` (`^[A-Za-z_][A-Za-z0-9_]*$`). Any command
+ * substitution, template syntax, or non-identifier literal is blocked and redacted without
+ * EVER echoing raw input into `missingEnvVars` or `preview.headers` (B3).
+ */
+function sanitizeEnvVarReference(
+  rawVarName: string,
+  tracker: SanitizeTracker,
+): { readonly valid: true; readonly varName: string } | { readonly valid: false; readonly redacted: string } {
+  const trimmed = rawVarName.trim()
+  if (CREDENTIAL_REF_RE.test(trimmed)) {
+    return { valid: true, varName: trimmed }
+  }
+  let out = redactCommandSubstitutions(trimmed, tracker)
+  let matchedTemplate = out !== trimmed
+  out = out.replace(TEMPLATE_SUSPECT_RE, (token) => {
+    matchedTemplate = true
+    const safeDiag = redactUnsupportedTemplateDiagnostic(token)
+    tracker.unsupportedTemplates.add(safeDiag)
+    return safeDiag
+  })
+  const tailStart = out.lastIndexOf('}') + 1
+  const relUnclosed = out.slice(tailStart).indexOf('${')
+  if (relUnclosed >= 0) {
+    matchedTemplate = true
+    tracker.unsupportedTemplates.add('${<unsupported>}')
+    out = `${out.slice(0, tailStart + relUnclosed)}\${<unsupported>}`
+  }
+  if (!matchedTemplate) {
+    tracker.unsupportedTemplates.add('<redacted>')
+    return { valid: false, redacted: '<redacted>' }
+  }
+  // If any non-placeholder literal text remains around a redacted substitution, collapse to `<redacted>`.
+  const stripped = out
+    .replace(/\$\(\(<redacted>\)\)|\$\(<redacted>\)|`<redacted>`|\$\{[^}]*<redacted>[^}]*\}|\$\{<unsupported>\}/g, '')
+    .trim()
+  return { valid: false, redacted: stripped.length > 0 ? '<redacted>' : out }
 }
 
 function resolveEnvTemplatesInString(
@@ -556,6 +712,18 @@ function resolveEnvTemplatesInString(
     tracker.unsupportedTemplates.add(safeDiag)
     return safeDiag
   })
+  // Fail-closed on unclosed `${...` so malformed template syntax cannot bypass redaction.
+  const unclosedBraceIdx = out.indexOf('${')
+  if (unclosedBraceIdx >= 0) {
+    // Only flag if there is an unclosed `${` after the last valid closed `${...}` token.
+    const restAfterLastClosed = out.slice(out.lastIndexOf('}') + 1)
+    const relUnclosed = restAfterLastClosed.indexOf('${')
+    if (relUnclosed >= 0) {
+      const cutAt = (out.lastIndexOf('}') + 1) + relUnclosed
+      tracker.unsupportedTemplates.add('${<unsupported>}')
+      out = `${out.slice(0, cutAt)}\${<unsupported>}`
+    }
+  }
   void fieldHint
   return out
 }
@@ -1208,9 +1376,12 @@ function sanitizeEnvForMcp(
 ): Record<string, string> {
   const out: Record<string, string> = {}
   if (!rawEnv) return out
-  for (const [k, rawV] of Object.entries(rawEnv)) {
-    const resolved = resolveEnvTemplatesInString(rawV, k, tracker)
-    out[k] = sanitizeMixedTemplateValue(resolved, k, SENSITIVE_KEY_RE.test(k), tracker)
+  for (const [rawK, rawV] of Object.entries(rawEnv)) {
+    const safeKeyRes = sanitizeMcpMapKey(rawK, tracker)
+    const keyHint = safeKeyRes.tainted ? 'ENV_REDACTED' : safeKeyRes.key
+    const resolved = resolveEnvTemplatesInString(rawV, keyHint, tracker)
+    const sensitive = safeKeyRes.tainted || SENSITIVE_KEY_RE.test(rawK)
+    out[safeKeyRes.key] = sanitizeMixedTemplateValue(resolved, keyHint, sensitive, tracker)
   }
   return out
 }
@@ -1223,34 +1394,47 @@ function sanitizeHeadersForMcp(
 ): Record<string, string> {
   const out: Record<string, string> = {}
   if (rawHeaders) {
-    for (const [k, rawV] of Object.entries(rawHeaders)) {
-      const resolved = resolveEnvTemplatesInString(rawV, `HDR_${k}`, tracker)
-      out[k] = sanitizeMixedTemplateValue(resolved, `HDR_${k}`, SENSITIVE_KEY_RE.test(k), tracker)
+    for (const [rawK, rawV] of Object.entries(rawHeaders)) {
+      const safeKeyRes = sanitizeMcpMapKey(rawK, tracker)
+      const keyHint = safeKeyRes.tainted ? 'HDR_REDACTED' : `HDR_${safeKeyRes.key}`
+      const resolved = resolveEnvTemplatesInString(rawV, keyHint, tracker)
+      const sensitive = safeKeyRes.tainted || SENSITIVE_KEY_RE.test(rawK)
+      out[safeKeyRes.key] = sanitizeMixedTemplateValue(resolved, keyHint, sensitive, tracker)
     }
   }
 
   if (envHttpHeaders) {
-    for (const [hdrName, envVarName] of Object.entries(envHttpHeaders)) {
-      const envVal = getEnvCaseInsensitive(tracker.hostEnv, envVarName)
+    for (const [rawHdrName, rawEnvVarName] of Object.entries(envHttpHeaders)) {
+      const safeKeyRes = sanitizeMcpMapKey(rawHdrName, tracker)
+      const varCheck = sanitizeEnvVarReference(rawEnvVarName, tracker)
+      if (!varCheck.valid) {
+        out[safeKeyRes.key] = varCheck.redacted
+        continue
+      }
+      const envVal = getEnvCaseInsensitive(tracker.hostEnv, varCheck.varName)
       if (envVal) {
-        const ref = allocateLocalRef(tracker, envVarName, envVal)
-        out[hdrName] = `\${credential:${ref}}`
+        const ref = allocateLocalRef(tracker, varCheck.varName, envVal)
+        out[safeKeyRes.key] = `\${credential:${ref}}`
       } else {
-        tracker.missingEnvVars.add(envVarName)
-        out[hdrName] = `\${env:${envVarName}}`
+        tracker.missingEnvVars.add(varCheck.varName)
+        out[safeKeyRes.key] = `\${env:${varCheck.varName}}`
       }
     }
   }
 
   if (bearerTokenEnvVar && bearerTokenEnvVar.trim().length > 0) {
-    const varName = bearerTokenEnvVar.trim()
-    const envVal = getEnvCaseInsensitive(tracker.hostEnv, varName)
-    if (envVal) {
-      const ref = allocateLocalRef(tracker, varName, envVal)
-      out['Authorization'] = `Bearer \${credential:${ref}}`
+    const varCheck = sanitizeEnvVarReference(bearerTokenEnvVar, tracker)
+    if (!varCheck.valid) {
+      out['Authorization'] = `Bearer ${varCheck.redacted}`
     } else {
-      tracker.missingEnvVars.add(varName)
-      out['Authorization'] = `Bearer \${env:${varName}}`
+      const envVal = getEnvCaseInsensitive(tracker.hostEnv, varCheck.varName)
+      if (envVal) {
+        const ref = allocateLocalRef(tracker, varCheck.varName, envVal)
+        out['Authorization'] = `Bearer \${credential:${ref}}`
+      } else {
+        tracker.missingEnvVars.add(varCheck.varName)
+        out['Authorization'] = `Bearer \${env:${varCheck.varName}}`
+      }
     }
   }
 
@@ -1359,7 +1543,17 @@ async function readExistingConfigFile(
       throw new SecurityError('NETWORK_TIMEOUT', `Read timed out: ${filePath}`)
     }
     const abs = isUncPath(filePath) ? filePath : resolve(filePath)
-    const lst = await lstat(abs)
+    const lst = await raceWithAbortAndDeadline(lstat(abs), {
+      ...(readOptions?.signal ? { signal: readOptions.signal } : {}),
+      ...(readOptions?.deadlineAtMs !== undefined ? { deadlineAtMs: readOptions.deadlineAtMs } : {}),
+      label: `Inspect MCP config (${abs})`,
+    })
+    if (readOptions?.signal?.aborted) {
+      throw new SecurityError('SCAN_ABORTED', `Read cancelled: ${filePath}`)
+    }
+    if (readOptions?.deadlineAtMs !== undefined && Date.now() >= readOptions.deadlineAtMs) {
+      throw new SecurityError('NETWORK_TIMEOUT', `Read timed out: ${filePath}`)
+    }
     if (lst.isSymbolicLink() || !lst.isFile()) return undefined
     const buf = await readFileBounded(abs, MAX_MCP_CONFIG_BYTES, undefined, expectedIdentity, readOptions)
     return buf.toString('utf8')
@@ -2060,14 +2254,21 @@ export class McpImportManager {
         unsafeSecretWarnings: [],
       }
 
+      const safeRawNameRes = sanitizeMcpMapKey(raw.rawName, tracker)
+      const safeRawName = safeRawNameRes.key
+      const safeTargetName = safeRawNameRes.tainted ? 'redacted-server' : targetName
+      const effectiveTracker: SanitizeTracker = safeRawNameRes.tainted
+        ? { ...tracker, rawName: safeRawName }
+        : tracker
+
       let preview: ScannedMcpItem['preview']
       let configInvalid = false
 
       if (raw.transport === 'stdio') {
-        const command = raw.command ? resolveEnvTemplatesInString(raw.command, 'CMD', tracker) : ''
-        const args = raw.args ? sanitizeArgsForMcp(raw.args, tracker) : []
-        const sanitizedEnv = sanitizeEnvForMcp(raw.env, tracker)
-        const cwd = raw.cwd ? resolveEnvTemplatesInString(raw.cwd, 'CWD', tracker) : ''
+        const command = raw.command ? resolveEnvTemplatesInString(raw.command, 'CMD', effectiveTracker) : ''
+        const args = raw.args ? sanitizeArgsForMcp(raw.args, effectiveTracker) : []
+        const sanitizedEnv = sanitizeEnvForMcp(raw.env, effectiveTracker)
+        const cwd = raw.cwd ? resolveEnvTemplatesInString(raw.cwd, 'CWD', effectiveTracker) : ''
         if (!command) configInvalid = true
         preview = {
           command,
@@ -2076,8 +2277,8 @@ export class McpImportManager {
           ...(cwd ? { cwd } : {}),
         }
       } else {
-        const url = raw.url ? sanitizeUrlForMcp(raw.url, tracker) : ''
-        const headers = sanitizeHeadersForMcp(raw.headers, raw.envHttpHeaders, raw.bearerTokenEnvVar, tracker)
+        const url = raw.url ? sanitizeUrlForMcp(raw.url, effectiveTracker) : ''
+        const headers = sanitizeHeadersForMcp(raw.headers, raw.envHttpHeaders, raw.bearerTokenEnvVar, effectiveTracker)
         if (!url || !validateHttpUrlWithTemplates(url)) configInvalid = true
         preview = {
           url,
@@ -2085,9 +2286,9 @@ export class McpImportManager {
         }
       }
 
-      if (tracker.unsafeSecretWarnings.length > 0) {
+      if (effectiveTracker.unsafeSecretWarnings.length > 0) {
         configInvalid = true
-        for (const msg of tracker.unsafeSecretWarnings) {
+        for (const msg of effectiveTracker.unsafeSecretWarnings) {
           warnings.push({
             source: raw.source,
             path: raw.sourceFile,
@@ -2096,24 +2297,24 @@ export class McpImportManager {
         }
       }
 
-      const missingEnvVars = [...tracker.missingEnvVars].sort()
-      const unsupportedTemplates = [...tracker.unsupportedTemplates].sort()
+      const missingEnvVars = [...effectiveTracker.missingEnvVars].sort()
+      const unsupportedTemplates = [...effectiveTracker.unsupportedTemplates].sort()
       const legacySse = raw.transport === 'sse'
 
       let status: ScannedMcpItem['status'] = 'new'
       let blockedReason: ScannedMcpItem['blockedReason']
-      if (missingEnvVars.length > 0) {
-        status = 'blocked'
-        blockedReason = 'missing_env_var'
-      } else if (unsupportedTemplates.length > 0) {
+      if (unsupportedTemplates.length > 0) {
         status = 'blocked'
         blockedReason = 'unsupported_template'
+      } else if (missingEnvVars.length > 0) {
+        status = 'blocked'
+        blockedReason = 'missing_env_var'
       } else if (configInvalid) {
         status = 'blocked'
         blockedReason = 'invalid_config'
-      } else if (reservedNames.has(targetName)) {
+      } else if (reservedNames.has(safeTargetName)) {
         status = 'reserved'
-      } else if (configuredNames.has(targetName)) {
+      } else if (configuredNames.has(safeTargetName)) {
         status = 'conflict'
       }
 
@@ -2128,7 +2329,7 @@ export class McpImportManager {
         itemId,
         source: raw.source,
         sourceFile: raw.sourceFile,
-        rawName: raw.rawName,
+        rawName: safeRawName,
         transport: raw.transport,
         status,
         sourceDisabled: raw.sourceDisabled,
@@ -2138,8 +2339,8 @@ export class McpImportManager {
         itemId,
         source: raw.source,
         sourceFile: raw.sourceFile,
-        rawName: raw.rawName,
-        targetName,
+        rawName: safeRawName,
+        targetName: safeTargetName,
         transport: raw.transport,
         legacySse,
         defaultSelected,

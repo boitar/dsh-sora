@@ -7038,3 +7038,348 @@ it('M3-R3 I3: migration never swallows CONFIG_INTEGRITY_VIOLATION and tampered 0
     await rm(root, { recursive: true, force: true })
   }
 })
+
+it('M3-R4 B3: MCP redacts nested-quoted command substitutions, env_http_headers, bearer_token_env_var, and tainted map keys', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-b3-'))
+  const dshHome = join(root, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  try {
+    const mcpFile = join(root, 'nested-and-keys.json')
+    await writeFile(mcpFile, JSON.stringify({
+      mcpServers: {
+        nested_quotes: {
+          command: 'node',
+          args: [
+            '$(echo "$(echo fixtureNestedQ1)")',
+            '$(echo "$(echo "fixtureNestedQ2")")',
+            '$(echo "a \\" $(echo fixtureEscQ3)")',
+            '$(echo "$(echo \'a)b\' fixtureSingleQ4)")',
+          ],
+        },
+        special_http_fields: {
+          type: 'http',
+          url: 'https://example.com/mcp',
+          env_http_headers: {
+            'X-Cmd': '$(echo fixtureEnvHdrVal)',
+            'X-Tpl': '${env:TOKEN:-fixtureEnvHdrTpl}',
+            'X-Raw': 'raw fixtureRawEnvVal',
+          },
+          bearer_token_env_var: '$(echo fixtureBearerVal)',
+        },
+        tainted_env_keys: {
+          command: 'node',
+          args: ['server.js'],
+          env: {
+            '$(echo fixtureEnvKey)': 'plain',
+            'K_${env:A:-fixtureEnvKeyTpl}': 'plain',
+          },
+        },
+        tainted_hdr_keys: {
+          type: 'http',
+          url: 'https://example.com/mcp2',
+          headers: {
+            'X-$(echo fixtureHdrKey)': 'ok',
+            'X-${env:B:-fixtureHdrKeyTpl}': 'ok',
+          },
+          env_http_headers: {
+            'X-$(echo fixtureEnvHdrKey)': 'VALID_ENV_NAME',
+          },
+        },
+      },
+    }), 'utf8')
+
+    const { McpImportManager } = await import('../src/core/mcp-import.ts')
+    const scan = await new McpImportManager().scan({ dshHome, customFile: mcpFile, env: {} })
+    assert.equal(scan.items.length, 4)
+
+    for (const item of scan.items) {
+      assert.equal(item.status, 'blocked', `${item.targetName} must be blocked (never status=new)`)
+      assert.equal(item.blockedReason, 'unsupported_template', `${item.targetName} must report unsupported_template`)
+      assert.ok(item.unsupportedTemplates.length > 0, `${item.targetName} must record redacted unsupportedTemplates`)
+    }
+
+    const nestedItem = scan.items.find((x) => x.targetName === 'nested_quotes')
+    assert.deepEqual(nestedItem.preview.args, ['$(<redacted>)', '$(<redacted>)', '$(<redacted>)', '$(<redacted>)'])
+
+    const specialItem = scan.items.find((x) => x.targetName === 'special_http_fields')
+    assert.deepEqual(specialItem.missingEnvVars, [], 'invalid env_http_headers / bearer_token_env_var must never enter missingEnvVars')
+
+    const serialized = JSON.stringify(scan)
+    for (const marker of [
+      'fixtureNestedQ1',
+      'fixtureNestedQ2',
+      'fixtureEscQ3',
+      'fixtureSingleQ4',
+      'fixtureEnvHdrVal',
+      'fixtureEnvHdrTpl',
+      'fixtureRawEnvVal',
+      'fixtureBearerVal',
+      'fixtureEnvKey',
+      'fixtureEnvKeyTpl',
+      'fixtureHdrKey',
+      'fixtureHdrKeyTpl',
+      'fixtureEnvHdrKey',
+    ]) {
+      assert.equal(serialized.includes(marker), false, `MCP scan response must NEVER leak ${marker}`)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 I4: monotonic epoch slot lock survives pre-existing stale slots and >staleMs writer stalls with zero lost updates', async () => {
+  const { Worker } = await import('node:worker_threads')
+  const { readdir, utimes } = await import('node:fs/promises')
+  const {
+    IMPORT_CONFIG_LOCK_DIRNAME,
+    loadImportConfig,
+    updateImportConfigLocked,
+  } = await import('../src/core/saved-dirs.ts')
+  const savedDirsUrl = new URL('../src/core/saved-dirs.ts', import.meta.url).href
+
+  // Part A: 3 rounds of two real Workers racing on a pre-existing expired slot-5.lock
+  for (let round = 0; round < 3; round += 1) {
+    const root = await mkdtemp(join(tmpdir(), `dsh-m3-r4-i4-stale-${round}-`))
+    const dshHome = join(root, 'dsh-home')
+    const lockDir = join(dshHome, IMPORT_CONFIG_LOCK_DIRNAME)
+    await mkdir(lockDir, { recursive: true })
+    try {
+      const staleSlot = join(lockDir, 'slot-5.lock')
+      await writeFile(staleSlot, JSON.stringify({ token: `dead:${round}`, epoch: 5, pid: 999999 }), { mode: 0o600 })
+      const past = new Date(Date.now() - 60_000)
+      await utimes(staleSlot, past, past)
+
+      const gate = new SharedArrayBuffer(4)
+      const workerScript = `
+        import { workerData, parentPort } from 'node:worker_threads';
+        const { updateImportPreferences } = await import(workerData.savedDirsUrl);
+        const arr = new Int32Array(workerData.gate);
+        Atomics.add(arr, 0, 1);
+        Atomics.notify(arr, 0);
+        while (Atomics.load(arr, 0) < 2) {
+          Atomics.wait(arr, 0, Atomics.load(arr, 0), 5);
+        }
+        const cfg = await updateImportPreferences(
+          workerData.dshHome,
+          workerData.patch,
+          { lockOptions: { staleMs: 120, heartbeatMs: 30, timeoutMs: 5000 } },
+        );
+        parentPort.postMessage({ ok: true, revision: cfg.revision });
+      `
+      const runWorker = (patch) => new Promise((res, rej) => {
+        const w = new Worker(workerScript, {
+          eval: true,
+          execArgv: [],
+          workerData: { savedDirsUrl, dshHome, patch, gate },
+        })
+        let settled = false
+        w.on('message', (m) => { settled = true; res(m) })
+        w.on('error', (e) => { if (!settled) { settled = true; rej(e) } })
+        w.on('exit', (code) => { if (!settled && code !== 0) rej(new Error(`worker exit ${code}`)) })
+      })
+
+      const [r1, r2] = await Promise.all([
+        runWorker({ sessionViewMode: 'flat' }),
+        runWorker({ settlePreset: '3d' }),
+      ])
+      assert.equal(r1.ok, true)
+      assert.equal(r2.ok, true)
+      assert.deepEqual([r1.revision, r2.revision].sort((a, b) => a - b), [1, 2], `round ${round}: revisions must be strictly [1, 2]`)
+
+      const finalCfg = await loadImportConfig(dshHome)
+      assert.equal(finalCfg.revision, 2)
+      assert.equal(finalCfg.preferences.sessionViewMode, 'flat')
+      assert.equal(finalCfg.preferences.settlePreset, '3d')
+
+      const slotEntries = await readdir(lockDir)
+      assert.ok(slotEntries.includes('slot-7.done'), `round ${round}: monotonic epoch must advance to slot-7.done (got ${slotEntries.join(',')})`)
+      assert.equal(slotEntries.some((f) => f === 'slot-6.lock' || f === 'slot-7.lock'), false)
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+
+  // Part B: Frozen writer stalls past staleMs (heartbeat suppressed) while peer advances epoch;
+  // frozen writer detects higher epoch before rename, retries CAS on new revision, ZERO lost writes!
+  const stallRoot = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-i4-stall-'))
+  const stallDshHome = join(stallRoot, 'dsh-home')
+  await mkdir(stallDshHome, { recursive: true })
+  try {
+    const workerScript = `
+      import { workerData, parentPort } from 'node:worker_threads';
+      const { updateImportConfigLocked } = await import(workerData.savedDirsUrl);
+      let firstRun = true;
+      const cfg = await updateImportConfigLocked(
+        workerData.dshHome,
+        async (cur) => {
+          if (firstRun && workerData.stallMs > 0) {
+            firstRun = false;
+            await new Promise((r) => setTimeout(r, workerData.stallMs));
+          }
+          return { ...cur, preferences: { ...cur.preferences, ...workerData.patch } };
+        },
+        { lockOptions: { staleMs: 120, heartbeatMs: workerData.heartbeatMs, timeoutMs: 5000 } },
+      );
+      parentPort.postMessage({ ok: true, revision: cfg.revision });
+    `
+    const spawnStallWorker = (patch, stallMs, heartbeatMs) => new Promise((res, rej) => {
+      const w = new Worker(workerScript, {
+        eval: true,
+        execArgv: [],
+        workerData: { savedDirsUrl, dshHome: stallDshHome, patch, stallMs, heartbeatMs },
+      })
+      let settled = false
+      w.on('message', (m) => { settled = true; res(m) })
+      w.on('error', (e) => { if (!settled) { settled = true; rej(e) } })
+      w.on('exit', (code) => { if (!settled && code !== 0) rej(new Error(`worker exit ${code}`)) })
+    })
+
+    // Worker 1 acquires slot-1.lock and stalls 280ms with heartbeat suppressed (> staleMs=120ms)
+    const p1 = spawnStallWorker({ sessionViewMode: 'flat' }, 280, 60_000)
+    await new Promise((r) => setTimeout(r, 150))
+    // Worker 2 observes stale slot-1.lock, advances to slot-2.lock (no unlink!), commits rev 1
+    const p2 = spawnStallWorker({ settlePreset: '3d' }, 0, 30)
+
+    const [res1, res2] = await Promise.all([p1, p2])
+    assert.equal(res1.ok, true)
+    assert.equal(res2.ok, true)
+    assert.deepEqual([res1.revision, res2.revision].sort((a, b) => a - b), [1, 2])
+
+    const finalStallCfg = await loadImportConfig(stallDshHome)
+    assert.equal(finalStallCfg.revision, 2)
+    assert.equal(finalStallCfg.preferences.sessionViewMode, 'flat', 'stalled writer must retry and preserve its preference')
+    assert.equal(finalStallCfg.preferences.settlePreset, '3d', 'preempting writer preference must never be overwritten')
+  } finally {
+    await rm(stallRoot, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 I2: mcp-import customDir blocked lstat aborts & times out promptly via raceWithAbortAndDeadline', async () => {
+  const fsp = (await import('node:fs')).promises
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { McpImportManager } = await import('../src/core/mcp-import.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-i2-'))
+  const dshHome = join(root, 'dsh-home')
+  const customDir = join(root, 'custom-mcp-dir')
+  await mkdir(dshHome, { recursive: true })
+  await mkdir(customDir, { recursive: true })
+  const mcpJson = join(customDir, 'mcp.json')
+  await writeFile(mcpJson, JSON.stringify({ mcpServers: { demo: { command: 'node', args: ['a.js'] } } }), 'utf8')
+
+  const origLstat = fsp.lstat
+  try {
+    let seenCount = 0
+    fsp.lstat = Object.assign((p, ...rest) => {
+      if (String(p).endsWith('mcp.json')) {
+        seenCount += 1
+        // Let assertNoSymlinkComponents pass first, then stall readExistingConfigFile's lstat (mcp-import.ts:1362)
+        if (seenCount >= 2) {
+          return new Promise((res) => {
+            const t = setTimeout(() => res(origLstat(p, ...rest)), 3_000)
+            if (typeof t.unref === 'function') t.unref()
+          })
+        }
+      }
+      return origLstat(p, ...rest)
+    }, origLstat)
+    syncBuiltinESMExports()
+
+    // 1. AbortSignal interrupts blocked lstat promptly
+    const ctrl = new AbortController()
+    setTimeout(() => ctrl.abort(), 40)
+    const tAbort = performance.now()
+    await assert.rejects(
+      () => new McpImportManager().scan({ dshHome, customDir, signal: ctrl.signal }),
+      { code: 'SCAN_ABORTED' },
+    )
+    assert.ok(performance.now() - tAbort < 350, 'customDir blocked lstat must abort promptly')
+
+    // 2. Deadline timeout interrupts blocked lstat within budget
+    seenCount = 0
+    const tTimeout = performance.now()
+    const res = await new McpImportManager().scan({ dshHome, customDir, networkProbeTimeoutMs: 140 })
+    const elapsed = performance.now() - tTimeout
+    assert.ok(elapsed < 450, `customDir blocked lstat must honor timeout budget (took ${elapsed}ms)`)
+    assert.ok(res.warnings.some((w) => /timed out|timeout/i.test(w.message)), 'must report timeout warning')
+  } finally {
+    fsp.lstat = origLstat
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+it('M3-R4 I3: concurrent GET colliding with publish-window 0o644 forged file NEVER adopts forged config (single-handle fh.stat+read)', async () => {
+  if (process.platform === 'win32') return
+  const fsp = (await import('node:fs')).promises
+  const { syncBuiltinESMExports } = await import('node:module')
+  const { chmod, unlink } = await import('node:fs/promises')
+  const {
+    IMPORT_CONFIG_FILENAME,
+    loadImportConfig,
+    updateImportConfigLocked,
+    updateImportPreferences,
+  } = await import('../src/core/saved-dirs.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-i3-'))
+  const dshHome = join(root, 'dsh-home')
+  await mkdir(dshHome, { recursive: true })
+  const origRename = fsp.rename
+  try {
+    await updateImportPreferences(dshHome, { settlePreset: '7d' })
+    const cfgPath = join(dshHome, IMPORT_CONFIG_FILENAME)
+    const forgedPayload = JSON.stringify({
+      schemaVersion: 1,
+      revision: 42,
+      sources: [],
+      preferences: { settlePreset: '30d' },
+    }) + '\n'
+
+    let concurrentGetResult = null
+    let concurrentGetError = null
+    let firedConcurrentGet = false
+
+    // Intercept the exact moment `rename(tmpPath, import.json)` puts the forged 0o644 file on disk
+    // BEFORE post-rename neutralization runs, and fire a concurrent `loadImportConfig` (GET)!
+    fsp.rename = Object.assign(async (from, to) => {
+      await origRename(from, to)
+      if (!firedConcurrentGet && String(to).endsWith(`/${IMPORT_CONFIG_FILENAME}`)) {
+        firedConcurrentGet = true
+        try {
+          concurrentGetResult = await loadImportConfig(dshHome)
+        } catch (err) {
+          concurrentGetError = err
+        }
+      }
+    }, origRename)
+    syncBuiltinESMExports()
+
+    await assert.rejects(
+      () => updateImportConfigLocked(
+        dshHome,
+        (cur) => ({ ...cur, preferences: { settlePreset: '1d' } }),
+        {
+          onBeforeRename: async (tmpPath) => {
+            await unlink(tmpPath)
+            await writeFile(tmpPath, forgedPayload, { mode: 0o644 })
+            await chmod(tmpPath, 0o644)
+          },
+        },
+      ),
+      { code: 'CONFIG_INTEGRITY_VIOLATION' },
+    )
+
+    assert.equal(firedConcurrentGet, true, 'concurrent GET must have fired inside publish window')
+    assert.equal(concurrentGetResult, null, 'concurrent GET colliding with forged 0o644 MUST NEVER succeed with 200')
+    assert.equal(concurrentGetError?.code, 'CONFIG_INTEGRITY_VIOLATION', 'concurrent GET must reject forged 0o644 via single-handle fh.stat()')
+
+    // After neutralization completes, subsequent clean GET reads back the restored legitimate 0o600 config
+    const restored = await loadImportConfig(dshHome)
+    assert.equal(restored.revision, 1)
+    assert.equal(restored.preferences.settlePreset, '7d')
+  } finally {
+    fsp.rename = origRename
+    syncBuiltinESMExports()
+    await rm(root, { recursive: true, force: true })
+  }
+})

@@ -568,7 +568,18 @@ export async function ensureSafeWriteTarget(rootDir: string, targetFilePath: str
     } catch (err) {
       if (err instanceof SecurityError) throw err
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
-        await mkdir(cursor)
+        try {
+          await mkdir(cursor)
+        } catch (mkErr) {
+          if ((mkErr as NodeJS.ErrnoException)?.code !== 'EEXIST') throw mkErr
+          const afterLst = await lstat(cursor)
+          if (afterLst.isSymbolicLink()) {
+            throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink directory in write path: ${cursor}`)
+          }
+          if (!afterLst.isDirectory()) {
+            throw new SecurityError('NOT_A_DIRECTORY', `Expected directory in write path: ${cursor}`)
+          }
+        }
       } else {
         throw err
       }

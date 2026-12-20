@@ -20,7 +20,7 @@
 
 import { createHash, randomBytes } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
-import { lstat, open, realpath, rename, unlink, utimes } from 'node:fs/promises'
+import { chmod, lstat, open, readdir, realpath, rename, unlink, utimes } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { formatSafeJsonParseError } from './parsers.ts'
 import {
@@ -30,7 +30,7 @@ import {
   ensureSafeWriteTarget,
   isUncPath,
   normalizeUserPath,
-  readFileBounded,
+  raceWithAbortAndDeadline,
   withPathLock,
 } from './security.ts'
 import {
@@ -42,12 +42,15 @@ import { normalizePathForCompare } from './workspace-match.ts'
 export const IMPORT_CONFIG_FILENAME = 'import.json'
 export const SAVED_DIRS_FILENAME = 'session-import-dirs.json'
 export const IMPORT_CONFIG_LOCK_FILENAME = '.import.json.lock'
+export const IMPORT_CONFIG_LOCK_DIRNAME = '.import-config-lock.d'
 export const IMPORT_CONFIG_SCHEMA_VERSION = 1 as const
 export const MAX_CUSTOM_SOURCES = 32
 export const MAX_SAVED_DIRS = MAX_CUSTOM_SOURCES
 export const MAX_IMPORT_CONFIG_BYTES = 1024 * 1024 // 1 MiB
 const CROSS_PROCESS_LOCK_TIMEOUT_MS = 10_000
 const CROSS_PROCESS_LOCK_STALE_MS = 15_000
+const SLOT_LOCK_ENTRY_RE = /^slot-(\d+)\.(lock|done)$/
+const SINGLE_HANDLE_READ_CHUNK_BYTES = 64 * 1024
 
 export type CustomSourceKind = 'directory' | 'mcp-file'
 export type ConflictPolicyPreference = 'skip' | 'overwrite' | 'rename'
@@ -306,12 +309,13 @@ async function readLockTokenIdentity(
 async function createExclusiveLockFile(
   lockPath: string,
   token: string,
+  epoch: number,
 ): Promise<{ readonly dev: bigint; readonly ino: bigint }> {
   const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW ?? 0)
   const fh = await open(lockPath, flags, 0o600)
   try {
     const now = Date.now()
-    await fh.writeFile(JSON.stringify({ token, pid: process.pid, createdAt: now, heartbeatAt: now }), 'utf8')
+    await fh.writeFile(JSON.stringify({ token, epoch, pid: process.pid, createdAt: now, heartbeatAt: now }), 'utf8')
     if (process.platform !== 'win32') {
       await fh.chmod(0o600)
     }
@@ -323,119 +327,67 @@ async function createExclusiveLockFile(
   }
 }
 
-/**
- * Atomically reclaim a stale main lock under a dedicated `O_CREAT | O_EXCL | O_NOFOLLOW`
- * reclaim mutex (`<lockPath>.reclaim`) and immediately install the caller's brand-new main
- * lock inside the same critical section.
- *
- * Eliminates the classic two-worker stale-lock TOCTOU where W1 & W2 both observe the same
- * stale lock, W1 unlinks + acquires a fresh lock, and W2 executes a delayed `unlink(lockPath)`
- * that deletes W1's live lock (I4).
- */
-async function tryAtomicReclaimStaleLock(
-  lockPath: string,
-  callerToken: string,
-  staleDev: bigint,
-  staleIno: bigint,
-  staleMs: number,
-): Promise<{ readonly acquired: true; readonly dev: bigint; readonly ino: bigint } | { readonly acquired: false }> {
-  const reclaimPath = `${lockPath}.reclaim`
-  const reclaimToken = `reclaim:${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`
-  let reclaimIdentity: { readonly dev: bigint; readonly ino: bigint } | null = null
+interface LockSlotSnapshot {
+  readonly maxEpoch: number
+  readonly maxHasLock: boolean
+  readonly maxHasDone: boolean
+  readonly entries: ReadonlyArray<{ readonly name: string; readonly epoch: number; readonly kind: 'lock' | 'done' }>
+}
 
-  try {
-    reclaimIdentity = await createExclusiveLockFile(reclaimPath, reclaimToken)
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | null)?.code
-    if (code === 'ELOOP') {
-      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink reclaim lock file: ${reclaimPath}`)
-    }
-    if (code !== 'EEXIST') {
-      return { acquired: false }
-    }
-    // Another worker is actively reclaiming right now; only clear reclaimPath if IT is a stale regular file.
-    try {
-      const rLst = await lstat(reclaimPath, { bigint: true })
-      if (rLst.isSymbolicLink()) {
-        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink reclaim lock file: ${reclaimPath}`)
-      }
-      if (rLst.isFile() && Date.now() - Number(rLst.mtimeMs) > staleMs) {
-        try {
-          await unlink(reclaimPath)
-        } catch {
-          // Another worker beat us or un-unlinkable; fall back to outer backoff & deadline.
-        }
-      }
-    } catch (statErr) {
-      if (statErr instanceof SecurityError) throw statErr
-    }
-    return { acquired: false }
-  }
-
-  try {
-    // Re-verify inside the `.reclaim` critical section that the main lock is STILL the exact
-    // same `(staleDev, staleIno)` regular file and STILL stale before unlinking!
-    let curLst
-    try {
-      curLst = await lstat(lockPath, { bigint: true })
-    } catch (statErr) {
-      if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-        // Main lock was just released; try installing our new lock immediately while holding `.reclaim`.
-        try {
-          const created = await createExclusiveLockFile(lockPath, callerToken)
-          return { acquired: true, dev: created.dev, ino: created.ino }
-        } catch {
-          return { acquired: false }
-        }
-      }
-      return { acquired: false }
-    }
-    if (curLst.isSymbolicLink()) {
-      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
-    }
-    if (
-      !curLst.isFile()
-      || curLst.dev !== staleDev
-      || curLst.ino !== staleIno
-      || Date.now() - Number(curLst.mtimeMs) <= staleMs
-    ) {
-      // Another worker already replaced the lock with a fresh one or refreshed its heartbeat — NEVER unlink!
-      return { acquired: false }
-    }
-
-    try {
-      await unlink(lockPath)
-    } catch {
-      return { acquired: false }
-    }
-
-    // Immediately create our new main lock while STILL holding `.reclaim` so no peer can unlink it.
-    try {
-      const created = await createExclusiveLockFile(lockPath, callerToken)
-      return { acquired: true, dev: created.dev, ino: created.ino }
-    } catch {
-      return { acquired: false }
-    }
-  } finally {
-    if (reclaimIdentity) {
-      try {
-        if (await readLockTokenIdentity(reclaimPath, reclaimToken, reclaimIdentity.dev, reclaimIdentity.ino)) {
-          await unlink(reclaimPath)
-        }
-      } catch {
-        // Already removed or not owned
-      }
+async function scanLockSlots(lockDir: string): Promise<LockSlotSnapshot> {
+  const names = await readdir(lockDir)
+  let maxEpoch = 0
+  let maxHasLock = false
+  let maxHasDone = false
+  const entries: Array<{ readonly name: string; readonly epoch: number; readonly kind: 'lock' | 'done' }> = []
+  for (const name of names) {
+    const m = SLOT_LOCK_ENTRY_RE.exec(name)
+    if (!m) continue
+    const epoch = Number(m[1])
+    if (!Number.isSafeInteger(epoch) || epoch <= 0) continue
+    const kind = m[2] as 'lock' | 'done'
+    entries.push({ name, epoch, kind })
+    if (epoch > maxEpoch) {
+      maxEpoch = epoch
+      maxHasLock = kind === 'lock'
+      maxHasDone = kind === 'done'
+    } else if (epoch === maxEpoch) {
+      if (kind === 'lock') maxHasLock = true
+      if (kind === 'done') maxHasDone = true
     }
   }
+  return { maxEpoch, maxHasLock, maxHasDone, entries }
+}
+
+async function ensureSafeLockDir(dshHome: string): Promise<string> {
+  const lockDirTarget = join(dshHome, IMPORT_CONFIG_LOCK_DIRNAME)
+  // Ensure `dshHome` itself exists & is not a symlink, then safely create/verify `lockDir` with 0o700.
+  const safeAnchor = await ensureSafeWriteTarget(dshHome, join(lockDirTarget, '.anchor'))
+  const lockDir = dirname(safeAnchor)
+  if (process.platform !== 'win32') {
+    try {
+      await chmod(lockDir, 0o700)
+    } catch {
+      // Best-effort tightening if already owned by user
+    }
+  }
+  return lockDir
 }
 
 /**
- * Cross-Worker / cross-process exclusive file lock using `O_CREAT | O_EXCL | O_NOFOLLOW`
- * with:
- * - Active heartbeat refreshing lock `mtime` so slow writers are never misclassified stale (I4)
- * - Atomic `.reclaim` mutex preventing concurrent stale-lock reclaimers from unlinking a fresh lock (I4)
- * - Token + `(dev, ino)` ownership verification before release & before atomic publish (I4)
- * - Strict deadline & backoff enforcement even if stale entry is an un-unlinkable directory (I4)
+ * Cross-Worker / cross-process exclusive lock using monotonic Epoch slots under
+ * `$DSH_HOME/.import-config-lock.d/slot-<E>.{lock,done}` (I4):
+ *
+ * - NEVER calls `unlink` on a shared fixed lock path or another writer's slot to steal a stale lock,
+ *   eliminating ALL late-`unlink` TOCTOU races across concurrent reclaimers and >15s stalls!
+ * - Acquires via `O_CREAT | O_EXCL | O_NOFOLLOW` on `slot-<maxEpoch + 1>.lock`, then re-scans
+ *   `lockDir` to prove no `K > E` or `slot-<E>.done` exists before entering the critical section.
+ * - Refreshes its own `slot-<E>.lock` mtime via heartbeat and re-verifies highest-epoch ownership
+ *   immediately before atomic `rename(tmp, import.json)` publish.
+ * - Releases via atomic `rename(slot-<E>.lock, slot-<E>.done)` so `maxEpoch` NEVER resets to 0,
+ *   and only garbage-collects strictly older `K < E` historical artifacts.
+ * - Preserves fail-closed timeout behavior (zero unlink busy-loop) if a non-regular legacy
+ *   `.import.json.lock` directory is present.
  */
 async function withCrossProcessFileLock<T>(
   dshHome: string,
@@ -443,7 +395,8 @@ async function withCrossProcessFileLock<T>(
   options: CrossProcessLockOptions = {},
 ): Promise<T> {
   throwIfAborted(options.signal, 'Import config write')
-  const lockPath = await ensureSafeWriteTarget(dshHome, importConfigLockFilePath(dshHome))
+  const legacyLockPath = join(dshHome, IMPORT_CONFIG_LOCK_FILENAME)
+  const lockDir = await ensureSafeLockDir(dshHome)
   const token = `${process.pid}:${Date.now()}:${randomBytes(8).toString('hex')}`
   const timeoutMs = Math.max(50, options.timeoutMs ?? CROSS_PROCESS_LOCK_TIMEOUT_MS)
   const staleMs = Math.max(100, options.staleMs ?? CROSS_PROCESS_LOCK_STALE_MS)
@@ -451,63 +404,138 @@ async function withCrossProcessFileLock<T>(
   const deadline = Date.now() + timeoutMs
 
   let acquired = false
+  let myEpoch = 0
+  let myLockPath = ''
   let lockDev = 0n
   let lockIno = 0n
   let attempt = 0
 
-  while (!acquired) {
-    throwIfAborted(options.signal, 'Import config lock acquisition')
+  const isStillHighestEpochOwner = async (
+    targetPath: string,
+    targetEpoch: number,
+    targetDev: bigint,
+    targetIno: bigint,
+  ): Promise<boolean> => {
+    const owned = await readLockTokenIdentity(targetPath, token, targetDev, targetIno)
+    if (!owned) return false
     try {
-      const created = await createExclusiveLockFile(lockPath, token)
-      lockDev = created.dev
-      lockIno = created.ino
-      acquired = true
-      break
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code
-      if (code === 'ELOOP') {
-        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
-      }
-      if (code !== 'EEXIST') {
-        throw err
-      }
-      // Inspect existing lock entry; NEVER busy-loop or skip deadline if entry is a directory or un-unlinkable.
-      let retryImmediately = false
-      try {
-        const lst = await lstat(lockPath, { bigint: true })
-        if (lst.isSymbolicLink()) {
-          throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${lockPath}`)
-        }
-        if (lst.isFile() && Date.now() - Number(lst.mtimeMs) > staleMs) {
-          const reclaimed = await tryAtomicReclaimStaleLock(lockPath, token, lst.dev, lst.ino, staleMs)
-          if (reclaimed.acquired) {
-            lockDev = reclaimed.dev
-            lockIno = reclaimed.ino
-            acquired = true
-            break
-          }
-        }
-      } catch (statErr) {
-        if (statErr instanceof SecurityError) throw statErr
-        if ((statErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
-          retryImmediately = true
-        }
-      }
-      if (Date.now() >= deadline) {
-        throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
-      }
-      if (retryImmediately) {
-        continue
-      }
-      attempt += 1
-      const remaining = Math.max(1, deadline - Date.now())
-      const backoff = Math.min(remaining, Math.min(80, 8 + attempt * 4 + Math.floor(Math.random() * 12)))
-      await sleepWithAbort(backoff, options.signal)
+      const snap = await scanLockSlots(lockDir)
+      return snap.maxEpoch === targetEpoch && !snap.maxHasDone
+    } catch {
+      return false
     }
   }
 
+  while (!acquired) {
+    throwIfAborted(options.signal, 'Import config lock acquisition')
+    if (Date.now() >= deadline) {
+      throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
+    }
+
+    // 1. Respect any pre-existing legacy `.import.json.lock` entry (symlink -> reject;
+    //    directory -> obey deadline & backoff with 0 unlink calls; active file -> wait;
+    //    stale regular file -> proceed directly to monotonic slot acquisition without racing unlink).
+    let blockedByLegacy = false
+    try {
+      const legLst = await lstat(legacyLockPath, { bigint: true })
+      if (legLst.isSymbolicLink()) {
+        throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink lock file: ${legacyLockPath}`)
+      }
+      if (!legLst.isFile() || Date.now() - Number(legLst.mtimeMs) <= staleMs) {
+        blockedByLegacy = true
+      }
+    } catch (legErr) {
+      if (legErr instanceof SecurityError) throw legErr
+      if ((legErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') {
+        blockedByLegacy = true
+      }
+    }
+
+    if (!blockedByLegacy) {
+      // 2. Inspect monotonic epoch slots in `$DSH_HOME/.import-config-lock.d/`
+      const snap = await scanLockSlots(lockDir)
+      let canAdvanceEpoch = true
+      if (snap.maxEpoch > 0 && !snap.maxHasDone && snap.maxHasLock) {
+        const topLockPath = join(lockDir, `slot-${snap.maxEpoch}.lock`)
+        try {
+          const topLst = await lstat(topLockPath, { bigint: true })
+          if (topLst.isSymbolicLink()) {
+            throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink slot lock: ${topLockPath}`)
+          }
+          if (!topLst.isFile() || Date.now() - Number(topLst.mtimeMs) <= staleMs) {
+            // Active slot lock (or non-regular blocker): wait with backoff, NEVER unlink.
+            canAdvanceEpoch = false
+          }
+        } catch (topErr) {
+          if (topErr instanceof SecurityError) throw topErr
+          if ((topErr as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+            // Top slot was just renamed to `.done`; immediately re-scan on next iteration.
+            if (Date.now() >= deadline) {
+              throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
+            }
+            continue
+          }
+          canAdvanceEpoch = false
+        }
+      }
+
+      if (canAdvanceEpoch) {
+        const candidateEpoch = snap.maxEpoch + 1
+        const candidatePath = join(lockDir, `slot-${candidateEpoch}.lock`)
+        try {
+          const created = await createExclusiveLockFile(candidatePath, token, candidateEpoch)
+          // Post-create fence: verify NO higher epoch `K > candidateEpoch` and NO `slot-<E>.done` appeared.
+          const isHighest = await isStillHighestEpochOwner(candidatePath, candidateEpoch, created.dev, created.ino)
+          if (isHighest) {
+            myEpoch = candidateEpoch
+            myLockPath = candidatePath
+            lockDev = created.dev
+            lockIno = created.ino
+            acquired = true
+            break
+          }
+          // We lost the race to a higher epoch; safely unlink ONLY our own losing slot file and retry.
+          try {
+            if (await readLockTokenIdentity(candidatePath, token, created.dev, created.ino)) {
+              await unlink(candidatePath)
+            }
+          } catch {
+            // Best-effort cleanup of our own losing slot
+          }
+        } catch (createErr) {
+          const code = (createErr as NodeJS.ErrnoException | null)?.code
+          if (code === 'ELOOP') {
+            throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink slot lock: ${candidatePath}`)
+          }
+          if (code !== 'EEXIST') {
+            throw createErr
+          }
+        }
+      }
+    }
+
+    if (Date.now() >= deadline) {
+      throw new SecurityError('IMPORT_CONFIG_LOCK_TIMEOUT', 'Timed out waiting for import configuration lock')
+    }
+    attempt += 1
+    const remaining = Math.max(1, deadline - Date.now())
+    const backoff = Math.min(remaining, Math.min(80, 8 + attempt * 4 + Math.floor(Math.random() * 12)))
+    await sleepWithAbort(backoff, options.signal)
+  }
+
+  // Opportunistically clean up an already-stale legacy single-file `.import.json.lock` ONLY
+  // while safely holding our monotonic slot lock (never used for mutual exclusion).
+  try {
+    const legLst = await lstat(legacyLockPath, { bigint: true })
+    if (!legLst.isSymbolicLink() && legLst.isFile() && Date.now() - Number(legLst.mtimeMs) > staleMs) {
+      await unlink(legacyLockPath)
+    }
+  } catch {
+    // Ignore ENOENT or already-removed legacy lock
+  }
+
   const verifyLockOwned = async (): Promise<boolean> =>
-    await readLockTokenIdentity(lockPath, token, lockDev, lockIno)
+    await isStillHighestEpochOwner(myLockPath, myEpoch, lockDev, lockIno)
 
   let heartbeatBusy = false
   const heartbeatTimer = setInterval(() => {
@@ -515,13 +543,13 @@ async function withCrossProcessFileLock<T>(
     heartbeatBusy = true
     void (async () => {
       try {
-        const lst = await lstat(lockPath, { bigint: true })
+        const lst = await lstat(myLockPath, { bigint: true })
         if (!lst.isSymbolicLink() && lst.isFile() && lst.dev === lockDev && lst.ino === lockIno) {
           const nowDate = new Date()
-          await utimes(lockPath, nowDate, nowDate)
+          await utimes(myLockPath, nowDate, nowDate)
         }
       } catch {
-        // Best-effort heartbeat; ownership check before publish handles lost lock cleanly.
+        // Best-effort heartbeat; highest-epoch check before publish handles lost lock cleanly.
       } finally {
         heartbeatBusy = false
       }
@@ -534,11 +562,39 @@ async function withCrossProcessFileLock<T>(
   } finally {
     clearInterval(heartbeatTimer)
     try {
-      if (await verifyLockOwned()) {
-        await unlink(lockPath)
+      // Atomic release: `rename(slot-<E>.lock, slot-<E>.done)` preserves monotonic `maxEpoch` so it NEVER resets to 0.
+      if (await readLockTokenIdentity(myLockPath, token, lockDev, lockIno)) {
+        const donePath = join(lockDir, `slot-${myEpoch}.done`)
+        await rename(myLockPath, donePath)
       }
     } catch {
-      // Already removed or no longer owned by us
+      // Already moved or no longer owned by us
+    }
+    // Safe bounded GC of strictly older `K < myEpoch` artifacts:
+    // - `K < myEpoch` `.done` markers are unconditionally safe to remove (we keep `slot-<myEpoch>.done` as the floor)
+    // - `K < myEpoch` zombie `.lock` files are only removed once aged beyond `2 * staleMs`
+    // NEVER touches `K >= myEpoch`.
+    try {
+      const snap = await scanLockSlots(lockDir)
+      if (snap.maxEpoch >= myEpoch) {
+        const now = Date.now()
+        for (const entry of snap.entries) {
+          if (entry.epoch >= myEpoch) continue
+          const oldPath = join(lockDir, entry.name)
+          if (entry.kind === 'done') {
+            try { await unlink(oldPath) } catch { /* ignore */ }
+          } else {
+            try {
+              const oldLst = await lstat(oldPath, { bigint: true })
+              if (!oldLst.isSymbolicLink() && oldLst.isFile() && now - Number(oldLst.mtimeMs) > staleMs * 2) {
+                await unlink(oldPath)
+              }
+            } catch { /* ignore */ }
+          }
+        }
+      }
+    } catch {
+      // Best-effort historical GC
     }
   }
 }
@@ -724,21 +780,14 @@ async function writeImportConfigAtomic(
     if (parentLst.isSymbolicLink() || !parentLst.isDirectory()) {
       throw new SecurityError('SYMLINK_ESCAPE', 'Import configuration parent directory is not a safe directory')
     }
-    try {
-      const targetLst = await lstat(safePath)
-      if (targetLst.isSymbolicLink() || !targetLst.isFile()) {
-        throw new SecurityError('SYMLINK_ESCAPE', 'Refusing to overwrite symlink or non-regular import configuration')
-      }
-      // Snapshot the prior verified `import.json` bytes so we can cleanly restore it if a
-      // pre-rename tamper is detected immediately after `rename` (I3).
-      if (process.platform === 'win32' || (targetLst.mode & 0o077) === 0) {
-        previousValidBytes = await readFileBounded(safePath, MAX_IMPORT_CONFIG_BYTES, undefined, undefined, {
-          ...(signal ? { signal } : {}),
-        })
-      }
-    } catch (targetErr) {
-      if (targetErr instanceof SecurityError) throw targetErr
-      if ((targetErr as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw targetErr
+    // Snapshot the prior verified `import.json` bytes via a SINGLE `O_RDONLY | O_NOFOLLOW`
+    // handle (`fh.stat()` + same-handle read) so we never snapshot a symlink or forged 0o644 file (I3).
+    const priorSnap = await readConfigSingleHandle(safePath, MAX_IMPORT_CONFIG_BYTES, {
+      ...(signal ? { signal } : {}),
+      label: 'Snapshot existing import configuration',
+    })
+    if (priorSnap !== null && (process.platform === 'win32' || (priorSnap.mode & 0o077) === 0)) {
+      previousValidBytes = priorSnap.buffer
     }
 
     // CAS ownership + revision check right before publish prevents a slow writer from clobbering a newer commit (I4).
@@ -749,7 +798,7 @@ async function writeImportConfigAtomic(
       }
     }
     if (options.expectedRevision !== undefined) {
-      const onDisk = await readImportConfigFileStrict(safePath)
+      const onDisk = await readImportConfigFileStrict(safePath, signal)
       const diskRev = onDisk ? onDisk.revision : 0
       if (diskRev !== options.expectedRevision) {
         throw new ConfigWriteConflictError(
@@ -798,56 +847,166 @@ async function writeImportConfigAtomic(
 }
 
 /**
- * Strictly read `$DSH_HOME/import.json`:
- * - Returns `null` ONLY when the file genuinely does not exist (`ENOENT`).
- * - Throws `SecurityError` (`IMPORT_CONFIG_TOO_LARGE` / `IMPORT_CONFIG_CORRUPT` /
- *   `IMPORT_CONFIG_UNREADABLE`) on ANY non-`ENOENT` error so callers NEVER wipe
- *   existing config or shadow legacy files on transient I/O or corruption errors (B4).
+ * Open a configuration file ONCE with `O_RDONLY | O_NOFOLLOW`, verify file type/size/mode
+ * via `fh.stat()` on that EXACT descriptor, and read all bytes from the SAME descriptor.
+ * Eliminates the `lstat(path)` -> `open(path)` TOCTOU window where a concurrent `rename()`
+ * could swap in a forged `0o644` file between permission check and content read (I3).
  */
-async function readImportConfigFileStrict(filePath: string): Promise<ImportConfigFile | null> {
-  let lst
+async function readConfigSingleHandle(
+  filePath: string,
+  maxBytes: number,
+  options: { readonly signal?: AbortSignal; readonly label: string },
+): Promise<{ readonly buffer: Buffer; readonly mode: number } | null> {
+  const signal = options.signal
+  throwIfAborted(signal, options.label)
+  const noFollowFlag = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0
+
+  let preWinDev: bigint | undefined
+  let preWinIno: bigint | undefined
+  if (noFollowFlag === 0) {
+    let preLst
+    try {
+      preLst = await raceWithAbortAndDeadline(lstat(filePath, { bigint: true }), {
+        ...(signal ? { signal } : {}),
+        label: options.label,
+      })
+    } catch (err) {
+      if (err instanceof SecurityError) throw err
+      if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+      throw new SecurityError(
+        'IMPORT_CONFIG_UNREADABLE',
+        `Failed to inspect configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
+      )
+    }
+    if (preLst.isSymbolicLink()) {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink configuration file: ${filePath}`)
+    }
+    if (!preLst.isFile()) {
+      throw new SecurityError('IMPORT_CONFIG_UNREADABLE', `Refusing non-regular configuration file: ${filePath}`)
+    }
+    preWinDev = preLst.dev
+    preWinIno = preLst.ino
+  }
+
+  let fh: Awaited<ReturnType<typeof open>>
   try {
-    lst = await lstat(filePath)
+    fh = await raceWithAbortAndDeadline(open(filePath, fsConstants.O_RDONLY | noFollowFlag), {
+      ...(signal ? { signal } : {}),
+      label: options.label,
+      onLateResolve: (lateFh) => {
+        void lateFh.close().catch(() => {})
+      },
+    })
   } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
+    if (err instanceof SecurityError) throw err
+    const code = (err as NodeJS.ErrnoException | null)?.code
+    if (code === 'ENOENT') return null
+    if (code === 'ELOOP') {
+      throw new SecurityError('SYMLINK_ESCAPE', `Refusing symlink configuration file: ${filePath}`)
+    }
     throw new SecurityError(
       'IMPORT_CONFIG_UNREADABLE',
-      `Failed to inspect import configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
-    )
-  }
-  if (lst.isSymbolicLink()) {
-    throw new SecurityError('SYMLINK_ESCAPE', 'Refusing symlink import configuration file')
-  }
-  if (!lst.isFile()) {
-    throw new SecurityError('IMPORT_CONFIG_UNREADABLE', 'Refusing non-regular import configuration file')
-  }
-  if (lst.size > MAX_IMPORT_CONFIG_BYTES) {
-    throw new SecurityError(
-      'IMPORT_CONFIG_TOO_LARGE',
-      `Import configuration exceeds maximum size (${lst.size} > ${MAX_IMPORT_CONFIG_BYTES} bytes)`,
+      `Failed to open configuration: ${code ?? 'I/O error'}`,
     )
   }
 
-  let rawBuf: Buffer
+  let pendingIo: Promise<unknown> | null = null
+  let aborted = false
   try {
-    rawBuf = await readFileBounded(filePath, MAX_IMPORT_CONFIG_BYTES)
+    throwIfAborted(signal, options.label)
+    const statPromise = fh.stat({ bigint: true })
+    pendingIo = statPromise
+    const st = await raceWithAbortAndDeadline(statPromise, {
+      ...(signal ? { signal } : {}),
+      label: options.label,
+    })
+    pendingIo = null
+    if (!st.isFile()) {
+      throw new SecurityError('IMPORT_CONFIG_UNREADABLE', 'Refusing non-regular configuration file')
+    }
+    if (preWinDev !== undefined && preWinIno !== undefined && (st.dev !== preWinDev || st.ino !== preWinIno)) {
+      throw new SecurityError('SYMLINK_ESCAPE', 'Configuration file identity changed during open')
+    }
+    if (st.size > BigInt(maxBytes)) {
+      throw new SecurityError(
+        'IMPORT_CONFIG_TOO_LARGE',
+        `Configuration exceeds maximum size (${st.size.toString()} > ${maxBytes} bytes)`,
+      )
+    }
+
+    const chunks: Buffer[] = []
+    let totalRead = 0
+    while (totalRead <= maxBytes) {
+      throwIfAborted(signal, options.label)
+      const toRead = Math.min(SINGLE_HANDLE_READ_CHUNK_BYTES, maxBytes + 1 - totalRead)
+      const chunk = Buffer.allocUnsafe(toRead)
+      const readPromise = fh.read(chunk, 0, toRead, null)
+      pendingIo = readPromise
+      const { bytesRead } = await raceWithAbortAndDeadline(readPromise, {
+        ...(signal ? { signal } : {}),
+        label: options.label,
+      })
+      pendingIo = null
+      if (bytesRead === 0) break
+      totalRead += bytesRead
+      if (totalRead > maxBytes) {
+        throw new SecurityError(
+          'IMPORT_CONFIG_TOO_LARGE',
+          `Configuration exceeds maximum size (>${maxBytes} bytes)`,
+        )
+      }
+      chunks.push(bytesRead === toRead ? chunk : chunk.subarray(0, bytesRead))
+    }
+
+    return {
+      buffer: Buffer.concat(chunks, totalRead),
+      mode: Number(st.mode),
+    }
   } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
-    if (err instanceof SecurityError && err.code === 'FILE_TOO_LARGE') {
-      throw new SecurityError('IMPORT_CONFIG_TOO_LARGE', err.message)
+    if (err instanceof SecurityError && (err.code === 'SCAN_ABORTED' || err.code === 'NETWORK_TIMEOUT')) {
+      aborted = true
+      throw err
     }
-    if (err instanceof SecurityError) {
-      throw new SecurityError('IMPORT_CONFIG_UNREADABLE', err.message)
-    }
+    if (err instanceof SecurityError) throw err
     throw new SecurityError(
       'IMPORT_CONFIG_UNREADABLE',
-      `Failed to read import configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
+      `Failed to read configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
     )
+  } finally {
+    if (aborted && pendingIo) {
+      const late = pendingIo
+      void fh.close().catch(() => {})
+      void late.then(
+        () => fh.close().catch(() => {}),
+        () => fh.close().catch(() => {}),
+      )
+    } else {
+      await fh.close().catch(() => {})
+    }
   }
+}
+
+/**
+ * Strictly read `$DSH_HOME/import.json` via a single `O_RDONLY | O_NOFOLLOW` descriptor:
+ * - Returns `null` ONLY when the file genuinely does not exist (`ENOENT`).
+ * - Verifies `fh.stat()` (type, size, POSIX `0o600` mode) and reads content from the EXACT
+ *   same open file descriptor, closing the concurrent-GET publish-window TOCTOU (I3).
+ * - Throws `SecurityError` (`IMPORT_CONFIG_TOO_LARGE` / `IMPORT_CONFIG_CORRUPT` /
+ *   `CONFIG_INTEGRITY_VIOLATION` / `IMPORT_CONFIG_UNREADABLE`) on ANY non-`ENOENT` error (B4).
+ */
+async function readImportConfigFileStrict(
+  filePath: string,
+  signal?: AbortSignal,
+): Promise<ImportConfigFile | null> {
+  const opened = await readConfigSingleHandle(filePath, MAX_IMPORT_CONFIG_BYTES, {
+    ...(signal ? { signal } : {}),
+    label: 'Read import configuration',
+  })
+  if (opened === null) return null
 
   let parsed: unknown
   try {
-    parsed = JSON.parse(rawBuf.toString('utf8'))
+    parsed = JSON.parse(opened.buffer.toString('utf8'))
   } catch (err) {
     throw new SecurityError('IMPORT_CONFIG_CORRUPT', `Import configuration is invalid JSON: ${formatSafeJsonParseError(err)}`)
   }
@@ -858,9 +1017,8 @@ async function readImportConfigFileStrict(filePath: string): Promise<ImportConfi
   if (obj.schemaVersion !== 1 || (!Array.isArray(obj.sources) && !Array.isArray(obj.dirs))) {
     throw new SecurityError('IMPORT_CONFIG_CORRUPT', 'Import configuration has unsupported schemaVersion or missing sources list')
   }
-  // Defense-in-depth on POSIX: refuse to adopt a structurally valid `import.json` whose
-  // permissions grant group/other access (e.g. forged 0o644 replacement, I3).
-  if (process.platform !== 'win32' && (lst.mode & 0o077) !== 0) {
+  // Verified from the EXACT `fh.stat()` of the descriptor whose bytes we just parsed (I3).
+  if (process.platform !== 'win32' && (opened.mode & 0o077) !== 0) {
     throw new SecurityError(
       'CONFIG_INTEGRITY_VIOLATION',
       'Refusing import configuration with insecure permissions (expected 0o600)',
@@ -873,52 +1031,24 @@ async function readImportConfigFileStrict(filePath: string): Promise<ImportConfi
 }
 
 /**
- * Strictly read legacy `$DSH_HOME/session-import-dirs.json`:
+ * Strictly read legacy `$DSH_HOME/session-import-dirs.json` via single `O_RDONLY | O_NOFOLLOW` descriptor:
  * Returns `null` ONLY on `ENOENT`; throws `SecurityError` on any non-`ENOENT` error
  * so a write never creates an empty `import.json` that permanently shadows legacy data (B4).
  */
-async function readLegacySavedDirsStrict(dshHome: string): Promise<CustomSourceEntry[] | null> {
+async function readLegacySavedDirsStrict(
+  dshHome: string,
+  signal?: AbortSignal,
+): Promise<CustomSourceEntry[] | null> {
   const legacyPath = savedDirsFilePath(dshHome)
-  let lst
-  try {
-    lst = await lstat(legacyPath)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
-    throw new SecurityError(
-      'IMPORT_CONFIG_UNREADABLE',
-      `Failed to inspect legacy saved-dirs configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
-    )
-  }
-  if (lst.isSymbolicLink()) {
-    throw new SecurityError('SYMLINK_ESCAPE', 'Refusing symlink legacy saved-dirs file')
-  }
-  if (!lst.isFile()) {
-    throw new SecurityError('IMPORT_CONFIG_UNREADABLE', 'Refusing non-regular legacy saved-dirs file')
-  }
-  if (lst.size > MAX_IMPORT_CONFIG_BYTES) {
-    throw new SecurityError(
-      'IMPORT_CONFIG_TOO_LARGE',
-      `Legacy saved-dirs file exceeds maximum size (${lst.size} > ${MAX_IMPORT_CONFIG_BYTES} bytes)`,
-    )
-  }
-
-  let rawBuf: Buffer
-  try {
-    rawBuf = await readFileBounded(legacyPath, MAX_IMPORT_CONFIG_BYTES)
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null
-    if (err instanceof SecurityError && err.code === 'FILE_TOO_LARGE') {
-      throw new SecurityError('IMPORT_CONFIG_TOO_LARGE', err.message)
-    }
-    throw new SecurityError(
-      'IMPORT_CONFIG_UNREADABLE',
-      `Failed to read legacy saved-dirs configuration: ${(err as NodeJS.ErrnoException)?.code ?? 'I/O error'}`,
-    )
-  }
+  const opened = await readConfigSingleHandle(legacyPath, MAX_IMPORT_CONFIG_BYTES, {
+    ...(signal ? { signal } : {}),
+    label: 'Read legacy saved-dirs configuration',
+  })
+  if (opened === null) return null
 
   let parsed: unknown
   try {
-    parsed = JSON.parse(rawBuf.toString('utf8'))
+    parsed = JSON.parse(opened.buffer.toString('utf8'))
   } catch (err) {
     throw new SecurityError('IMPORT_CONFIG_CORRUPT', `Legacy saved-dirs file is invalid JSON: ${formatSafeJsonParseError(err)}`)
   }
@@ -960,12 +1090,12 @@ async function loadImportConfigUnlocked(
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
-  const existing = await readImportConfigFileStrict(configPath)
+  const existing = await readImportConfigFileStrict(configPath, options.signal)
   if (existing !== null) {
     return existing
   }
 
-  const migratedSources = await readLegacySavedDirsStrict(dshHome)
+  const migratedSources = await readLegacySavedDirsStrict(dshHome, options.signal)
   if (migratedSources !== null) {
     const migrated: ImportConfigFile = {
       schemaVersion: 1,
@@ -1012,7 +1142,7 @@ export async function loadImportConfig(
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Load import configuration')
   const configPath = importConfigFilePath(dshHome)
-  const existing = await readImportConfigFileStrict(configPath)
+  const existing = await readImportConfigFileStrict(configPath, options.signal)
   if (existing !== null) {
     return existing
   }
@@ -1060,7 +1190,7 @@ export async function updateImportConfigLocked(
 ): Promise<ImportConfigFile> {
   throwIfAborted(options.signal, 'Update import configuration')
   const lockKey = `import-config:${resolve(importConfigFilePath(dshHome))}`
-  const MAX_CAS_RETRIES = 6
+  const MAX_CAS_RETRIES = 10
   return await withPathLock(lockKey, async () => {
     for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
       throwIfAborted(options.signal, 'Update import configuration')
@@ -1070,7 +1200,7 @@ export async function updateImportConfigLocked(
           async (verifyLockOwned) => {
             throwIfAborted(options.signal, 'Update import configuration')
             const configPath = importConfigFilePath(dshHome)
-            const diskBefore = await readImportConfigFileStrict(configPath)
+            const diskBefore = await readImportConfigFileStrict(configPath, options.signal)
             const expectedDiskRevision = diskBefore ? diskBefore.revision : 0
             const current = diskBefore ?? (await loadImportConfigUnlocked(dshHome, {
               persistMigration: false,

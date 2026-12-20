@@ -1659,4 +1659,126 @@ describe('Session Import v3 Real React 18 + Playwright Chromium E2E', { skip: !H
       await rm(fixture.tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('M3-R4 B3 Chromium E2E: nested-quoted $(...), env_http_headers, bearer_token_env_var & tainted map keys render blocked with zero plaintext leak', async () => {
+    const fixture = prepareRealSessionImportFixture()
+    const { chromium } = await import(pathToFileURL(PW_ENTRY).href)
+    const scanRoot = await mkdtemp(join(tmpdir(), 'dsh-m3-r4-b3-e2e-'))
+    const dshHome = join(scanRoot, 'dsh-home')
+    await mkdir(dshHome, { recursive: true })
+    const mcpFile = join(scanRoot, 'nested-special-e2e.json')
+    await writeFile(mcpFile, JSON.stringify({
+      mcpServers: {
+        nested_e2e: {
+          command: 'node',
+          args: ['$(echo "$(echo fixtureNestedE2E)")'],
+          env: { '$(echo fixtureKeyE2E)': 'plain' },
+        },
+        bearer_e2e: {
+          type: 'http',
+          url: 'https://example.com/mcp',
+          env_http_headers: { 'X-Auth': '$(echo fixtureEnvHdrE2E)' },
+          bearer_token_env_var: '$(echo fixtureBearerE2E)',
+        },
+      },
+    }), 'utf8')
+
+    const { McpImportManager } = await import('../src/core/mcp-import.ts')
+    const realScan = await new McpImportManager().scan({ dshHome, customFile: mcpFile, env: {} })
+
+    let server = null
+    let browser = null
+    try {
+      const [reactCode, reactDomCode, clientBundleCode] = await Promise.all([
+        readFile(fixture.reactUmd, 'utf8'),
+        readFile(fixture.reactDomUmd, 'utf8'),
+        readFile(fixture.clientBundle, 'utf8'),
+      ])
+      server = http.createServer((req, res) => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+        const send = (status, data) => {
+          res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify(data))
+        }
+        if (url.pathname === '/harness.html') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          res.end('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body><div id="app"></div></body></html>')
+          return
+        }
+        if (url.pathname === '/__dsh_sora/api/bridge-config') {
+          send(200, { ok: true, csrfToken: 'csrf-r4-b3', capabilities: { pickDirectory: true, pickFile: true }, fixedDrives: [] })
+          return
+        }
+        if (url.pathname === '/api/dsh-sora/session-import/config') {
+          send(200, { ok: true, schemaVersion: 1, revision: 1, sources: [], dirs: [], preferences: {} })
+          return
+        }
+        if (url.pathname === '/api/dsh-sora/session-import/mcp/scan') {
+          send(200, { ok: true, ...realScan })
+          return
+        }
+        send(404, { ok: false, error: 'not found' })
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const baseUrl = `http://127.0.0.1:${server.address().port}`
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1280, height: 900 } })
+      const page = await context.newPage()
+      const pageErrors = []
+      page.on('pageerror', (e) => pageErrors.push(e.message))
+
+      await page.goto(`${baseUrl}/harness.html`, { waitUntil: 'domcontentloaded' })
+      await page.addScriptTag({ content: reactCode })
+      await page.addScriptTag({ content: reactDomCode })
+      await page.evaluate((bundleSrc) => {
+        const React = window.React
+        const ReactDOM = window.ReactDOM
+        window.__dshRequire = (id) => {
+          if (id === 'react') return React
+          throw new Error('Unexpected require: ' + id)
+        }
+        let loadedMod = null
+        window.__ModuleLoader__ = { load(mod) { loadedMod = mod.factory(window.__dshRequire) } }
+        new Function(bundleSrc)()
+        let Panel = null
+        loadedMod.apply({
+          locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+          slots: {
+            inject(_n, f) { f() },
+            register(spec, comp) { if (spec.name === 'settings.section') Panel = comp },
+          },
+          sessions: { refresh: async () => {} },
+          workspaces: { refresh: async () => {} },
+        })
+        const root = ReactDOM.createRoot(document.getElementById('app'))
+        window.__TEST_ROOT__ = root
+        root.render(React.createElement(Panel))
+      }, clientBundleCode)
+
+      await page.waitForSelector('[data-import-tab="mcp"]')
+      await page.click('[data-import-tab="mcp"]')
+      await page.waitForSelector('[data-import-tab-panel="mcp"]')
+      await page.click('[data-scan-trigger="true"]')
+      await page.waitForSelector('text=nested_e2e')
+      await page.waitForSelector('text=bearer_e2e')
+
+      const domText = await page.evaluate(() => document.body.textContent || '')
+      assert.ok(domText.includes('$(<redacted>)'), 'Chromium MCP table must display redacted $(<redacted>)')
+      for (const marker of ['fixtureNestedE2E', 'fixtureKeyE2E', 'fixtureEnvHdrE2E', 'fixtureBearerE2E']) {
+        assert.equal(domText.includes(marker), false, `Chromium DOM must NEVER leak ${marker}`)
+      }
+
+      await page.evaluate(() => { window.__TEST_ROOT__.unmount() })
+      await context.close()
+      assert.deepEqual(pageErrors, [])
+    } finally {
+      if (browser) await browser.close()
+      if (server) {
+        server.closeAllConnections?.()
+        await new Promise((r) => server.close(r))
+      }
+      await rm(scanRoot, { recursive: true, force: true })
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
 })
