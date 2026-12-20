@@ -1663,3 +1663,72 @@ it('commits the initial snapshot and clears only the unchanged composer after de
     if (change === 'attachments') assert.deepEqual(ids, ['new'])
   }
 })
+
+it('Important #3 regression: out-of-order fetchItems() responses and stale reads racing mutations never overwrite newer state', async () => {
+  const bridge = createPromptStashBridge()
+  const itemOld = { id: 'old-1', title: 'Old', text: 'stale list', attachments: [], createdAt: '', updatedAt: '' }
+  const itemNew = { id: 'new-2', title: 'New', text: 'fresh list', attachments: [], createdAt: '', updatedAt: '' }
+  const itemWritten = { id: 'write-3', title: 'Written', text: 'just stashed', attachments: [], createdAt: '', updatedAt: '' }
+
+  // 1. Slow fetch #1 resolves AFTER fast fetch #2 -> fast #2 wins and slow #1 is discarded
+  const gate1 = Promise.withResolvers()
+  const gate2 = Promise.withResolvers()
+  const p1 = bridge.fetchItems(async () => {
+    await gate1.promise
+    return Response.json({ ok: true, items: [itemOld] })
+  })
+  const p2 = bridge.fetchItems(async () => {
+    await gate2.promise
+    return Response.json({ ok: true, items: [itemNew] })
+  })
+
+  assert.equal(bridge.isLoading(), true)
+  gate2.resolve()
+  await p2
+  assert.deepEqual(bridge.getItems().map((x) => x.id), ['new-2'])
+  assert.equal(bridge.isLoading(), false, 'loading settles once latest fetch completes')
+
+  gate1.resolve()
+  await p1
+  assert.deepEqual(
+    bridge.getItems().map((x) => x.id),
+    ['new-2'],
+    'stale fetch #1 resolving late MUST NOT overwrite newer fetch #2 list',
+  )
+
+  // 2. Slow fetch #3 starts before a write (bumpItemsEpoch + setItems) and resolves late -> write wins!
+  const gate3 = Promise.withResolvers()
+  const p3 = bridge.fetchItems(async () => {
+    await gate3.promise
+    return Response.json({ ok: true, items: [itemOld] })
+  })
+  bridge.bumpItemsEpoch()
+  bridge.setItems((prev) => [itemWritten, ...prev])
+  assert.deepEqual(bridge.getItems().map((x) => x.id), ['write-3', 'new-2'])
+
+  gate3.resolve()
+  await p3
+  assert.deepEqual(
+    bridge.getItems().map((x) => x.id),
+    ['write-3', 'new-2'],
+    'stale fetch #3 resolving after mutation MUST NOT overwrite newly written state',
+  )
+
+  // 3. dispose() aborts in-flight fetch and ignores any late resolution cleanly
+  let aborted = false
+  let notificationsAfterDispose = 0
+  bridge.subscribe(() => { notificationsAfterDispose += 1 })
+  const gate4 = Promise.withResolvers()
+  const p4 = bridge.fetchItems(async (_url, init) => {
+    init?.signal?.addEventListener('abort', () => { aborted = true })
+    await gate4.promise
+    return Response.json({ ok: true, items: [itemOld] })
+  })
+  notificationsAfterDispose = 0
+  bridge.dispose()
+  assert.equal(aborted, true, 'dispose() must abort in-flight fetchItems request')
+  gate4.resolve()
+  await p4
+  assert.equal(notificationsAfterDispose, 0, 'no subscriber notifications after dispose')
+  assert.deepEqual(bridge.getItems().map((x) => x.id), ['write-3', 'new-2'])
+})

@@ -266,7 +266,7 @@ export function readRightbarPresentation(
 export function activateHeaderPanel(
   sidebarRight: SidebarRightControllerLike | undefined,
   kind: HeaderPanelKind,
-  opts?: { readonly sessionId?: string; readonly artifactResetSeq?: number },
+  opts?: { readonly sessionId?: string },
 ): 'closed' | 'opened' | 'noop' {
   if (!sidebarRight) return 'noop'
   const current = readRightbarPresentation(sidebarRight)
@@ -274,10 +274,10 @@ export function activateHeaderPanel(
     sidebarRight.toggleExpanded?.()
     return 'closed'
   }
-  const openOpts =
-    kind === 'artifact' && typeof opts?.artifactResetSeq === 'number'
-      ? { focus: { path: null, seq: opts.artifactResetSeq } }
-      : undefined
+  // Passing `{ params: {} }` (no `path`) to real `SidebarRightController.openTab`
+  // increments `tab.navigation.revision` cleanly while keeping `params.path` empty,
+  // so `dsh-artifact` resets to the current session's artifact list view.
+  const openOpts = kind === 'artifact' ? { params: {} } : undefined
   try {
     if (typeof sidebarRight.openTab === 'function') {
       if (openOpts) sidebarRight.openTab(kind, openOpts)
@@ -457,8 +457,6 @@ export function createHeaderPanelButtonsComponent(
   getTabsRegistry: () => SidebarRightTabsRegistryLike | undefined,
   getSidebarRight: () => SidebarRightControllerLike | undefined,
 ) {
-  let artifactResetSeq = 0
-
   return function HeaderPanelButtons(props: HeaderPanelSlotProps): unknown {
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
@@ -605,11 +603,7 @@ export function createHeaderPanelButtonsComponent(
             'aria-label': ariaLabel,
             title,
             onClick: () => {
-              const nextSeq = panel.kind === 'artifact' ? ++artifactResetSeq : undefined
-              activateHeaderPanel(sr, panel.kind, {
-                sessionId,
-                artifactResetSeq: nextSeq,
-              })
+              activateHeaderPanel(sr, panel.kind, { sessionId })
               setTick((n) => n + 1)
             },
           },

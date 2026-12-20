@@ -1245,15 +1245,14 @@ test('M2 Pillar B: topbar 4-panel buttons degrade progressively, toggle active/c
     },
   }
 
-  assert.equal(activateHeaderPanel(sr, 'artifact', { sessionId: 's1', artifactResetSeq: 1 }), 'opened')
+  assert.equal(activateHeaderPanel(sr, 'artifact', { sessionId: 's1' }), 'opened')
   assert.equal(openedCalls.length, 1)
   assert.equal(openedCalls[0].kind, 'artifact')
-  assert.equal(openedCalls[0].opts?.params, undefined, 'artifact must open without params.path')
-  assert.deepEqual(openedCalls[0].opts?.focus, { path: null, seq: 1 })
+  assert.deepEqual(openedCalls[0].opts, { params: {} }, 'artifact must open with empty params (no params.path) so real sidebarRight bumps revision to session list')
   assert.deepEqual(readRightbarPresentation(sr), { sessionId: 's1', expanded: true, activeKind: 'artifact' })
 
   // Clicking same active button closes rightbar
-  assert.equal(activateHeaderPanel(sr, 'artifact', { sessionId: 's1', artifactResetSeq: 2 }), 'closed')
+  assert.equal(activateHeaderPanel(sr, 'artifact', { sessionId: 's1' }), 'closed')
   assert.equal(toggleCalls, 1)
   assert.equal(expanded, false)
 
@@ -1346,6 +1345,86 @@ test('M2 Pillar C1: global fleet overview handles GET aggregate, 405->POST summa
   assert.equal(unavail.status, 'unavailable')
   assert.deepEqual(unavail.fleets, [])
   assert.equal(unavail.stats.fleetCount, 0)
+
+  // 3b. Important #2 regressions: all-candidate POST 400 / 500 / 401 / 403 / ok:false / bad JSON MUST return unavailable (never fake empty ready)
+  for (const statusCode of [400, 401, 403, 500]) {
+    const failedAll = await fetchGlobalFleetOverview({
+      sessions,
+      fetchImpl: async (_url, init) => {
+        if (init.method === 'GET') return new Response(null, { status: 405 })
+        return new Response(null, { status: statusCode })
+      },
+    })
+    assert.equal(failedAll.status, 'unavailable', `all POST ${statusCode} must return unavailable`)
+    assert.deepEqual(failedAll.fleets, [])
+    assert.equal(failedAll.errorMessage, `HTTP ${statusCode}`)
+  }
+
+  const failedLogical = await fetchGlobalFleetOverview({
+    sessions,
+    fetchImpl: async (_url, init) => {
+      if (init.method === 'GET') return new Response(null, { status: 405 })
+      return Response.json({ ok: false, error: 'gateway denied' })
+    },
+  })
+  assert.equal(failedLogical.status, 'unavailable', 'all POST ok:false must return unavailable')
+
+  const failedMalformed = await fetchGlobalFleetOverview({
+    sessions,
+    fetchImpl: async (_url, init) => {
+      if (init.method === 'GET') return new Response(null, { status: 405 })
+      return new Response('{bad-json', { status: 200, headers: { 'content-type': 'application/json' } })
+    },
+  })
+  assert.equal(failedMalformed.status, 'unavailable', 'all POST invalid JSON must return unavailable')
+
+  // Partial success + partial failure preserves successful fleets with status 'ready'
+  const partialRes = await fetchGlobalFleetOverview({
+    sessions,
+    fetchImpl: async (_url, init) => {
+      if (init.method === 'GET') return new Response(null, { status: 405 })
+      const body = JSON.parse(init.body)
+      if (body.sessionId === 'root-a') {
+        return Response.json({
+          ok: true,
+          value: {
+            rootId: 'root-a',
+            familySize: 2,
+            members: [{ id: 'child-a1', name: 'Worker 1', phase: 'running' }],
+          },
+        })
+      }
+      return new Response(null, { status: 500 })
+    },
+  })
+  assert.equal(partialRes.status, 'ready', 'partial POST success should preserve succeeded fleets')
+  assert.equal(partialRes.fleets.length, 1)
+  assert.equal(partialRes.fleets[0].rootId, 'root-a')
+
+  // 3c. Important #4 regression: computeFleetSessionSignature reflects all candidate & display fields
+  const { computeFleetSessionSignature } = await import('../src/client/index.ts')
+  const baseSession = {
+    id: 's-sig',
+    title: 'Initial Title',
+    parentId: null,
+    subagent: null,
+    blank: false,
+    running: false,
+    workspaceName: 'repo-a',
+    workspacePath: '/work/repo-a',
+    updatedAt: 1000,
+    createdAt: 500,
+  }
+  const baseSig = computeFleetSessionSignature([baseSession])
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, blank: true }]), baseSig, 'blank change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, subagent: { id: 'sub' } }]), baseSig, 'subagent change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, title: 'Renamed Title' }]), baseSig, 'title change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, workspaceName: 'repo-b' }]), baseSig, 'workspaceName change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, workspacePath: '/work/repo-b' }]), baseSig, 'workspacePath change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, updatedAt: 2000 }]), baseSig, 'updatedAt change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, createdAt: 600 }]), baseSig, 'createdAt change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, parentId: 'root-1' }]), baseSig, 'parentId change must alter signature')
+  assert.notEqual(computeFleetSessionSignature([{ ...baseSession, running: true }]), baseSig, 'running change must alter signature')
 
   // 4. Jump to session's fleet view preserves existing draft, switches panel to null, opens session, activates fleet view
   const memStorage = new Map([[`${CONVERSATION_STORE_KEY}.root-a`, JSON.stringify({ draft: 'keep draft', view: 'chat' })]])

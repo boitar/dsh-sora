@@ -26,11 +26,18 @@ export const TASK_SIDEBAR_CSS = `
   height: 100%;
   min-height: 0;
   overflow: hidden;
+  box-sizing: border-box;
   color: var(--dsw-alias-label-primary, #18181b);
   font-size: 13px;
   line-height: 1.35;
   user-select: none;
   position: relative;
+}
+
+.dsh-ts-root *,
+.dsh-ts-root *::before,
+.dsh-ts-root *::after {
+  box-sizing: border-box;
 }
 
 .dsh-ts-tabular {
@@ -42,7 +49,7 @@ export const TASK_SIDEBAR_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 36px;
+  height: 32px;
   padding: 0 8px 0 var(--dsh-sidebar-row-padding, 12px);
   flex-shrink: 0;
 }
@@ -141,7 +148,7 @@ export const TASK_SIDEBAR_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 2px 10px 6px 10px;
+  padding: 0 10px 4px 10px;
   flex-shrink: 0;
   position: relative;
 }

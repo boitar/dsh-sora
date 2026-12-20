@@ -347,6 +347,29 @@ export function computeFleetStats(fleets: readonly FleetSessionSummary[]): Fleet
   }
 }
 
+export function computeFleetSessionSignature(
+  sessions: readonly SessionSnapshotCandidate[],
+): string {
+  return JSON.stringify(
+    sessions.map((s) => [
+      s.id,
+      s.parentId ?? '',
+      s.running ? 1 : 0,
+      s.blank ? 1 : 0,
+      s.subagent === undefined || s.subagent === null || s.subagent === false
+        ? 0
+        : typeof s.subagent === 'string' || typeof s.subagent === 'number'
+          ? s.subagent
+          : 1,
+      s.title ?? '',
+      s.workspaceName ?? '',
+      s.workspacePath ?? '',
+      s.updatedAt ?? null,
+      s.createdAt ?? null,
+    ]),
+  )
+}
+
 export function selectCandidateRootSessions(
   sessions: readonly SessionSnapshotCandidate[],
   maxCandidates: number = 24,
@@ -449,6 +472,17 @@ export async function fetchGlobalFleetOverview(opts: {
 
     if (getResp.ok) {
       const payload = (await getResp.json()) as unknown
+      if (payload && typeof payload === 'object' && !Array.isArray(payload) && (payload as Record<string, unknown>).ok === false) {
+        const errMsg = typeof (payload as Record<string, unknown>).error === 'string'
+          ? ((payload as Record<string, unknown>).error as string)
+          : 'Fleet endpoint error'
+        return {
+          status: 'unavailable',
+          fleets: [],
+          stats: emptyStats,
+          errorMessage: errMsg,
+        }
+      }
       const rawList = extractDirectFleetList(payload)
       if (rawList !== null) {
         const fleets: FleetSessionSummary[] = []
@@ -503,7 +537,7 @@ export async function fetchGlobalFleetOverview(opts: {
 
   const fleets: FleetSessionSummary[] = []
   let succeededCount = 0
-  let hardUnavailableCount = 0
+  let failedCount = 0
   let lastError = ''
   let cursor = 0
   const workerCount = Math.max(1, Math.min(concurrency, candidates.length))
@@ -523,21 +557,24 @@ export async function fetchGlobalFleetOverview(opts: {
           signal,
         })
         if (!resp.ok) {
-          if (resp.status === 404 || resp.status === 502 || resp.status === 503 || resp.status === 504) {
-            hardUnavailableCount += 1
-            lastError = `HTTP ${resp.status}`
-          }
+          failedCount += 1
+          lastError = `HTTP ${resp.status}`
+          continue
+        }
+        const body = (await resp.json()) as { ok?: boolean; value?: Record<string, unknown> | null; error?: string }
+        if (!body || typeof body !== 'object' || body.ok === false) {
+          failedCount += 1
+          lastError = typeof body?.error === 'string' && body.error ? body.error : 'Invalid fleet response'
           continue
         }
         succeededCount += 1
-        const body = (await resp.json()) as { ok?: boolean; value?: Record<string, unknown> | null }
-        if (body?.ok && body.value && typeof body.value === 'object') {
+        if (body.ok && body.value && typeof body.value === 'object') {
           const summary = normalizeFleetRecord(body.value, sessionsById, fallbackTitle, fallbackMemberName)
           if (summary) fleets.push(summary)
         }
       } catch (err) {
         if (signal?.aborted) return
-        hardUnavailableCount += 1
+        failedCount += 1
         lastError = err instanceof Error ? err.message : String(err)
       }
     }
@@ -549,7 +586,7 @@ export async function fetchGlobalFleetOverview(opts: {
     return { status: 'ready', fleets: [], stats: emptyStats }
   }
 
-  if (succeededCount === 0 && hardUnavailableCount > 0) {
+  if (succeededCount === 0 && failedCount > 0) {
     return {
       status: 'unavailable',
       fleets: [],
@@ -971,7 +1008,7 @@ export function createFleetOverviewComponent(ctx: FleetOverviewContextLike) {
       [hookSessionsState, fallbackSessionsState],
     )
     const sessionSignature = React.useMemo(
-      () => sessions.map((s) => `${s.id}:${s.parentId ?? ''}:${s.running ? 1 : 0}`).join('|'),
+      () => computeFleetSessionSignature(sessions),
       [sessions],
     )
 

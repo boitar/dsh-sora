@@ -1212,6 +1212,8 @@ export interface PromptStashBridge {
   getToast(): string | null
   setToast(msg: string | null): void
   setItems(next: readonly PromptStashItem[] | ((prev: readonly PromptStashItem[]) => readonly PromptStashItem[])): void
+  bumpItemsEpoch(): number
+  getItemsEpoch(): number
   fetchItems(fetchImpl?: typeof fetch): Promise<void>
   subscribe(listener: () => void): () => void
   getCount(): number
@@ -1221,8 +1223,11 @@ export interface PromptStashBridge {
 export function createPromptStashBridge(): PromptStashBridge {
   const sessions = new Map<string, SessionComposerBridgeRecord>()
   const listeners = new Set<() => void>()
+  const inFlightControllers = new Set<AbortController>()
   let lastSessionId: string | undefined
   let items: readonly PromptStashItem[] = []
+  let itemsEpoch = 0
+  let latestFetchId = 0
   let loading = false
   let toast: string | null = null
   let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -1305,11 +1310,24 @@ export function createPromptStashBridge(): PromptStashBridge {
       emit()
     },
     setItems(next) {
+      if (disposed) return
+      itemsEpoch += 1
       items = typeof next === 'function' ? next(items) : next
       emit()
     },
+    bumpItemsEpoch() {
+      itemsEpoch += 1
+      return itemsEpoch
+    },
+    getItemsEpoch() {
+      return itemsEpoch
+    },
     async fetchItems(fetchImpl = fetch) {
       if (typeof fetchImpl !== 'function' || disposed) return
+      const reqEpoch = ++itemsEpoch
+      const reqId = ++latestFetchId
+      const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+      if (controller) inFlightControllers.add(controller)
       loading = true
       emit()
       try {
@@ -1317,17 +1335,22 @@ export function createPromptStashBridge(): PromptStashBridge {
           method: 'GET',
           credentials: 'same-origin',
           headers: { accept: 'application/json' },
+          ...(controller ? { signal: controller.signal } : {}),
         })
-        if (!resp.ok || disposed) return
+        if (!resp.ok || disposed || reqEpoch !== itemsEpoch) return
         const data = (await resp.json()) as { ok?: boolean; items?: PromptStashItem[] }
-        if (data?.ok && Array.isArray(data.items) && !disposed) {
+        if (disposed || reqEpoch !== itemsEpoch) return
+        if (data?.ok && Array.isArray(data.items)) {
           items = data.items
         }
       } catch {
-        // non-fatal
+        // non-fatal (includes AbortError on dispose)
       } finally {
-        loading = false
-        emit()
+        if (controller) inFlightControllers.delete(controller)
+        if (!disposed && reqId === latestFetchId) {
+          loading = false
+          emit()
+        }
       }
     },
     subscribe(listener) {
@@ -1341,6 +1364,17 @@ export function createPromptStashBridge(): PromptStashBridge {
     },
     dispose() {
       disposed = true
+      itemsEpoch += 1
+      latestFetchId += 1
+      loading = false
+      for (const ac of [...inFlightControllers]) {
+        try {
+          ac.abort()
+        } catch {
+          // ignore
+        }
+      }
+      inFlightControllers.clear()
       if (toastTimer !== null) {
         clearTimeout(toastTimer)
         toastTimer = null
@@ -1534,6 +1568,7 @@ function createPromptStashPane(
     const handleStashCurrent = React.useCallback(async () => {
       if (stashing) return
       setStashing(true)
+      bridge.bumpItemsEpoch()
       try {
         const item = await stashComposer(readActiveComposer)
         if (!item) {
@@ -1571,6 +1606,7 @@ function createPromptStashPane(
         return
       }
       setRestoringId(item.id)
+      bridge.bumpItemsEpoch()
       try {
         const targetSid = activeBridge?.sessionId ?? sessionId
         const { conversation, sessions, shell } = resolveComposerServices(ctx, targetSid)
@@ -1613,6 +1649,7 @@ function createPromptStashPane(
 
     const handleCreateManual = async () => {
       if (!newText.trim()) return
+      bridge.bumpItemsEpoch()
       try {
         const resp = await fetch(API_ITEMS_URL, {
           method: 'POST',
@@ -1638,6 +1675,7 @@ function createPromptStashPane(
     }
 
     const handleSaveEdit = async (item: PromptStashItem) => {
+      bridge.bumpItemsEpoch()
       try {
         const resp = await fetch(`${API_ITEMS_URL}/${encodeURIComponent(item.id)}`, {
           method: 'PATCH',
@@ -1661,6 +1699,7 @@ function createPromptStashPane(
     }
 
     const handleDeleteItem = async (id: string) => {
+      bridge.bumpItemsEpoch()
       try {
         const resp = await fetch(`${API_ITEMS_URL}/${encodeURIComponent(id)}`, {
           method: 'DELETE',
@@ -2158,6 +2197,7 @@ export function apply(ctx: PromptStashClientContext): void {
 
       if (action === 'stash' && !shortcutStashing) {
         shortcutStashing = true
+        bridge.bumpItemsEpoch()
         const locale = detectActiveLocale(ctx.locale)
         const mountedSid = sr.mounted?.getSnapshot?.()
         const sessionBridge = bridge.getSession(mountedSid)

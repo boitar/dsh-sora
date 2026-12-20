@@ -1108,7 +1108,7 @@ async function run() {
                 "const c={" + _DSH_ARTIFACT_CLIENT_EN_ANCHOR + "};\n"
                 "const css=`" + _DSH_ARTIFACT_CLIENT_CSS_ANCHOR + "`;\n"
                 + _DSH_ARTIFACT_CLIENT_TOOLVIEW_ANCHOR + "\n"
-                "function listComp(i,Tt,T,Q,j,L,b,S){"
+                "function listComp(i,d,y,Q,lt,T,ve,E,de,pe,Qn,Z,xe,q,ei,qo,Qe,fn){let "
                 + _DSH_ARTIFACT_CLIENT_LIST_EFFECT_ANCHOR
                 + _DSH_ARTIFACT_CLIENT_FOCUS_EFFECT_ANCHOR
                 + "return [" + _DSH_ARTIFACT_CLIENT_EMPTY_ANCHOR + "];}\n"
@@ -2535,6 +2535,30 @@ async function run() {
             sr_js.write_text("/* dsh-sora-sidebar-right-overlay-v1 */\n// truncated\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*viewportWidth<1100"):
                 patch_sidebar_right_overlay_mode(sr_pkg)
+
+    def test_verify_patched_js_dirs_checks_every_matched_directory(self) -> None:
+        import subprocess
+        from build_common import find_host_node24
+        from build_runtime import verify_patched_js_dirs
+
+        node = find_host_node24()
+        self.assertIsNotNone(node)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg_a = root / "nested-a" / "pkg"
+            pkg_b = root / "nested-b" / "pkg"
+            (pkg_a / "lib").mkdir(parents=True)
+            (pkg_b / "lib").mkdir(parents=True)
+            (pkg_a / "lib" / "client.js").write_text("export const a = 1;\n", encoding="utf-8")
+            (pkg_b / "lib" / "client.js").write_text("export const b = 2;\n", encoding="utf-8")
+
+            checked = verify_patched_js_dirs(node, [pkg_a, pkg_b], ("lib/client.js",))
+            self.assertEqual(checked, [pkg_a / "lib" / "client.js", pkg_b / "lib" / "client.js"])
+
+            # Syntax error in the SECOND matched directory must fail loud (not be skipped by [0]-only check)
+            (pkg_b / "lib" / "client.js").write_text("export const broken = ;\n", encoding="utf-8")
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify_patched_js_dirs(node, [pkg_a, pkg_b], ("lib/client.js",))
 
 
 if __name__ == "__main__":

@@ -185,6 +185,7 @@ export {
   FLEET_OVERVIEW_PANEL_ID,
   FLEET_OVERVIEW_STYLE_ID,
   FleetNavIcon,
+  computeFleetSessionSignature,
   computeFleetStats,
   createFleetOverviewComponent,
   fetchGlobalFleetOverview,
