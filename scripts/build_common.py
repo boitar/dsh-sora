@@ -2109,10 +2109,10 @@ _SIDEBAR_CSS_REPLACEMENT = (
     "transition:opacity 180ms cubic-bezier(.2,.8,.2,1),transform 180ms cubic-bezier(.2,.8,.2,1)}"
     ".dsh-sora-nav-collapse[data-collapsed=true] .dsh-sora-nav-collapse-inner{"
     "opacity:0;transform:translateY(-4px);pointer-events:none}"
-    ".hHd-Xa_panelList.dsh-sora-capsule-bar{flex-direction:row;flex-wrap:nowrap;align-items:center;flex:none;gap:4px;margin-bottom:1px;padding:0 3px;display:flex;min-width:0}"
-    ".hHd-Xa_panelEntry.dsh-sora-capsule-entry{flex:1 1 0;min-width:0;border-inline:0;display:flex}"
-    ".hHd-Xa_panelRow.dsh-sora-capsule-btn{flex:1 1 0;width:auto;min-width:0;min-height:28px;height:28px;padding:0 5px;gap:4px;border-inline:0;"
-    "border-radius:8px;justify-content:center;align-items:center;font-size:12px;line-height:18px;"
+    ".hHd-Xa_panelList.dsh-sora-capsule-bar{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 26px;gap:4px;margin-bottom:1px;padding:0 3px;align-items:stretch;flex:none;min-width:0}"
+    ".hHd-Xa_panelEntry.dsh-sora-capsule-entry{min-width:0;border-inline:0;display:flex}"
+    ".hHd-Xa_panelRow.dsh-sora-capsule-btn{flex:1 1 0;width:auto;min-width:0;min-height:28px;height:28px;padding:0 8px;gap:6px;border-inline:0;"
+    "border-radius:8px;justify-content:flex-start;align-items:center;font-size:12px;line-height:18px;"
     "border:.5px solid var(--dsw-alias-border-l2,rgba(128,128,128,.16));"
     "background:color-mix(in srgb,var(--dsw-alias-label-primary,#18181b) 3.5%,transparent);"
     "color:var(--dsw-alias-label-secondary,#52525b);transition:background-color 120ms ease,color 120ms ease,border-color 120ms ease}"
@@ -2121,12 +2121,14 @@ _SIDEBAR_CSS_REPLACEMENT = (
     "border-color:color-mix(in srgb,var(--dsw-alias-label-primary,#18181b) 18%,transparent);"
     "color:var(--dsw-alias-label-primary);font-weight:520}"
     ".dsh-sora-capsule-title{font-size:12px;line-height:18px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}"
-    ".dsh-sora-more-anchor{flex:none;display:inline-flex}"
-    ".hHd-Xa_panelRow.dsh-sora-more-btn{width:28px;min-width:28px;height:28px;min-height:28px;padding:0;border-inline:0;border-radius:8px;"
+    ".dsh-sora-more-anchor{grid-column:3;grid-row:1 / span 2;align-self:stretch;display:flex}"
+    ".hHd-Xa_panelRow.dsh-sora-more-btn{width:26px;min-width:26px;height:100%;min-height:28px;padding:0;border-inline:0;border-radius:8px;"
     "justify-content:center;align-items:center;flex:none;color:var(--dsw-alias-label-secondary)}"
     ".hHd-Xa_panelRow.dsh-sora-more-btn:hover,.hHd-Xa_panelRow.dsh-sora-more-btn[aria-expanded=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}"
-    ".hHd-Xa_collapsed .hHd-Xa_panelList.dsh-sora-capsule-bar{flex-direction:column;padding:0;gap:12px;margin-bottom:12px}"
+    ".hHd-Xa_collapsed .hHd-Xa_panelList.dsh-sora-capsule-bar{display:flex;flex-direction:column;grid-template-columns:none;padding:0;gap:12px;margin-bottom:12px}"
     ".hHd-Xa_collapsed .hHd-Xa_panelEntry.dsh-sora-capsule-entry{flex:none;width:auto}"
+    ".hHd-Xa_collapsed .dsh-sora-more-anchor{grid-column:auto;grid-row:auto;align-self:auto;display:inline-flex}"
+    ".hHd-Xa_collapsed .hHd-Xa_panelRow.dsh-sora-more-btn{width:36px;min-width:36px;height:36px;min-height:36px}"
     ".dsh-sora-whisper-wrap{padding:0 12px 1px;flex:none}"
     ".dsh-sora-whisper-btn{appearance:none;background:0 0;border:none;padding:0;margin:0;width:100%;height:10px;"
     "display:flex;align-items:center;justify-content:center;cursor:pointer;color:currentColor;opacity:.24;"
@@ -2324,10 +2326,10 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
     Patch `@deepseek-ai/dsh-client-ui-sidebar/lib/client.js`:
       1. Persist `{ unpinned, order, navCollapsed }` in `localStorage` under
          `dsh-sora.sidebar-panels.v1` with cross-tab `storage` sync.
-      2. Render top navigation as a single-row capsule bar (max 4 visible pinned
-         capsules + right-end `⋯` trigger with enlarged 28x28 hit area & `300px`
-         MoreMenu popover), sharing a single `computeVisiblePinnedIds` calculation
-         so 5th+ entries always land cleanly in `MoreMenu` and never vanish.
+      2. Render top navigation as a compact 2x2 CSS Grid capsule bar (max 4 visible
+         pinned capsules + right-column spanning `⋯` trigger with `26px` width &
+         `300px` MoreMenu popover), sharing a single `computeVisiblePinnedIds`
+         calculation so 5th+ entries always land cleanly in `MoreMenu` and never vanish.
       3. Enforce FIFO replace-last eviction when pinning a new entry while 4 slots
          are already full (original 4th slot returns to `MoreMenu`).
       4. Upgrade `.hHd-Xa_scrollArea` to `minmax(0, 1fr)` for the workspace region
@@ -2364,6 +2366,8 @@ def patch_sidebar_panel_prefs(pkg_dir: Path) -> dict[str, bool]:
             "computeVisiblePinnedIds",
             "width:300px",
             "dsh-sora-capsule-bar",
+            "grid-template-columns:minmax(0,1fr) minmax(0,1fr) 26px",
+            "grid-column:3;grid-row:1 / span 2",
             "getVisiblePinnedIds",
             "dsh-sora:motion-pref",
             "__DSH_SORA_SIDEBAR_PREFS__",

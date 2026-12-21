@@ -197,13 +197,17 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     for (const theme of BUILTIN_THEMES) {
       const fgBg = contrastRatio(theme.tokens.fg, theme.tokens.bg)
       const fg2Bg = contrastRatio(theme.tokens.fg2, theme.tokens.bg)
+      const fg2Side = contrastRatio(theme.tokens.fg2, theme.tokens.side)
       const fg3Bg = contrastRatio(theme.tokens.fg3, theme.tokens.bg)
+      const fg3Side = contrastRatio(theme.tokens.fg3, theme.tokens.side)
       const accentBtn = contrastRatio(theme.tokens.accentFg, theme.tokens.accent)
       const accentBg = contrastRatio(theme.tokens.accent, theme.tokens.bg)
       const accentTextBg = contrastRatio(theme.tokens.accentText, theme.tokens.bg)
       assert.ok(fgBg >= 4.5, `${theme.id} fg/bg contrast ${fgBg.toFixed(2)} < 4.5`)
       assert.ok(fg2Bg >= 4.5, `${theme.id} fg2/bg contrast ${fg2Bg.toFixed(2)} < 4.5`)
+      assert.ok(fg2Side >= 4.5, `${theme.id} fg2/side contrast ${fg2Side.toFixed(2)} < 4.5`)
       assert.ok(fg3Bg >= 3.0, `${theme.id} fg3/bg contrast ${fg3Bg.toFixed(2)} < 3.0`)
+      assert.ok(fg3Side >= 3.0, `${theme.id} fg3/side contrast ${fg3Side.toFixed(2)} < 3.0`)
       assert.ok(accentBtn >= 4.5, `${theme.id} accentFg/accent contrast ${accentBtn.toFixed(2)} < 4.5`)
       assert.ok(accentBg >= 3.0, `${theme.id} accent/bg contrast ${accentBg.toFixed(2)} < 3.0`)
       assert.ok(accentTextBg >= 4.5, `${theme.id} accentText/bg contrast ${accentTextBg.toFixed(2)} < 4.5`)
@@ -364,10 +368,23 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-slot="conversation.input.permission"]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-composer-card]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('overflow: visible'))
-    assert.ok(
-      !MINIMAL_SHELL_CSS.includes('display: none'),
-      'Minimal shell CSS must never hide native DSH controls',
+    // Only the macOS duplicate brand logoRow may use display: none — native DSH Composer controls are never hidden
+    const cssWithoutComments = MINIMAL_SHELL_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
+    const displayNoneMatches = [...cssWithoutComments.matchAll(/([^{}]+)\{([^{}]*display\s*:\s*none[^{}]*)\}/g)]
+    assert.equal(displayNoneMatches.length, 1, 'Only macOS .hHd-Xa_logoRow may use display: none in MINIMAL_SHELL_CSS')
+    assert.equal(
+      displayNoneMatches[0][1].trim(),
+      'html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow',
+      'Unexpected display: none target in MINIMAL_SHELL_CSS',
     )
+    // Header blank border cleanup & platform-gated frameless titlebar rules
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] header[data-window-drag]:not([class*="headerBlank"])'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] .pI_x6G_frame[data-rightbar-collapsed] header[data-window-drag]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] [data-dockkit-strip]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] header.wSkVaW_headerBlank'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] .pI_x6G_leadingSeat'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root'))
     // Old 740px / +28px overrides removed
     assert.ok(!MINIMAL_SHELL_CSS.includes('740px'))
     assert.ok(!MINIMAL_SHELL_CSS.includes('+ 28px'))

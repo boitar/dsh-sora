@@ -284,6 +284,44 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
     .status-err { color: var(--err); font-weight: 600; }
     .diag-list { margin: 8px 0 0; padding-left: 18px; color: var(--muted); overflow-wrap: anywhere; word-break: break-word; }
     .msg { margin-top: 12px; font-size: 13px; min-height: 20px; }
+    .titlebar-drag {
+      display: none;
+    }
+    html[data-sora-win-titlebar="true"] .titlebar-drag,
+    html[data-sora-mac-titlebar="true"] .titlebar-drag {
+      display: block;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: var(--mygo-titlebar-height, 48px);
+      z-index: 20;
+      background: transparent;
+      --app-region: drag;
+      -webkit-app-region: drag;
+    }
+    html[data-sora-mac-titlebar="true"] .titlebar-drag {
+      height: max(44px, var(--mygo-titlebar-height, 44px));
+    }
+    html[data-sora-win-titlebar="true"] body {
+      padding-top: calc(var(--mygo-titlebar-height, 48px) + 24px);
+    }
+    html[data-sora-mac-titlebar="true"] body {
+      padding-top: calc(max(44px, var(--mygo-titlebar-height, 44px)) + 24px);
+    }
+    html[data-sora-win-titlebar="true"] .shell,
+    html[data-sora-mac-titlebar="true"] .shell {
+      --app-region: no-drag;
+      -webkit-app-region: no-drag;
+    }
+    html[data-sora-win-titlebar="true"][data-fullscreen] .titlebar-drag,
+    html[data-sora-mac-titlebar="true"][data-fullscreen] .titlebar-drag {
+      display: none;
+    }
+    html[data-sora-win-titlebar="true"][data-fullscreen] body,
+    html[data-sora-mac-titlebar="true"][data-fullscreen] body {
+      padding-top: 24px;
+    }
     @media (max-width: 640px) {
       .grid { grid-template-columns: 1fr; }
       .shell { padding: 20px; }
@@ -291,6 +329,7 @@ func renderSetupHTML(appName, csrfToken, customLogoSVG string) string {
   </style>
 </head>
 <body>
+  <div class="titlebar-drag" data-window-drag="true" aria-hidden="true"></div>
   <main class="shell">
     <header>
       <div class="brand-title">

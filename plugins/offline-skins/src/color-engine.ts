@@ -32,9 +32,9 @@ export interface DerivedPaletteTokens extends CorePalette {
   readonly line: string
   /** Stronger 1px interactive border (e.g. composer resting border). */
   readonly line2: string
-  /** Secondary text with >= 4.5:1 contrast vs `bg` (also exposed as legacy `fgMuted`). */
+  /** Secondary text with >= 4.5:1 contrast vs both `bg` and `side` (also exposed as legacy `fgMuted`). */
   readonly fg2: string
-  /** Tertiary text with >= 3.0:1 contrast vs `bg`. */
+  /** Tertiary text with >= 3.0:1 contrast vs both `bg` and `side`. */
   readonly fg3: string
   readonly accentFg: string
   readonly accentSoft: string
@@ -554,7 +554,7 @@ export function derivePaletteTokens(
   } else {
     let t2 = 0.36
     fg2 = mixOklab(fg, bg, t2)
-    while (contrastRatio(fg2, bg) < 4.5 && t2 > 0) {
+    while (Math.min(contrastRatio(fg2, bg), contrastRatio(fg2, side)) < 4.5 && t2 > 0) {
       t2 = Math.max(0, Number((t2 - 0.02).toFixed(4)))
       fg2 = t2 === 0 ? fg : mixOklab(fg, bg, t2)
     }
@@ -566,7 +566,7 @@ export function derivePaletteTokens(
   } else {
     let t3 = 0.55
     fg3 = mixOklab(fg, bg, t3)
-    while (contrastRatio(fg3, bg) < 3.0 && t3 > 0) {
+    while (Math.min(contrastRatio(fg3, bg), contrastRatio(fg3, side)) < 3.0 && t3 > 0) {
       t3 = Math.max(0, Number((t3 - 0.02).toFixed(4)))
       fg3 = t3 === 0 ? fg : mixOklab(fg, bg, t3)
     }
