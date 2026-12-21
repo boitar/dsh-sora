@@ -299,7 +299,7 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
   const dir = await mkdtemp(join(tmpdir(), 'dsh-task-sidebar-test-'))
   let server = null
   try {
-    let registeredRoute = null
+    const registeredRoutes = new Map()
     let currentConn = undefined
     const mockCtx = {
       reflect: {
@@ -309,9 +309,12 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
               register(route) {
                 assert.equal(arguments.length, 1, 'webServer.register must be called with a single route object')
                 assert.equal(route.kind, 'exact')
-                assert.equal(route.path, API_STATE_PATH)
+                assert.ok(
+                  route.path === API_STATE_PATH || route.path === '/api/dsh-sora/search/conversations',
+                  `unexpected route path: ${route.path}`,
+                )
                 assert.equal(typeof route.handler, 'function')
-                registeredRoute = route
+                registeredRoutes.set(route.path, route)
                 return () => {}
               },
             }
@@ -326,7 +329,9 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
     }
 
     applyHost(mockCtx, { dshHome: dir })
+    let registeredRoute = registeredRoutes.get(API_STATE_PATH)
     assert.ok(registeredRoute, 'state route must be registered')
+    assert.ok(registeredRoutes.has('/api/dsh-sora/search/conversations'), 'conversation search route must be registered')
 
     server = http.createServer((req, res) => {
       const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
@@ -531,7 +536,7 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
         webServer: {
           register(route) {
             assert.equal(arguments.length, 1)
-            secondRoute = route
+            if (route.path === API_STATE_PATH) secondRoute = route
             return () => {}
           },
         },
@@ -592,7 +597,7 @@ test('client plugin registers sidebar.workspaces at priority -10 without re-decl
       'sidebar.workspaces',
       'settings.section',
       'settings.section.icon',
-      'conversation.session.header.corner',
+      'conversation.session.header.utilities',
       'main',
       'sidebar.panellist',
     ],
@@ -601,7 +606,8 @@ test('client plugin registers sidebar.workspaces at priority -10 without re-decl
   assert.equal(registeredSlots[0].spec.priority, -10)
   assert.equal(registeredSlots[0].spec.children, undefined)
   assert.equal(typeof registeredSlots[0].comp, 'function')
-  assert.equal(registeredSlots[3].spec.priority, -10)
+  assert.equal(registeredSlots[3].spec.id, 'dsh-sora-header-panels')
+  assert.equal(registeredSlots[3].spec.order, 10)
   assert.equal(registeredSlots[4].spec.key, 'dsh-sora-fleet')
   assert.equal(registeredSlots[5].spec.id, 'dsh-sora-fleet')
 
@@ -1444,15 +1450,17 @@ test('M2 Pillar C1: global fleet overview handles GET aggregate, 405->POST summa
   assert.deepEqual(events.slice(0, 3), [['panel', null], ['open', 'root-a'], ['activate', 'root-a', 'fleet']])
 })
 
-test('M2 Pillar C2 + D: 4-cap visiblePinnedIds, v2 dock collapse migration, mutual exclusion, ActiveWorkingHoldTracker, zero spin, and motion=off FLIP skip', async () => {
+test('M2 Pillar C2 + D + v0.2.5-rc polish: 4-cap visiblePinnedIds, v2 dock collapse, WorkingAutoExpandTracker, showWorking hide, 待处理 copy, zero spin, and motion=off FLIP skip', async () => {
   const {
-    ActiveWorkingHoldTracker,
     COLLAPSE_STORAGE_KEY,
     DEFAULT_COLLAPSE_STATE,
     LEGACY_COLLAPSE_STORAGE_KEY,
     MAX_PINNED_PANELS,
     TASK_SIDEBAR_MESSAGES,
+    WorkingAutoExpandTracker,
     computeVisiblePinnedIds,
+    expandDockSection,
+    getVisibleDockSections,
     loadCollapseState,
     toggleDockSection,
   } = await import('../src/client/index.ts')
@@ -1465,15 +1473,19 @@ test('M2 Pillar C2 + D: 4-cap visiblePinnedIds, v2 dock collapse migration, mutu
   assert.deepEqual(computeVisiblePinnedIds(panels, []), ['p1', 'p2', 'p3', 'p4'])
   assert.deepEqual(computeVisiblePinnedIds(panels, ['p2']), ['p1', 'p3', 'p4', 'p5'])
 
-  // 2. Pillar D copy: "暂缓" (never "已暂缓") & zero dsh-ts-spin animation in CSS
+  // 2. Copy disambiguation ("待处理" vs "进行中", "暂缓" never "已暂缓") & zero dsh-ts-spin animation in CSS
+  assert.equal(TASK_SIDEBAR_MESSAGES.zh['section.active'], '待处理')
+  assert.equal(TASK_SIDEBAR_MESSAGES.zh['section.working'], '进行中')
   assert.equal(TASK_SIDEBAR_MESSAGES.zh['section.snoozed'], '暂缓')
   assert.equal(TASK_SIDEBAR_CSS.includes('dsh-ts-spin'), false, 'must contain zero dsh-ts-spin keyframes or classes')
   assert.equal(TASK_SIDEBAR_CSS.includes('html[data-motion="off"]'), true)
   assert.equal(TASK_SIDEBAR_CSS.includes('max-height: 232px'), true)
   assert.equal(TASK_SIDEBAR_CSS.includes('min-height: 30px'), true)
 
-  // 3. Pillar D v2 collapse migration & default all-3-collapsed & mutual exclusion
+  // 3. Pillar D v2 collapse migration & default all-3-collapsed & mutual exclusion + showWorking filter
   assert.deepEqual(DEFAULT_COLLAPSE_STATE.sections, { working: true, snoozed: true, settled: true })
+  assert.deepEqual(getVisibleDockSections(true), ['working', 'snoozed', 'settled'])
+  assert.deepEqual(getVisibleDockSections(false), ['snoozed', 'settled'])
   const legacyStoreMap = new Map([
     [
       LEGACY_COLLAPSE_STORAGE_KEY,
@@ -1490,11 +1502,13 @@ test('M2 Pillar C2 + D: 4-cap visiblePinnedIds, v2 dock collapse migration, mutu
   assert.deepEqual(migrated.workspaces, { 'ws-1': true }, 'must preserve workspace collapse states on v1->v2 migration')
   assert.deepEqual(migrated.sections, { working: true, snoozed: true, settled: true }, 'must reset all 3 dock rows to collapsed')
 
-  // Mutual exclusion toggling
+  // Mutual exclusion toggling & expandDockSection
   let st = toggleDockSection(migrated, 'working')
   assert.deepEqual(st.sections, { working: false, snoozed: true, settled: true })
   st = toggleDockSection(st, 'snoozed')
   assert.deepEqual(st.sections, { working: true, snoozed: false, settled: true })
+  const expandedWork = expandDockSection(st, 'working')
+  assert.deepEqual(expandedWork.sections, { working: false, snoozed: true, settled: true })
   st = toggleDockSection(st, 'snoozed')
   assert.deepEqual(st.sections, { working: true, snoozed: true, settled: true })
 
@@ -1506,20 +1520,19 @@ test('M2 Pillar C2 + D: 4-cap visiblePinnedIds, v2 dock collapse migration, mutu
   const expandedCount = Object.values(loadedV2.sections).filter((c) => c === false).length
   assert.equal(expandedCount, 1)
 
-  // 4. Pillar D ActiveWorkingHoldTracker: active selected task becoming running stays held until switched away
-  const tracker = new ActiveWorkingHoldTracker()
-  // Frame 1: s1 is active & selected, s2 is already working in dock
-  let held = tracker.resolveHeldSessionIds(new Map([['s1', 'active'], ['s2', 'working']]), 's1')
-  assert.equal(held.size, 0)
-  // Frame 2: user sends prompt on s1 -> s1 becomes running ('working') while still selected -> HELD in active!
-  held = tracker.resolveHeldSessionIds(new Map([['s1', 'working'], ['s2', 'working']]), 's1')
-  assert.equal(held.has('s1'), true, 'currently selected active task transitioning to working must stay held in active')
-  // Frame 3: stays held across subsequent renders while still selected
-  held = tracker.resolveHeldSessionIds(new Map([['s1', 'working'], ['s2', 'working']]), 's1')
-  assert.equal(held.has('s1'), true)
-  // Frame 4: user clicks s2 (already working in dock) -> s1 released to dock, s2 NOT yanked upward!
-  held = tracker.resolveHeldSessionIds(new Map([['s1', 'working'], ['s2', 'working']]), 's2')
-  assert.equal(held.size, 0, 'switching away releases s1 to dock and does not yank already-working s2 upward')
+  // 4. WorkingAutoExpandTracker: auto-expands working dock once when selected session enters/becomes working, respects manual collapse
+  const tracker = new WorkingAutoExpandTracker()
+  // Frame 1: s1 is selected & idle; s2 is working -> do NOT auto-expand
+  assert.equal(tracker.shouldAutoExpand(new Set(['s2']), 's1'), false)
+  // Frame 2: user sends message on s1 -> s1 enters working while selected -> auto-expand!
+  assert.equal(tracker.shouldAutoExpand(new Set(['s1', 's2']), 's1'), true)
+  // Frame 3: stays working & selected (user may manually collapse) -> do NOT force re-expand!
+  assert.equal(tracker.shouldAutoExpand(new Set(['s1', 's2']), 's1'), false)
+  // Frame 4: user switches selection to s2 (already in working) -> auto-expand!
+  assert.equal(tracker.shouldAutoExpand(new Set(['s1', 's2']), 's2'), true)
+  // Frame 5: s2 finishes (leaves working), then restarts running while selected -> auto-expand again!
+  assert.equal(tracker.shouldAutoExpand(new Set(['s1']), 's2'), false)
+  assert.equal(tracker.shouldAutoExpand(new Set(['s1', 's2']), 's2'), true)
 
   // 5. motion=off disables FLIP via prefersReducedMotion() (SSR safe when document undefined)
   const prevDoc = globalThis.document
@@ -1532,4 +1545,301 @@ test('M2 Pillar C2 + D: 4-cap visiblePinnedIds, v2 dock collapse migration, mutu
     if (prevDoc === undefined) delete globalThis.document
     else globalThis.document = prevDoc
   }
+})
+
+test('Host GET /api/dsh-sora/search/conversations: fail-closed auth, strict query validation, multi-word JSONL+zstd full-text search, tool-output exclusion, and symlink rejection', async () => {
+  const { mkdir, symlink, writeFile } = await import('node:fs/promises')
+  const { zstdCompressSync } = await import('node:zlib')
+  const {
+    API_SEARCH_CONVERSATIONS_PATH,
+    apply: applyHost,
+    createConversationSearchHandler,
+    enforceTaskSidebarOwnerAdmission,
+    parseConversationSearchQuery,
+  } = await import('../src/index.ts')
+
+  // 1. Query validation unit checks
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=a').ok, false)
+  assert.equal(parseConversationSearchQuery(`/api/dsh-sora/search/conversations?q=${'x'.repeat(129)}`).ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=ab%00cd').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=ab%0Acd').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=foo&q=bar').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=foo&limit=5&limit=10').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=foo&limit=0').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=foo&limit=51').ok, false)
+  assert.equal(parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=foo&limit=abc').ok, false)
+  const validQ = parseConversationSearchQuery('/api/dsh-sora/search/conversations?q=%20Deploy%20Cluster%20&limit=10')
+  assert.equal(validQ.ok, true)
+  assert.deepEqual(validQ.value, { query: 'Deploy Cluster', tokens: ['deploy', 'cluster'], limit: 10 })
+
+  // 2. Host apply() registers both exact routes
+  const registeredPaths = []
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-conv-search-'))
+  const outsideDir = await mkdtemp(join(tmpdir(), 'dsh-conv-outside-'))
+  let server = null
+  try {
+    applyHost(
+      {
+        webServer: {
+          register(spec) {
+            registeredPaths.push({ kind: spec.kind, path: spec.path })
+            return () => {}
+          },
+        },
+        connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+      },
+      { dshHome: dir },
+    )
+    assert.ok(registeredPaths.some((r) => r.kind === 'exact' && r.path === API_SEARCH_CONVERSATIONS_PATH))
+
+    // Seed real 3-tier DSH v4 sessions: one plain .jsonl + one concatenated-frame .jsonl.zstd + symlinks outside $DSH_HOME
+    const s1Dir = join(dir, 'sessions', '--repo-alpha--', 'sess-plain-1')
+    const s2Dir = join(dir, 'sessions', '--repo-beta--', 'sess-zstd-2')
+    await mkdir(s1Dir, { recursive: true })
+    await mkdir(s2Dir, { recursive: true })
+
+    const plainLines = [
+      JSON.stringify({ type: 'session', version: 4, id: 'sess-plain-1', cwd: '/repo/alpha', createdAt: 1_700_000_000_000 }),
+      JSON.stringify({ type: 'session/title', seq: 1, time: 1_700_000_001_000, data: { title: 'Cluster Rollout Plan' } }),
+      JSON.stringify({
+        type: 'user/message',
+        seq: 2,
+        time: 1_700_000_002_000,
+        data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'Please verify Kubernetes rollout canary health checks' }] },
+      }),
+      JSON.stringify({
+        type: 'tool/result',
+        seq: 3,
+        time: 1_700_000_003_000,
+        data: { message: { role: 'tool', content: [{ type: 'text', text: 'RAW_TOOL_SECRET_MARKER_XYZ999' }] } },
+      }),
+      JSON.stringify({
+        type: 'assistant/message',
+        seq: 4,
+        time: 1_700_000_004_000,
+        data: {
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'text', text: 'Canary rollout verified with token Bearer SuperSecretTokenValue123456 and regex literal (a+)+$' },
+              { type: 'tool-call', id: 'tc1', name: 'shell', arguments: '{"cmd":"ONLY_IN_TOOL_CALL_ARGS"}' },
+            ],
+          },
+        },
+      }),
+    ].join('\n') + '\n'
+    await writeFile(join(s1Dir, 'session.v4.jsonl'), plainLines, 'utf8')
+
+    // Concatenated 2-frame Zstandard session log (real upstream append container!)
+    const f1 = zstdCompressSync(
+      Buffer.from(
+        JSON.stringify({ type: 'session', version: 4, id: 'sess-zstd-2', cwd: '/repo/beta', createdAt: 1_700_000_010_000 }) + '\n'
+        + JSON.stringify({ type: 'session/title', seq: 1, time: 1_700_000_011_000, data: { title: 'Zstd History Check' } }) + '\n',
+        'utf8',
+      ),
+    )
+    const f2 = zstdCompressSync(
+      Buffer.from(
+        JSON.stringify({
+          type: 'assistant/message',
+          seq: 2,
+          time: 1_700_000_012_000,
+          data: { message: { role: 'assistant', content: [{ type: 'text', text: 'Compressed zstd frame contains Kubernetes rollout metrics.' }] } },
+        }) + '\n',
+        'utf8',
+      ),
+    )
+    await writeFile(join(s2Dir, 'session.v4.jsonl.zstd'), Buffer.concat([f1, f2]))
+
+    // Symlink escape attempts (both symlinked file and symlinked project dir) -> MUST be rejected!
+    const secretFile = join(outsideDir, 'outside.jsonl')
+    await writeFile(
+      secretFile,
+      JSON.stringify({
+        type: 'user/message',
+        data: { content: [{ type: 'text', text: 'SYMLINK_ESCAPE_MARKER_SHOULD_NEVER_MATCH' }] },
+      }) + '\n',
+      'utf8',
+    )
+    await symlink(secretFile, join(s1Dir, 'escaped-link.jsonl'))
+    await symlink(outsideDir, join(dir, 'sessions', '--escaped-project--'))
+
+    let currentConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const handler = createConversationSearchHandler(
+      dir,
+      (req) => enforceTaskSidebarOwnerAdmission(currentConn, req),
+    )
+    server = http.createServer((req, res) => {
+      void handler(req, res)
+    })
+    await new Promise((r) => server.listen(0, '127.0.0.1', r))
+    const { port } = server.address()
+    const base = `http://127.0.0.1:${port}${API_SEARCH_CONVERSATIONS_PATH}`
+
+    // Fail-closed admission checks
+    currentConn = undefined
+    assert.equal((await fetch(`${base}?q=kubernetes`)).status, 503)
+    currentConn = { admit: () => { throw new Error('boom') } }
+    assert.equal((await fetch(`${base}?q=kubernetes`)).status, 503)
+    currentConn = { admit: () => ({ rejection: 401 }) }
+    assert.equal((await fetch(`${base}?q=kubernetes`)).status, 401)
+    currentConn = { admit: () => ({ rejection: 403 }) }
+    assert.equal((await fetch(`${base}?q=kubernetes`)).status, 403)
+    currentConn = { admit: () => ({ peer: { principal: { kind: 'guest' } } }) }
+    assert.equal((await fetch(`${base}?q=kubernetes`)).status, 403)
+
+    // Restore owner
+    currentConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+
+    // Method checks -> strictly GET only
+    const postRes = await fetch(`${base}?q=kubernetes`, { method: 'POST' })
+    assert.equal(postRes.status, 405)
+    assert.equal(postRes.headers.get('allow'), 'GET')
+    const headRes = await fetch(`${base}?q=kubernetes`, { method: 'HEAD' })
+    assert.equal(headRes.status, 405)
+
+    // Bad query params -> 400
+    assert.equal((await fetch(`${base}?q=a`)).status, 400)
+    assert.equal((await fetch(`${base}?q=foo&q=bar`)).status, 400)
+    assert.equal((await fetch(`${base}?q=kubernetes&limit=99`)).status, 400)
+
+    // Valid multi-word search across both plain .jsonl and concatenated-frame .jsonl.zstd
+    const okRes = await fetch(`${base}?q=${encodeURIComponent('KUBERNETES rollout')}&limit=10`)
+    assert.equal(okRes.status, 200)
+    assert.equal(okRes.headers.get('cache-control'), 'no-store')
+    const body = await okRes.json()
+    assert.equal(body.query, 'KUBERNETES rollout')
+    assert.equal(body.items.length, 2)
+    assert.deepEqual(body.items.map((it) => it.sessionId).sort(), ['sess-plain-1', 'sess-zstd-2'])
+    const zstdHit = body.items.find((it) => it.sessionId === 'sess-zstd-2')
+    assert.equal(zstdHit.title, 'Zstd History Check')
+    assert.equal(zstdHit.role, 'assistant')
+    assert.ok(zstdHit.snippet.includes('Kubernetes rollout'))
+
+    // Redaction + literal regex metacharacter matching (0 ReDoS)
+    const metaRes = await fetch(`${base}?q=${encodeURIComponent('(a+)+$')}`)
+    assert.equal(metaRes.status, 200)
+    const metaBody = await metaRes.json()
+    assert.equal(metaBody.items.length, 1)
+    assert.equal(metaBody.items[0].sessionId, 'sess-plain-1')
+    assert.ok(metaBody.items[0].snippet.includes('Bearer [REDACTED]'))
+    assert.equal(metaBody.items[0].snippet.includes('SuperSecretTokenValue123456'), false)
+
+    // Tool outputs & tool calls strictly excluded
+    const toolRes = await fetch(`${base}?q=RAW_TOOL_SECRET_MARKER_XYZ999`)
+    assert.equal(toolRes.status, 200)
+    assert.equal((await toolRes.json()).items.length, 0)
+    const callArgsRes = await fetch(`${base}?q=ONLY_IN_TOOL_CALL_ARGS`)
+    assert.equal(callArgsRes.status, 200)
+    assert.equal((await callArgsRes.json()).items.length, 0)
+
+    // Symlink escape files & directories strictly skipped
+    const symRes = await fetch(`${base}?q=SYMLINK_ESCAPE_MARKER`)
+    assert.equal(symRes.status, 200)
+    assert.equal((await symRes.json()).items.length, 0)
+  } finally {
+    if (server) await new Promise((r) => server.close(r))
+    await rm(dir, { recursive: true, force: true })
+    await rm(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('Command Search pure helpers: multi-token AND matching, highlight spans, preview view-all, and openSettingsSection', async () => {
+  const {
+    buildCommandSearchModel,
+    findHighlightSpans,
+    matchesAllTokens,
+    openSettingsSection,
+    tokenizeSearchQuery,
+  } = await import('../src/client/index.ts')
+
+  assert.deepEqual(tokenizeSearchQuery('  Alpha   beta alpha  '), ['alpha', 'beta'])
+  assert.equal(matchesAllTokens('Alpha Feature Beta', ['alpha', 'beta']), true)
+  assert.equal(matchesAllTokens('Alpha Feature Only', ['alpha', 'beta']), false)
+  assert.deepEqual(findHighlightSpans('Alpha beta (a+)+$', ['alpha', '(a+)+$']), [
+    { start: 0, end: 5 },
+    { start: 11, end: 17 },
+  ])
+
+  const sessions = Array.from({ length: 7 }, (_, i) => ({
+    id: `s-${i}`,
+    title: `Alpha Task ${i}`,
+    workspaceId: 'ws-1',
+    workspaceTitle: 'dsh-sora',
+    workspacePath: '/repo/dsh-sora',
+    cwd: '/repo/dsh-sora',
+    projectKey: 'ws-1',
+    archived: false,
+    pinned: false,
+    running: i === 0,
+    pendingInteraction: null,
+    hasError: false,
+    errorSummary: null,
+    completionUnread: false,
+    lastActivityAt: 1000 + i * 100,
+    blank: false,
+    selected: false,
+  }))
+  const workspaces = [{ workspaceId: 'ws-1', path: '/repo/dsh-sora', title: 'dsh-sora', sessionIds: sessions.map((s) => s.id) }]
+  const actions = [{ id: 'a1', label: 'Open About', description: 'Show version', keywords: 'about', run: () => {} }]
+
+  // Empty query shows top 6 recent sessions + quick actions
+  const emptyModel = buildCommandSearchModel({
+    query: '',
+    scope: 'all',
+    sessions,
+    sectionBySessionId: new Map(),
+    workspaces,
+    actions,
+    messageHits: [],
+  })
+  assert.equal(emptyModel.hasQuery, false)
+  assert.equal(emptyModel.counts.sessions, 6)
+  assert.equal(emptyModel.groups[0].id, 'recent')
+  assert.equal(emptyModel.groups[0].items.length, 6)
+
+  // Non-empty query in `all` caps group at 4 + adds `view-all` row; switching to `sessions` shows all 7
+  const allModel = buildCommandSearchModel({
+    query: 'alpha task',
+    scope: 'all',
+    sessions,
+    sectionBySessionId: new Map(),
+    workspaces,
+    actions,
+    messageHits: [],
+  })
+  assert.equal(allModel.counts.sessions, 7)
+  assert.equal(allModel.groups[0].items.length, 5)
+  assert.equal(allModel.groups[0].items[4].kind, 'view-all')
+  assert.equal(allModel.groups[0].items[4].totalCount, 7)
+
+  const sessionsOnly = buildCommandSearchModel({
+    query: 'alpha task',
+    scope: 'sessions',
+    sessions,
+    sectionBySessionId: new Map(),
+    workspaces,
+    actions,
+    messageHits: [],
+  })
+  assert.equal(sessionsOnly.groups[0].items.length, 7)
+
+  // openSettingsSection calls sidebar.settings singleton store actions.openSection
+  const openedSections = []
+  const opened = openSettingsSection(
+    {
+      slots: {
+        inject: () => {},
+        register: () => {},
+        entriesOfSlot: (k) =>
+          k === 'sidebar.settings'
+            ? [{ options: { store: { create: () => ({ actions: { openSection: (id) => openedSections.push(id) } }) } } }]
+            : [],
+      },
+    },
+    'dsh-sora-about',
+  )
+  assert.equal(opened, true)
+  assert.deepEqual(openedSections, ['dsh-sora-about'])
 })

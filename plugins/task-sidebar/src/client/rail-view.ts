@@ -11,22 +11,14 @@
 
 import { type ViewMode } from '../core/rules.ts'
 import { t, type SupportedLocale } from './locales.ts'
-import { getReact, ICONS, IconSvg, type EnrichedSession } from './react-bridge.ts'
+import { getReact, ICONS, IconSvg } from './react-bridge.ts'
 
 export interface TaskSidebarRailProps {
   readonly locale: SupportedLocale
   readonly viewMode: ViewMode
   readonly attentionCount: number
-  readonly railSearchOpen: boolean
-  readonly searchQuery: string
-  readonly searchInputRef: { current: HTMLInputElement | null }
-  readonly activePreview: readonly EnrichedSession[]
   readonly onExpandSidebar?: () => void
-  readonly onToggleRailSearch: () => void
-  readonly onCloseRailSearch: () => void
-  readonly onChangeSearchQuery: (next: string) => void
-  readonly renderSearchResults: () => unknown
-  readonly renderPreviewRow: (session: EnrichedSession, idx: number) => unknown
+  readonly onOpenCommandSearch: () => void
 }
 
 export function TaskSidebarRail(props: TaskSidebarRailProps): unknown {
@@ -35,16 +27,8 @@ export function TaskSidebarRail(props: TaskSidebarRailProps): unknown {
     locale,
     viewMode,
     attentionCount,
-    railSearchOpen,
-    searchQuery,
-    searchInputRef,
-    activePreview,
     onExpandSidebar,
-    onToggleRailSearch,
-    onCloseRailSearch,
-    onChangeSearchQuery,
-    renderSearchResults,
-    renderPreviewRow,
+    onOpenCommandSearch,
   } = props
 
   return React.createElement(
@@ -76,67 +60,11 @@ export function TaskSidebarRail(props: TaskSidebarRailProps): unknown {
       {
         type: 'button',
         className: 'dsh-ts-rail-btn',
-        title: t(locale, 'rail.search'),
-        'aria-label': t(locale, 'rail.search'),
-        onClick: onToggleRailSearch,
+        title: t(locale, 'header.search'),
+        'aria-label': t(locale, 'header.search'),
+        onClick: onOpenCommandSearch,
       },
       IconSvg(React, 16, ICONS.search),
     ),
-    railSearchOpen
-      ? React.createElement(
-          'div',
-          {
-            className: 'dsh-ts-rail-flyout',
-            'data-dsh-ts-popover': 'true',
-            onBlur: (e: FocusEvent) => {
-              const nextTarget = e.relatedTarget as Node | null
-              if (
-                !(e.currentTarget as HTMLElement).contains(nextTarget) &&
-                !searchQuery.trim()
-              ) {
-                onCloseRailSearch()
-              }
-            },
-          },
-          React.createElement(
-            'div',
-            { className: 'dsh-ts-search-bar', style: { margin: '0 0 6px 0' } },
-            IconSvg(React, 13, ICONS.search),
-            React.createElement('input', {
-              ref: searchInputRef,
-              type: 'text',
-              className: 'dsh-ts-search-input',
-              value: searchQuery,
-              placeholder: t(locale, 'search.placeholder'),
-              onChange: (e: Event) => onChangeSearchQuery((e.target as HTMLInputElement).value),
-              onKeyDown: (e: KeyboardEvent) => {
-                if (e.key === 'Escape') {
-                  onCloseRailSearch()
-                }
-              },
-            }),
-            searchQuery
-              ? React.createElement(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dsh-ts-icon-btn',
-                    title: t(locale, 'search.clear'),
-                    'aria-label': t(locale, 'search.clear'),
-                    onClick: () => onChangeSearchQuery(''),
-                  },
-                  IconSvg(React, 12, ICONS.close),
-                )
-              : null,
-          ),
-          React.createElement(
-            'div',
-            { className: 'dsh-ts-list', style: { padding: 0 } },
-            searchQuery.trim()
-              ? renderSearchResults()
-              : activePreview.slice(0, 8).map((s, idx) => renderPreviewRow(s, idx)),
-          ),
-        )
-      : null,
   )
 }

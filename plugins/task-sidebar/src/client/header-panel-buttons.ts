@@ -1,10 +1,11 @@
 /**
- * Topbar 4-panel button group (`conversation.session.header.corner`, `priority: -10`).
+ * Topbar 4-panel button group (`conversation.session.header.utilities`, `order: 10`).
  *
- * Milestone 2 Pillar B:
- * - Takes over `conversation.session.header.corner` (leaving
- *   `conversation.session.header.utilities` untouched for Forge / Schedule /
- *   BetterSidebar coexistence).
+ * - Registers in `conversation.session.header.utilities` (alongside Forge /
+ *   Schedule / BetterSidebar bottom-bar toggle `⬓`), returning the single
+ *   `conversation.session.header.corner` slot to upstream
+ *   `dsh-client-ui-sidebar-right`'s native `ExpandButton` (`◨`, `⌘⌥B`) so
+ *   both the bottom-bar toggle and right-sidebar toggle remain freely available.
  * - Renders up to 4 equal-width restrained `1.55px` stroke SVG icon buttons:
  *   1. Context (`dsh-context`)
  *   2. Artifacts (`artifact`, opened without `params.path` for session list view)
@@ -25,8 +26,9 @@ import { resolveLocale, t, type SupportedLocale, type TaskSidebarLocaleKey } fro
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
-export const HEADER_CORNER_SLOT = 'conversation.session.header.corner'
-export const HEADER_CORNER_PRIORITY = -10
+export const HEADER_UTILITIES_SLOT = 'conversation.session.header.utilities'
+export const HEADER_PANELS_ID = 'dsh-sora-header-panels'
+export const HEADER_PANELS_ORDER = 10
 export const HEADER_PANELS_STYLE_ID = 'dsh-sora-header-panel-buttons-styles'
 export const PROMPT_STASH_COUNT_EVENT = 'dsh-sora:prompt-stash:count'
 
@@ -379,17 +381,6 @@ const HEADER_PANELS_CSS = `
   --app-region: no-drag;
   -webkit-app-region: no-drag;
 }
-html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .pI_x6G_frame[data-rightbar-collapsed] .dsh-hdr-panels::after {
-  content: "";
-  display: inline-block;
-  width: 1px;
-  height: 16px;
-  margin-left: 6px;
-  margin-right: 2px;
-  background: var(--dsh-line, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24)));
-  flex-shrink: 0;
-  pointer-events: none;
-}
 .dsh-hdr-panel-btn {
   position: relative;
   appearance: none;
@@ -649,11 +640,12 @@ export function registerHeaderPanelButtons(
   )
 
   const mountSlot = (registerSlots: SlotRegistryLike): (() => void) => {
-    const dispose = registerSlots.inject(HEADER_CORNER_SLOT, () =>
+    const dispose = registerSlots.inject(HEADER_UTILITIES_SLOT, () =>
       registerSlots.register(
         {
-          name: HEADER_CORNER_SLOT,
-          priority: HEADER_CORNER_PRIORITY,
+          name: HEADER_UTILITIES_SLOT,
+          id: HEADER_PANELS_ID,
+          order: HEADER_PANELS_ORDER,
           locale: 'taskSidebar',
         },
         HeaderPanelButtons,

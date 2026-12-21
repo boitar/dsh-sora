@@ -1,8 +1,8 @@
 /**
  * Visual attention model (`shouldRecede`), right-hand single-slot status
  * derivation, T3 bottom 3-row dock collapse persistence (v2 all-collapsed
- * default + mutually exclusive single expand), and `ActiveWorkingHoldTracker`
- * anti-jump lock for `@dsh-sora/dsh-task-sidebar`.
+ * default + mutually exclusive single expand), and `WorkingAutoExpandTracker`
+ * for `@dsh-sora/dsh-task-sidebar`.
  *
  * @module @dsh-sora/dsh-task-sidebar/client/visual-model
  */
@@ -176,60 +176,66 @@ export function saveCollapseState(
 }
 
 /**
- * Anti-jump lock (Milestone 2 Pillar D):
- * When the currently selected session in the upper `active` area starts
- * running (transitions `active -> working`), keep it in the upper `active`
- * list until the user switches away to another session (or it leaves `working`
- * via completion, attention, snooze, settle, or archive).
- *
- * Conversely, clicking an already-running task inside the bottom `working`
- * dock does NOT yank it upward because its prior section was already `working`.
+ * Expand a specific dock section (mutually exclusive: collapses the other two).
  */
-export class ActiveWorkingHoldTracker {
-  private prevRawSectionById = new Map<string, TaskSectionId>()
-  private heldSessionId: string | null = null
-
-  resolveHeldSessionIds(
-    rawSectionById: ReadonlyMap<string, TaskSectionId>,
-    selectedSessionId: string | null | undefined,
-  ): ReadonlySet<string> {
-    const selected = typeof selectedSessionId === 'string' && selectedSessionId ? selectedSessionId : null
-
-    if (this.heldSessionId !== null) {
-      const raw = rawSectionById.get(this.heldSessionId)
-      if (selected !== this.heldSessionId || raw !== 'working') {
-        this.heldSessionId = null
-      }
-    }
-
-    if (this.heldSessionId === null && selected !== null) {
-      const curRaw = rawSectionById.get(selected)
-      const prevRaw = this.prevRawSectionById.get(selected)
-      if (curRaw === 'working' && prevRaw === 'active') {
-        this.heldSessionId = selected
-      }
-    }
-
-    const nextPrev = new Map<string, TaskSectionId>()
-    for (const [id, sec] of rawSectionById) {
-      nextPrev.set(id, sec)
-    }
-    this.prevRawSectionById = nextPrev
-
-    const held = new Set<string>()
-    if (this.heldSessionId !== null) {
-      held.add(this.heldSessionId)
-    }
-    return held
+export function expandDockSection(
+  state: SidebarCollapseState,
+  target: DockSectionId,
+): SidebarCollapseState {
+  if (!state.sections[target]) {
+    return state
   }
+  return {
+    ...state,
+    sections: {
+      working: target !== 'working',
+      snoozed: target !== 'snoozed',
+      settled: target !== 'settled',
+    },
+  }
+}
 
-  getHeldSessionId(): string | null {
-    return this.heldSessionId
+/**
+ * Resolve visible bottom dock sections based on `showWorking` preference.
+ * When `showWorking === false`, omit `working` completely instead of rendering
+ * a phantom `进行中 0` row.
+ */
+export function getVisibleDockSections(showWorking: boolean): readonly DockSectionId[] {
+  return showWorking ? DOCK_SECTION_ORDER : ['snoozed', 'settled']
+}
+
+/**
+ * Tracks transitions where the currently selected session enters or becomes
+ * running inside the bottom `working` dock so the dock automatically expands
+ * once on entry — preventing a session that just started running from vanishing
+ * into a collapsed dock — while still respecting subsequent manual user
+ * collapses of the dock.
+ */
+export class WorkingAutoExpandTracker {
+  private prevWorkingIds = new Set<string>()
+  private prevSelectedId: string | null = null
+
+  shouldAutoExpand(
+    workingIds: ReadonlySet<string>,
+    selectedSessionId: string | null | undefined,
+  ): boolean {
+    const selected =
+      typeof selectedSessionId === 'string' && selectedSessionId ? selectedSessionId : null
+    const isSelectedWorking = selected !== null && workingIds.has(selected)
+    const wasSelectedWorking =
+      selected !== null
+      && this.prevSelectedId === selected
+      && this.prevWorkingIds.has(selected)
+
+    this.prevWorkingIds = new Set(workingIds)
+    this.prevSelectedId = selected
+
+    return isSelectedWorking && !wasSelectedWorking
   }
 
   clear(): void {
-    this.prevRawSectionById.clear()
-    this.heldSessionId = null
+    this.prevWorkingIds.clear()
+    this.prevSelectedId = null
   }
 }
 

@@ -15,12 +15,17 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
+  API_SEARCH_CONVERSATIONS_PATH,
+  createConversationSearchHandler,
+} from './conversation-search.ts'
+import {
   MAX_STATE_BODY_BYTES,
   validateStatePatch,
   type ViewMode,
 } from './core/rules.ts'
 import { TaskSidebarStateStore } from './state-store.ts'
 
+export * from './conversation-search.ts'
 export * from './core/rules.ts'
 export * from './state-store.ts'
 
@@ -395,17 +400,29 @@ export function apply(
       () => resolveConnection(wsCtx, ctx),
       { bodyReadTimeoutMs: config.bodyReadTimeoutMs },
     )
-    const registerRoute = () =>
+    const searchHandler = createConversationSearchHandler(
+      dshHome,
+      (req) => enforceTaskSidebarOwnerAdmission(resolveConnection(wsCtx, ctx), req),
+    )
+    const registerStateRoute = () =>
       webServer.register({
         kind: 'exact',
         path: API_STATE_PATH,
         handler,
       })
+    const registerSearchRoute = () =>
+      webServer.register({
+        kind: 'exact',
+        path: API_SEARCH_CONVERSATIONS_PATH,
+        handler: searchHandler,
+      })
 
     if (typeof wsCtx.effect === 'function') {
-      wsCtx.effect(registerRoute, 'dsh-sora-task-sidebar:state-route')
+      wsCtx.effect(registerStateRoute, 'dsh-sora-task-sidebar:state-route')
+      wsCtx.effect(registerSearchRoute, 'dsh-sora-task-sidebar:search-conversations-route')
     } else {
-      registerRoute()
+      registerStateRoute()
+      registerSearchRoute()
     }
   }
 

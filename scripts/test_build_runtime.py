@@ -1253,9 +1253,9 @@ async function run() {
                 "const _deepseek_ai_dsh_client_store={createSnapshotStore(v){let s=v;const l=new Set();"
                 "return{getSnapshot:()=>s,set(n){s=n;l.forEach(f=>f())},subscribe(f){l.add(f);return()=>l.delete(f)}}}};\n"
                 "const react={useRef:v=>({current:v}),useEffect:()=>{},useMemo:f=>f(),useState:v=>[v,()=>{}]};\n"
-                "const react_jsx_runtime={jsx:()=>null,jsxs:()=>null};\n"
+                "const react_jsx_runtime={jsx:(t,p)=>({type:t,props:p}),jsxs:(t,p)=>({type:t,props:p})};\n"
                 "const clsx=(...a)=>a.filter(Boolean).join(' ');\n"
-                "const _deepseek_ai_dsh_client_ui_primitives={Menu:()=>null,MenuItem:()=>null,Tooltip:()=>null,IconAppsAddOutlineRegular:()=>null,IconPinOutlineRegular:()=>null};\n"
+                "const _deepseek_ai_dsh_client_ui_primitives={Menu:(p)=>p,MenuItemButton:(p)=>p,Tooltip:(p)=>p,IconAppsAddOutlineRegular:()=>null,IconPinOutlineRegular:()=>null};\n"
                 "const SidebarRoot_module_css_default={panelList:'p',panelRow:'pr',panelButton:'pb',panelActive:'pa',panelGlyph:'pg',panelTitle:'pt',wide:'w',panelPinButton:'ppb',moreMenu:'mm'};\n"
                 "const officialEntry=()=>void 0;\n"
                 + _SIDEBAR_PANEL_PINS_ANCHOR + "\n"
@@ -1273,7 +1273,7 @@ async function run() {
                 + "{id:'p4',order:4,label:'P4'},{id:'p5',order:5,label:'P5'}]);"
                 + _SIDEBAR_APPLY_ANCHOR
                 + "return injectProps;}\n"
-                + "export { sortSidebarPanels, computeVisiblePinnedIds, MAX_PINNED_PANELS, WhisperChevronDivider, react };\n"
+                + "export { sortSidebarPanels, computeVisiblePinnedIds, MAX_PINNED_PANELS, PanelMoreMenu, SidebarRoot, react };\n"
             )
             client_js = lib / "client.js"
             client_js.write_text(client_src, encoding="utf-8")
@@ -1282,39 +1282,43 @@ async function run() {
             r1 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r1, {"clientJsPatched": True})
             patched = client_js.read_text(encoding="utf-8")
-            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v4 */", patched)
+            self.assertIn("/* dsh-sora-sidebar-panel-prefs-v5 */", patched)
             self.assertIn("MAX_PINNED_PANELS=4", patched)
             self.assertIn("computeVisiblePinnedIds", patched)
             self.assertIn("width:300px", patched)
             self.assertIn("dsh-sora-capsule-bar", patched)
-            self.assertIn("display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 26px;gap:4px", patched)
+            self.assertIn("display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 26px;gap:4px;margin-bottom:8px", patched)
             self.assertIn("padding:0 8px;gap:6px", patched)
             self.assertIn("justify-content:flex-start", patched)
             self.assertIn(".dsh-sora-more-anchor{grid-column:3;grid-row:1 / span 2;align-self:stretch;display:flex}", patched)
             self.assertIn("width:26px;min-width:26px;height:100%", patched)
+            self.assertIn(".dsh-sora-nav-collapsed-row", patched)
+            self.assertIn("data-sidebar-nav-toggle-item", patched)
             self.assertIn(".hHd-Xa_collapsed .hHd-Xa_panelList.dsh-sora-capsule-bar{display:flex;flex-direction:column;grid-template-columns:none", patched)
             self.assertIn(".hHd-Xa_collapsed .dsh-sora-more-anchor{grid-column:auto;grid-row:auto", patched)
             self.assertIn("dsh-sora.sidebar-panels.v1", patched)
-            self.assertIn("dsh-sora-whisper-btn", patched)
+            self.assertNotIn("WhisperChevronDivider", patched)
+            self.assertNotIn("dsh-sora-whisper", patched)
             self.assertIn("html[data-motion=off]", patched)
-            self.assertIn("dataset?.motion===`off`", patched)
             self.assertIn("sidebarPanelPrefs", patched)
             self.assertIn("__DSH_SORA_SIDEBAR_PREFS__", patched)
-            self.assertIn("收起上方导航", patched)
-            self.assertIn("Collapse navigation", patched)
+            self.assertIn("收起快捷入口", patched)
+            self.assertIn("展开快捷入口", patched)
+            self.assertIn("Hide quick links", patched)
+            self.assertIn("Show quick links", patched)
             self.assertNotIn("FIXED_PANEL_ID=`plugins`", patched)
 
             # 2. Idempotent second call
             r2 = patch_sidebar_panel_prefs(pkg)
             self.assertEqual(r2, {"clientJsPatched": False})
 
-            # 3. Node 24 syntax + behavioral verification (4-slot cap, FIFO replace-last, 5th entry never lost, corrupt JSON fallback, storage sync, dispose, live rAF cancel)
+            # 3. Node 24 syntax + behavioral verification (4-slot cap, FIFO replace-last, 5th entry never lost, corrupt JSON fallback, storage sync, PanelMoreMenu collapse/expand toggle, collapsed recovery row, dispose)
             node = find_host_node24()
             self.assertIsNotNone(node)
             subprocess.run([str(node), "--check", str(client_js)], check=True)
 
             verify_js = (
-                f"import {{ apply, sortSidebarPanels, computeVisiblePinnedIds, MAX_PINNED_PANELS, WhisperChevronDivider, react }} from {json.dumps(client_js.as_uri())};"
+                f"import {{ apply, sortSidebarPanels, computeVisiblePinnedIds, MAX_PINNED_PANELS, PanelMoreMenu, SidebarRoot }} from {json.dumps(client_js.as_uri())};"
                 "if (MAX_PINNED_PANELS !== 4) process.exit(30);"
                 "const storeMap = new Map([['dsh-sora.sidebar-panels.v1', '{broken']]);"
                 "globalThis.localStorage = { getItem: k => storeMap.get(k) ?? null, setItem: (k, v) => storeMap.set(k, String(v)) };"
@@ -1339,6 +1343,27 @@ async function run() {
                 "if (!fifoSaved.unpinned.includes('p4') || fifoSaved.unpinned.includes('p5')) process.exit(45);"
                 "svc.setPinned('p1', false);"
                 "svc.setOrder(['p3', 'p2', 'p1']);"
+                # Render expanded SidebarRoot -> capsule bar + MoreMenu with toggle item -> invoke toggle -> navCollapsed flips true!
+                "const baseRootProps = { collapsed: false, width: 272, drawer: false, startSession(){}, toggleSidebar(){}, selectPanel(){}, setPinned: svc.setPinned, setNavCollapsed: svc.setNavCollapsed, trackEntryClick(){}, useRemoteAccess: () => true, usePanels: fn => fn(svc.getPanels()), useEntryPins: fn => fn(svc.getSnapshot().unpinned), usePanelPrefs: fn => fn(svc.getSnapshot()), useEntryActions: () => true, useShortcuts: () => [], usePanelInfo: () => null, t: k => k, renderSlot: () => null, renderFactorySlot: () => null };"
+                "const expandedTree = SidebarRoot(baseRootProps);"
+                "if (expandedTree.props['data-sidebar-nav-collapsed'] !== 'false') process.exit(38);"
+                "const moreCall = expandedTree.props.children.props.children.find(c => c && c.type === PanelMoreMenu);"
+                "if (!moreCall || moreCall.props.toggleNavLabel !== 'panels.navCollapse') process.exit(39);"
+                "const renderedMenu = PanelMoreMenu(moreCall.props);"
+                "const toggleMenuItem = renderedMenu.props.children[1];"
+                "if (!toggleMenuItem || toggleMenuItem.props['data-sidebar-nav-toggle-item'] !== 'true') process.exit(40);"
+                "toggleMenuItem.props.onSelect();"
+                "if (svc.getSnapshot().navCollapsed !== true) process.exit(41);"
+                # Render collapsed SidebarRoot -> lightweight recovery row + MoreMenu remain visible & clicking restore expands back!
+                "const collapsedTree = SidebarRoot({ ...baseRootProps, usePanelPrefs: fn => fn(svc.getSnapshot()) });"
+                "if (collapsedTree.props['data-sidebar-nav-collapsed'] !== 'true') process.exit(42);"
+                "const collapsedRow = collapsedTree.props.children;"
+                "if (collapsedRow.props['data-sidebar-nav-collapsed-row'] !== 'true') process.exit(46);"
+                "const restoreBtn = collapsedRow.props.children[0];"
+                "const collapsedMore = collapsedRow.props.children[1];"
+                "if (restoreBtn.props['data-sidebar-nav-expand'] !== 'true' || !collapsedMore || collapsedMore.type !== PanelMoreMenu) process.exit(47);"
+                "restoreBtn.props.onClick();"
+                "if (svc.getSnapshot().navCollapsed !== false) process.exit(48);"
                 "svc.setNavCollapsed(true);"
                 "const saved = JSON.parse(storeMap.get('dsh-sora.sidebar-panels.v1'));"
                 "if (!saved.unpinned.includes('p1') || saved.navCollapsed !== true) process.exit(33);"
@@ -1351,49 +1376,15 @@ async function run() {
                 "if (svc.getSnapshot().unpinned.length !== 0) process.exit(36);"
                 "for (const c of cleanups) c();"
                 "if ((listenersByType.get('storage')?.size ?? 0) !== 0 || globalThis.__DSH_SORA_SIDEBAR_PREFS__ !== undefined || provided !== null) process.exit(37);"
-                # Verify WhisperChevronDivider skips rAF animation immediately when document.documentElement.dataset.motion === 'off'
-                "let rafCalls = 0; let cancelCalls = 0; let lastPathD = null; const pendingRafs = new Map();"
-                "globalThis.requestAnimationFrame = fn => { rafCalls += 1; pendingRafs.set(rafCalls, fn); return rafCalls; };"
-                "globalThis.cancelAnimationFrame = id => { cancelCalls += 1; pendingRafs.delete(id); };"
-                "globalThis.document = { documentElement: { dataset: { motion: 'off' } } };"
-                "const mockPath = { setAttribute: (k, v) => { if (k === 'd') lastPathD = v; } };"
-                "const refVals = [{ current: mockPath }, { current: 3.75 }, { current: 0 }];"
-                "let refIdx = 0;"
-                "let capturedEffect = null;"
-                "react.useRef = () => refVals[refIdx++];"
-                "react.useEffect = fn => { capturedEffect = fn; };"
-                "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
-                "capturedEffect();"
-                "if (rafCalls !== 0 || lastPathD !== 'M 0 7 L 8 10.25 L 16 7') process.exit(38);"
-                # Verify in-flight rAF animation immediately cancels and snaps to targetY when switching to motion=off
-                "globalThis.document.documentElement.dataset.motion = 'standard';"
-                "refIdx = 0; refVals[1].current = 3.75; refVals[2].current = 0; lastPathD = null; capturedEffect = null;"
-                "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
-                "const effectCleanup = capturedEffect();"
-                "if (rafCalls !== 1 || pendingRafs.size !== 1) process.exit(39);"
-                "globalThis.document.documentElement.dataset.motion = 'off';"
-                "for (const fn of [...(listenersByType.get('dsh-sora:motion-pref') ?? [])]) fn({ detail: 'off' });"
-                "if (cancelCalls !== 1 || pendingRafs.size !== 0 || lastPathD !== 'M 0 7 L 8 10.25 L 16 7') process.exit(40);"
-                "if ((listenersByType.get('dsh-sora:motion-pref')?.size ?? 0) !== 0) process.exit(41);"
-                "if (typeof effectCleanup === 'function') effectCleanup();"
-                # Verify in-flight rAF also snaps cleanly inside step() if dataset.motion flips without CustomEvent
-                "globalThis.document.documentElement.dataset.motion = 'standard';"
-                "refIdx = 0; refVals[1].current = 3.75; refVals[2].current = 0; lastPathD = null; capturedEffect = null;"
-                "WhisperChevronDivider({ collapsed: true, onToggle: () => {}, label: 'Expand' });"
-                "const effectCleanup2 = capturedEffect();"
-                "const queuedStep = [...pendingRafs.values()][0];"
-                "globalThis.document.documentElement.dataset.motion = 'off';"
-                "queuedStep(performance.now() + 20);"
-                "if (lastPathD !== 'M 0 7 L 8 10.25 L 16 7' || pendingRafs.size !== 0) process.exit(42);"
-                "if (typeof effectCleanup2 === 'function') effectCleanup2();"
             )
             subprocess.run([str(node), "--input-type=module", "-e", verify_js], check=True)
 
-            # 4. N2: Stale pre-patched v1, v2, or v3 runtime produces clear actionable error
+            # 4. N2: Stale pre-patched v1, v2, v3, or v4 runtime produces clear actionable error
             for legacy_marker in (
                 "/* dsh-sora-sidebar-panel-prefs */",
                 "/* dsh-sora-sidebar-panel-prefs-v2 */",
                 "/* dsh-sora-sidebar-panel-prefs-v3 */",
+                "/* dsh-sora-sidebar-panel-prefs-v4 */",
             ):
                 client_js.write_text(f"{legacy_marker}\nexport const stale = true;\n", encoding="utf-8")
                 with self.assertRaisesRegex(RuntimeError, "Stale pre-patched.*rebuild or reinstall"):
@@ -2348,26 +2339,26 @@ async function run() {
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
-            # 1. patch_sidebar_panel_prefs duplicate v4 marker & corrupted partial body
+            # 1. patch_sidebar_panel_prefs duplicate v5 marker & corrupted partial body
             sb_pkg = root / "dsh-client-ui-sidebar"
             (sb_pkg / "lib").mkdir(parents=True)
             sb_js = sb_pkg / "lib" / "client.js"
             sb_js.write_text(
-                "/* dsh-sora-sidebar-panel-prefs-v4 */\n/* dsh-sora-sidebar-panel-prefs-v4 */\n",
+                "/* dsh-sora-sidebar-panel-prefs-v5 */\n/* dsh-sora-sidebar-panel-prefs-v5 */\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker.*found 2"):
                 patch_sidebar_panel_prefs(sb_pkg)
 
-            sb_js.write_text("/* dsh-sora-sidebar-panel-prefs-v4 */\n// truncated body\n", encoding="utf-8")
+            sb_js.write_text("/* dsh-sora-sidebar-panel-prefs-v5 */\n// truncated body\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*MAX_PINNED_PANELS=4"):
                 patch_sidebar_panel_prefs(sb_pkg)
 
-            # Partial body missing new 2x2 grid CSS must also fail loud
+            # Partial body missing new 2x2 grid CSS / collapsed row must also fail loud
             sb_js.write_text(
-                "/* dsh-sora-sidebar-panel-prefs-v4 */\n"
-                "MAX_PINNED_PANELS=4 computeVisiblePinnedIds width:300px dsh-sora-capsule-bar "
-                "getVisiblePinnedIds dsh-sora:motion-pref __DSH_SORA_SIDEBAR_PREFS__ dsh-sora.sidebar-panels.v1\n",
+                "/* dsh-sora-sidebar-panel-prefs-v5 */\n"
+                "MAX_PINNED_PANELS=4 computeVisiblePinnedIds width:300px dsh-sora-capsule-bar margin-bottom:8px "
+                "getVisiblePinnedIds __DSH_SORA_SIDEBAR_PREFS__ dsh-sora.sidebar-panels.v1\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*grid-template-columns"):

@@ -116,15 +116,18 @@ describe('@dsh-sora/dsh-brand', () => {
     dispose()
   })
 
-  it('client plugin mounts geometric SidebarBrandMark for sidebar/hero while isolating BrandMark (52px) for streamlined About page', () => {
+  it('client plugin mounts geometric SidebarBrandMark for sidebar/hero while restoring card-based About page (56px Hero, meta grid, highlights)', () => {
     assert.deepEqual(inject, ['slots', 'locale'])
     assert.deepEqual(Object.keys(BRAND_ABOUT_MESSAGES.zh).sort(), Object.keys(BRAND_ABOUT_MESSAGES.en).sort())
     assert.equal(t('zh', 'about.versionValue'), 'v0.2.5-rc')
     assert.equal(t('en', 'about.versionValue'), 'v0.2.5-rc')
-    assert.equal(t('zh', 'about.feedbackLabel'), '反馈码')
+    assert.equal(t('zh', 'about.feedbackLabel'), '问题反馈')
     assert.equal(t('en', 'about.feedbackLabel'), 'Feedback')
+    assert.equal(t('zh', 'about.copyFeedbackPrefix'), '问题反馈')
     assert.equal(t('zh', 'about.copyButton'), '复制版本信息')
     assert.equal(t('en', 'about.copyButton'), 'Copy version info')
+    // Must never contain legacy "反馈码" wording anywhere in locales
+    assert.equal(JSON.stringify(BRAND_ABOUT_MESSAGES).includes('反馈码'), false)
 
     const registered = []
     const dicts = []
@@ -193,20 +196,33 @@ describe('@dsh-sora/dsh-brand', () => {
 
       const aboutTree = aboutEntry.component()
       assert.equal(aboutTree.type, 'section')
-      const header = aboutTree.children.find((c) => c?.type === 'header')
-      assert.ok(header)
-      // About page preserves BrandMark at 52px
-      assert.equal(header.children[0].type, BrandMark)
-      assert.equal(header.children[0].props.size, 52)
-      // Compact 4 key-value metadata rows (upstream, shell, dataDir, license)
-      const rowsEl = aboutTree.children.find((c) => c?.props?.['data-about-rows'] === 'true')
-      assert.ok(rowsEl)
-      assert.equal(rowsEl.children.length, 4)
+      const hero = aboutTree.children.find((c) => c?.props?.className === 'dsh-sora-about__hero')
+      assert.ok(hero, 'About page must render rounded .dsh-sora-about__hero card')
+      const heroLeft = hero.children[0]
+      assert.equal(heroLeft.children[0].type, BrandMark)
+      assert.equal(heroLeft.children[0].props.size, 56)
+      assert.equal(hero.children[1].props['data-about-copy'], 'true')
+      assert.equal(JSON.stringify(hero).includes('dsh-sora-about__chip'), false, 'Hero must not stack legacy chip pills under title')
+
+      // Responsive multi-column meta grid (5 base cards when feedback not set: version, upstream, shell, dataDir, license)
+      const metaEl = aboutTree.children.find((c) => c?.props?.className === 'dsh-sora-about__meta')
+      assert.ok(metaEl, 'About page must render .dsh-sora-about__meta grid')
+      assert.equal(metaEl.children.length, 5)
+      assert.equal(metaEl.children[0].props['data-copy-version'], 'true')
+
+      // Independent v0.2.5-rc highlights card
+      const highlightsEl = aboutTree.children.find((c) => c?.props?.['data-about-highlights'] === 'true')
+      assert.ok(highlightsEl, 'About page must render .dsh-sora-about__card highlights section')
+      assert.equal(highlightsEl.props.className, 'dsh-sora-about__card')
+      const listEl = highlightsEl.children.find((c) => c?.type === 'ul')
+      assert.ok(listEl)
+      assert.equal(listEl.children.length, 6)
+      assert.equal(JSON.stringify(aboutTree).includes('反馈码'), false)
 
       // BrandMark still renders brand.svgDataUri <img>
-      const markEl = BrandMark({ size: 52 })
+      const markEl = BrandMark({ size: 56 })
       assert.equal(markEl.type, 'img')
-      assert.equal(markEl.props.width, 52)
+      assert.equal(markEl.props.width, 56)
       assert.ok(markEl.props.src.startsWith('data:image/svg+xml'))
 
       const nameEl = BrandName()
@@ -250,10 +266,10 @@ describe('@dsh-sora/dsh-brand', () => {
     const overlong = 'a'.repeat(MAX_FEEDBACK_LENGTH + 25)
     assert.equal(resolveFeedback(overlong).length, MAX_FEEDBACK_LENGTH)
 
-    // Verify exact copy formatting with & without feedback
+    // Verify exact copy formatting with & without feedback (uses "问题反馈", never "反馈码")
     assert.equal(
       formatAboutCopyText('Example Workspace', 'v0.2.5-rc', 'FB-9001', 'zh'),
-      'Example Workspace v0.2.5-rc · 反馈码 FB-9001',
+      'Example Workspace v0.2.5-rc · 问题反馈 FB-9001',
     )
     assert.equal(
       formatAboutCopyText('Example Workspace', 'v0.2.5-rc', 'FB-9001', 'en'),
@@ -266,7 +282,7 @@ describe('@dsh-sora/dsh-brand', () => {
 
     // Verify copyTextWithFallback primary navigator.clipboard path & execCommand fallback
     const copiedPrimary = []
-    const okPrimary = await copyTextWithFallback('Example Workspace v0.2.5-rc · 反馈码 FB-9001', {
+    const okPrimary = await copyTextWithFallback('Example Workspace v0.2.5-rc · 问题反馈 FB-9001', {
       clipboard: {
         async writeText(txt) {
           copiedPrimary.push(txt)
@@ -275,7 +291,7 @@ describe('@dsh-sora/dsh-brand', () => {
       document: null,
     })
     assert.equal(okPrimary, true)
-    assert.deepEqual(copiedPrimary, ['Example Workspace v0.2.5-rc · 反馈码 FB-9001'])
+    assert.deepEqual(copiedPrimary, ['Example Workspace v0.2.5-rc · 问题反馈 FB-9001'])
 
     let createdTextarea = null
     let removed = false
@@ -418,27 +434,32 @@ describe('@dsh-sora/dsh-brand', () => {
       const zhAbout = registered.find((r) => r.spec.name === 'settings.section' && r.spec.id === ABOUT_SECTION_ID)
       stateIdx = 0
       const zhTree = zhAbout.component()
-      const identityRow = findNode(zhTree, (n) => n.props?.['data-about-identity'] === 'true')
-      assert.ok(identityRow)
-      const versionChip = findNode(identityRow, (n) => n.props?.['data-copy-version'] === 'true')
-      const feedbackChip = findNode(identityRow, (n) => n.props?.['data-about-feedback'] === 'true')
-      const copyBtn = findNode(identityRow, (n) => n.props?.['data-about-copy'] === 'true')
-      assert.ok(versionChip)
-      assert.ok(feedbackChip)
+      const heroEl = findNode(zhTree, (n) => n.props?.['data-about-hero'] === 'true')
+      const metaEl = findNode(zhTree, (n) => n.props?.['data-about-meta'] === 'true')
+      assert.ok(heroEl)
+      assert.ok(metaEl)
+      assert.equal(metaEl.children.length, 6, 'meta grid should include 6th 问题反馈 card when feedback is set')
+      const versionCard = findNode(metaEl, (n) => n.props?.['data-copy-version'] === 'true')
+      const feedbackCard = findNode(metaEl, (n) => n.props?.['data-about-feedback'] === 'true')
+      const copyBtn = findNode(heroEl, (n) => n.props?.['data-about-copy'] === 'true')
+      assert.ok(versionCard)
+      assert.ok(feedbackCard)
+      assert.ok(JSON.stringify(feedbackCard).includes('问题反馈'))
+      assert.equal(JSON.stringify(feedbackCard).includes('反馈码'), false)
       assert.ok(copyBtn)
-      assert.equal(copyBtn.props['data-copy-text'], 'Example Workspace v0.2.5-rc · 反馈码 support@example.org')
+      assert.equal(copyBtn.props['data-copy-text'], 'Example Workspace v0.2.5-rc · 问题反馈 support@example.org')
 
       // Click one-click copy button and confirm state flips to "已复制"
       copyBtn.props.onClick()
       await new Promise((r) => setTimeout(r, 10))
-      assert.deepEqual(copiedByClick, ['Example Workspace v0.2.5-rc · 反馈码 support@example.org'])
+      assert.deepEqual(copiedByClick, ['Example Workspace v0.2.5-rc · 问题反馈 support@example.org'])
       stateIdx = 0
       const zhTreeCopied = zhAbout.component()
       const copiedBtn = findNode(zhTreeCopied, (n) => n.props?.['data-about-copy'] === 'true')
       assert.equal(copiedBtn.props['data-copied'], 'true')
       assert.equal(copiedBtn.children[0], '已复制')
 
-      // When feedback is empty/blank, feedback chip is hidden and copy text omits feedback prefix
+      // When feedback is empty/blank, feedback card is hidden and copy text omits feedback prefix
       globalThis.__DSH_SORA_BRAND__ = { name: 'Example Workspace', version: 'v0.2.5-rc', feedback: '   ' }
       assert.equal(readBrandRuntime().feedback, '')
       stateSlots.length = 0

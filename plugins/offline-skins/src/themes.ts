@@ -654,6 +654,18 @@ html[data-sora-win-titlebar="true"] .pI_x6G_frame[data-rightbar-collapsed] heade
   padding-right: calc(var(--mygo-titlebar-inset-right, 0px) + 16px);
 }
 
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .pI_x6G_frame[data-rightbar-collapsed] .wSkVaW_headerCorner::after {
+  content: "";
+  display: inline-block;
+  width: 1px;
+  height: 16px;
+  margin-left: 8px;
+  margin-right: 2px;
+  background: var(--dsh-line, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24)));
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
 html[data-sora-win-titlebar="true"] [data-dockkit-strip] {
   padding-right: calc(var(--mygo-titlebar-inset-right, 0px) + 8px);
 }

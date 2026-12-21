@@ -333,31 +333,72 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           return
         }
 
+        let sidebarServerState = {
+          version: 1,
+          revision: 1,
+          prefs: {
+            viewMode: 'status',
+            showWorking: true,
+            autoNext: true,
+            showArchivedInWorkspace: false,
+            projectFilter: [],
+            sortDirection: 'desc',
+          },
+          sessions: {
+            's-settled-1': { settledAt: new Date(Date.now() - 300_000).toISOString() },
+            's-settled-2': { settledAt: new Date(Date.now() - 310_000).toISOString() },
+            's-settled-3': { settledAt: new Date(Date.now() - 320_000).toISOString() },
+            's-settled-4': { settledAt: new Date(Date.now() - 330_000).toISOString() },
+            's-settled-5': { settledAt: new Date(Date.now() - 340_000).toISOString() },
+            's-settled-6': { settledAt: new Date(Date.now() - 350_000).toISOString() },
+            's-settled-7': { settledAt: new Date(Date.now() - 360_000).toISOString() },
+            's-settled-8': { settledAt: new Date(Date.now() - 370_000).toISOString() },
+            's-settled-9': { settledAt: new Date(Date.now() - 380_000).toISOString() },
+          },
+        }
         if (url.pathname === '/api/dsh-sora/task-sidebar/state') {
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({
-            version: 1,
-            revision: 1,
-            prefs: {
-              viewMode: 'status',
-              showWorking: true,
-              autoNext: true,
-              showArchivedInWorkspace: false,
-              projectFilter: [],
-              sortDirection: 'desc',
+          if (req.method === 'PATCH') {
+            const patch = await readJsonBody()
+            sidebarServerState = {
+              ...sidebarServerState,
+              revision: sidebarServerState.revision + 1,
+              prefs: { ...sidebarServerState.prefs, ...(patch.prefs ?? {}) },
+              sessions: { ...sidebarServerState.sessions, ...(patch.sessions ?? {}) },
+            }
+          }
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          res.end(JSON.stringify(sidebarServerState))
+          return
+        }
+
+        if (url.pathname === '/api/dsh-sora/search/conversations') {
+          const q = (url.searchParams.get('q') || '').trim().toLowerCase()
+          const tokens = q.split(/\s+/).filter(Boolean)
+          const mockMessages = [
+            {
+              sessionId: 's-active-2',
+              title: 'Beta Design Review',
+              cwd: '/repo/dsh-sora',
+              role: 'assistant',
+              snippet: 'Verified canary pipeline latency budget across desktop and webview frames.',
+              updatedAt: Date.now() - 15_000,
+              matchCount: 1,
             },
-            sessions: {
-              's-settled-1': { settledAt: new Date(Date.now() - 300_000).toISOString() },
-              's-settled-2': { settledAt: new Date(Date.now() - 310_000).toISOString() },
-              's-settled-3': { settledAt: new Date(Date.now() - 320_000).toISOString() },
-              's-settled-4': { settledAt: new Date(Date.now() - 330_000).toISOString() },
-              's-settled-5': { settledAt: new Date(Date.now() - 340_000).toISOString() },
-              's-settled-6': { settledAt: new Date(Date.now() - 350_000).toISOString() },
-              's-settled-7': { settledAt: new Date(Date.now() - 360_000).toISOString() },
-              's-settled-8': { settledAt: new Date(Date.now() - 370_000).toISOString() },
-              's-settled-9': { settledAt: new Date(Date.now() - 380_000).toISOString() },
+            {
+              sessionId: 's-settled-1',
+              title: 'Delta Archived Release 1',
+              cwd: '/repo/dsh-sora',
+              role: 'user',
+              snippet: 'Delta release notes include canary verification and migration steps.',
+              updatedAt: Date.now() - 3_600_000,
+              matchCount: 2,
             },
-          }))
+          ]
+          const matched = tokens.length === 0
+            ? []
+            : mockMessages.filter((m) => tokens.every((tok) => `${m.title} ${m.snippet}`.toLowerCase().includes(tok)))
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ query: q, items: matched, truncated: false }))
           return
         }
 
@@ -798,7 +839,21 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           )
         }
 
-        // Register minimal Conversation main view hosting the REAL `conversation.session.header.corner` & `conversation.input.overlay` slots
+        // Register a mock BetterSidebar bottom-bar toggle (`⬓`, order: 20) in `conversation.session.header.utilities`
+        // to verify peaceful coexistence alongside our 4 quick panel buttons (order: 10) + native ExpandButton (`◨`) in `corner`!
+        slots.inject('conversation.session.header.utilities', () =>
+          slots.register(
+            { name: 'conversation.session.header.utilities', id: 'mock-better-sidebar', order: 20 },
+            () =>
+              React.createElement(
+                'button',
+                { type: 'button', 'data-mock-bottom-bar-toggle': 'true', title: 'Bottom bar toggle' },
+                '⬓',
+              ),
+          ),
+        )
+
+        // Register minimal Conversation main view hosting BOTH `conversation.session.header.utilities` & `conversation.session.header.corner` & `conversation.input.overlay`
         function useSub(store) {
           const [, setT] = React.useState(0)
           React.useEffect(() => store.subscribe(() => setT((n) => n + 1)), [store])
@@ -824,8 +879,17 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
               ),
               React.createElement(
                 'div',
-                { className: 'wSkVaW_headerCorner', 'data-conversation-header-corner': '' },
-                renderSlot('conversation.session.header.corner', { hideChrome: heroBlank }),
+                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                React.createElement(
+                  'div',
+                  { className: 'wSkVaW_headerUtilities', 'data-conversation-header-utilities': '' },
+                  renderSlot('conversation.session.header.utilities', { hideChrome: heroBlank }),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'wSkVaW_headerCorner', 'data-conversation-header-corner': '', style: { display: 'flex', alignItems: 'center' } },
+                  renderSlot('conversation.session.header.corner', { hideChrome: heroBlank }),
+                ),
               ),
             ),
             React.createElement(
@@ -867,6 +931,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
               key: 'conversation',
               scope: 'session',
               children: {
+                'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
                 'conversation.session.header.corner': { kind: 'single', scope: 'session' },
                 'conversation.input.overlay': { kind: 'list', scope: 'session' },
               },
@@ -962,6 +1027,10 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         const leftCol = document.querySelector('.pI_x6G_sidebarCol')
         const firstTask = document.querySelector('[data-row-session-id]')
         const headerBtns = [...document.querySelectorAll('[data-header-panel]')]
+        const inUtilities = Boolean(document.querySelector('[data-conversation-header-utilities] [data-dsh-sora-header-panels="true"]'))
+        const bottomBarToggle = Boolean(document.querySelector('[data-conversation-header-utilities] [data-mock-bottom-bar-toggle="true"]'))
+        const nativeCornerExpand = Boolean(document.querySelector('[data-conversation-header-corner] button'))
+        const activeSectionTitle = document.querySelector('[data-task-section="active"] .dsh-ts-section-head-left')?.textContent?.trim() ?? ''
         const dockTriggers = [...document.querySelectorAll('[data-dock-trigger]')].map((el) => ({
           key: el.getAttribute('data-dock-trigger'),
           text: el.textContent.trim(),
@@ -975,8 +1044,13 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           firstTaskTop: firstTask?.getBoundingClientRect().top ?? 9999,
           headerBtnKinds: headerBtns.map((b) => b.getAttribute('data-header-panel')),
           headerBtnWidths: headerBtns.map((b) => Math.round(b.getBoundingClientRect().width)),
+          inUtilities,
+          bottomBarToggle,
+          nativeCornerExpand,
+          activeSectionTitle,
           dockTriggers,
           hasSpinKeyframes: allStyles.includes('dsh-ts-spin'),
+          hasWhisperDivider: Boolean(document.querySelector('.dsh-sora-whisper-btn, .dsh-sora-whisper-wrap')),
         }
       })
 
@@ -996,6 +1070,11 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         })
         assert.fail(`first task y=${initial1440.firstTaskTop}px > 272px!\n${yDiag.join('\n')}`)
       }
+      assert.equal(initial1440.inUtilities, true, 'HeaderPanelButtons must mount in conversation.session.header.utilities')
+      assert.equal(initial1440.bottomBarToggle, true, 'bottom-bar toggle must coexist in conversation.session.header.utilities')
+      assert.equal(initial1440.nativeCornerExpand, true, 'native sidebar-right ExpandButton must remain mounted in conversation.session.header.corner')
+      assert.equal(initial1440.activeSectionTitle, '待处理', 'section.active Chinese copy must be 待处理 (not 活跃)')
+      assert.equal(initial1440.hasWhisperDivider, false, 'WhisperChevronDivider must be completely removed')
       assert.deepEqual(initial1440.headerBtnKinds, ['context', 'artifact', 'memory', 'prompt-stash'])
       assert.deepEqual(initial1440.headerBtnWidths, [28, 28, 28, 28])
       assert.equal(initial1440.hasSpinKeyframes, false, 'zero dsh-ts-spin permitted')
@@ -1244,6 +1323,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         return {
           ids: btns.map((b) => b.getAttribute('data-sidebar-panel-capsule')),
           barDisplay: barStyle.display,
+          barMarginBottom: barStyle.marginBottom,
           barHeight: Math.round(bar.getBoundingClientRect().height),
           capsules: btns.map((b) => {
             const title = b.querySelector('.dsh-sora-capsule-title')
@@ -1266,6 +1346,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       })
       assert.equal(initialCapsules.ids.length, 4, 'real patched sidebar must display at most 4 top capsules')
       assert.equal(initialCapsules.barDisplay, 'grid', 'expanded 4-capsule bar must use CSS Grid')
+      assert.equal(initialCapsules.barMarginBottom, '8px', '2x2 capsule bar must have clean 8px bottom margin')
       assert.ok(initialCapsules.barHeight >= 56 && initialCapsules.barHeight <= 68, `2x2 capsule bar height ${initialCapsules.barHeight}px must be ~60px`)
       assert.equal(initialCapsules.capsules[0].top, initialCapsules.capsules[1].top, 'first two capsules must share row 1')
       assert.equal(initialCapsules.capsules[2].top, initialCapsules.capsules[3].top, 'last two capsules must share row 2')
@@ -1327,12 +1408,29 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.deepEqual(afterFifo.capsuleIds, ['plugins', 'artifacts', 'dsh-sora-fleet', 'memory'])
       assert.ok(afterFifo.stored.unpinned.includes('skills'), 'evicted 4th entry must persist in unpinned')
 
-      // Re-open real MoreMenu -> evicted 4th ('skills') is now listed in MoreMenu!
+      // Re-open real MoreMenu -> evicted 4th ('skills') is now listed in MoreMenu + collapse/expand quick links toggle works without locking user out!
       await page.click('[data-sidebar-more-trigger="true"]')
       await page.waitForSelector('.hHd-Xa_moreMenu')
-      const evictedInMore = await page.evaluate(() => (document.querySelector('.hHd-Xa_moreMenu')?.textContent || '').includes('技能工具箱'))
-      assert.equal(evictedInMore, true, 'evicted 4th entry must be visible in real MoreMenu')
-      await page.keyboard.press('Escape')
+      const evictedAndToggleInMore = await page.evaluate(() => ({
+        hasEvicted: (document.querySelector('.hHd-Xa_moreMenu')?.textContent || '').includes('技能工具箱'),
+        hasToggleItem: Boolean(document.querySelector('.hHd-Xa_moreMenu [data-sidebar-nav-toggle-item="true"]')),
+        toggleText: document.querySelector('.hHd-Xa_moreMenu [data-sidebar-nav-toggle-item="true"]')?.textContent?.trim() ?? '',
+      }))
+      assert.equal(evictedAndToggleInMore.hasEvicted, true, 'evicted 4th entry must be visible in real MoreMenu')
+      assert.equal(evictedAndToggleInMore.hasToggleItem, true, 'MoreMenu must contain collapse/expand quick links item')
+      assert.equal(evictedAndToggleInMore.toggleText, '收起快捷入口')
+      await page.click('.hHd-Xa_moreMenu [data-sidebar-nav-toggle-item="true"]')
+      await page.waitForSelector('[data-sidebar-nav-collapsed-row="true"]')
+      const collapsedRecovery = await page.evaluate(() => ({
+        hasExpandBtn: Boolean(document.querySelector('[data-sidebar-nav-expand="true"]')),
+        hasMoreBtn: Boolean(document.querySelector('[data-sidebar-nav-collapsed-row="true"] [data-sidebar-more-trigger="true"]')),
+        hasCapsules: Boolean(document.querySelector('[data-sidebar-capsule-bar="true"]')),
+      }))
+      assert.equal(collapsedRecovery.hasExpandBtn, true, 'collapsed quick links must keep one-click restore button visible')
+      assert.equal(collapsedRecovery.hasMoreBtn, true, 'collapsed quick links must keep ⋯ trigger visible')
+      assert.equal(collapsedRecovery.hasCapsules, false)
+      await page.click('[data-sidebar-nav-expand="true"]')
+      await page.waitForSelector('[data-sidebar-capsule-bar="true"]')
 
       // Open real Settings page (`nav-settings`) -> SidebarNavSettingsSection matches 4/4 visiblePinnedIds & hides 4-panel header
       await page.evaluate(() => window.__REAL_M2__.selectPanel('nav-settings'))
@@ -1351,8 +1449,9 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
 
       // =========================================================================
-      // 5. Real `TaskSidebarBrowser` T3 dock (mutual exclusion 232px, search multi-expand,
-      //    anti-jump hold lock) + Hero hideChrome + progressive degradation + motion=off
+      // 5. Real `TaskSidebarBrowser` T3 dock (mutual exclusion 232px, real-time
+      //    working bucket + auto-expand for selected running session, showWorking=false
+      //    hides working dock, Kettu+T3 Cmd/Ctrl+K Command Search overlay)
       // =========================================================================
       await page.click('[data-dock-trigger="working"]')
       await page.waitForSelector('[data-dock-list="working"]')
@@ -1378,29 +1477,92 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.equal(dockCheck.overscroll, 'contain')
       assert.ok(dockCheck.height <= 232.5)
 
-      // Search multi-expand & restore on clear
-      await page.click('.dsh-ts-header-actions button[aria-label*="搜索"]')
-      await page.fill('.dsh-ts-search-input', 'Delta')
-      await page.waitForFunction(() =>
-        document.querySelector('[data-dock-trigger="working"]')?.getAttribute('aria-expanded') === 'true'
-        && document.querySelector('[data-dock-trigger="settled"]')?.getAttribute('aria-expanded') === 'true',
+      // Real-time `working` bucket + auto-expand: currently selected s-active-1 becomes running ->
+      // immediately enters `working` dock (+1 count) AND auto-expands `working` dock so it stays visible!
+      const workingCountBefore = await page.evaluate(() =>
+        Number(document.querySelector('[data-dock-trigger="working"] .dsh-ts-count')?.textContent?.trim() ?? '0'),
       )
-      await page.fill('.dsh-ts-search-input', '')
+      await page.evaluate(() => window.__REAL_M2__.setSessionRunning('s-active-1', true))
+      await page.waitForSelector('[data-dock-list="working"] [data-row-session-id="s-active-1"]')
+      const afterRunning = await page.evaluate(() => ({
+        workingCount: Number(document.querySelector('[data-dock-trigger="working"] .dsh-ts-count')?.textContent?.trim() ?? '0'),
+        workingExpanded: document.querySelector('[data-dock-trigger="working"]')?.getAttribute('aria-expanded'),
+        rowSection: document.querySelector('[data-row-session-id="s-active-1"]')?.getAttribute('data-row-section'),
+      }))
+      assert.equal(afterRunning.workingCount, workingCountBefore + 1, 'running session must increment 进行中 count immediately')
+      assert.equal(afterRunning.workingExpanded, 'true', 'working dock must auto-expand when selected session starts running')
+      assert.equal(afterRunning.rowSection, 'working')
+
+      // Manual collapse of working dock while s-active-1 is still running must be respected!
+      await page.click('[data-dock-trigger="working"]')
       await page.waitForFunction(() =>
-        document.querySelector('[data-dock-trigger="working"]')?.getAttribute('aria-expanded') === 'false'
-        && document.querySelector('[data-dock-trigger="settled"]')?.getAttribute('aria-expanded') === 'true',
+        document.querySelector('[data-dock-trigger="working"]')?.getAttribute('aria-expanded') === 'false',
       )
 
-      // Anti-jump hold lock: currently selected s-active-1 becomes running -> stays in upper active until switching away
-      await page.evaluate(() => window.__REAL_M2__.setSessionRunning('s-active-1', true))
-      await page.waitForTimeout(60)
-      assert.equal(
-        await page.evaluate(() => document.querySelector('[data-row-session-id="s-active-1"]')?.getAttribute('data-row-section')),
-        'active',
+      // showWorking === false must remove `working` dock row completely (no phantom `进行中 0`)
+      await page.click('.dsh-ts-header-actions button[aria-label*="视图选项"]')
+      await page.waitForSelector('[data-dsh-ts-popover="true"]')
+      await page.click('[data-dsh-ts-popover="true"] button:has-text("单独显示「进行中」分区")')
+      await page.waitForFunction(() => !document.querySelector('[data-dock-trigger="working"]'))
+      const dockKeysWhenHidden = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-dock-trigger]')].map((el) => el.getAttribute('data-dock-trigger')),
       )
-      await page.evaluate(() => window.__REAL_M2__.selectSession('s-active-2'))
-      await page.click('[data-dock-trigger="working"]')
-      await page.waitForSelector('[data-dock-list="working"] [data-row-session-id="s-active-1"]')
+      assert.deepEqual(dockKeysWhenHidden, ['snoozed', 'settled'])
+      // Restore showWorking === true
+      await page.click('[data-dsh-ts-popover="true"] button:has-text("单独显示「进行中」分区")')
+      await page.waitForSelector('[data-dock-trigger="working"]')
+      await page.keyboard.press('Escape')
+
+      // Kettu + T3 centered Command Search overlay: click `🔍` trigger (no cramped inline sidebar input!)
+      await page.click('[data-command-search-trigger="true"]')
+      await page.waitForSelector('[data-command-search-dialog="true"]')
+      const cmdEmptyState = await page.evaluate(() => {
+        const dialog = document.querySelector('[data-command-search-dialog="true"]')
+        const rect = dialog.getBoundingClientRect()
+        return {
+          hasInlineSidebarSearch: Boolean(document.querySelector('.dsh-ts-search-input')),
+          dialogWidth: Math.round(rect.width),
+          hasRecentGroup: Boolean(dialog.querySelector('[data-cmd-group="recent"]')),
+          hasActionsGroup: Boolean(dialog.querySelector('[data-cmd-group="actions"]')),
+          recentCount: dialog.querySelectorAll('[data-cmd-group="recent"] [data-cmd-item-kind="session"]').length,
+        }
+      })
+      assert.equal(cmdEmptyState.hasInlineSidebarSearch, false, 'narrow sidebar must no longer render inline search bar')
+      assert.ok(cmdEmptyState.dialogWidth >= 560 && cmdEmptyState.dialogWidth <= 640, `centered command search width ${cmdEmptyState.dialogWidth}px should be ~620px`)
+      assert.equal(cmdEmptyState.hasRecentGroup, true, 'empty search must immediately display Recent Sessions')
+      assert.equal(cmdEmptyState.hasActionsGroup, true, 'empty search must immediately display Quick Actions')
+      assert.equal(cmdEmptyState.recentCount, 6)
+
+      // Escape closes Command Search cleanly
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => !document.querySelector('[data-command-search-dialog="true"]'))
+
+      // Cmd/Ctrl+K opens Command Search, supports Tab scope switching, multi-word <mark> highlights, full-text API hit + Arrow/Enter jump!
+      await page.keyboard.press('Control+k')
+      await page.waitForSelector('[data-command-search-dialog="true"]')
+      await page.fill('[data-command-search-input="true"]', 'canary latency')
+      await page.waitForSelector('[data-cmd-group="messages"] [data-cmd-item-kind="message"]', { timeout: 3000 })
+      const cmdSearchHitState = await page.evaluate(() => {
+        const dialog = document.querySelector('[data-command-search-dialog="true"]')
+        const marks = [...dialog.querySelectorAll('[data-cmd-group="messages"] mark.dsh-cmd-mark')].map((m) => m.textContent.toLowerCase())
+        const msgCount = dialog.querySelector('[data-cmd-scope-count="messages"]')?.textContent?.trim()
+        return { marks, msgCount }
+      })
+      assert.ok(cmdSearchHitState.marks.includes('canary') && cmdSearchHitState.marks.includes('latency'), `multi-word <mark> highlights missing: ${JSON.stringify(cmdSearchHitState.marks)}`)
+      assert.equal(cmdSearchHitState.msgCount, '1')
+
+      // Tab cycles scope to `sessions`, then `messages`
+      await page.keyboard.press('Tab')
+      await page.waitForFunction(() => document.querySelector('[data-cmd-scope="sessions"]')?.getAttribute('data-active') === 'true')
+      await page.keyboard.press('Tab')
+      await page.waitForFunction(() => document.querySelector('[data-cmd-scope="messages"]')?.getAttribute('data-active') === 'true')
+      // Press Enter on the highlighted message hit (`s-active-2`) -> closes dialog & jumps to `s-active-2`!
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => !document.querySelector('[data-command-search-dialog="true"]'))
+      await page.waitForSelector('[data-conv-session="s-active-2"]')
+      // Switch back to s-active-1 and expand working dock so downstream contrast check sees working row too
+      await page.evaluate(() => window.__REAL_M2__.selectSession('s-active-1'))
+      await page.waitForSelector('[data-conv-session="s-active-1"]')
 
       // Hero hideChrome + motion=off
       await page.evaluate(() => window.__REAL_M2__.setHeroBlank(true))
@@ -1553,24 +1715,28 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         const hdr = document.querySelector('header[data-window-drag]')
         const btn = document.querySelector('[data-header-panel="artifact"]')
         const panels = document.querySelector('.dsh-hdr-panels')
-        const afterCs = getComputedStyle(panels, '::after')
+        const corner = document.querySelector('.wSkVaW_headerCorner')
+        const cornerAfterCs = getComputedStyle(corner, '::after')
+        const panelsAfterCs = getComputedStyle(panels, '::after')
         return {
           hasDataPlatform: root.hasAttribute('data-platform'),
           hdrPadRight: getComputedStyle(hdr).paddingRight,
           hdrRegion: getComputedStyle(hdr).getPropertyValue('--app-region').trim(),
           btnRegion: getComputedStyle(btn).getPropertyValue('--app-region').trim(),
-          afterContent: afterCs.content,
-          afterWidth: afterCs.width,
-          afterHeight: afterCs.height,
+          cornerAfterContent: cornerAfterCs.content,
+          cornerAfterWidth: cornerAfterCs.width,
+          cornerAfterHeight: cornerAfterCs.height,
+          panelsAfterContent: panelsAfterCs.content,
         }
       })
       assert.equal(winCollapsedCheck.hasDataPlatform, false, 'Windows mygo shell must never set data-platform')
       assert.equal(winCollapsedCheck.hdrPadRight, '154px', 'Windows collapsed rightbar header must clear 138px + 16px')
       assert.equal(winCollapsedCheck.hdrRegion, 'drag')
       assert.equal(winCollapsedCheck.btnRegion, 'no-drag')
-      assert.notEqual(winCollapsedCheck.afterContent, 'none', 'Windows ::after divider must render when rightbar is collapsed')
-      assert.equal(winCollapsedCheck.afterWidth, '1px')
-      assert.equal(winCollapsedCheck.afterHeight, '16px')
+      assert.notEqual(winCollapsedCheck.cornerAfterContent, 'none', 'Windows .wSkVaW_headerCorner::after divider must render when rightbar is collapsed')
+      assert.equal(winCollapsedCheck.cornerAfterWidth, '1px')
+      assert.equal(winCollapsedCheck.cornerAfterHeight, '16px')
+      assert.equal(winCollapsedCheck.panelsAfterContent, 'none', 'legacy .dsh-hdr-panels::after must be removed so divider never sits in the middle')
 
       // Windows blank Hero keeps 48px min-height without hairline; global panel clears top drag bar & right controls
       await page.evaluate(() => window.__REAL_M2__.setHeroBlank(true))
@@ -1611,12 +1777,12 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       await page.waitForSelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"] [data-dockkit-strip]')
       const winPushCheck = await page.evaluate(() => {
         const hdr = document.querySelector('header[data-window-drag]')
-        const panels = document.querySelector('.dsh-hdr-panels')
+        const corner = document.querySelector('.wSkVaW_headerCorner')
         const strip = document.querySelector('[data-dockkit-strip]')
         const stripTabs = strip?.querySelector('[data-dockkit-strip-tabs]')
         return {
           hdrPadRight: parseFloat(getComputedStyle(hdr).paddingRight),
-          afterContent: getComputedStyle(panels, '::after').content,
+          afterContent: getComputedStyle(corner, '::after').content,
           stripPadRight: getComputedStyle(strip).paddingRight,
           stripRegion: getComputedStyle(strip).getPropertyValue('--app-region').trim(),
           tabsRegion: stripTabs ? getComputedStyle(stripTabs).getPropertyValue('--app-region').trim() : '',
@@ -1639,10 +1805,10 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         root.style.setProperty('--mygo-titlebar-inset-right', '0px')
         root.style.setProperty('--mygo-titlebar-height', '0px')
         const hdr = document.querySelector('header[data-window-drag]')
-        const panels = document.querySelector('.dsh-hdr-panels')
+        const corner = document.querySelector('.wSkVaW_headerCorner')
         return {
           hdrPadRight: getComputedStyle(hdr).paddingRight,
-          afterContent: getComputedStyle(panels, '::after').content,
+          afterContent: getComputedStyle(corner, '::after').content,
         }
       })
       assert.equal(winFullscreenCheck.hdrPadRight, '16px', 'Windows fullscreen must reset header right padding')
@@ -1907,7 +2073,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
   it('runs SSR safety check with undefined window and document for both M2 client plugins', async () => {
     const ssrScript = `
       import assert from 'node:assert/strict';
-      import { apply as applyTaskSidebar, loadCollapseState, toggleDockSection, ActiveWorkingHoldTracker, resolveAvailableHeaderPanels, shouldHideHeaderPanels, computeFleetSessionSignature } from ${JSON.stringify(pathToFileURL(resolve(REPO_ROOT, 'plugins/task-sidebar/src/client/index.ts')).href)};
+      import { apply as applyTaskSidebar, loadCollapseState, toggleDockSection, WorkingAutoExpandTracker, getVisibleDockSections, tokenizeSearchQuery, resolveAvailableHeaderPanels, shouldHideHeaderPanels, computeFleetSessionSignature } from ${JSON.stringify(pathToFileURL(resolve(REPO_ROOT, 'plugins/task-sidebar/src/client/index.ts')).href)};
       import { apply as applyPromptStash, hasLiveDraftContent, createPromptStashBridge } from ${JSON.stringify(pathToFileURL(resolve(REPO_ROOT, 'plugins/prompt-stash/src/client/index.ts')).href)};
 
       assert.equal(typeof window, 'undefined');
@@ -1924,8 +2090,10 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       const st = loadCollapseState();
       assert.deepEqual(st.sections, { working: true, snoozed: true, settled: true });
       assert.equal(toggleDockSection(st, 'working').sections.working, false);
-      const tracker = new ActiveWorkingHoldTracker();
-      assert.equal(tracker.resolveHeldSessionIds(new Map([['a', 'active']]), 'a').size, 0);
+      assert.deepEqual(getVisibleDockSections(false), ['snoozed', 'settled']);
+      const tracker = new WorkingAutoExpandTracker();
+      assert.equal(tracker.shouldAutoExpand(new Set(['a']), 'a'), true);
+      assert.deepEqual(tokenizeSearchQuery('Alpha Beta'), ['alpha', 'beta']);
       assert.deepEqual(resolveAvailableHeaderPanels(undefined), []);
       assert.equal(shouldHideHeaderPanels({ sessionId: 's1', hideChrome: true }), true);
       assert.ok(computeFleetSessionSignature([{ id: 's1', title: 'T' }]).length > 0);
