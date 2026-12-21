@@ -56,6 +56,7 @@ from build_common import (
     patch_api_remotes_session_grants,
     patch_auto_approve_session_memory_off,
     patch_brand_document_title,
+    patch_client_ui_approval_session_grants,
     patch_context_meter_display_mode,
     patch_dsh_annotation_fail_closed,
     patch_dsh_artifact,
@@ -1435,6 +1436,16 @@ def build_runtime(
     if auto_approve_dirs:
         verify_patched_js_dirs(host_node, auto_approve_dirs, ("index.js",))
 
+    ui_approval_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-approval") if (p / "lib" / "client.js").is_file()
+    ]
+    if not ui_approval_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-approval/lib/client.js")
+    client_ui_approval_session_grants_results = [
+        patch_client_ui_approval_session_grants(p) for p in ui_approval_dirs
+    ]
+    verify_patched_js_dirs(host_node, ui_approval_dirs, ("lib/client.js",))
+
     # 6b. Patch ui-plugin-manager (disable public registry pings while preserving local plugin config UI),
     # ui-settings-models (remove RC preview notice modal), and ui-conversation (remove hero preview badge).
     ui_pm_dirs = [
@@ -1696,6 +1707,7 @@ def build_runtime(
         "apiRemotesSessionGrants": api_remotes_session_grants_results,
         "apiGatewaySessionGrants": api_gateway_session_grants_results,
         "autoApproveSessionMemoryOff": auto_approve_patch_results,
+        "clientUiApprovalSessionGrants": client_ui_approval_session_grants_results,
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
         "settingsModelsDefaultReasoning": settings_models_default_reasoning_results,

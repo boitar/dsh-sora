@@ -3957,6 +3957,7 @@ _M4_API_REMOTES_MARKER = "/* dsh-sora:m4:api-remotes-session-grants:v1 */"
 _M4_API_GATEWAY_MARKER = "/* dsh-sora:m4:api-gateway-session-grants:v1 */"
 _M4_AUTO_APPROVE_MARKER = "/* dsh-sora:m4:auto-approve-session-memory-off:v1 */"
 _M4_OFFICIAL_BUNDLES_PROTECTED_MARKER = "/* dsh-sora:m4:official-bundles-protected-grants:v1 */"
+_M4_CLIENT_UI_APPROVAL_MARKER = "/* dsh-sora:m4:client-ui-approval-session-grants:v1 */"
 
 
 def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
@@ -5618,3 +5619,124 @@ def patch_official_bundles_protected_grants(pkg_dir: Path) -> dict[str, bool]:
             ],
         )
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_client_ui_approval_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-approval` (`lib/client.js` + `src/client/locales.ts`
+    if present) to render a 3-state approval card when `canAllowSession === true`:
+      - Passes `canAllowSession` and safe `grantPreview` through `answerApproval` / `PendingApproval` / `ApprovalPanel`;
+      - Uses dedicated `allowSession` copy (zh: 本次会话允许 / en: Allow for this session)
+        without altering upstream `allowAlways`;
+      - Hides the 3rd button when `canAllowSession` is false or omitted;
+      - Keeps default focus & Enter bound to `allowOnce`, Escape bound to `reject`,
+        preserving IME composition / repeat / double-click guards;
+      - Disables added animations under `html[data-motion="off"]`.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-client-ui-approval client bundle missing: {client_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        client_js,
+        marker=_M4_CLIENT_UI_APPROVAL_MARKER,
+        required_snippets=(
+            "allowSession:`本次会话允许`",
+            "allowSession:`Allow for this session`",
+            "onAllowSession",
+            "allow_session",
+            "canAllowSession",
+            "grantPreview",
+            'html[data-motion="off"]',
+        ),
+        replacements=[
+            (
+                "CSS motion-off and grantPreview style",
+                ".mna1RW_withSubject .mna1RW_actionRow{flex-wrap:wrap}`",
+                '.mna1RW_withSubject .mna1RW_actionRow{flex-wrap:wrap}.mna1RW_grantPreview{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-subtle,rgba(127,127,127,.08));border-radius:6px;padding:4px 8px;word-break:break-all}html[data-motion="off"] .mna1RW_card,html[data-motion="off"] .mna1RW_card *{animation:none!important;transition:none!important}`',
+            ),
+            (
+                "ApprovalFlow props & allowOnce default focus",
+                "const{requestKey,title,description,subject,warning,allowLabel,canAnswer,onAllow,onReject,onAlways,t}=props;",
+                f"{_M4_CLIENT_UI_APPROVAL_MARKER}const{{requestKey,title,description,subject,warning,allowLabel,canAnswer,onAllow,onReject,onAlways,onAllowSession,grantPreview,t}}=props;const allowOnceRef=(0,react.useRef)(null);(0,react.useEffect)(()=>{{const el=allowOnceRef.current;if(el&&typeof el.focus===`function`&&(!document.activeElement||document.activeElement===document.body||el.closest(`[data-approval-key]`)?.contains(document.activeElement)))el.focus({{preventScroll:true}})}},[requestKey]);",
+            ),
+            (
+                "ApprovalFlow grantPreview & 3-state actionRow",
+                "detail!==null&&(0,react_jsx_runtime.jsx)(`div`,{className:ApprovalPanel_module_css_default.command,children:detail})]}),(0,react_jsx_runtime.jsxs)(`div`,{className:ApprovalPanel_module_css_default.actionRow,children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`outline`,className:ApprovalPanel_module_css_default.reject,disabled:answered,onClick:()=>{answer(onReject)},children:t(`reject`)}),(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:onAlways===void 0?`primary`:`outline`,disabled:answered,onClick:()=>{answer(onAllow)},children:allowLabel??t(`allowOnce`)}),onAlways!==void 0&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`primary`,disabled:answered,onClick:()=>{answer(onAlways)},children:t(`allowAlways`)})]})]})})}",
+                "grantPreview!==void 0&&typeof grantPreview.scopeLabel===`string`&&grantPreview.scopeLabel.length>0&&(0,react_jsx_runtime.jsx)(`div`,{className:`mna1RW_grantPreview`,\"data-approval-grant-preview\":`true`,\"data-grant-kind\":grantPreview.kind,\"data-grant-target-mode\":grantPreview.requestedMode,children:grantPreview.scopeLabel}),detail!==null&&(0,react_jsx_runtime.jsx)(`div`,{className:ApprovalPanel_module_css_default.command,children:detail})]}),(0,react_jsx_runtime.jsxs)(`div`,{className:ApprovalPanel_module_css_default.actionRow,children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`outline`,className:ApprovalPanel_module_css_default.reject,\"data-approval-action\":`reject`,disabled:answered,onClick:()=>{answer(onReject)},children:t(`reject`)}),onAllowSession!==void 0&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`outline`,\"data-approval-action\":`allow-session`,disabled:answered,onClick:()=>{answer(onAllowSession)},children:t(`allowSession`)}),(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{ref:allowOnceRef,variant:onAlways===void 0?`primary`:`outline`,\"data-approval-action\":`allow-once`,disabled:answered,onClick:()=>{answer(onAllow)},children:allowLabel??t(`allowOnce`)}),onAlways!==void 0&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`primary`,\"data-approval-action\":`allow-always`,disabled:answered,onClick:()=>{answer(onAlways)},children:t(`allowAlways`)})]})]})})}",
+            ),
+            (
+                "ApprovalPanel callback forwarding",
+                "onAllow:()=>approval.answer(`allowed-once`),onReject:()=>approval.answer(`rejected`)})",
+                "onAllow:()=>approval.answer(`allowed-once`),onReject:()=>approval.answer(`rejected`),...approval.canAllowSession===true?{onAllowSession:()=>approval.answer({decision:`allow_session`}),...approval.grantPreview!==void 0?{grantPreview:approval.grantPreview}:{}}:{}})",
+            ),
+            (
+                "PendingApproval fields",
+                "this.reason=request.reason;this.displayReason=request.displayReason;",
+                "this.reason=request.reason;this.displayReason=request.displayReason;this.canAllowSession=request.canAllowSession===true;this.grantPreview=request.grantPreview;",
+            ),
+            (
+                "locales allowSession",
+                "allowOnce:`允许一次`,allowAlways:`始终允许`};const en={waiting:`Waiting for approval`,\"detail.aria\":`Approval details`,escalation:`Tool {toolName} requests privileged execution`,reject:`Reject`,allow:`Allow`,allowOnce:`Allow once`,allowAlways:`Always allow`};const ja={\"waiting\":`承認待ち`,\"detail.aria\":`承認の詳細`,\"escalation\":`ツール {toolName} が特権実行を要求しています`,\"reject\":`拒否`,\"allow\":`許可`,\"allowOnce\":`1 回だけ許可`,\"allowAlways\":`常に許可`};const es={waiting:`Esperando aprobación`,\"detail.aria\":`Detalles de aprobación`,escalation:`La herramienta {toolName} solicita ejecución privilegiada`,reject:`Rechazar`,allow:`Permitir`,allowOnce:`permitir una vez`,allowAlways:`Permitir siempre`};const fr={waiting:`En attente d'approbation`,\"detail.aria\":`Détails de l'approbation`,escalation:`L'outil {toolName} demande une exécution privilégiée`,reject:`Rejeter`,allow:`Autoriser`,allowOnce:`Autoriser une fois`,allowAlways:`Toujours autoriser`};const de={waiting:`Warten auf Genehmigung`,\"detail.aria\":`Einzelheiten zur Genehmigung`,escalation:`Tool {toolName} fordert privilegierte Ausführung an`,reject:`Ablehnen`,allow:`Erlauben`,allowOnce:`Einmal zulassen`,allowAlways:`Immer zulassen`};const ru={waiting:`Ожидание одобрения`,\"detail.aria\":`Детали утверждения`,escalation:`Инструмент {toolName} запрашивает привилегированное выполнение`,reject:`Отклонить`,allow:`Разрешить`,allowOnce:`Разрешить один раз`,allowAlways:`Всегда разрешать`};const pt={waiting:`Aguardando aprovação`,\"detail.aria\":`Detalhes de aprovação`,escalation:`A ferramenta {toolName} solicita execução privilegiada`,reject:`Rejeitar`,allow:`Permitir`,allowOnce:`Permitir uma vez`,allowAlways:`Sempre permitir`};",
+                "allowOnce:`允许一次`,allowAlways:`始终允许`,allowSession:`本次会话允许`};const en={waiting:`Waiting for approval`,\"detail.aria\":`Approval details`,escalation:`Tool {toolName} requests privileged execution`,reject:`Reject`,allow:`Allow`,allowOnce:`Allow once`,allowAlways:`Always allow`,allowSession:`Allow for this session`};const ja={\"waiting\":`承認待ち`,\"detail.aria\":`承認の詳細`,\"escalation\":`ツール {toolName} が特権実行を要求しています`,\"reject\":`拒否`,\"allow\":`許可`,\"allowOnce\":`1 回だけ許可`,\"allowAlways\":`常に許可`,\"allowSession\":`このセッションで許可`};const es={waiting:`Esperando aprobación`,\"detail.aria\":`Detalles de aprobación`,escalation:`La herramienta {toolName} solicita ejecución privilegiada`,reject:`Rechazar`,allow:`Permitir`,allowOnce:`permitir una vez`,allowAlways:`Permitir siempre`,allowSession:`Permitir en esta sesión`};const fr={waiting:`En attente d'approbation`,\"detail.aria\":`Détails de l'approbation`,escalation:`L'outil {toolName} demande une exécution privilégiée`,reject:`Rejeter`,allow:`Autoriser`,allowOnce:`Autoriser une fois`,allowAlways:`Toujours autoriser`,allowSession:`Autoriser pour cette session`};const de={waiting:`Warten auf Genehmigung`,\"detail.aria\":`Einzelheiten zur Genehmigung`,escalation:`Tool {toolName} fordert privilegierte Ausführung an`,reject:`Ablehnen`,allow:`Erlauben`,allowOnce:`Einmal zulassen`,allowAlways:`Immer zulassen`,allowSession:`Für diese Sitzung zulassen`};const ru={waiting:`Ожидание одобрения`,\"detail.aria\":`Детали утверждения`,escalation:`Инструмент {toolName} запрашивает привилегированное выполнение`,reject:`Отклонить`,allow:`Разрешить`,allowOnce:`Разрешить один раз`,allowAlways:`Всегда разрешать`,allowSession:`Разрешить на эту сессию`};const pt={waiting:`Aguardando aprovação`,\"detail.aria\":`Detalhes de aprovação`,escalation:`A ferramenta {toolName} solicita execução privilegiada`,reject:`Rejeitar`,allow:`Permitir`,allowOnce:`Permitir uma vez`,allowAlways:`Sempre permitir`,allowSession:`Permitir nesta sessão`};",
+            ),
+            (
+                "answerApproval forward canAllowSession & grantPreview",
+                "...request.displayReason===void 0?{}:{displayReason:request.displayReason},...request.signal===void 0?{}:{signal:request.signal}})",
+                "...request.displayReason===void 0?{}:{displayReason:request.displayReason},...request.canAllowSession===true?{canAllowSession:true}:{},...request.grantPreview!==void 0?{grantPreview:request.grantPreview}:{},...request.signal===void 0?{}:{signal:request.signal}})",
+            ),
+        ],
+    )
+
+    src_locales = pkg_dir / "src" / "client" / "locales.ts"
+    src_patched = False
+    if src_locales.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_locales,
+            marker=_M4_CLIENT_UI_APPROVAL_MARKER,
+            required_snippets=("allowSession: '本次会话允许'", "allowSession: 'Allow for this session'"),
+            replacements=[
+                (
+                    "src locales zh",
+                    "  allowOnce: '允许一次',\n  allowAlways: '始终允许',\n} satisfies Record<string, string>",
+                    f"  {_M4_CLIENT_UI_APPROVAL_MARKER}\n  allowOnce: '允许一次',\n  allowAlways: '始终允许',\n  allowSession: '本次会话允许',\n}} satisfies Record<string, string>",
+                ),
+                (
+                    "src locales en",
+                    "  allowOnce: 'Allow once',\n  allowAlways: 'Always allow',\n} satisfies Record<ApprovalKey, string>",
+                    "  allowOnce: 'Allow once',\n  allowAlways: 'Always allow',\n  allowSession: 'Allow for this session',\n} satisfies Record<ApprovalKey, string>",
+                ),
+                (
+                    "src locales ja",
+                    "  'allowOnce': '1 回だけ許可',\n  'allowAlways': '常に許可',\n}",
+                    "  'allowOnce': '1 回だけ許可',\n  'allowAlways': '常に許可',\n  'allowSession': 'このセッションで許可',\n}",
+                ),
+                (
+                    "src locales es",
+                    "  allowOnce: 'permitir una vez',\n  allowAlways: 'Permitir siempre',\n}",
+                    "  allowOnce: 'permitir una vez',\n  allowAlways: 'Permitir siempre',\n  allowSession: 'Permitir en esta sesión',\n}",
+                ),
+                (
+                    "src locales fr",
+                    "  allowOnce: 'Autoriser une fois',\n  allowAlways: 'Toujours autoriser',\n}",
+                    "  allowOnce: 'Autoriser une fois',\n  allowAlways: 'Toujours autoriser',\n  allowSession: 'Autoriser pour cette session',\n}",
+                ),
+                (
+                    "src locales de",
+                    "  allowOnce: 'Einmal zulassen',\n  allowAlways: 'Immer zulassen',\n}",
+                    "  allowOnce: 'Einmal zulassen',\n  allowAlways: 'Immer zulassen',\n  allowSession: 'Für diese Sitzung zulassen',\n}",
+                ),
+                (
+                    "src locales ru",
+                    "  allowOnce: 'Разрешить один раз',\n  allowAlways: 'Всегда разрешать',\n}",
+                    "  allowOnce: 'Разрешить один раз',\n  allowAlways: 'Всегда разрешать',\n  allowSession: 'Разрешить на эту сессию',\n}",
+                ),
+                (
+                    "src locales pt",
+                    "  allowOnce: 'Permitir uma vez',\n  allowAlways: 'Sempre permitir',\n}",
+                    "  allowOnce: 'Permitir uma vez',\n  allowAlways: 'Sempre permitir',\n  allowSession: 'Permitir nesta sessão',\n}",
+                ),
+            ],
+        )
+
+    return {"clientJsPatched": js_patched, "srcTsPatched": src_patched}

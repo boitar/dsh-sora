@@ -2592,6 +2592,7 @@ async function run() {
             "dsh-api-gateway": ("dsh-api-gateway-0.2.2-rc.5.tgz",),
             "dsh-auto-approve": ("dsh-auto-approve-0.8.0.tgz",),
             "dsh-official-bundles": ("dsh-official-bundles-0.2.2-rc.5.tgz",),
+            "dsh-client-ui-approval": ("dsh-client-ui-approval-0.2.2-rc.5.tgz",),
         }
         found: dict[str, str] = {}
         for idx_file in (npm_cache / "index-v5").rglob("*"):
@@ -2633,6 +2634,7 @@ async function run() {
             ("dsh-auto-approve", bc.patch_auto_approve_session_memory_off, "index.js", bc._M4_AUTO_APPROVE_MARKER, "markAutoPrecheckPassed"),
             ("dsh-official-bundles", bc.patch_official_bundles_web_template, "lib/index.js", bc._OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER, "@dsh-sora/dsh-deployment-bundle"),
             ("dsh-official-bundles", bc.patch_official_bundles_protected_grants, "lib/index.js", bc._M4_OFFICIAL_BUNDLES_PROTECTED_MARKER, "@dsh-sora/dsh-session-grants"),
+            ("dsh-client-ui-approval", bc.patch_client_ui_approval_session_grants, "lib/client.js", bc._M4_CLIENT_UI_APPROVAL_MARKER, "onAllowSession"),
         ]
 
         with tempfile.TemporaryDirectory(prefix="m4-patches-5way-") as tmp:
