@@ -1287,6 +1287,13 @@ async function run() {
             self.assertIn("computeVisiblePinnedIds", patched)
             self.assertIn("width:300px", patched)
             self.assertIn("dsh-sora-capsule-bar", patched)
+            self.assertIn("display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) 26px;gap:4px", patched)
+            self.assertIn("padding:0 8px;gap:6px", patched)
+            self.assertIn("justify-content:flex-start", patched)
+            self.assertIn(".dsh-sora-more-anchor{grid-column:3;grid-row:1 / span 2;align-self:stretch;display:flex}", patched)
+            self.assertIn("width:26px;min-width:26px;height:100%", patched)
+            self.assertIn(".hHd-Xa_collapsed .hHd-Xa_panelList.dsh-sora-capsule-bar{display:flex;flex-direction:column;grid-template-columns:none", patched)
+            self.assertIn(".hHd-Xa_collapsed .dsh-sora-more-anchor{grid-column:auto;grid-row:auto", patched)
             self.assertIn("dsh-sora.sidebar-panels.v1", patched)
             self.assertIn("dsh-sora-whisper-btn", patched)
             self.assertIn("html[data-motion=off]", patched)
@@ -2354,6 +2361,16 @@ async function run() {
 
             sb_js.write_text("/* dsh-sora-sidebar-panel-prefs-v4 */\n// truncated body\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*MAX_PINNED_PANELS=4"):
+                patch_sidebar_panel_prefs(sb_pkg)
+
+            # Partial body missing new 2x2 grid CSS must also fail loud
+            sb_js.write_text(
+                "/* dsh-sora-sidebar-panel-prefs-v4 */\n"
+                "MAX_PINNED_PANELS=4 computeVisiblePinnedIds width:300px dsh-sora-capsule-bar "
+                "getVisiblePinnedIds dsh-sora:motion-pref __DSH_SORA_SIDEBAR_PREFS__ dsh-sora.sidebar-panels.v1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch.*grid-template-columns"):
                 patch_sidebar_panel_prefs(sb_pkg)
 
             # 2. patch_primitives_fence_line_numbers duplicate marker & corrupted partial body

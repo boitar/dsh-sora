@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/boitar/dsh-sora/internal/config"
+	"github.com/egoist/mygo"
 )
 
 func TestAppendBrowserArgPreservesExistingAndDeduplicates(t *testing.T) {
@@ -71,6 +72,117 @@ func TestIsDarkColor(t *testing.T) {
 	}
 	if isDarkColor(color.NRGBA{R: 248, G: 250, B: 252, A: 255}) {
 		t.Errorf("expected slate-50 to be light")
+	}
+	if got := themeSourceForColor(color.NRGBA{}, false); got != mygo.ThemeSystem {
+		t.Errorf("ok=false themeSourceForColor = %q, want %q", got, mygo.ThemeSystem)
+	}
+	if got := themeSourceForColor(color.NRGBA{R: 15, G: 23, B: 42, A: 255}, true); got != mygo.ThemeDark {
+		t.Errorf("dark themeSourceForColor = %q, want %q", got, mygo.ThemeDark)
+	}
+	if got := themeSourceForColor(color.NRGBA{R: 248, G: 250, B: 252, A: 255}, true); got != mygo.ThemeLight {
+		t.Errorf("light themeSourceForColor = %q, want %q", got, mygo.ThemeLight)
+	}
+}
+
+func TestBuildWindowOptionsCrossPlatform(t *testing.T) {
+	cfg, err := config.Defaults()
+	if err != nil {
+		t.Fatalf("config.Defaults() error = %v", err)
+	}
+	cfg.WindowTitle = "Test Studio"
+	cfg.WindowWidth = 1440
+	cfg.WindowHeight = 900
+
+	t.Run("windows", func(t *testing.T) {
+		opts := buildWindowOptions(cfg, "windows")
+		if opts.Title != "Test Studio" || opts.Width != 1440 || opts.Height != 900 {
+			t.Fatalf("unexpected base window geometry/title: %+v", opts)
+		}
+		if opts.Page.BackgroundThrottling != mygo.ThrottlingOff {
+			t.Fatalf("expected BackgroundThrottling=ThrottlingOff, got %v", opts.Page.BackgroundThrottling)
+		}
+		if opts.TitleBarStyle != mygo.TitleBarHidden {
+			t.Fatalf("windows TitleBarStyle = %q, want %q", opts.TitleBarStyle, mygo.TitleBarHidden)
+		}
+		if opts.TitleBarHeight != 48 {
+			t.Fatalf("windows TitleBarHeight = %d, want 48", opts.TitleBarHeight)
+		}
+		if opts.HideWindowButtons {
+			t.Fatalf("windows HideWindowButtons = true, want false")
+		}
+		if opts.TrafficLightPosition != nil {
+			t.Fatalf("windows TrafficLightPosition = %+v, want nil", opts.TrafficLightPosition)
+		}
+		script := opts.Page.PreloadScript
+		for _, want := range []string{
+			"d.dataset.platform='win32'",
+			"d.dataset.soraWinTitlebar='true'",
+			"DOMContentLoaded",
+			"window.mygo.on('mygo:title-bar'",
+			"insetRight===0&&height===0",
+			"toggleAttribute('data-fullscreen'",
+		} {
+			if !strings.Contains(script, want) {
+				t.Errorf("windows preload script missing %q:\n%s", want, script)
+			}
+		}
+		if strings.Contains(script, "soraMacTitlebar") {
+			t.Errorf("windows preload script must not set soraMacTitlebar")
+		}
+	})
+
+	t.Run("darwin", func(t *testing.T) {
+		opts := buildWindowOptions(cfg, "darwin")
+		if opts.TitleBarStyle != mygo.TitleBarHidden {
+			t.Fatalf("darwin TitleBarStyle = %q, want %q", opts.TitleBarStyle, mygo.TitleBarHidden)
+		}
+		if opts.TrafficLightPosition == nil || opts.TrafficLightPosition.X != 15 || opts.TrafficLightPosition.Y != 15 {
+			t.Fatalf("darwin TrafficLightPosition = %+v, want &{X:15 Y:15}", opts.TrafficLightPosition)
+		}
+		if opts.TitleBarHeight != 0 {
+			t.Fatalf("darwin TitleBarHeight = %d, want 0 (symmetric from TrafficLightPosition)", opts.TitleBarHeight)
+		}
+		if opts.HideWindowButtons {
+			t.Fatalf("darwin HideWindowButtons = true, want false")
+		}
+		script := opts.Page.PreloadScript
+		for _, want := range []string{
+			"d.dataset.platform='darwin'",
+			"d.dataset.soraMacTitlebar='true'",
+			"window.mygo.on('mygo:title-bar'",
+			"insetLeft===0&&height===0",
+			"toggleAttribute('data-fullscreen'",
+		} {
+			if !strings.Contains(script, want) {
+				t.Errorf("darwin preload script missing %q:\n%s", want, script)
+			}
+		}
+		if strings.Contains(script, "soraWinTitlebar") {
+			t.Errorf("darwin preload script must not set soraWinTitlebar")
+		}
+	})
+
+	t.Run("other_os", func(t *testing.T) {
+		opts := buildWindowOptions(cfg, "linux")
+		if opts.TitleBarStyle != "" {
+			t.Fatalf("linux TitleBarStyle = %q, want empty", opts.TitleBarStyle)
+		}
+		if opts.TrafficLightPosition != nil {
+			t.Fatalf("linux TrafficLightPosition = %+v, want nil", opts.TrafficLightPosition)
+		}
+		if opts.TitleBarHeight != 0 {
+			t.Fatalf("linux TitleBarHeight = %d, want 0", opts.TitleBarHeight)
+		}
+		if opts.Page.PreloadScript != "" {
+			t.Fatalf("linux PreloadScript = %q, want empty", opts.Page.PreloadScript)
+		}
+	})
+
+	if got := fullscreenSyncScript(true); !strings.Contains(got, "toggleAttribute('data-fullscreen',true)") {
+		t.Errorf("fullscreenSyncScript(true) = %q", got)
+	}
+	if got := fullscreenSyncScript(false); !strings.Contains(got, "toggleAttribute('data-fullscreen',false)") {
+		t.Errorf("fullscreenSyncScript(false) = %q", got)
 	}
 }
 

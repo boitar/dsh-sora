@@ -3,8 +3,9 @@
  *
  * Wave 3 upgrades (`t3-code` visual attention model):
  * - Quiet-recede (`data-recede="true"`) hierarchy: only selected / pending /
- *   error / unread / woke rows retain full primary ink contrast; read idle rows
- *   recede softly and working rows dim gently (`opacity: 0.72`).
+ *   error / unread / woke rows retain full primary ink contrast; read idle and
+ *   working rows recede softly via semantic secondary/tertiary ink tokens without
+ *   opacity dimming that would drop metadata below 3.0:1 contrast.
  * - Single right-side status/time slot reused cleanly in-place for hover/focus-visible
  *   actions and `Alt` 1–9 jump keycaps — title width never jumps on hover.
  * - Mode B sub-toolbar left/right balance: Project Filter Pill on the left,
@@ -360,11 +361,11 @@ export const TASK_SIDEBAR_CSS = `
   border-radius: 7px;
   background: transparent;
   color: var(--dsw-alias-label-secondary, #52525b);
-  font-size: 11.5px;
-  font-weight: 520;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
   text-align: left;
-  transition: background-color 110ms ease, color 110ms ease, opacity 110ms ease;
+  transition: background-color 110ms ease, color 110ms ease;
 }
 
 .dsh-ts-dock-trigger:hover {
@@ -383,12 +384,13 @@ export const TASK_SIDEBAR_CSS = `
 }
 
 .dsh-ts-dock-trigger[data-empty="true"] {
-  opacity: 0.48;
+  opacity: 1;
   color: var(--dsw-alias-label-tertiary, #71717a);
 }
 
 .dsh-ts-dock-trigger[data-empty="true"]:hover {
-  opacity: 0.68;
+  opacity: 1;
+  color: var(--dsw-alias-label-secondary, #52525b);
 }
 
 .dsh-ts-dock-trigger-left {
@@ -441,9 +443,9 @@ export const TASK_SIDEBAR_CSS = `
 
 .dsh-ts-count {
   font-variant-numeric: tabular-nums;
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--dsw-alias-label-tertiary, #71717a);
-  opacity: 0.85;
+  opacity: 1;
 }
 
 .dsh-ts-row {
@@ -484,12 +486,17 @@ export const TASK_SIDEBAR_CSS = `
 }
 
 .dsh-ts-row[data-working="true"] {
-  opacity: 0.72;
+  opacity: 1;
 }
 
-.dsh-ts-row[data-working="true"]:hover,
-.dsh-ts-row[data-working="true"][aria-selected="true"] {
-  opacity: 0.96;
+.dsh-ts-row[data-working="true"] .dsh-ts-row-title {
+  color: var(--dsw-alias-label-secondary, #52525b);
+  font-weight: 440;
+}
+
+.dsh-ts-row[data-working="true"]:hover .dsh-ts-row-title,
+.dsh-ts-row[data-working="true"][aria-selected="true"] .dsh-ts-row-title {
+  color: var(--dsw-alias-label-primary, #18181b);
 }
 
 .dsh-ts-row[data-muted="true"] .dsh-ts-row-title {

@@ -646,6 +646,18 @@ func TestSetupPageCSPAllowsDataURIImagesAndCustomRuntimeLogo(t *testing.T) {
 	if !strings.Contains(htmlBody, "overflow-wrap: anywhere") {
 		t.Fatalf("Setup HTML missing overflow-wrap guard for probe cards")
 	}
+	for _, want := range []string{
+		`html[data-sora-win-titlebar="true"] .titlebar-drag`,
+		`html[data-sora-mac-titlebar="true"] .titlebar-drag`,
+		`height: var(--mygo-titlebar-height, 48px)`,
+		`--app-region: drag`,
+		`-webkit-app-region: drag`,
+		`<div class="titlebar-drag" data-window-drag="true" aria-hidden="true"></div>`,
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Errorf("Setup HTML missing titlebar drag rule/markup %q", want)
+		}
+	}
 }
 
 func TestWriteUserProviderPatchWithBundlePreservesPresetModels(t *testing.T) {

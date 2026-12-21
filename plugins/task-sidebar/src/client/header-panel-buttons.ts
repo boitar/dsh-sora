@@ -376,7 +376,19 @@ const HEADER_PANELS_CSS = `
   gap: 2px;
   padding: 2px;
   border-radius: 9px;
+  --app-region: no-drag;
   -webkit-app-region: no-drag;
+}
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .pI_x6G_frame[data-rightbar-collapsed] .dsh-hdr-panels::after {
+  content: "";
+  display: inline-block;
+  width: 1px;
+  height: 16px;
+  margin-left: 6px;
+  margin-right: 2px;
+  background: var(--dsh-line, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24)));
+  flex-shrink: 0;
+  pointer-events: none;
 }
 .dsh-hdr-panel-btn {
   position: relative;

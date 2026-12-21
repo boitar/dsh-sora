@@ -576,10 +576,263 @@ html[data-motion="off"] *::after {
   scroll-behavior: auto !important;
 }
 
-/* Header bar */
-html[data-dsh-theme] header[data-window-drag] {
+/* Header bar (preserve transparent frameless drag zone without stray 1px line on blank Hero) */
+html[data-dsh-theme] header[data-window-drag]:not([class*="headerBlank"]) {
   border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1));
   background: var(--dsh-bg, var(--dsw-alias-bg-base));
+}
+
+html[data-dsh-theme] header[data-window-drag][class*="headerBlank"] {
+  border-bottom: none;
+  background: transparent;
+}
+
+/* Windows native hidden title bar (strictly gated by data-sora-win-titlebar) */
+html[data-sora-win-titlebar="true"] header[data-window-drag],
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip],
+html[data-sora-win-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] {
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html[data-sora-win-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] > * {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+html[data-sora-win-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] > header,
+html[data-sora-win-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] [data-window-drag] {
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html[data-sora-win-titlebar="true"] header[data-window-drag] button,
+html[data-sora-win-titlebar="true"] header[data-window-drag] a,
+html[data-sora-win-titlebar="true"] header[data-window-drag] input,
+html[data-sora-win-titlebar="true"] header[data-window-drag] select,
+html[data-sora-win-titlebar="true"] header[data-window-drag] textarea,
+html[data-sora-win-titlebar="true"] header[data-window-drag] [role="button"],
+html[data-sora-win-titlebar="true"] header[data-window-drag] [role="tab"],
+html[data-sora-win-titlebar="true"] header[data-window-drag] [role="menuitem"],
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow button,
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow a,
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow input,
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow select,
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow textarea,
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow [role="button"],
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow [role="tab"],
+html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow [role="menuitem"],
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] button,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] a,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] input,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] select,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] textarea,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] [role="button"],
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] [role="tab"],
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] [role="menuitem"],
+html[data-sora-win-titlebar="true"] [data-global-panel] button,
+html[data-sora-win-titlebar="true"] [data-global-panel] a,
+html[data-sora-win-titlebar="true"] [data-global-panel] input,
+html[data-sora-win-titlebar="true"] [data-global-panel] select,
+html[data-sora-win-titlebar="true"] [data-global-panel] textarea,
+html[data-sora-win-titlebar="true"] [data-global-panel] [role="button"],
+html[data-sora-win-titlebar="true"] [data-global-panel] [role="tab"],
+html[data-sora-win-titlebar="true"] [data-global-panel] [role="menuitem"],
+html[data-sora-win-titlebar="true"] [data-window-drag-exclude],
+html[data-sora-win-titlebar="true"] .wSkVaW_headerLeading,
+html[data-sora-win-titlebar="true"] .wSkVaW_headerActions,
+html[data-sora-win-titlebar="true"] .wSkVaW_headerUtilities,
+html[data-sora-win-titlebar="true"] .wSkVaW_headerCorner,
+html[data-sora-win-titlebar="true"] [data-dockkit-strip-tabs] {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+/* Windows top-right controls clearance across all 5 shell layouts */
+html[data-sora-win-titlebar="true"] .pI_x6G_frame[data-rightbar-collapsed] header[data-window-drag] {
+  padding-right: calc(var(--mygo-titlebar-inset-right, 0px) + 16px);
+}
+
+html[data-sora-win-titlebar="true"] [data-dockkit-strip] {
+  padding-right: calc(var(--mygo-titlebar-inset-right, 0px) + 8px);
+}
+
+html[data-sora-win-titlebar="true"] header.wSkVaW_headerBlank {
+  min-height: var(--mygo-titlebar-height, 48px);
+}
+
+html[data-sora-win-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] {
+  padding-top: var(--mygo-titlebar-height, 48px);
+}
+
+html[data-sora-win-titlebar="true"] .pI_x6G_frame[data-rightbar-collapsed] .pI_x6G_mainPanel[data-global-panel] > header,
+html[data-sora-win-titlebar="true"] .pI_x6G_frame[data-rightbar-collapsed] .pI_x6G_mainPanel[data-global-panel] .dsh-fleet-header {
+  padding-right: calc(var(--mygo-titlebar-inset-right, 0px) + 16px);
+}
+
+html[data-sora-win-titlebar="true"][data-fullscreen] .pI_x6G_frame[data-rightbar-collapsed] header[data-window-drag] {
+  padding-right: 16px;
+}
+
+html[data-sora-win-titlebar="true"][data-fullscreen] [data-dockkit-strip] {
+  padding-right: 8px;
+}
+
+html[data-sora-win-titlebar="true"][data-fullscreen] header.wSkVaW_headerBlank {
+  min-height: 0;
+}
+
+html[data-sora-win-titlebar="true"][data-fullscreen] .pI_x6G_mainPanel[data-global-panel] {
+  padding-top: 0;
+}
+
+html[data-sora-win-titlebar="true"][data-fullscreen] .pI_x6G_frame[data-rightbar-collapsed] .pI_x6G_mainPanel[data-global-panel] > header,
+html[data-sora-win-titlebar="true"][data-fullscreen] .pI_x6G_frame[data-rightbar-collapsed] .pI_x6G_mainPanel[data-global-panel] .dsh-fleet-header {
+  padding-right: 16px;
+}
+
+/* macOS native hidden title bar (strictly gated by data-sora-mac-titlebar) */
+html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow {
+  display: none !important;
+}
+
+html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip {
+  height: max(44px, var(--mygo-titlebar-height, 44px));
+  min-height: max(44px, var(--mygo-titlebar-height, 44px));
+  margin: -6px calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) 4px;
+  padding: 0 12px;
+  align-items: center;
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html[data-sora-mac-titlebar="true"] .hHd-Xa_root.hHd-Xa_collapsed {
+  padding-top: 6px;
+}
+
+html[data-sora-mac-titlebar="true"] .hHd-Xa_root.hHd-Xa_collapsed .hHd-Xa_topStrip {
+  justify-content: flex-start;
+  padding-left: calc(var(--mygo-titlebar-inset-left, 0px) + 12px);
+}
+
+html[data-sora-mac-titlebar="true"][data-fullscreen] .hHd-Xa_root.hHd-Xa_collapsed .hHd-Xa_topStrip {
+  padding-left: 12px;
+}
+
+html[data-sora-mac-titlebar="true"] .pI_x6G_leadingSeat,
+html[data-sora-mac-titlebar="true"] .pI_x6G_frame[data-sidebar-drawer] .pI_x6G_leadingSeat {
+  left: calc(var(--mygo-titlebar-inset-left, 0px) + 12px);
+  top: calc((max(44px, var(--mygo-titlebar-height, 44px)) - 28px) / 2);
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+html[data-sora-mac-titlebar="true"][data-fullscreen] .pI_x6G_leadingSeat,
+html[data-sora-mac-titlebar="true"][data-fullscreen] .pI_x6G_frame[data-sidebar-drawer] .pI_x6G_leadingSeat {
+  left: 12px;
+}
+
+html[data-sora-mac-titlebar="true"] [data-window-drag],
+html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip],
+html[data-sora-mac-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] {
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html[data-sora-mac-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] {
+  padding-top: max(44px, var(--mygo-titlebar-height, 44px));
+}
+
+html[data-sora-mac-titlebar="true"][data-fullscreen] .pI_x6G_mainPanel[data-global-panel] {
+  padding-top: 0;
+}
+
+html[data-sora-mac-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] > * {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+html[data-sora-mac-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] > header,
+html[data-sora-mac-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] [data-window-drag] {
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html[data-sora-mac-titlebar="true"] [data-window-drag] button,
+html[data-sora-mac-titlebar="true"] [data-window-drag] a,
+html[data-sora-mac-titlebar="true"] [data-window-drag] input,
+html[data-sora-mac-titlebar="true"] [data-window-drag] select,
+html[data-sora-mac-titlebar="true"] [data-window-drag] textarea,
+html[data-sora-mac-titlebar="true"] [data-window-drag] [role="button"],
+html[data-sora-mac-titlebar="true"] [data-window-drag] [role="tab"],
+html[data-sora-mac-titlebar="true"] [data-window-drag] [role="menuitem"],
+html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip button,
+html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip a,
+html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip [role="button"],
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] button,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] a,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] input,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] select,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] textarea,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] [role="button"],
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] [role="tab"],
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] [role="menuitem"],
+html[data-sora-mac-titlebar="true"] [data-global-panel] button,
+html[data-sora-mac-titlebar="true"] [data-global-panel] a,
+html[data-sora-mac-titlebar="true"] [data-global-panel] input,
+html[data-sora-mac-titlebar="true"] [data-global-panel] select,
+html[data-sora-mac-titlebar="true"] [data-global-panel] textarea,
+html[data-sora-mac-titlebar="true"] [data-global-panel] [role="button"],
+html[data-sora-mac-titlebar="true"] [data-global-panel] [role="tab"],
+html[data-sora-mac-titlebar="true"] [data-global-panel] [role="menuitem"],
+html[data-sora-mac-titlebar="true"] [data-window-drag-exclude],
+html[data-sora-mac-titlebar="true"] .wSkVaW_headerLeading,
+html[data-sora-mac-titlebar="true"] .wSkVaW_headerActions,
+html[data-sora-mac-titlebar="true"] .wSkVaW_headerUtilities,
+html[data-sora-mac-titlebar="true"] .wSkVaW_headerCorner,
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip-tabs] {
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+}
+
+/* Lock solid opaque skin surfaces on macOS (overrides upstream transparent/vibrancy Electron styles) */
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]),
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) body,
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .pI_x6G_frame {
+  background: var(--dsh-bg, var(--dsw-alias-bg-base));
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .pI_x6G_frame:not([data-sidebar-drawer]) .pI_x6G_sidebarCol,
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .pI_x6G_sidebarCol,
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root {
+  background: var(--dsw-specific-sidebar-fill, var(--dsh-side));
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root:not([role="dialog"]) .hHd-Xa_newSession {
+  background: var(--dsw-alias-button-elevated-fill, var(--dsh-raised));
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root:not([role="dialog"]) .hHd-Xa_newSession:hover {
+  background: var(--dsw-alias-button-floating-hover, var(--dsh-hover));
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root:not([role="dialog"]).hHd-Xa_collapsed .hHd-Xa_newSession {
+  background: transparent;
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root:not([role="dialog"]).hHd-Xa_collapsed .hHd-Xa_newSession:hover {
+  background: var(--dsw-alias-interactive-bg-hover, var(--dsh-hover));
+}
+
+html[data-sora-mac-titlebar="true"] header.wSkVaW_headerBlank {
+  min-height: max(44px, var(--mygo-titlebar-height, 44px));
+  border-bottom: none;
+}
+
+html[data-sora-mac-titlebar="true"][data-fullscreen] header.wSkVaW_headerBlank {
+  min-height: 0;
 }
 
 /* 760px unified reading axis & Composer alignment (preserving md-table-wide and embeddedBody sub-sessions) */
@@ -952,7 +1205,7 @@ html[data-platform="darwin"][data-dsh-theme][data-dsh-bg="custom"] body[data-ds-
   --dsw-alias-settings-card-fill: var(--dsh-raised);
 }
 
-html[data-dsh-theme][data-dsh-bg="custom"] header[data-window-drag] {
+html[data-dsh-theme][data-dsh-bg="custom"] header[data-window-drag]:not([class*="headerBlank"]) {
   background: color-mix(in srgb, var(--dsh-bg) calc(var(--dsh-bg-surface-alpha, 0.88) * 100%), transparent);
 }
 

@@ -44,6 +44,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, it } from 'node:test'
 
+import { BUILTIN_THEMES, renderAllBuiltinThemesCss } from '../../offline-skins/src/index.ts'
+
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..', '..')
 const CACHE_ROOT = join(homedir(), '.cache', 'dsh-sora')
@@ -226,6 +228,9 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         ['/bundles/prompt-stash.js', await readFile(fixture.promptStashBundle, 'utf8')],
       ])
 
+      const allThemesCss = renderAllBuiltinThemesCss()
+      const builtinThemeIds = BUILTIN_THEMES.map((t) => ({ id: t.id, appearance: t.appearance }))
+
       server = http.createServer(async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         const readJsonBody = async () => {
@@ -235,17 +240,22 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         }
 
         if (url.pathname === '/harness.html') {
+          const isMacInit = url.searchParams.get('platform') === 'darwin'
+          const htmlAttrs = isMacInit
+            ? 'lang="zh-CN" data-platform="darwin" data-sora-mac-titlebar="true" data-dsh-theme="light-default" style="--mygo-titlebar-inset-left: 78px; --mygo-titlebar-height: 44px;"'
+            : 'lang="zh-CN"'
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
           res.end(`<!doctype html>
-<html lang="zh-CN">
+<html ${htmlAttrs}>
 <head>
   <meta charset="utf-8" />
   <link rel="stylesheet" href="/assets/${vendorCssName}" />
   <link rel="stylesheet" href="/assets/${indexCssName}" />
+  <style id="dsh-sora-offline-themes-bundle">${allThemesCss}</style>
   <style>
     html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
     .m2-conv-shell { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; background: var(--dsw-alias-bg-base, #fff); }
-    .m2-conv-header { height: 44px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); }
+    .m2-conv-header { height: 48px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); }
     .m2-conv-body { flex: 1 1 auto; min-height: 0; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
     .m2-code-block { padding: 12px; border-radius: 8px; background: var(--dsw-alias-bg-layer-1, #f4f4f5); border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2)); display: flex; align-items: center; justify-content: space-between; }
     .m2-composer { flex-shrink: 0; padding: 12px 16px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); display: flex; align-items: center; gap: 8px; }
@@ -771,9 +781,9 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
 
         // Register 3 extra sidebar.panellist entries alongside real `artifacts` (dsh-artifact) & `dsh-sora-fleet` (task-sidebar) = 5 total entries!
         for (const extra of [
-          { id: 'memory', order: 20, label: '记忆库' },
-          { id: 'skills', order: 30, label: '技能' },
-          { id: 'plugins', order: 40, label: '插件' },
+          { id: 'memory', order: 20, label: '记忆知识库' },
+          { id: 'skills', order: 30, label: '技能工具箱' },
+          { id: 'plugins', order: 40, label: '扩展插件' },
         ]) {
           slots.inject('sidebar.panellist', () =>
             slots.register(
@@ -803,11 +813,18 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
             { className: 'm2-conv-shell', 'data-conv-session': activeSid },
             React.createElement(
               'header',
-              { className: 'm2-conv-header' },
-              React.createElement('span', null, `Session: ${activeSid}`),
+              {
+                className: heroBlank ? 'm2-conv-header wSkVaW_header wSkVaW_headerBlank' : 'm2-conv-header wSkVaW_header',
+                'data-window-drag': 'true',
+              },
               React.createElement(
                 'div',
-                { 'data-conversation-header-corner': '' },
+                { className: 'wSkVaW_headerLeading' },
+                React.createElement('span', null, `Session: ${activeSid}`),
+              ),
+              React.createElement(
+                'div',
+                { className: 'wSkVaW_headerCorner', 'data-conversation-header-corner': '' },
                 renderSlot('conversation.session.header.corner', { hideChrome: heroBlank }),
               ),
             ),
@@ -964,7 +981,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       })
 
       assert.equal(Math.round(initial1440.leftWidth), 272, 'real patched layout must default left sidebar to 272px')
-      if (initial1440.firstTaskTop > 240) {
+      if (initial1440.firstTaskTop > 272) {
         const yDiag = await page.evaluate(() => {
           const left = document.querySelector('.pI_x6G_sidebarCol')
           const dump = (el, depth = 0) => {
@@ -977,7 +994,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           }
           return dump(left).slice(0, 40)
         })
-        assert.fail(`first task y=${initial1440.firstTaskTop}px > 240px!\n${yDiag.join('\n')}`)
+        assert.fail(`first task y=${initial1440.firstTaskTop}px > 272px!\n${yDiag.join('\n')}`)
       }
       assert.deepEqual(initial1440.headerBtnKinds, ['context', 'artifact', 'memory', 'prompt-stash'])
       assert.deepEqual(initial1440.headerBtnWidths, [28, 28, 28, 28])
@@ -1216,21 +1233,67 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
 
       // =========================================================================
       // 4. Real patched `dsh-client-ui-sidebar` + `dsh-client-ui-entry-customization`:
-      //    4-capsule cap, 300px MoreMenu, FIFO replace-last, offline hide createPlugin, Settings sync
+      //    4-capsule 2x2 grid (zero Chinese text truncation), 300px MoreMenu, FIFO
+      //    replace-last, offline hide createPlugin, Settings sync, collapsed rail safety
       // =========================================================================
       const initialCapsules = await page.evaluate(() => {
         const bar = document.querySelector('[data-sidebar-capsule-bar="true"]')
         const btns = [...bar.querySelectorAll('[data-sidebar-panel-capsule]')]
+        const moreBtn = bar.querySelector('[data-sidebar-more-trigger="true"]')
+        const barStyle = getComputedStyle(bar)
         return {
           ids: btns.map((b) => b.getAttribute('data-sidebar-panel-capsule')),
+          barDisplay: barStyle.display,
           barHeight: Math.round(bar.getBoundingClientRect().height),
+          capsules: btns.map((b) => {
+            const title = b.querySelector('.dsh-sora-capsule-title')
+            const r = b.getBoundingClientRect()
+            return {
+              id: b.getAttribute('data-sidebar-panel-capsule'),
+              text: title?.textContent?.trim() ?? '',
+              top: Math.round(r.top),
+              width: Math.round(r.width),
+              scrollWidth: title?.scrollWidth ?? 0,
+              clientWidth: title?.clientWidth ?? 0,
+            }
+          }),
+          moreRect: moreBtn ? {
+            width: Math.round(moreBtn.getBoundingClientRect().width),
+            height: Math.round(moreBtn.getBoundingClientRect().height),
+          } : null,
           visiblePinned: window.__DSH_SORA_SIDEBAR_PREFS__.getVisiblePinnedIds(),
         }
       })
       assert.equal(initialCapsules.ids.length, 4, 'real patched sidebar must display at most 4 top capsules')
-      assert.ok(initialCapsules.barHeight <= 36, `single-row 4-capsule bar height ${initialCapsules.barHeight}px must be <= 36px`)
+      assert.equal(initialCapsules.barDisplay, 'grid', 'expanded 4-capsule bar must use CSS Grid')
+      assert.ok(initialCapsules.barHeight >= 56 && initialCapsules.barHeight <= 68, `2x2 capsule bar height ${initialCapsules.barHeight}px must be ~60px`)
+      assert.equal(initialCapsules.capsules[0].top, initialCapsules.capsules[1].top, 'first two capsules must share row 1')
+      assert.equal(initialCapsules.capsules[2].top, initialCapsules.capsules[3].top, 'last two capsules must share row 2')
+      assert.ok(initialCapsules.capsules[2].top > initialCapsules.capsules[0].top, 'row 2 must sit cleanly below row 1')
+      for (const cap of initialCapsules.capsules) {
+        assert.ok(
+          cap.scrollWidth <= cap.clientWidth,
+          `272px sidebar capsule ${cap.id} ("${cap.text}") truncated: scrollWidth=${cap.scrollWidth} > clientWidth=${cap.clientWidth}`,
+        )
+      }
+      assert.ok(initialCapsules.moreRect, 'more button must exist')
+      assert.equal(initialCapsules.moreRect.width, 26, 'more button must occupy 26px column 3')
+      assert.ok(initialCapsules.moreRect.height >= 56, `more button must span 2 rows (~60px), got ${initialCapsules.moreRect.height}px`)
       assert.deepEqual(initialCapsules.ids, initialCapsules.visiblePinned)
       assert.deepEqual(initialCapsules.ids, ['artifacts', 'dsh-sora-fleet', 'memory', 'skills'])
+
+      // Collapsed sidebar rail must revert capsule bar back to vertical flex column
+      await page.evaluate(() => window.__REAL_M2__.ctx.get('layout').toggleSidebar())
+      await page.waitForSelector('.hHd-Xa_collapsed [data-sidebar-capsule-bar="true"]')
+      const collapsedBar = await page.evaluate(() => {
+        const bar = document.querySelector('.hHd-Xa_collapsed [data-sidebar-capsule-bar="true"]')
+        const cs = getComputedStyle(bar)
+        return { display: cs.display, flexDirection: cs.flexDirection }
+      })
+      assert.equal(collapsedBar.display, 'flex')
+      assert.equal(collapsedBar.flexDirection, 'column')
+      await page.evaluate(() => window.__REAL_M2__.ctx.get('layout').toggleSidebar())
+      await page.waitForFunction(() => !document.querySelector('.hHd-Xa_collapsed'))
 
       // Open real "..." MoreMenu -> verify width === 300px, 5th entry ('plugins') present, and `createPlugin` hidden!
       await page.click('[data-sidebar-more-trigger="true"]')
@@ -1241,7 +1304,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         const pinBtns = [...menu.querySelectorAll('.T3y5qq_pinButton')]
         return {
           width: Math.round(menu.getBoundingClientRect().width),
-          hasPluginsEntry: text.includes('插件'),
+          hasPluginsEntry: text.includes('扩展插件'),
           hasCreatePlugin: text.includes('创建插件') || text.includes('Create plugin'),
           pinBtnCount: pinBtns.length,
         }
@@ -1267,7 +1330,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       // Re-open real MoreMenu -> evicted 4th ('skills') is now listed in MoreMenu!
       await page.click('[data-sidebar-more-trigger="true"]')
       await page.waitForSelector('.hHd-Xa_moreMenu')
-      const evictedInMore = await page.evaluate(() => (document.querySelector('.hHd-Xa_moreMenu')?.textContent || '').includes('技能'))
+      const evictedInMore = await page.evaluate(() => (document.querySelector('.hHd-Xa_moreMenu')?.textContent || '').includes('技能工具箱'))
       assert.equal(evictedInMore, true, 'evicted 4th entry must be visible in real MoreMenu')
       await page.keyboard.press('Escape')
 
@@ -1411,6 +1474,371 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         [...document.querySelectorAll('[data-header-panel]')].map((el) => el.getAttribute('data-header-panel')),
       )
       assert.deepEqual(remainingBtns, ['artifact', 'prompt-stash'])
+
+      // =========================================================================
+      // 7. Pixel-level verification of T3 dock readability across all 10 themes,
+      //    blank Hero borderless header, and Windows frameless title bar layout
+      // =========================================================================
+      const contrastChecks = await page.evaluate((themes) => {
+        const parseRgb = (cssColor) => {
+          const m = String(cssColor).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/)
+          if (!m) return null
+          return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] !== undefined ? Number(m[4]) : 1 }
+        }
+        const relLum = ({ r, g, b }) => {
+          const chan = (c) => {
+            const s = c / 255
+            return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+          }
+          return 0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+        }
+        const ratio = (c1, c2) => {
+          const l1 = relLum(c1)
+          const l2 = relLum(c2)
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)
+        }
+        const results = []
+        for (const t of themes) {
+          document.documentElement.setAttribute('data-dsh-theme', t.id)
+          document.body.toggleAttribute('data-ds-dark-theme', t.appearance === 'dark')
+          const sidebarEl = document.querySelector('.pI_x6G_sidebarCol')
+          const emptyTrigger = document.querySelector('[data-dock-trigger="snoozed"][data-empty="true"]')
+          const countEl = emptyTrigger?.querySelector('.dsh-ts-count')
+          const workingRow = document.querySelector('[data-dock-list="working"] [data-working="true"]')
+          const sideBg = parseRgb(getComputedStyle(sidebarEl).backgroundColor)
+          const triggerCs = getComputedStyle(emptyTrigger)
+          const countCs = getComputedStyle(countEl)
+          const workingCs = workingRow ? getComputedStyle(workingRow) : null
+          results.push({
+            id: t.id,
+            triggerOpacity: triggerCs.opacity,
+            countOpacity: countCs.opacity,
+            workingOpacity: workingCs?.opacity ?? '1',
+            triggerContrast: ratio(parseRgb(triggerCs.color), sideBg),
+            countContrast: ratio(parseRgb(countCs.color), sideBg),
+          })
+        }
+        document.documentElement.setAttribute('data-dsh-theme', 'light-default')
+        document.body.toggleAttribute('data-ds-dark-theme', false)
+        return results
+      }, builtinThemeIds)
+
+      for (const r of contrastChecks) {
+        assert.equal(r.triggerOpacity, '1', `${r.id} empty dock trigger opacity must be 1`)
+        assert.equal(r.countOpacity, '1', `${r.id} dock count opacity must be 1`)
+        assert.equal(r.workingOpacity, '1', `${r.id} working row opacity must be 1`)
+        assert.ok(r.triggerContrast >= 3.0, `${r.id} empty dock trigger contrast ${r.triggerContrast.toFixed(2)} < 3.0`)
+        assert.ok(r.countContrast >= 3.0, `${r.id} dock count contrast ${r.countContrast.toFixed(2)} < 3.0`)
+      }
+
+      // Blank Hero header must have zero bottom border while keeping transparent drag region
+      await page.evaluate(() => window.__REAL_M2__.setHeroBlank(true))
+      await page.waitForSelector('header.wSkVaW_headerBlank')
+      const blankHeroBorder = await page.evaluate(() => {
+        const hdr = document.querySelector('header.wSkVaW_headerBlank')
+        const cs = getComputedStyle(hdr)
+        return { borderBottomWidth: cs.borderBottomWidth, backgroundColor: cs.backgroundColor }
+      })
+      assert.equal(blankHeroBorder.borderBottomWidth, '0px', 'blank Hero header must not render bottom hairline')
+      await page.evaluate(() => window.__REAL_M2__.setHeroBlank(false))
+      await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
+
+      // Windows frameless hidden title bar (`data-sora-win-titlebar="true"`) verification
+      const winCollapsedCheck = await page.evaluate(() => {
+        const root = document.documentElement
+        root.dataset.platform = 'win32'
+        root.dataset.soraWinTitlebar = 'true'
+        root.style.setProperty('--mygo-titlebar-inset-right', '138px')
+        root.style.setProperty('--mygo-titlebar-height', '48px')
+        const hdr = document.querySelector('header[data-window-drag]')
+        const btn = document.querySelector('[data-header-panel="artifact"]')
+        const panels = document.querySelector('.dsh-hdr-panels')
+        const afterCs = getComputedStyle(panels, '::after')
+        return {
+          hdrPadRight: getComputedStyle(hdr).paddingRight,
+          hdrRegion: getComputedStyle(hdr).getPropertyValue('--app-region').trim(),
+          btnRegion: getComputedStyle(btn).getPropertyValue('--app-region').trim(),
+          afterContent: afterCs.content,
+          afterWidth: afterCs.width,
+          afterHeight: afterCs.height,
+        }
+      })
+      assert.equal(winCollapsedCheck.hdrPadRight, '154px', 'Windows collapsed rightbar header must clear 138px + 16px')
+      assert.equal(winCollapsedCheck.hdrRegion, 'drag')
+      assert.equal(winCollapsedCheck.btnRegion, 'no-drag')
+      assert.notEqual(winCollapsedCheck.afterContent, 'none', 'Windows ::after divider must render when rightbar is collapsed')
+      assert.equal(winCollapsedCheck.afterWidth, '1px')
+      assert.equal(winCollapsedCheck.afterHeight, '16px')
+
+      // Windows blank Hero keeps 48px min-height without hairline; global panel clears top drag bar & right controls
+      await page.evaluate(() => window.__REAL_M2__.setHeroBlank(true))
+      await page.waitForSelector('header.wSkVaW_headerBlank')
+      const winBlankHero = await page.evaluate(() => {
+        const hdr = document.querySelector('header.wSkVaW_headerBlank')
+        const cs = getComputedStyle(hdr)
+        return { minHeight: cs.minHeight, borderBottomWidth: cs.borderBottomWidth, region: cs.getPropertyValue('--app-region').trim() }
+      })
+      assert.equal(winBlankHero.minHeight, '48px', 'Windows blank Hero header must reserve 48px drag height')
+      assert.equal(winBlankHero.borderBottomWidth, '0px')
+      assert.equal(winBlankHero.region, 'drag')
+      await page.evaluate(() => window.__REAL_M2__.setHeroBlank(false))
+      await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
+
+      await page.click('[data-sidebar-panel-capsule="dsh-sora-fleet"]')
+      await page.waitForSelector('.pI_x6G_mainPanel[data-global-panel] .dsh-fleet-header')
+      const winGlobalCheck = await page.evaluate(() => {
+        const panel = document.querySelector('.pI_x6G_mainPanel[data-global-panel]')
+        const fleetHdr = panel.querySelector('.dsh-fleet-header')
+        const btn = panel.querySelector('button')
+        return {
+          panelPadTop: getComputedStyle(panel).paddingTop,
+          panelRegion: getComputedStyle(panel).getPropertyValue('--app-region').trim(),
+          fleetHdrPadRight: getComputedStyle(fleetHdr).paddingRight,
+          btnRegion: btn ? getComputedStyle(btn).getPropertyValue('--app-region').trim() : 'no-drag',
+        }
+      })
+      assert.equal(winGlobalCheck.panelPadTop, '48px', 'Windows global panel must reserve 48px top drag strip')
+      assert.equal(winGlobalCheck.panelRegion, 'drag')
+      assert.equal(winGlobalCheck.fleetHdrPadRight, '154px', 'Windows global panel header must clear 138px + 16px')
+      assert.equal(winGlobalCheck.btnRegion, 'no-drag')
+      await page.evaluate(() => window.__REAL_M2__.selectPanel(null))
+      await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
+
+      // Expand rightbar in push mode -> main header does NOT reserve 138px gap, ::after hides, dockkit strip clears 138+8px
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForSelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"] [data-dockkit-strip]')
+      const winPushCheck = await page.evaluate(() => {
+        const hdr = document.querySelector('header[data-window-drag]')
+        const panels = document.querySelector('.dsh-hdr-panels')
+        const strip = document.querySelector('[data-dockkit-strip]')
+        const stripTabs = strip?.querySelector('[data-dockkit-strip-tabs]')
+        return {
+          hdrPadRight: parseFloat(getComputedStyle(hdr).paddingRight),
+          afterContent: getComputedStyle(panels, '::after').content,
+          stripPadRight: getComputedStyle(strip).paddingRight,
+          stripRegion: getComputedStyle(strip).getPropertyValue('--app-region').trim(),
+          tabsRegion: stripTabs ? getComputedStyle(stripTabs).getPropertyValue('--app-region').trim() : '',
+        }
+      })
+      assert.ok(winPushCheck.hdrPadRight < 40, `push mode main header must not waste 138px whitespace, got ${winPushCheck.hdrPadRight}px`)
+      assert.equal(winPushCheck.afterContent, 'none', '::after divider must hide while rightbar occupies push track')
+      assert.equal(winPushCheck.stripPadRight, '146px', 'rightbar dockkit strip must clear 138px + 8px')
+      assert.equal(winPushCheck.stripRegion, 'drag')
+      if (winPushCheck.tabsRegion) {
+        assert.equal(winPushCheck.tabsRegion, 'no-drag')
+      }
+
+      // Close rightbar & verify Windows fullscreen resets clearance to 0 / 16px and hides ::after divider
+      await page.click('[data-header-panel="artifact"]')
+      await page.waitForFunction(() => !document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open="true"]'))
+      const winFullscreenCheck = await page.evaluate(() => {
+        const root = document.documentElement
+        root.toggleAttribute('data-fullscreen', true)
+        root.style.setProperty('--mygo-titlebar-inset-right', '0px')
+        root.style.setProperty('--mygo-titlebar-height', '0px')
+        const hdr = document.querySelector('header[data-window-drag]')
+        const panels = document.querySelector('.dsh-hdr-panels')
+        return {
+          hdrPadRight: getComputedStyle(hdr).paddingRight,
+          afterContent: getComputedStyle(panels, '::after').content,
+        }
+      })
+      assert.equal(winFullscreenCheck.hdrPadRight, '16px', 'Windows fullscreen must reset header right padding')
+      assert.equal(winFullscreenCheck.afterContent, 'none', 'Windows fullscreen must hide ::after divider')
+
+      // =========================================================================
+      // 8. macOS frameless hidden title bar (`data-sora-mac-titlebar="true"`)
+      //    in a fresh page initialized with darwin platform at document start
+      // =========================================================================
+      const macPage = await context.newPage()
+      macPage.on('pageerror', (err) => pageErrors.push(`[mac] ${err.message}`))
+      await macPage.goto(`${baseUrl}/harness.html?platform=darwin`, { waitUntil: 'domcontentloaded' })
+      await macPage.waitForFunction(() => Boolean(window.__DSH_STATIC__))
+      for (const path of [
+        '/bundles/renderer.js',
+        '/bundles/context-menu.js',
+        '/bundles/layout.js',
+        '/bundles/sidebar-right.js',
+        '/bundles/sidebar.js',
+        '/bundles/entry-custom.js',
+        '/bundles/artifact.js',
+        '/bundles/task-sidebar.js',
+        '/bundles/prompt-stash.js',
+      ]) {
+        await macPage.addScriptTag({ url: `${baseUrl}${path}` })
+      }
+      await macPage.evaluate(async () => {
+        const S = window.__DSH_STATIC__
+        const M = window.__DSH_LOADED_MODULES__
+        const React = S.react
+        const { Context } = S['@deepseek-ai/cordis']
+        const { createSnapshotStore } = S['@deepseek-ai/dsh-client-store']
+        const ctx = new Context()
+        const localeService = {
+          getSnapshot: () => ({ active: 'zh', locale: 'zh', revision: 1 }),
+          current: () => 'zh',
+          locale: 'zh',
+          subscribe: () => () => {},
+          register: () => () => {},
+          bind: () => (k) => k,
+        }
+        ctx.reflect.provide('locale', localeService)
+        ctx.reflect.provide('theme', {
+          getTheme: () => ({
+            preference: 'light',
+            active: { id: 'light', colorScheme: 'light', tokens: {} },
+            fontSizes: { ui: 13, content: 14, code: 13, terminal: 13 },
+            fontFamilies: { ui: '', content: '', code: '', terminal: '' },
+          }),
+        })
+        ctx.reflect.provide('shortcuts', { catalog: createSnapshotStore([]), register: () => () => {}, closeWindow: () => Promise.resolve() })
+        ctx.reflect.provide('resources', { pin: () => () => {} })
+        ctx.reflect.provide('pluginNavigation', { openList: () => {}, create: () => {} })
+        const sessionsStore = createSnapshotStore({
+          ids: ['s-mac-1'],
+          byId: { 's-mac-1': { id: 's-mac-1', title: 'Mac Session', updatedAt: Date.now(), retainedBy: { mainView: 1 } } },
+          phase: 'ready',
+          projectionsBySession: {},
+        })
+        const statusStore = createSnapshotStore(new Map([['s-mac-1', { running: false, pendingInteraction: null, completionUnread: false }]]))
+        const wsStore = createSnapshotStore({
+          items: [{ workspaceId: 'ws-1', path: '/repo/dsh-sora', title: 'dsh-sora', sessionIds: ['s-mac-1'] }],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+          phase: 'ready',
+        })
+        const allowStore = createSnapshotStore(true)
+        const macBinding = createSnapshotStore({
+          key: 's-mac-1',
+          ctx: { effect: () => () => {} },
+          ready: true,
+          props: { sessionId: 's-mac-1' },
+          hooks: {
+            session: createSnapshotStore({ id: 's-mac-1', blank: true, messageCount: 0 }),
+            conversation: createSnapshotStore({ phase: 'blank', turnCount: 0 }),
+          },
+          keyedHooks: {},
+        })
+        ctx.reflect.provide('sessions', {
+          store: sessionsStore,
+          list: sessionsStore,
+          retain: (id) => ({ sessionId: id, ready: Promise.resolve(), release() {} }),
+          binding: () => ({ session: createSnapshotStore({ id: 's-mac-1', blank: true, messageCount: 0 }) }),
+          scope: (id) => id,
+        })
+        ctx.reflect.provide('uiSession', {
+          adapter: { current: macBinding, bindingSource: () => macBinding, renderArea: (_b, p) => p.children },
+        })
+        ctx.reflect.provide('uiWorkspace', { startSession: () => {}, openSession: () => {}, selectSession: () => {} })
+        ctx.reflect.provide('uiConversation', { binding: () => ({ activate: () => {} }) })
+        ctx.reflect.provide('remote.artifact', {
+          listArtifacts: async () => ({ ok: true, value: { artifacts: [], root: '/tmp', palette: null } }),
+          readArtifact: async () => ({ ok: false, error: { message: 'none' } }),
+          listArtifactVersions: async () => ({ ok: true, value: { versions: [] } }),
+          readArtifactVersion: async () => ({ ok: false, error: { message: 'none' } }),
+          restoreArtifactVersion: async () => ({ ok: false, error: { message: 'none' } }),
+          deleteArtifact: async () => ({ ok: true, value: {} }),
+          writeArtifact: async () => ({ ok: true, value: {} }),
+        })
+        ctx.reflect.provide('remote', { $mount: async () => async () => {}, $on: () => () => {} })
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-renderer'])
+        await new Promise((r) => setTimeout(r, 20))
+        const slots = ctx.get('slots')
+        slots.installLocale(localeService)
+        slots.provideRoot({
+          hooks: { sessions: sessionsStore, sessionStatus: statusStore, workspaces: wsStore },
+          keyedHooks: { remoteAccess: () => allowStore },
+        })
+        slots.installScope('session', { current: macBinding, bindingSource: () => macBinding, renderArea: (_b, p) => p.children })
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-context-menu'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-layout'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-sidebar'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-entry-customization'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-sidebar-right'])
+        ctx.plugin(M['dsh-artifact'])
+        slots.inject('main', () =>
+          slots.register({ name: 'main', key: 'conversation', scope: 'session' }, () =>
+            React.createElement(
+              'div',
+              { className: 'm2-conv-shell' },
+              React.createElement('header', { className: 'wSkVaW_header wSkVaW_headerBlank', 'data-window-drag': 'true' }),
+            ),
+          ),
+        )
+        ctx.plugin(M['@dsh-sora/dsh-task-sidebar'])
+        await new Promise((r) => setTimeout(r, 60))
+        ctx.get('uiRenderer').mount(document.getElementById('root'))
+        window.__MAC_CTX__ = ctx
+      })
+
+      await macPage.waitForSelector('.hHd-Xa_topStrip')
+      const macCheck = await macPage.evaluate(() => {
+        const isOpaque = (cssColor) => {
+          const m = String(cssColor).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/)
+          if (!m) return false
+          return m[4] === undefined ? true : Number(m[4]) === 1
+        }
+        const logoRow = document.querySelector('.hHd-Xa_logoRow')
+        const topStrip = document.querySelector('.hHd-Xa_topStrip')
+        const toggleBtn = topStrip?.querySelector('button')
+        const frame = document.querySelector('.pI_x6G_frame')
+        const sidebarCol = document.querySelector('.pI_x6G_sidebarCol')
+        const sidebarRoot = document.querySelector('.hHd-Xa_root')
+        const newSessionBtn = document.querySelector('.hHd-Xa_newSession')
+        const blankHeader = document.querySelector('header.wSkVaW_headerBlank')
+        return {
+          logoRowDisplay: getComputedStyle(logoRow).display,
+          topStripHeight: Math.round(topStrip.getBoundingClientRect().height),
+          topStripRegion: getComputedStyle(topStrip).getPropertyValue('--app-region').trim(),
+          toggleRegion: toggleBtn ? getComputedStyle(toggleBtn).getPropertyValue('--app-region').trim() : '',
+          htmlOpaque: isOpaque(getComputedStyle(document.documentElement).backgroundColor),
+          bodyOpaque: isOpaque(getComputedStyle(document.body).backgroundColor),
+          frameOpaque: isOpaque(getComputedStyle(frame).backgroundColor),
+          sidebarColOpaque: isOpaque(getComputedStyle(sidebarCol).backgroundColor),
+          sidebarRootOpaque: isOpaque(getComputedStyle(sidebarRoot).backgroundColor),
+          newSessionOpaque: newSessionBtn ? isOpaque(getComputedStyle(newSessionBtn).backgroundColor) : false,
+          blankHeaderMinHeight: getComputedStyle(blankHeader).minHeight,
+          blankHeaderBorderBottom: getComputedStyle(blankHeader).borderBottomWidth,
+          blankHeaderRegion: getComputedStyle(blankHeader).getPropertyValue('--app-region').trim(),
+        }
+      })
+      assert.equal(macCheck.logoRowDisplay, 'none', 'macOS must hide duplicate .hHd-Xa_logoRow')
+      assert.equal(macCheck.topStripHeight, 44, 'macOS .hHd-Xa_topStrip must be compact 44px single row')
+      assert.equal(macCheck.topStripRegion, 'drag')
+      assert.equal(macCheck.toggleRegion, 'no-drag')
+      assert.equal(macCheck.htmlOpaque, true, 'macOS html background must be opaque solid skin color')
+      assert.equal(macCheck.bodyOpaque, true, 'macOS body background must be opaque solid skin color')
+      assert.equal(macCheck.frameOpaque, true, 'macOS .pI_x6G_frame background must be opaque solid skin color')
+      assert.equal(macCheck.sidebarColOpaque, true, 'macOS .pI_x6G_sidebarCol must be opaque solid skin color')
+      assert.equal(macCheck.sidebarRootOpaque, true, 'macOS .hHd-Xa_root must be opaque solid skin color')
+      assert.equal(macCheck.newSessionOpaque, true, 'macOS .hHd-Xa_newSession must be opaque elevated button color')
+      assert.equal(macCheck.blankHeaderMinHeight, '44px')
+      assert.equal(macCheck.blankHeaderBorderBottom, '0px')
+      assert.equal(macCheck.blankHeaderRegion, 'drag')
+
+      // Collapse sidebar in macOS mode -> .pI_x6G_leadingSeat clears traffic lights (78 + 12 = 90px) & resets to 12px in fullscreen
+      await macPage.evaluate(() => window.__MAC_CTX__.get('layout').toggleSidebar())
+      await macPage.waitForSelector('.pI_x6G_leadingSeat')
+      const macLeadingCheck = await macPage.evaluate(() => {
+        const seat = document.querySelector('.pI_x6G_leadingSeat')
+        const normal = {
+          left: getComputedStyle(seat).left,
+          top: getComputedStyle(seat).top,
+          region: getComputedStyle(seat).getPropertyValue('--app-region').trim(),
+        }
+        document.documentElement.toggleAttribute('data-fullscreen', true)
+        document.documentElement.style.setProperty('--mygo-titlebar-inset-left', '0px')
+        document.documentElement.style.setProperty('--mygo-titlebar-height', '0px')
+        const fullscreen = {
+          left: getComputedStyle(seat).left,
+        }
+        return { normal, fullscreen }
+      })
+      assert.equal(macLeadingCheck.normal.left, '90px', 'macOS collapsed .pI_x6G_leadingSeat must clear traffic lights (78px + 12px)')
+      assert.equal(macLeadingCheck.normal.top, '8px', 'macOS .pI_x6G_leadingSeat must center vertically in 44px strip')
+      assert.equal(macLeadingCheck.normal.region, 'no-drag')
+      assert.equal(macLeadingCheck.fullscreen.left, '12px', 'macOS fullscreen .pI_x6G_leadingSeat must flush back to 12px')
+      await macPage.close()
 
       assert.deepEqual(pageErrors, [], `zero runtime page errors expected, got: ${pageErrors.join('; ')}`)
     } finally {

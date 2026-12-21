@@ -22,6 +22,13 @@ const (
 	EnvWebView2AdditionalBrowserArgs = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
 	// DisableGPUArg disables hardware GPU compositing in RDP / software-only sessions.
 	DisableGPUArg = "--disable-gpu"
+
+	// defaultWindowsTitleBarHeight aligns Windows hidden title bar controls with the 50px
+	// session header so the 8px top resize strip never clips action buttons.
+	defaultWindowsTitleBarHeight = 48
+	// defaultMacTrafficLightX / Y symmetrically yield a compact ~44px macOS top strip.
+	defaultMacTrafficLightX = 15
+	defaultMacTrafficLightY = 15
 )
 
 // GPUProbeResult summarizes platform display/GPU environment checks.
@@ -171,6 +178,109 @@ type RunOptions struct {
 	OnWindowReady func(focusFn func(), win *mygo.Window)
 }
 
+// buildTitleBarPreloadScript returns the AtDocumentStart script that marks the
+// desktop shell platform attributes synchronously on the first frame and keeps
+// `data-fullscreen` aligned with mygo's `mygo:title-bar` geometry events.
+func buildTitleBarPreloadScript(goos string) string {
+	switch goos {
+	case "windows":
+		return `(function(){` +
+			`function applyRoot(){` +
+			`var d=document.documentElement;` +
+			`if(!d)return null;` +
+			`d.dataset.platform='win32';` +
+			`d.dataset.soraWinTitlebar='true';` +
+			`return d;` +
+			`}` +
+			`if(!applyRoot()){document.addEventListener('DOMContentLoaded',applyRoot,{once:true});}` +
+			`function syncTitleBar(tb){` +
+			`if(!tb||typeof tb!=='object')return;` +
+			`var d=applyRoot();` +
+			`if(!d)return;` +
+			`var insetRight=Number(tb.right!=null?tb.right:(tb.insetRight!=null?tb.insetRight:0));` +
+			`var height=Number(tb.height!=null?tb.height:0);` +
+			`d.toggleAttribute('data-fullscreen',insetRight===0&&height===0);` +
+			`}` +
+			`if(window.mygo&&typeof window.mygo.on==='function'){` +
+			`window.mygo.on('mygo:title-bar',syncTitleBar);` +
+			`}` +
+			`})();`
+	case "darwin":
+		return `(function(){` +
+			`function applyRoot(){` +
+			`var d=document.documentElement;` +
+			`if(!d)return null;` +
+			`d.dataset.platform='darwin';` +
+			`d.dataset.soraMacTitlebar='true';` +
+			`return d;` +
+			`}` +
+			`if(!applyRoot()){document.addEventListener('DOMContentLoaded',applyRoot,{once:true});}` +
+			`function syncTitleBar(tb){` +
+			`if(!tb||typeof tb!=='object')return;` +
+			`var d=applyRoot();` +
+			`if(!d)return;` +
+			`var insetLeft=Number(tb.left!=null?tb.left:(tb.insetLeft!=null?tb.insetLeft:0));` +
+			`var height=Number(tb.height!=null?tb.height:0);` +
+			`d.toggleAttribute('data-fullscreen',insetLeft===0&&height===0);` +
+			`}` +
+			`if(window.mygo&&typeof window.mygo.on==='function'){` +
+			`window.mygo.on('mygo:title-bar',syncTitleBar);` +
+			`}` +
+			`})();`
+	default:
+		return ""
+	}
+}
+
+// fullscreenSyncScript returns a minimal DOM script used by native fullscreen
+// lifecycle hooks as a fallback alongside `mygo:title-bar` events.
+func fullscreenSyncScript(entering bool) string {
+	if entering {
+		return "document.documentElement&&document.documentElement.toggleAttribute('data-fullscreen',true)"
+	}
+	return "document.documentElement&&document.documentElement.toggleAttribute('data-fullscreen',false)"
+}
+
+// buildWindowOptions constructs cross-platform mygo.WindowOptions so macOS and
+// Windows both use mygo.TitleBarHidden while remaining unit-testable on any host OS.
+func buildWindowOptions(cfg config.AppConfig, goos string) mygo.WindowOptions {
+	opts := mygo.WindowOptions{
+		Title:           cfg.WindowTitle,
+		Width:           cfg.WindowWidth,
+		Height:          cfg.WindowHeight,
+		BackgroundColor: "light-dark(#f8fafc, #0f172a)",
+		Page: mygo.PageOptions{
+			BackgroundThrottling: mygo.ThrottlingOff,
+		},
+	}
+	switch goos {
+	case "windows":
+		opts.TitleBarStyle = mygo.TitleBarHidden
+		opts.TitleBarHeight = defaultWindowsTitleBarHeight
+		opts.HideWindowButtons = false
+		opts.Page.PreloadScript = buildTitleBarPreloadScript(goos)
+	case "darwin":
+		opts.TitleBarStyle = mygo.TitleBarHidden
+		opts.TrafficLightPosition = &mygo.Point{
+			X: defaultMacTrafficLightX,
+			Y: defaultMacTrafficLightY,
+		}
+		opts.Page.PreloadScript = buildTitleBarPreloadScript(goos)
+	}
+	return opts
+}
+
+// themeSourceForColor resolves the mygo.ThemeSource matching a page theme-color.
+func themeSourceForColor(c color.NRGBA, ok bool) mygo.ThemeSource {
+	if !ok {
+		return mygo.ThemeSystem
+	}
+	if isDarkColor(c) {
+		return mygo.ThemeDark
+	}
+	return mygo.ThemeLight
+}
+
 // Run launches the egoist/mygo application loop, checks WebView availability
 // with graceful fallback to the default browser, binds theme color sync, and
 // executes cleanup on close/quit.
@@ -216,15 +326,7 @@ func Run(opts RunOptions) error {
 			return
 		}
 
-		win := mygo.NewWindow(mygo.WindowOptions{
-			Title:           opts.Config.WindowTitle,
-			Width:           opts.Config.WindowWidth,
-			Height:          opts.Config.WindowHeight,
-			BackgroundColor: "light-dark(#f8fafc, #0f172a)",
-			Page: mygo.PageOptions{
-				BackgroundThrottling: mygo.ThrottlingOff,
-			},
-		})
+		win := mygo.NewWindow(buildWindowOptions(opts.Config, runtime.GOOS))
 
 		brandTitle := strings.TrimSpace(opts.Config.WindowTitle)
 		if brandTitle == "" {
@@ -244,17 +346,35 @@ func Run(opts RunOptions) error {
 		})
 
 		win.Page().OnThemeColorChanged(func(c color.NRGBA, ok bool) {
+			src := themeSourceForColor(c, ok)
+			mygo.Theme.SetSource(src)
+			win.SetWindowButtonsTheme(src)
 			if !ok {
-				mygo.Theme.SetSource(mygo.ThemeSystem)
 				_ = win.SetBackgroundColor("light-dark(#f8fafc, #0f172a)")
 				return
 			}
-			if isDarkColor(c) {
-				mygo.Theme.SetSource(mygo.ThemeDark)
-			} else {
-				mygo.Theme.SetSource(mygo.ThemeLight)
-			}
 			_ = win.SetBackgroundColor(fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B))
+		})
+
+		// Fallback fullscreen sync alongside `mygo:title-bar` so `data-fullscreen`
+		// never gets stuck when entering/leaving native fullscreen on macOS or Windows.
+		syncFullscreen := func(entering bool) {
+			if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+				return
+			}
+			script := fullscreenSyncScript(entering)
+			go func() {
+				if win.IsDestroyed() {
+					return
+				}
+				_, _ = win.Page().Eval(script)
+			}()
+		}
+		win.OnEnterFullScreen(func() {
+			syncFullscreen(true)
+		})
+		win.OnLeaveFullScreen(func() {
+			syncFullscreen(false)
 		})
 
 		win.OnClose(func(e *mygo.CloseEvent) {
