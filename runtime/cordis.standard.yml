@@ -69,7 +69,7 @@
         dangerPatterns: null
         trustedWriteRoots: []
         trustDshHome: true
-        sessionMemory: true
+        sessionMemory: false
         sessionMemoryTtlMs: 1800000
     - id: dsh-rewind-plugin
       name: 'dsh-rewind-plugin'

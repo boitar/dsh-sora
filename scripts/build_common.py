@@ -1363,7 +1363,7 @@ def assemble_deployment_bundle(
     bundle_yaml: str,
     *,
     enforced_yaml: str | None = None,
-    version: str = "0.2.4",
+    version: str = "0.2.5-rc",
 ) -> Path:
     """
     Materialize the native DSH profile bundle `@dsh-sora/dsh-deployment-bundle`
@@ -1403,6 +1403,9 @@ def assemble_deployment_bundle(
     return bundle_dir
 
 
+_OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER = "/* dsh-sora:m4:official-bundles-web-template:v1 */"
+
+
 def patch_official_bundles_web_template(
     pkg_dir: Path,
     bundle_name: str = DEPLOYMENT_BUNDLE_NAME,
@@ -1410,8 +1413,9 @@ def patch_official_bundles_web_template(
     """
     Append `bundle_name` to `PROFILE_TEMPLATES.web.bundles` in
     `@deepseek-ai/dsh-official-bundles` (`lib/index.js` and, if present,
-    `src/bundles.ts`). Idempotent; raises FileNotFoundError if `lib/index.js`
-    is missing and RuntimeError if an exact anchor cannot be found.
+    `src/bundles.ts`). Idempotent with unique marker & snippet integrity checks;
+    raises FileNotFoundError if `lib/index.js` is missing and RuntimeError if an
+    exact anchor does not match uniquely (`count == 1`).
     """
     lib_js = pkg_dir / "lib" / "index.js"
     if not lib_js.is_file():
@@ -1419,33 +1423,63 @@ def patch_official_bundles_web_template(
 
     js_text = lib_js.read_text(encoding="utf-8")
     js_old = 'web: { bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] },'
-    js_new = f'web: {{ bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", {json.dumps(bundle_name)}] }},'
+    js_new = (
+        f'{_OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER} '
+        f'web: {{ bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", {json.dumps(bundle_name)}] }},'
+    )
     js_patched = False
-    if js_new not in js_text:
-        if js_old not in js_text:
-            raise RuntimeError(
-                f"Failed to patch dsh-official-bundles lib/index.js ({lib_js}): "
-                "PROFILE_TEMPLATES.web.bundles anchor not found"
-            )
-        js_text = js_text.replace(js_old, js_new, 1)
-        lib_js.write_text(js_text, encoding="utf-8")
-        js_patched = True
+    if not _check_idempotent_marker(
+        js_text,
+        _OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER,
+        str(lib_js),
+        required_snippets=(json.dumps(bundle_name), '"@deepseek-ai/dsh-web-app"'),
+    ):
+        legacy_new = f'web: {{ bundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", {json.dumps(bundle_name)}] }},'
+        if legacy_new in js_text:
+            js_text = js_text.replace(legacy_new, js_new, 1)
+            lib_js.write_text(js_text, encoding="utf-8")
+            js_patched = True
+        else:
+            count = js_text.count(js_old)
+            if count != 1:
+                raise RuntimeError(
+                    f"Failed to patch dsh-official-bundles lib/index.js ({lib_js}): "
+                    f"expected 1 PROFILE_TEMPLATES.web.bundles anchor match, found {count}"
+                )
+            js_text = js_text.replace(js_old, js_new, 1)
+            lib_js.write_text(js_text, encoding="utf-8")
+            js_patched = True
 
     src_ts = pkg_dir / "src" / "bundles.ts"
     src_patched = False
     if src_ts.is_file():
         ts_text = src_ts.read_text(encoding="utf-8")
         ts_old = "  web: {\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app'],\n  },"
-        ts_new = f"  web: {{\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '{bundle_name}'],\n  }},"
-        if ts_new not in ts_text:
-            if ts_old not in ts_text:
-                raise RuntimeError(
-                    f"Failed to patch dsh-official-bundles src/bundles.ts ({src_ts}): "
-                    "PROFILE_TEMPLATES.web.bundles anchor not found"
-                )
-            ts_text = ts_text.replace(ts_old, ts_new, 1)
-            src_ts.write_text(ts_text, encoding="utf-8")
-            src_patched = True
+        ts_new = (
+            f"  {_OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER}\n"
+            f"  web: {{\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '{bundle_name}'],\n  }},"
+        )
+        if not _check_idempotent_marker(
+            ts_text,
+            _OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER,
+            str(src_ts),
+            required_snippets=(f"'{bundle_name}'", "'@deepseek-ai/dsh-web-app'"),
+        ):
+            legacy_ts_new = f"  web: {{\n    bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app', '{bundle_name}'],\n  }},"
+            if legacy_ts_new in ts_text:
+                ts_text = ts_text.replace(legacy_ts_new, ts_new, 1)
+                src_ts.write_text(ts_text, encoding="utf-8")
+                src_patched = True
+            else:
+                ts_count = ts_text.count(ts_old)
+                if ts_count != 1:
+                    raise RuntimeError(
+                        f"Failed to patch dsh-official-bundles src/bundles.ts ({src_ts}): "
+                        f"expected 1 PROFILE_TEMPLATES.web.bundles anchor match, found {ts_count}"
+                    )
+                ts_text = ts_text.replace(ts_old, ts_new, 1)
+                src_ts.write_text(ts_text, encoding="utf-8")
+                src_patched = True
 
     return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
 
@@ -3873,3 +3907,1941 @@ def patch_web_frontend_animated_rows_motion(pkg_dir: Path) -> dict[str, bool]:
     )
     target_js.write_text(patched, encoding="utf-8")
     return {"webFrontendPatched": True}
+
+
+# ── Milestone 4: Runtime Session Grants Patches (12 host + 1 approval UI) ────
+
+def _apply_strict_marker_patch(
+    target_path: Path,
+    *,
+    marker: str,
+    required_snippets: tuple[str, ...],
+    replacements: list[tuple[str, str, str]],
+) -> bool:
+    """
+    Apply a set of exact `count == 1` text replacements to `target_path` guarded
+    by `_check_idempotent_marker(raw, marker, str(target_path), required_snippets=...)`.
+    Returns True if newly patched, False if already cleanly patched.
+    """
+    raw = target_path.read_text(encoding="utf-8")
+    if _check_idempotent_marker(raw, marker, str(target_path), required_snippets=required_snippets):
+        return False
+
+    for label, old, _new in replacements:
+        count = raw.count(old)
+        if count != 1:
+            raise RuntimeError(
+                f"Failed to patch {target_path} ({marker}): expected 1 match for {label!r}, found {count}"
+            )
+
+    patched = raw
+    for _label, old, new in replacements:
+        patched = patched.replace(old, new, 1)
+
+    if not _check_idempotent_marker(patched, marker, str(target_path), required_snippets=required_snippets):
+        raise RuntimeError(f"Post-patch integrity check failed for {target_path} ({marker})")
+
+    target_path.write_text(patched, encoding="utf-8")
+    return True
+
+
+_M4_TOOLS_MARKER = "/* dsh-sora:m4:tools-session-grants:v1 */"
+_M4_SANDBOX_MARKER = "/* dsh-sora:m4:sandbox-session-grants:v1 */"
+_M4_TOOL_FS_MARKER = "/* dsh-sora:m4:tool-fs-session-grants:v1 */"
+_M4_FS_SANDBOX_MARKER = "/* dsh-sora:m4:fs-sandbox-session-grants:v1 */"
+_M4_FS_LOCAL_MARKER = "/* dsh-sora:m4:fs-local-session-grants:v1 */"
+_M4_TOOL_BASH_MARKER = "/* dsh-sora:m4:tool-bash-session-grants:v1 */"
+_M4_TOOL_PWSH_MARKER = "/* dsh-sora:m4:tool-pwsh-session-grants:v1 */"
+_M4_USER_APPROVAL_MARKER = "/* dsh-sora:m4:user-approval-session-grants:v1 */"
+_M4_API_REMOTES_MARKER = "/* dsh-sora:m4:api-remotes-session-grants:v1 */"
+_M4_API_GATEWAY_MARKER = "/* dsh-sora:m4:api-gateway-session-grants:v1 */"
+_M4_AUTO_APPROVE_MARKER = "/* dsh-sora:m4:auto-approve-session-memory-off:v1 */"
+_M4_OFFICIAL_BUNDLES_PROTECTED_MARKER = "/* dsh-sora:m4:official-bundles-protected-grants:v1 */"
+_M4_CLIENT_UI_APPROVAL_MARKER = "/* dsh-sora:m4:client-ui-approval-session-grants:v1 */"
+
+
+def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-tools` (`lib/pipeline.js` + `src/pipeline.ts` if present)
+    so `serviceAsk()` prepares trusted session-grant context without truncating
+    `tools/pre-execute`, and `dispatchToolBody()` re-verifies any grant-authorized
+    execution right before `tool.execute(...)`.
+    """
+    lib_js = pkg_dir / "lib" / "pipeline.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-tools pipeline missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_TOOLS_MARKER,
+        required_snippets=("__sgAskedExecs", "prepareApprovalContext", "verifyBeforeExecute", 'source: "pre-execute"'),
+        replacements=[
+            (
+                "ToolExecutionPipeline WeakSet guard",
+                "var ToolExecutionPipeline = class {",
+                f"{_M4_TOOLS_MARKER}\nconst __sgAskedExecs = new WeakSet();\nvar ToolExecutionPipeline = class {{",
+            ),
+            (
+                "dispatchToolBody",
+                "\t\t\tconst tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
+                "\t\t\tif (!tool) throw new ToolNotFoundError(exec.name);\n"
+                "\t\t\tstate.bodyInvoked = true;",
+                "\t\t\tconst tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
+                "\t\t\tif (!tool) throw new ToolNotFoundError(exec.name);\n"
+                "\t\t\tif (__sgAskedExecs.has(exec)) {\n"
+                "\t\t\t\tconst __sgExec = this.ctx.get(\"sessionGrants\");\n"
+                "\t\t\t\tif (__sgExec !== void 0 && typeof __sgExec.verifyBeforeExecute === \"function\") await __sgExec.verifyBeforeExecute(exec, tool);\n"
+                "\t\t\t}\n"
+                "\t\t\tstate.bodyInvoked = true;",
+            ),
+            (
+                "serviceAsk",
+                "\t\tconst outcome = await approval.request({\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\ttoolName: exec.name,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\t...ask.reason !== void 0 ? { reason: ask.reason } : {},\n"
+                "\t\t\t...ask.displayReason !== void 0 ? { displayReason: ask.displayReason } : {},\n"
+                "\t\t\tsignal: exec.signal\n"
+                "\t\t});",
+                "\t\tconst __sgReq = {\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\ttoolName: exec.name,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\t...ask.reason !== void 0 ? { reason: ask.reason } : {},\n"
+                "\t\t\t...ask.displayReason !== void 0 ? { displayReason: ask.displayReason } : {},\n"
+                "\t\t\tsignal: exec.signal\n"
+                "\t\t};\n"
+                "\t\tif (approval.effectivePolicy?.(exec.agent?.session) !== \"never\") {\n"
+                "\t\t\tconst __sg = this.ctx.get(\"sessionGrants\");\n"
+                "\t\t\tif (__sg !== void 0 && typeof __sg.prepareApprovalContext === \"function\") {\n"
+                "\t\t\t\t__sgAskedExecs.add(exec);\n"
+                "\t\t\t\tconst __sgTool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
+                "\t\t\t\tawait __sg.prepareApprovalContext(__sgReq, { source: \"pre-execute\", exec, tool: __sgTool });\n"
+                "\t\t\t}\n"
+                "\t\t}\n"
+                "\t\tconst outcome = await approval.request(__sgReq);",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "pipeline.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_TOOLS_MARKER,
+            required_snippets=("__sgAskedExecs", "prepareApprovalContext", "verifyBeforeExecute", "source: 'pre-execute'"),
+            replacements=[
+                (
+                    "src ToolExecutionPipeline WeakSet guard",
+                    "export class ToolExecutionPipeline {",
+                    f"{_M4_TOOLS_MARKER}\nconst __sgAskedExecs = new WeakSet<object>()\nexport class ToolExecutionPipeline {{",
+                ),
+                (
+                    "src dispatchToolBody",
+                    "      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
+                    "      if (!tool) throw new ToolNotFoundError(exec.name)\n"
+                    "      state.bodyInvoked = true",
+                    "      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
+                    "      if (!tool) throw new ToolNotFoundError(exec.name)\n"
+                    "      if (__sgAskedExecs.has(exec)) {\n"
+                    "        const __sgExec = (this.ctx as any).get?.('sessionGrants')\n"
+                    "        if (__sgExec !== undefined && typeof __sgExec.verifyBeforeExecute === 'function') await __sgExec.verifyBeforeExecute(exec, tool)\n"
+                    "      }\n"
+                    "      state.bodyInvoked = true",
+                ),
+                (
+                    "src serviceAsk",
+                    "    const outcome = await approval.request({\n"
+                    "      agent: exec.agent,\n"
+                    "      toolName: exec.name,\n"
+                    "      callId: exec.callId,\n"
+                    "      ...ask.reason !== undefined ? { reason: ask.reason } : {},\n"
+                    "      ...ask.displayReason !== undefined ? { displayReason: ask.displayReason } : {},\n"
+                    "      signal: exec.signal,\n"
+                    "    })",
+                    "    const __sgReq: any = {\n"
+                    "      agent: exec.agent,\n"
+                    "      toolName: exec.name,\n"
+                    "      callId: exec.callId,\n"
+                    "      ...ask.reason !== undefined ? { reason: ask.reason } : {},\n"
+                    "      ...ask.displayReason !== undefined ? { displayReason: ask.displayReason } : {},\n"
+                    "      signal: exec.signal,\n"
+                    "    }\n"
+                    "    if ((approval as any).effectivePolicy?.(exec.agent?.session) !== 'never') {\n"
+                    "      const __sg = (this.ctx as any).get?.('sessionGrants')\n"
+                    "      if (__sg !== undefined && typeof __sg.prepareApprovalContext === 'function') {\n"
+                    "        __sgAskedExecs.add(exec)\n"
+                    "        const __sgTool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
+                    "        await __sg.prepareApprovalContext(__sgReq, { source: 'pre-execute', exec, tool: __sgTool })\n"
+                    "      }\n"
+                    "    }\n"
+                    "    const outcome = await approval.request(__sgReq)",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_sandbox_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-sandbox` (`lib/index.js` + `src/escalation.ts` if present)
+    so `approveEscalation()` invokes an optional host-side `_dshSoraPrepareGrant` hook
+    strictly after `mode === effectiveMode` and `WIDER_MODES` checks, while preserving
+    the exact 4-value outcome switch.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-sandbox entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_SANDBOX_MARKER,
+        required_snippets=("_dshSoraPrepareGrant", "approval.approver.request(__sgReq)"),
+        replacements=[
+            (
+                "approveEscalation",
+                "\tconst outcome = await approval.approver.request({\n"
+                "\t\tagent: approval.agent,\n"
+                "\t\ttoolName: approval.toolName,\n"
+                "\t\tcallId: approval.callId,\n"
+                "\t\treason: `escalate sandbox to ${mode}: ${justification}`,\n"
+                "\t\tdisplayReason: escalationDisplayReason(mode, justification),\n"
+                "\t\t...approval.signal ? { signal: approval.signal } : {}\n"
+                "\t});",
+                f"\t{_M4_SANDBOX_MARKER}\n"
+                "\tconst __sgReq = {\n"
+                "\t\tagent: approval.agent,\n"
+                "\t\ttoolName: approval.toolName,\n"
+                "\t\tcallId: approval.callId,\n"
+                "\t\treason: `escalate sandbox to ${mode}: ${justification}`,\n"
+                "\t\tdisplayReason: escalationDisplayReason(mode, justification),\n"
+                "\t\t...approval.signal ? { signal: approval.signal } : {}\n"
+                "\t};\n"
+                "\tif (typeof approval._dshSoraPrepareGrant === \"function\") await approval._dshSoraPrepareGrant(__sgReq, { requestedMode: mode, effectiveMode });\n"
+                "\tconst outcome = await approval.approver.request(__sgReq);",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "escalation.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_SANDBOX_MARKER,
+            required_snippets=("_dshSoraPrepareGrant", "approval.approver.request(__sgReq)"),
+            replacements=[
+                (
+                    "src approveEscalation",
+                    "  const outcome = await approval.approver.request({\n"
+                    "    agent: approval.agent,\n"
+                    "    toolName: approval.toolName,\n"
+                    "    callId: approval.callId,\n"
+                    "    reason: `escalate sandbox to ${mode}: ${justification}`,\n"
+                    "    displayReason: escalationDisplayReason(mode, justification),\n"
+                    "    ...approval.signal ? { signal: approval.signal } : {},\n"
+                    "  })",
+                    f"  {_M4_SANDBOX_MARKER}\n"
+                    "  const __sgReq: any = {\n"
+                    "    agent: approval.agent,\n"
+                    "    toolName: approval.toolName,\n"
+                    "    callId: approval.callId,\n"
+                    "    reason: `escalate sandbox to ${mode}: ${justification}`,\n"
+                    "    displayReason: escalationDisplayReason(mode, justification),\n"
+                    "    ...approval.signal ? { signal: approval.signal } : {},\n"
+                    "  }\n"
+                    "  const __sgPrep = (approval as any)._dshSoraPrepareGrant\n"
+                    "  if (typeof __sgPrep === 'function') await __sgPrep(__sgReq, { requestedMode: mode, effectiveMode })\n"
+                    "  const outcome = await approval.approver.request(__sgReq)",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_tool_fs_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-tool-fs` (`lib/index.js` + `src/{write,edit,sandbox}.ts` if present)
+    to:
+      - Register trusted native `write` and `edit` `defineTool()` instances (NEVER `apply_patch`);
+      - Pre-resolve canonical `target` BEFORE escalation approval;
+      - Re-verify canonical direct-parent identity before mutation and delegate
+        grant-reused mutations to `writeTextPinned` / `editTextPinned` (leaving
+        full-access and single-shot mutations on the native path).
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-tool-fs entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_TOOL_FS_MARKER,
+        required_snippets=(
+            "__sgWriteTool",
+            "__sgEditTool",
+            "verifyFsExecutionPinnedDir",
+            "writeTextPinned",
+            "editTextPinned",
+            "_dshSoraPrepareGrant",
+        ),
+        replacements=[
+            (
+                "applyWriteTool defineTool start",
+                "\tctx.tools.register(defineTool({\n"
+                "\t\tname: \"write\",\n"
+                "\t\tdescription: \"Create or fully replace a UTF-8 text file.\",",
+                f"\t{_M4_TOOL_FS_MARKER}\n"
+                "\tconst __sgWriteTool = defineTool({\n"
+                "\t\tname: \"write\",\n"
+                "\t\tdescription: \"Create or fully replace a UTF-8 text file.\",",
+            ),
+            (
+                "applyWriteTool execute",
+                "\t\tasync execute(args, exec) {\n"
+                "\t\t\tconst input = parseWriteArgs(args);\n"
+                "\t\t\tconst sandboxPolicy = await sandbox.resolvePolicy(\"write\", args, exec);\n"
+                "\t\t\tconst target = await ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec));\n"
+                "\t\t\tconst intent = await ctx.waterfall(\"fs/write-intent\", target, exec, () => void 0);\n"
+                "\t\t\tlet outcome;\n"
+                "\t\t\ttry {\n"
+                "\t\t\t\toutcome = await ctx.fs.writeText(target, input.content, intent, exec.signal, sandboxPolicy);\n"
+                "\t\t\t} catch (error) {\n"
+                "\t\t\t\tthrow remediateFsError(sandbox.mapError(error, sandboxPolicy), target.displayPath);\n"
+                "\t\t\t}\n"
+                "\t\t\treturn mutationResult(ctx, target, outcome, exec);\n"
+                "\t\t},",
+                "\t\tasync execute(args, exec) {\n"
+                "\t\t\tconst input = parseWriteArgs(args);\n"
+                "\t\t\tconst __sgStandingMode = (sandbox.policy ?? ctx.get?.(\"sandboxPolicy\"))?.resolve(exec.agent ? { session: exec.agent.session } : {})?.mode;\n"
+                "\t\t\tconst sandboxPolicy = await sandbox.resolvePolicy(\"write\", args, exec, {\n"
+                "\t\t\t\ttoolDef: __sgWriteTool,\n"
+                "\t\t\t\tpreResolveTarget: async () => ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec))\n"
+                "\t\t\t});\n"
+                "\t\t\tconst target = await ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec));\n"
+                "\t\t\tconst intent = await ctx.waterfall(\"fs/write-intent\", target, exec, () => void 0);\n"
+                "\t\t\tlet __sgPinnedDir;\n"
+                "\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\tif (__sg !== void 0 && typeof __sg.verifyFsExecutionPinnedDir === \"function\") __sgPinnedDir = await __sg.verifyFsExecutionPinnedDir(exec, target, ctx.fs);\n"
+                "\t\t\t}\n"
+                "\t\t\tlet outcome;\n"
+                "\t\t\ttry {\n"
+                "\t\t\t\toutcome = __sgPinnedDir !== void 0 && typeof ctx.fs.writeTextPinned === \"function\" ? await ctx.fs.writeTextPinned(target, input.content, intent, exec.signal, sandboxPolicy, __sgPinnedDir) : await ctx.fs.writeText(target, input.content, intent, exec.signal, sandboxPolicy);\n"
+                "\t\t\t} catch (error) {\n"
+                "\t\t\t\tthrow remediateFsError(sandbox.mapError(error, sandboxPolicy), target.displayPath);\n"
+                "\t\t\t}\n"
+                "\t\t\treturn mutationResult(ctx, target, outcome, exec);\n"
+                "\t\t},",
+            ),
+            (
+                "applyWriteTool register end",
+                "\t\t\treturn {\n"
+                "\t\t\t\tcard: \"diff\",\n"
+                "\t\t\t\ttitle: `Write ${args.file_path}`,\n"
+                "\t\t\t\tdiffs\n"
+                "\t\t\t};\n"
+                "\t\t}\n"
+                "\t}));\n"
+                "}",
+                "\t\t\treturn {\n"
+                "\t\t\t\tcard: \"diff\",\n"
+                "\t\t\t\ttitle: `Write ${args.file_path}`,\n"
+                "\t\t\t\tdiffs\n"
+                "\t\t\t};\n"
+                "\t\t}\n"
+                "\t});\n"
+                "\tctx.tools.register(__sgWriteTool);\n"
+                "\tconst __sgWriteMeta = {\n"
+                "\t\tkind: \"edit\",\n"
+                "\t\ttoolName: \"write\",\n"
+                "\t\tpreResolve: async (exec, opts) => {\n"
+                "\t\t\tconst parsed = parseWriteArgs(exec.arguments);\n"
+                "\t\t\tconst resolveOpts = await sessionResolveOptions(ctx, exec);\n"
+                "\t\t\tconst target = opts?.preResolvedTarget ?? await ctx.fs.resolve(parsed.filePath, resolveOpts);\n"
+                "\t\t\tconst standing = sandbox.policy?.resolve(exec.agent ? { session: exec.agent.session } : {});\n"
+                "\t\t\tconst effectiveMode = opts?.effectiveMode ?? standing?.mode ?? \"workspace-write\";\n"
+                "\t\t\treturn {\n"
+                "\t\t\t\tkind: \"edit\",\n"
+                "\t\t\t\ttoolName: \"write\",\n"
+                "\t\t\t\tproviderIdentity: ctx.fs,\n"
+                "\t\t\t\tfsProvider: ctx.fs,\n"
+                "\t\t\t\ttarget,\n"
+                "\t\t\t\teffectiveMode,\n"
+                "\t\t\t\trequestedMode: opts?.requestedMode ?? effectiveMode,\n"
+                "\t\t\t\tworkspaceKey: standing?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? \"\",\n"
+                "\t\t\t\tcwdKey: resolveOpts.cwd ?? standing?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? process.cwd()\n"
+                "\t\t\t};\n"
+                "\t\t}\n"
+                "\t};\n"
+                "\tif (typeof ctx.inject === \"function\") {\n"
+                "\t\tctx.inject([\"sessionGrants\"], (sgCtx) => {\n"
+                "\t\t\tconst off = (sgCtx.sessionGrants ?? sgCtx.get?.(\"sessionGrants\"))?.registerTrustedTool?.(__sgWriteTool, __sgWriteMeta);\n"
+                "\t\t\tif (typeof off === \"function\" && typeof sgCtx.effect === \"function\") sgCtx.effect(() => off);\n"
+                "\t\t});\n"
+                "\t} else ctx.get?.(\"sessionGrants\")?.registerTrustedTool?.(__sgWriteTool, __sgWriteMeta);\n"
+                "}",
+            ),
+            (
+                "applyEditTool defineTool start",
+                "\tctx.tools.register(defineTool({\n"
+                "\t\tname: \"edit\",\n"
+                "\t\tdescription: \"Edit an existing UTF-8 text file by replacing literal text.\",",
+                "\tconst __sgEditTool = defineTool({\n"
+                "\t\tname: \"edit\",\n"
+                "\t\tdescription: \"Edit an existing UTF-8 text file by replacing literal text.\",",
+            ),
+            (
+                "applyEditTool execute",
+                "\t\tasync execute(args, exec) {\n"
+                "\t\t\tconst input = parseEditArgs(args);\n"
+                "\t\t\tconst sandboxPolicy = await sandbox.resolvePolicy(\"edit\", args, exec);\n"
+                "\t\t\tconst target = await ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec));\n"
+                "\t\t\tlet outcome;\n"
+                "\t\t\ttry {\n"
+                "\t\t\t\tconst intent = await ctx.waterfall(\"fs/edit-intent\", target, exec, () => void 0);\n"
+                "\t\t\t\toutcome = await ctx.fs.editText(target, {\n"
+                "\t\t\t\t\toldString: input.oldString,\n"
+                "\t\t\t\t\tnewString: input.newString,\n"
+                "\t\t\t\t\treplaceAll: input.replaceAll\n"
+                "\t\t\t\t}, intent, exec.signal, sandboxPolicy);\n"
+                "\t\t\t} catch (error) {\n"
+                "\t\t\t\tthrow remediateFsError(sandbox.mapError(error, sandboxPolicy), target.displayPath);\n"
+                "\t\t\t}\n"
+                "\t\t\treturn mutationResult(ctx, target, outcome, exec);\n"
+                "\t\t},",
+                "\t\tasync execute(args, exec) {\n"
+                "\t\t\tconst input = parseEditArgs(args);\n"
+                "\t\t\tconst __sgStandingMode = (sandbox.policy ?? ctx.get?.(\"sandboxPolicy\"))?.resolve(exec.agent ? { session: exec.agent.session } : {})?.mode;\n"
+                "\t\t\tconst sandboxPolicy = await sandbox.resolvePolicy(\"edit\", args, exec, {\n"
+                "\t\t\t\ttoolDef: __sgEditTool,\n"
+                "\t\t\t\tpreResolveTarget: async () => ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec))\n"
+                "\t\t\t});\n"
+                "\t\t\tconst target = await ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec));\n"
+                "\t\t\tlet __sgPinnedDir;\n"
+                "\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\tif (__sg !== void 0 && typeof __sg.verifyFsExecutionPinnedDir === \"function\") __sgPinnedDir = await __sg.verifyFsExecutionPinnedDir(exec, target, ctx.fs);\n"
+                "\t\t\t}\n"
+                "\t\t\tlet outcome;\n"
+                "\t\t\ttry {\n"
+                "\t\t\t\tconst intent = await ctx.waterfall(\"fs/edit-intent\", target, exec, () => void 0);\n"
+                "\t\t\t\toutcome = __sgPinnedDir !== void 0 && typeof ctx.fs.editTextPinned === \"function\" ? await ctx.fs.editTextPinned(target, {\n"
+                "\t\t\t\t\toldString: input.oldString,\n"
+                "\t\t\t\t\tnewString: input.newString,\n"
+                "\t\t\t\t\treplaceAll: input.replaceAll\n"
+                "\t\t\t\t}, intent, exec.signal, sandboxPolicy, __sgPinnedDir) : await ctx.fs.editText(target, {\n"
+                "\t\t\t\t\toldString: input.oldString,\n"
+                "\t\t\t\t\tnewString: input.newString,\n"
+                "\t\t\t\t\treplaceAll: input.replaceAll\n"
+                "\t\t\t\t}, intent, exec.signal, sandboxPolicy);\n"
+                "\t\t\t} catch (error) {\n"
+                "\t\t\t\tthrow remediateFsError(sandbox.mapError(error, sandboxPolicy), target.displayPath);\n"
+                "\t\t\t}\n"
+                "\t\t\treturn mutationResult(ctx, target, outcome, exec);\n"
+                "\t\t},",
+            ),
+            (
+                "applyEditTool register end",
+                "\t\t\treturn {\n"
+                "\t\t\t\tcard: \"diff\",\n"
+                "\t\t\t\ttitle: `Edit ${args.file_path}`,\n"
+                "\t\t\t\tdiffs\n"
+                "\t\t\t};\n"
+                "\t\t}\n"
+                "\t}));\n"
+                "}",
+                "\t\t\treturn {\n"
+                "\t\t\t\tcard: \"diff\",\n"
+                "\t\t\t\ttitle: `Edit ${args.file_path}`,\n"
+                "\t\t\t\tdiffs\n"
+                "\t\t\t};\n"
+                "\t\t}\n"
+                "\t});\n"
+                "\tctx.tools.register(__sgEditTool);\n"
+                "\tconst __sgEditMeta = {\n"
+                "\t\tkind: \"edit\",\n"
+                "\t\ttoolName: \"edit\",\n"
+                "\t\tpreResolve: async (exec, opts) => {\n"
+                "\t\t\tconst parsed = parseEditArgs(exec.arguments);\n"
+                "\t\t\tconst resolveOpts = await sessionResolveOptions(ctx, exec);\n"
+                "\t\t\tconst target = opts?.preResolvedTarget ?? await ctx.fs.resolve(parsed.filePath, resolveOpts);\n"
+                "\t\t\tconst standing = sandbox.policy?.resolve(exec.agent ? { session: exec.agent.session } : {});\n"
+                "\t\t\tconst effectiveMode = opts?.effectiveMode ?? standing?.mode ?? \"workspace-write\";\n"
+                "\t\t\treturn {\n"
+                "\t\t\t\tkind: \"edit\",\n"
+                "\t\t\t\ttoolName: \"edit\",\n"
+                "\t\t\t\tproviderIdentity: ctx.fs,\n"
+                "\t\t\t\tfsProvider: ctx.fs,\n"
+                "\t\t\t\ttarget,\n"
+                "\t\t\t\teffectiveMode,\n"
+                "\t\t\t\trequestedMode: opts?.requestedMode ?? effectiveMode,\n"
+                "\t\t\t\tworkspaceKey: standing?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? \"\",\n"
+                "\t\t\t\tcwdKey: resolveOpts.cwd ?? standing?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? process.cwd()\n"
+                "\t\t\t};\n"
+                "\t\t}\n"
+                "\t};\n"
+                "\tif (typeof ctx.inject === \"function\") {\n"
+                "\t\tctx.inject([\"sessionGrants\"], (sgCtx) => {\n"
+                "\t\t\tconst off = (sgCtx.sessionGrants ?? sgCtx.get?.(\"sessionGrants\"))?.registerTrustedTool?.(__sgEditTool, __sgEditMeta);\n"
+                "\t\t\tif (typeof off === \"function\" && typeof sgCtx.effect === \"function\") sgCtx.effect(() => off);\n"
+                "\t\t});\n"
+                "\t} else ctx.get?.(\"sessionGrants\")?.registerTrustedTool?.(__sgEditTool, __sgEditMeta);\n"
+                "}",
+            ),
+            (
+                "FsSandboxController.resolvePolicy",
+                "\tasync resolvePolicy(toolName, args, exec) {\n"
+                "\t\tconst standingPolicy = this.policy?.resolve({ ...exec.agent ? { session: exec.agent.session } : {} });\n"
+                "\t\tif (args.sandbox_permissions !== void 0 && args.sandbox_permissions === standingPolicy?.mode) return standingPolicy;\n"
+                "\t\tconst justification = args.sandbox_permissions === void 0 && args.justification?.trim() === \"\" ? void 0 : args.justification;\n"
+                "\t\tvalidateEscalationArgs(args.sandbox_permissions, justification);\n"
+                "\t\tif (args.sandbox_permissions === void 0 || args.justification === void 0) return standingPolicy;\n"
+                "\t\tif (this.escalationModes.length === 0) throw new ToolArgsError([\"sandbox_permissions is not available in this composition (no sandboxing filesystem to escalate)\"]);\n"
+                "\t\tconst policy = standingPolicy;\n"
+                "\t\tconst approvedMode = await approveEscalation({\n"
+                "\t\t\trequestedMode: args.sandbox_permissions,\n"
+                "\t\t\tjustification: args.justification,\n"
+                "\t\t\teffectiveMode: policy.mode,\n"
+                "\t\t\tsubject: \"operation\"\n"
+                "\t\t}, {\n"
+                "\t\t\tapprover: this.ctx.get(\"approval\"),\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\ttoolName,\n"
+                "\t\t\tsignal: exec.signal\n"
+                "\t\t});",
+                "\tasync resolvePolicy(toolName, args, exec, __sgOpts) {\n"
+                "\t\tconst standingPolicy = this.policy?.resolve({ ...exec.agent ? { session: exec.agent.session } : {} });\n"
+                "\t\tif (args.sandbox_permissions !== void 0 && args.sandbox_permissions === standingPolicy?.mode) return standingPolicy;\n"
+                "\t\tconst justification = args.sandbox_permissions === void 0 && args.justification?.trim() === \"\" ? void 0 : args.justification;\n"
+                "\t\tvalidateEscalationArgs(args.sandbox_permissions, justification);\n"
+                "\t\tif (args.sandbox_permissions === void 0 || args.justification === void 0) return standingPolicy;\n"
+                "\t\tif (this.escalationModes.length === 0) throw new ToolArgsError([\"sandbox_permissions is not available in this composition (no sandboxing filesystem to escalate)\"]);\n"
+                "\t\tconst policy = standingPolicy;\n"
+                "\t\tconst __sgWider = policy.mode === \"read-only\" ? (args.sandbox_permissions === \"workspace-write\" || args.sandbox_permissions === \"danger-full-access\") : (policy.mode === \"workspace-write\" && args.sandbox_permissions === \"danger-full-access\");\n"
+                "\t\tconst __sgPreTarget = __sgWider && (toolName === \"write\" || toolName === \"edit\") && __sgOpts && typeof __sgOpts.preResolveTarget === \"function\" ? await __sgOpts.preResolveTarget() : void 0;\n"
+                "\t\tconst approvedMode = await approveEscalation({\n"
+                "\t\t\trequestedMode: args.sandbox_permissions,\n"
+                "\t\t\tjustification: args.justification,\n"
+                "\t\t\teffectiveMode: policy.mode,\n"
+                "\t\t\tsubject: \"operation\"\n"
+                "\t\t}, {\n"
+                "\t\t\tapprover: this.ctx.get(\"approval\"),\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\ttoolName,\n"
+                "\t\t\tsignal: exec.signal,\n"
+                "\t\t\t...(__sgOpts?.toolDef && (toolName === \"write\" || toolName === \"edit\") ? {\n"
+                "\t\t\t\t_dshSoraPrepareGrant: async (__sgReq, __sgModes) => {\n"
+                "\t\t\t\t\tconst __sg = this.ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sg !== void 0 && typeof __sg.prepareApprovalContext === \"function\") await __sg.prepareApprovalContext(__sgReq, {\n"
+                "\t\t\t\t\t\tsource: \"sandbox-escalation\",\n"
+                "\t\t\t\t\t\texec,\n"
+                "\t\t\t\t\t\ttool: __sgOpts.toolDef,\n"
+                "\t\t\t\t\t\teffectiveMode: __sgModes.effectiveMode,\n"
+                "\t\t\t\t\t\trequestedMode: __sgModes.requestedMode,\n"
+                "\t\t\t\t\t\tpreResolvedTarget: __sgPreTarget\n"
+                "\t\t\t\t\t});\n"
+                "\t\t\t\t}\n"
+                "\t\t\t} : {})\n"
+                "\t\t});",
+            ),
+        ],
+    )
+
+    src_sandbox = pkg_dir / "src" / "sandbox.ts"
+    src_patched = False
+    if src_sandbox.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_sandbox,
+            marker=_M4_TOOL_FS_MARKER,
+            required_snippets=("_dshSoraPrepareGrant", "__sgPreTarget"),
+            replacements=[
+                (
+                    "src FsSandboxController.resolvePolicy",
+                    "  async resolvePolicy(toolName: string, args: FsEscalationArgs, exec: ToolExecution): Promise<SandboxExecutionPolicy | undefined> {\n"
+                    "    const standingPolicy = this.policy?.resolve({ ...exec.agent ? { session: exec.agent.session } : {} })\n"
+                    "    if (args.sandbox_permissions !== undefined && args.sandbox_permissions === standingPolicy?.mode) return standingPolicy\n"
+                    "    const justification = args.sandbox_permissions === undefined && args.justification?.trim() === ''\n"
+                    "      ? undefined\n"
+                    "      : args.justification\n"
+                    "    validateEscalationArgs(args.sandbox_permissions, justification)\n"
+                    "    if (args.sandbox_permissions === undefined || args.justification === undefined) {\n"
+                    "      return standingPolicy\n"
+                    "    }\n"
+                    "    if (this.escalationModes.length === 0) {\n"
+                    "      throw new ToolArgsError(['sandbox_permissions is not available in this composition (no sandboxing filesystem to escalate)'])\n"
+                    "    }\n"
+                    "    const policy = standingPolicy as SandboxExecutionPolicy\n"
+                    "    const approvedMode = await approveEscalation(\n"
+                    "      { requestedMode: args.sandbox_permissions, justification: args.justification, effectiveMode: policy.mode, subject: 'operation' },\n"
+                    "      {\n"
+                    "        approver: this.ctx.get('approval'),\n"
+                    "        agent: exec.agent,\n"
+                    "        callId: exec.callId,\n"
+                    "        toolName,\n"
+                    "        signal: exec.signal,\n"
+                    "      },\n"
+                    "    )",
+                    f"  {_M4_TOOL_FS_MARKER}\n"
+                    "  async resolvePolicy(toolName: string, args: FsEscalationArgs, exec: ToolExecution, __sgOpts?: any): Promise<SandboxExecutionPolicy | undefined> {\n"
+                    "    const standingPolicy = this.policy?.resolve({ ...exec.agent ? { session: exec.agent.session } : {} })\n"
+                    "    if (args.sandbox_permissions !== undefined && args.sandbox_permissions === standingPolicy?.mode) return standingPolicy\n"
+                    "    const justification = args.sandbox_permissions === undefined && args.justification?.trim() === ''\n"
+                    "      ? undefined\n"
+                    "      : args.justification\n"
+                    "    validateEscalationArgs(args.sandbox_permissions, justification)\n"
+                    "    if (args.sandbox_permissions === undefined || args.justification === undefined) {\n"
+                    "      return standingPolicy\n"
+                    "    }\n"
+                    "    if (this.escalationModes.length === 0) {\n"
+                    "      throw new ToolArgsError(['sandbox_permissions is not available in this composition (no sandboxing filesystem to escalate)'])\n"
+                    "    }\n"
+                    "    const policy = standingPolicy as SandboxExecutionPolicy\n"
+                    "    const __sgWider = policy.mode === 'read-only' ? (args.sandbox_permissions === 'workspace-write' || args.sandbox_permissions === 'danger-full-access') : (policy.mode === 'workspace-write' && args.sandbox_permissions === 'danger-full-access')\n"
+                    "    const __sgPreTarget = __sgWider && (toolName === 'write' || toolName === 'edit') && __sgOpts && typeof __sgOpts.preResolveTarget === 'function' ? await __sgOpts.preResolveTarget() : undefined\n"
+                    "    const approvedMode = await approveEscalation(\n"
+                    "      { requestedMode: args.sandbox_permissions, justification: args.justification, effectiveMode: policy.mode, subject: 'operation' },\n"
+                    "      {\n"
+                    "        approver: this.ctx.get('approval'),\n"
+                    "        agent: exec.agent,\n"
+                    "        callId: exec.callId,\n"
+                    "        toolName,\n"
+                    "        signal: exec.signal,\n"
+                    "        ...(__sgOpts?.toolDef && (toolName === 'write' || toolName === 'edit') ? {\n"
+                    "          _dshSoraPrepareGrant: async (__sgReq: any, __sgModes: any) => {\n"
+                    "            const __sg = (this.ctx as any).get?.('sessionGrants')\n"
+                    "            if (__sg !== undefined && typeof __sg.prepareApprovalContext === 'function') await __sg.prepareApprovalContext(__sgReq, { source: 'sandbox-escalation', exec, tool: __sgOpts.toolDef, effectiveMode: __sgModes.effectiveMode, requestedMode: __sgModes.requestedMode, preResolvedTarget: __sgPreTarget })\n"
+                    "          },\n"
+                    "        } : {}),\n"
+                    "      } as any,\n"
+                    "    )",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_fs_sandbox_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-fs-sandbox` (`lib/index.js` + `src/index.ts` if present)
+    to expose `isPathContained()` reusing upstream `isPathUnder()` and forward
+    `writeTextPinned` / `editTextPinned` through `checkedTarget`.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-fs-sandbox entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_FS_SANDBOX_MARKER,
+        required_snippets=("isPathContained", "writeTextPinned", "editTextPinned", "isPathUnder"),
+        replacements=[
+            (
+                "SandboxedFileSystem writeText/editText",
+                "\tasync writeText(target, content, expected, signal, sandboxPolicy) {\n"
+                "\t\treturn super.writeText(await this.checkedTarget(target, sandboxPolicy), content, expected, signal);\n"
+                "\t}",
+                f"\t{_M4_FS_SANDBOX_MARKER}\n"
+                "\tasync isPathContained(path, root, caseSensitive = process.platform !== \"win32\") {\n"
+                "\t\treturn isPathUnder(path, root, caseSensitive);\n"
+                "\t}\n"
+                "\tasync writeTextPinned(target, content, expected, signal, sandboxPolicy, pinnedDir) {\n"
+                "\t\treturn super.writeTextPinned(await this.checkedTarget(target, sandboxPolicy), content, expected, signal, pinnedDir);\n"
+                "\t}\n"
+                "\tasync editTextPinned(target, edit, expected, signal, sandboxPolicy, pinnedDir) {\n"
+                "\t\treturn super.editTextPinned(await this.checkedTarget(target, sandboxPolicy), edit, expected, signal, pinnedDir);\n"
+                "\t}\n"
+                "\tasync writeText(target, content, expected, signal, sandboxPolicy) {\n"
+                "\t\treturn super.writeText(await this.checkedTarget(target, sandboxPolicy), content, expected, signal);\n"
+                "\t}",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_FS_SANDBOX_MARKER,
+            required_snippets=("isPathContained", "writeTextPinned", "editTextPinned"),
+            replacements=[
+                (
+                    "src SandboxedFileSystem writeText",
+                    "  override async writeText(\n"
+                    "    target: FsTarget,\n"
+                    "    content: string,\n"
+                    "    expected?: FsWriteIntent,\n"
+                    "    signal?: AbortSignal,\n"
+                    "    sandboxPolicy?: SandboxExecutionPolicy,\n"
+                    "  ): Promise<FsWriteOutcome> {\n"
+                    "    return super.writeText(await this.checkedTarget(target, sandboxPolicy), content, expected, signal)\n"
+                    "  }",
+                    f"  {_M4_FS_SANDBOX_MARKER}\n"
+                    "  async isPathContained(path: string, root: string, caseSensitive: boolean = process.platform !== 'win32'): Promise<boolean> {\n"
+                    "    return isPathUnder(path, root, caseSensitive)\n"
+                    "  }\n"
+                    "  async writeTextPinned(target: FsTarget, content: string, expected?: FsWriteIntent, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy, pinnedDir?: any): Promise<FsWriteOutcome> {\n"
+                    "    return (super as any).writeTextPinned(await this.checkedTarget(target, sandboxPolicy), content, expected, signal, pinnedDir)\n"
+                    "  }\n"
+                    "  async editTextPinned(target: FsTarget, edit: FsEditRequest, expected?: { version: FsVersion }, signal?: AbortSignal, sandboxPolicy?: SandboxExecutionPolicy, pinnedDir?: any): Promise<FsEditOutcome> {\n"
+                    "    return (super as any).editTextPinned(await this.checkedTarget(target, sandboxPolicy), edit, expected, signal, pinnedDir)\n"
+                    "  }\n"
+                    "  override async writeText(\n"
+                    "    target: FsTarget,\n"
+                    "    content: string,\n"
+                    "    expected?: FsWriteIntent,\n"
+                    "    signal?: AbortSignal,\n"
+                    "    sandboxPolicy?: SandboxExecutionPolicy,\n"
+                    "  ): Promise<FsWriteOutcome> {\n"
+                    "    return super.writeText(await this.checkedTarget(target, sandboxPolicy), content, expected, signal)\n"
+                    "  }",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+_FS_LOCAL_PINNED_METHODS_JS = r"""
+function __sgCheckPinnedLeaf(target, pinnedDir) {
+	if (!pinnedDir || typeof pinnedDir.parentDir !== "string" || typeof pinnedDir.leafName !== "string") {
+		throw new FsError(`cannot write "${target.displayPath}": missing pinned directory scope`, "FS_PERMISSION_DENIED");
+	}
+	const dirName = dirname(target.targetKey);
+	const leafName = basename(target.targetKey);
+	const norm = (p) => process.platform === "win32" ? p.toLowerCase() : p;
+	if (norm(dirName) !== norm(pinnedDir.parentDir) || norm(leafName) !== norm(pinnedDir.leafName)) {
+		throw new FsError(`cannot write "${target.displayPath}": target escaped granted parent directory`, "FS_PERMISSION_DENIED");
+	}
+	if (!leafName || leafName === "." || leafName === ".." || leafName.includes("/") || leafName.includes("\\")) {
+		throw new FsError(`cannot write "${target.displayPath}": invalid relative leaf`, "FS_PERMISSION_DENIED");
+	}
+}
+function __sgRootIdentityFields(pinnedDir) {
+	if (process.platform === "win32") return {};
+	const devNum = typeof pinnedDir.dirDev === "bigint" ? Number(pinnedDir.dirDev) : Number(pinnedDir.dirDev);
+	const inoNum = typeof pinnedDir.dirIno === "bigint" ? Number(pinnedDir.dirIno) : Number(pinnedDir.dirIno);
+	const out = {};
+	if (Number.isSafeInteger(devNum) && devNum >= 0) out.expectedDirDev = devNum;
+	if (Number.isSafeInteger(inoNum) && inoNum >= 0) out.expectedDirIno = inoNum;
+	return out;
+}
+function __sgMapRootfsError(verb, displayPath, resp) {
+	const code = resp?.code || "";
+	if (code === "ALREADY_EXISTS") return new FsError(`cannot overwrite existing "${displayPath}" without reading it first`, "FS_NOT_OBSERVED");
+	if (code === "STALE_VERSION") return new FsError(`cannot ${verb} "${displayPath}": file changed since it was read`, "FS_STALE_VERSION");
+	if (code === "FILE_TOO_LARGE") return new FsError(`cannot ${verb} "${displayPath}": ${resp.error || "file exceeds ceiling"}`, "FS_IO_ERROR");
+	return new FsError(`cannot ${verb} "${displayPath}": ${resp?.error || code || "pinned rootfs operation rejected"}`, "FS_PERMISSION_DENIED");
+}
+async function __sgOpenRootfsSession(helperBin, parentDir, pinnedDir, signal, verb, displayPath) {
+	if (signal?.aborted) throw new FsError(`${verb} aborted`, "FS_ABORTED");
+	if (!helperBin) throw new FsError(`cannot ${verb} "${displayPath}": kernel-pinned rootfs helper unavailable`, "FS_PERMISSION_DENIED");
+	const child = __sgSpawn(helperBin, ["--internal-rootfs-helper", "--root", parentDir], {
+		stdio: ["pipe", "pipe", "pipe"],
+		windowsHide: true
+	});
+	const idFields = __sgRootIdentityFields(pinnedDir);
+	let stdoutBuf = "";
+	let stderrBuf = "";
+	let closed = false;
+	let reqSeq = 0;
+	const pending = [];
+	const failAll = (err) => {
+		while (pending.length > 0) {
+			const entry = pending.shift();
+			clearTimeout(entry.timer);
+			entry.reject(err);
+		}
+	};
+	const onAbort = () => {
+		try { child.kill(); } catch {}
+		failAll(new FsError(`${verb} aborted`, "FS_ABORTED"));
+	};
+	if (signal) signal.addEventListener("abort", onAbort, { once: true });
+	child.stdout.setEncoding("utf8");
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk) => { stderrBuf += chunk; });
+	child.stdout.on("data", (chunk) => {
+		stdoutBuf += chunk;
+		while (true) {
+			const nl = stdoutBuf.indexOf("\n");
+			if (nl < 0) break;
+			const line = stdoutBuf.slice(0, nl).trim();
+			stdoutBuf = stdoutBuf.slice(nl + 1);
+			if (!line) continue;
+			const entry = pending.shift();
+			if (!entry) continue;
+			clearTimeout(entry.timer);
+			try {
+				entry.resolve(JSON.parse(line));
+			} catch (err) {
+				entry.reject(new FsError(`rootfs helper invalid JSON: ${errorMessage(err)}`, "FS_IO_ERROR", { cause: err }));
+			}
+		}
+	});
+	child.on("error", (err) => {
+		closed = true;
+		if (signal) signal.removeEventListener("abort", onAbort);
+		failAll(new FsError(`rootfs helper failed: ${errorMessage(err)}`, "FS_PERMISSION_DENIED", { cause: err }));
+	});
+	child.on("close", () => {
+		closed = true;
+		if (signal) signal.removeEventListener("abort", onAbort);
+		const rem = stdoutBuf.trim();
+		if (rem && pending.length > 0) {
+			const entry = pending.shift();
+			clearTimeout(entry.timer);
+			try { entry.resolve(JSON.parse(rem)); } catch (err) { entry.reject(new FsError(`rootfs helper invalid JSON: ${errorMessage(err)}`, "FS_IO_ERROR", { cause: err })); }
+		}
+		failAll(new FsError(`rootfs helper exited unexpectedly: ${stderrBuf.trim() || "closed"}`, "FS_PERMISSION_DENIED"));
+	});
+	const send = (request) => {
+		if (signal?.aborted) return Promise.reject(new FsError(`${verb} aborted`, "FS_ABORTED"));
+		if (closed) return Promise.reject(new FsError(`rootfs helper already closed`, "FS_PERMISSION_DENIED"));
+		reqSeq += 1;
+		return new Promise((resolvePromise, rejectPromise) => {
+			const timer = setTimeout(() => {
+				const idx = pending.findIndex((p) => p.reject === rejectPromise);
+				if (idx >= 0) pending.splice(idx, 1);
+				try { child.kill(); } catch {}
+				rejectPromise(new FsError("rootfs helper timed out", "FS_IO_ERROR"));
+			}, 15000);
+			timer.unref?.();
+			pending.push({ resolve: resolvePromise, reject: rejectPromise, timer });
+			child.stdin.write(JSON.stringify({ id: String(reqSeq), ...idFields, ...request }) + "\n", "utf8");
+		});
+	};
+	const close = async () => {
+		if (signal) signal.removeEventListener("abort", onAbort);
+		if (closed) return;
+		await new Promise((done) => {
+			const t = setTimeout(() => { try { child.kill(); } catch {} done(); }, 2000);
+			t.unref?.();
+			child.once("close", () => { clearTimeout(t); done(); });
+			try { child.stdin.end(); } catch { try { child.kill(); } catch {} clearTimeout(t); done(); }
+		});
+	};
+	try {
+		const rootCheck = await send({ op: "stat_root" });
+		if (!rootCheck.ok) {
+			await close();
+			throw __sgMapRootfsError(verb, displayPath, rootCheck);
+		}
+		return { send, close };
+	} catch (err) {
+		await close();
+		throw err;
+	}
+}
+"""
+
+
+def patch_fs_local_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-fs-local` (`lib/index.js` + `src/index.ts` if present)
+    to add TOCTOU-immune `writeTextPinned()` and `editTextPinned()` for
+    session-grant-reused writes. ALL stat/read/CAS/createIfAbsent/rename
+    operations run end-to-end inside a SINGLE kernel-pinned Go
+    `--internal-rootfs-helper` (`os.OpenRoot`) session — NEVER falling back to
+    string-path `writeFileAtomic` or path-based `probe`. Fails closed with
+    `FS_PERMISSION_DENIED` whenever `DSH_SORA_ROOTFS_HELPER` is unavailable.
+    Native `writeText` / `editText` remain 100% untouched for full-access and
+    single-shot execution.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-fs-local entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_FS_LOCAL_MARKER,
+        required_snippets=(
+            "__sgOpenRootfsSession",
+            "__sgCheckPinnedLeaf",
+            "writeTextPinned",
+            "editTextPinned",
+            "createIfAbsent",
+            "expectedVersion",
+        ),
+        replacements=[
+            (
+                "node:fs import",
+                'import { createReadStream, realpath } from "node:fs";',
+                f'{_M4_FS_LOCAL_MARKER}\n'
+                'import { spawn as __sgSpawn } from "node:child_process";\n'
+                'import { createReadStream, realpath } from "node:fs";',
+            ),
+            (
+                "LocalFileSystem class helper hoist",
+                "var LocalFileSystem = class extends FileSystem {",
+                _FS_LOCAL_PINNED_METHODS_JS.strip() + "\nvar LocalFileSystem = class extends FileSystem {",
+            ),
+            (
+                "LocalFileSystem writeText",
+                "\tasync writeText(target, content, expected, signal) {",
+                "\tasync writeTextPinned(target, content, expected, signal, pinnedDir) {\n"
+                "\t\treturn this.withLock(target.targetKey, async () => {\n"
+                "\t\t\t__sgCheckPinnedLeaf(target, pinnedDir);\n"
+                "\t\t\tconst helperBin = (process.env.DSH_SORA_ROOTFS_HELPER || \"\").trim();\n"
+                "\t\t\tconst sess = await __sgOpenRootfsSession(helperBin, pinnedDir.parentDir, pinnedDir, signal, \"write\", target.displayPath);\n"
+                "\t\t\ttry {\n"
+                "\t\t\t\tconst st = await sess.send({ op: \"stat\", relPath: pinnedDir.leafName });\n"
+                "\t\t\t\tif (!st.ok) throw __sgMapRootfsError(\"write\", target.displayPath, st);\n"
+                "\t\t\t\tif (st.exists) {\n"
+                "\t\t\t\t\tif (st.isSymlink) throw new FsError(`cannot write \"${target.displayPath}\": refusing symlink target under session grant`, \"FS_PERMISSION_DENIED\");\n"
+                "\t\t\t\t\tif (!st.isRegular) throw new FsError(`cannot write \"${target.displayPath}\": not a regular file`, \"FS_NOT_REGULAR_FILE\");\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif (expected?.kind === \"replaceIfVersion\") {\n"
+                "\t\t\t\t\tif (!st.exists) throw new FsError(`cannot write \"${target.displayPath}\": file no longer exists`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\t\tif (st.version && st.version !== expected.version) throw new FsError(`cannot write \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\t} else if (expected?.kind === \"createIfAbsent\" && st.exists) {\n"
+                "\t\t\t\t\tthrow new FsError(`cannot overwrite existing \"${target.displayPath}\" without reading it first`, \"FS_NOT_OBSERVED\");\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tlet before = null;\n"
+                "\t\t\t\tif (st.exists && Buffer.byteLength(content, \"utf8\") < this.config.diffBasisMaxBytes && (st.size ?? 0) < this.config.diffBasisMaxBytes) {\n"
+                "\t\t\t\t\tconst br = await sess.send({ op: \"read\", relPath: pinnedDir.leafName, maxBytes: this.config.diffBasisMaxBytes });\n"
+                "\t\t\t\t\tif (br.ok && br.exists) {\n"
+                "\t\t\t\t\t\tconst bbuf = Buffer.from(br.dataBase64 || \"\", \"base64\");\n"
+                "\t\t\t\t\t\tif (!bbuf.includes(0)) before = normalizeLineEndings(bbuf.toString(\"utf8\"));\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif (typeof this.internals?.beforePinnedPublish === \"function\") await this.internals.beforePinnedPublish({ target, pinnedDir, op: \"write\" });\n"
+                "\t\t\t\tconst resp = await sess.send({\n"
+                "\t\t\t\t\top: \"write_atomic\",\n"
+                "\t\t\t\t\trelDir: \"\",\n"
+                "\t\t\t\t\trelName: pinnedDir.leafName,\n"
+                "\t\t\t\t\tdataBase64: Buffer.from(content, \"utf8\").toString(\"base64\"),\n"
+                "\t\t\t\t\tmode: st.exists && st.mode ? st.mode : 420,\n"
+                "\t\t\t\t\tcreateDirs: false,\n"
+                "\t\t\t\t\tcreateIfAbsent: expected?.kind === \"createIfAbsent\",\n"
+                "\t\t\t\t\t...expected?.kind === \"replaceIfVersion\" ? { expectedVersion: expected.version } : {}\n"
+                "\t\t\t\t});\n"
+                "\t\t\t\tif (!resp.ok) throw __sgMapRootfsError(\"write\", target.displayPath, resp);\n"
+                "\t\t\t\treturn {\n"
+                "\t\t\t\t\toperation: resp.operation === \"update\" ? \"update\" : \"create\",\n"
+                "\t\t\t\t\tversion: resp.version ? FsVersion(resp.version) : FsVersion(`missing:${target.targetKey}`),\n"
+                "\t\t\t\t\tbefore,\n"
+                "\t\t\t\t\tafter: normalizeLineEndings(content)\n"
+                "\t\t\t\t};\n"
+                "\t\t\t} finally {\n"
+                "\t\t\t\tawait sess.close();\n"
+                "\t\t\t}\n"
+                "\t\t});\n"
+                "\t}\n"
+                "\tasync editTextPinned(target, edit, expected, signal, pinnedDir) {\n"
+                "\t\treturn this.withLock(target.targetKey, async () => {\n"
+                "\t\t\t__sgCheckPinnedLeaf(target, pinnedDir);\n"
+                "\t\t\tconst helperBin = (process.env.DSH_SORA_ROOTFS_HELPER || \"\").trim();\n"
+                "\t\t\tconst sess = await __sgOpenRootfsSession(helperBin, pinnedDir.parentDir, pinnedDir, signal, \"edit\", target.displayPath);\n"
+                "\t\t\ttry {\n"
+                "\t\t\t\tconst r = await sess.send({ op: \"read\", relPath: pinnedDir.leafName });\n"
+                "\t\t\t\tif (!r.ok) throw __sgMapRootfsError(\"edit\", target.displayPath, r);\n"
+                "\t\t\t\tif (!r.exists) throw new FsError(`cannot edit \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\tif (expected && r.version && r.version !== expected.version) throw new FsError(`cannot edit \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\tconst buf = Buffer.from(r.dataBase64 || \"\", \"base64\");\n"
+                "\t\t\t\tif (buf.includes(0)) throw new FsError(`cannot edit \"${target.displayPath}\": binary file`, \"FS_NOT_TEXT\");\n"
+                "\t\t\t\tconst rawStr = decodeUtf8(buf, \"edit\", target.displayPath);\n"
+                "\t\t\t\tconst original = { content: normalizeLineEndings(rawStr), lineEndings: detectLineEndings(rawStr) };\n"
+                "\t\t\t\tconst edited = applyLiteralEdit(original.content, edit.oldString, edit.newString, edit.replaceAll, target.displayPath);\n"
+                "\t\t\t\tconst content = restoreLineEndings(edited.content, original.lineEndings);\n"
+                "\t\t\t\tif (typeof this.internals?.beforePinnedPublish === \"function\") await this.internals.beforePinnedPublish({ target, pinnedDir, op: \"edit\" });\n"
+                "\t\t\t\tconst w = await sess.send({\n"
+                "\t\t\t\t\top: \"write_atomic\",\n"
+                "\t\t\t\t\trelDir: \"\",\n"
+                "\t\t\t\t\trelName: pinnedDir.leafName,\n"
+                "\t\t\t\t\tdataBase64: Buffer.from(content, \"utf8\").toString(\"base64\"),\n"
+                "\t\t\t\t\tmode: r.mode || 420,\n"
+                "\t\t\t\t\tcreateDirs: false,\n"
+                "\t\t\t\t\t...r.version ? { expectedVersion: r.version } : {}\n"
+                "\t\t\t\t});\n"
+                "\t\t\t\tif (!w.ok) throw __sgMapRootfsError(\"edit\", target.displayPath, w);\n"
+                "\t\t\t\treturn {\n"
+                "\t\t\t\t\tversion: w.version ? FsVersion(w.version) : FsVersion(`missing:${target.targetKey}`),\n"
+                "\t\t\t\t\tbefore: original.content,\n"
+                "\t\t\t\t\tafter: edited.content\n"
+                "\t\t\t\t};\n"
+                "\t\t\t} finally {\n"
+                "\t\t\t\tawait sess.close();\n"
+                "\t\t\t}\n"
+                "\t\t});\n"
+                "\t}\n"
+                "\tasync writeText(target, content, expected, signal) {",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_FS_LOCAL_MARKER,
+            required_snippets=("writeTextPinned", "editTextPinned"),
+            replacements=[
+                (
+                    "src LocalFileSystem writeText",
+                    "  override async writeText(\n"
+                    "    target: FsTarget,\n"
+                    "    content: string,\n"
+                    "    expected?: FsWriteIntent,\n"
+                    "    signal?: AbortSignal,\n"
+                    "  ): Promise<FsWriteOutcome> {",
+                    f"  {_M4_FS_LOCAL_MARKER}\n"
+                    "  async writeTextPinned(target: FsTarget, content: string, expected?: FsWriteIntent, signal?: AbortSignal, _pinnedDir?: any): Promise<FsWriteOutcome> {\n"
+                    "    return this.writeText(target, content, expected, signal)\n"
+                    "  }\n"
+                    "  async editTextPinned(target: FsTarget, edit: FsEditRequest, expected?: { version: FsVersion }, signal?: AbortSignal, _pinnedDir?: any): Promise<FsEditOutcome> {\n"
+                    "    return this.editText(target, edit, expected, signal)\n"
+                    "  }\n"
+                    "  override async writeText(\n"
+                    "    target: FsTarget,\n"
+                    "    content: string,\n"
+                    "    expected?: FsWriteIntent,\n"
+                    "    signal?: AbortSignal,\n"
+                    "  ): Promise<FsWriteOutcome> {",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_tool_bash_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-tool-bash` (`lib/index.js` + `src/index.ts` if present)
+    to register ONLY native `dsh-tool-bash` `defineTool()` instances (excluding
+    persistent shells), pre-resolve canonical `cwd/workdir` before escalation approval,
+    and re-verify before spawn.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-tool-bash entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_TOOL_BASH_MARKER,
+        required_snippets=(
+            "__sgBashTool",
+            "_dshSoraPrepareGrant",
+            "verifyShellExecutionBeforeSpawn",
+            "registerTrustedTool",
+        ),
+        replacements=[
+            (
+                "approveBashEscalation",
+                "\tconst approveBashEscalation = (mode, justification, exec, standingPolicy) => {\n"
+                "\t\tif (escalationModes.length === 0) throw new SandboxEscalationError(\"sandbox_permissions is not available in this composition (no sandboxing executor to escalate)\", \"SANDBOX_ESCALATION_UNAVAILABLE\");\n"
+                "\t\tconst effectiveMode = standingPolicy.mode;\n"
+                "\t\treturn approveEscalation({\n"
+                "\t\t\trequestedMode: mode,\n"
+                "\t\t\tjustification,\n"
+                "\t\t\teffectiveMode,\n"
+                "\t\t\tsubject: \"command\"\n"
+                "\t\t}, {\n"
+                "\t\t\tapprover: ctx.get(\"approval\"),\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\ttoolName: \"bash\",\n"
+                "\t\t\tsignal: exec.signal\n"
+                "\t\t});\n"
+                "\t};",
+                f"\t{_M4_TOOL_BASH_MARKER}\n"
+                "\tconst approveBashEscalation = (mode, justification, exec, standingPolicy, __sgToolDef, __sgPreCwd) => {\n"
+                "\t\tif (escalationModes.length === 0) throw new SandboxEscalationError(\"sandbox_permissions is not available in this composition (no sandboxing executor to escalate)\", \"SANDBOX_ESCALATION_UNAVAILABLE\");\n"
+                "\t\tconst effectiveMode = standingPolicy.mode;\n"
+                "\t\treturn approveEscalation({\n"
+                "\t\t\trequestedMode: mode,\n"
+                "\t\t\tjustification,\n"
+                "\t\t\teffectiveMode,\n"
+                "\t\t\tsubject: \"command\"\n"
+                "\t\t}, {\n"
+                "\t\t\tapprover: ctx.get(\"approval\"),\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\ttoolName: \"bash\",\n"
+                "\t\t\tsignal: exec.signal,\n"
+                "\t\t\t...(__sgToolDef ? {\n"
+                "\t\t\t\t_dshSoraPrepareGrant: async (__sgReq, __sgModes) => {\n"
+                "\t\t\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sg !== void 0 && typeof __sg.prepareApprovalContext === \"function\") await __sg.prepareApprovalContext(__sgReq, {\n"
+                "\t\t\t\t\t\tsource: \"sandbox-escalation\",\n"
+                "\t\t\t\t\t\texec,\n"
+                "\t\t\t\t\t\ttool: __sgToolDef,\n"
+                "\t\t\t\t\t\teffectiveMode: __sgModes.effectiveMode,\n"
+                "\t\t\t\t\t\trequestedMode: __sgModes.requestedMode,\n"
+                "\t\t\t\t\t\tpreResolvedCwd: __sgPreCwd\n"
+                "\t\t\t\t\t});\n"
+                "\t\t\t\t}\n"
+                "\t\t\t} : {})\n"
+                "\t\t});\n"
+                "\t};",
+            ),
+            (
+                "bashTool defineTool",
+                "\t\treturn defineTool({\n"
+                "\t\t\tname: \"bash\",\n"
+                "\t\t\tdescription: bashDescription(),",
+                "\t\tconst __sgBashTool = defineTool({\n"
+                "\t\t\tname: \"bash\",\n"
+                "\t\t\tdescription: bashDescription(),",
+            ),
+            (
+                "bashTool execute",
+                "\t\t\tasync execute(args, exec) {\n"
+                "\t\t\t\tconst standingPolicy = resolveSandboxPolicy(exec);\n"
+                "\t\t\t\tvalidateBashArgs(args, standingPolicy?.mode);\n"
+                "\t\t\t\tconst approvedMode = args.sandbox_permissions !== void 0 && args.justification !== void 0 ? await approveBashEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy) : void 0;\n"
+                "\t\t\t\tconst policy = approvedMode === void 0 ? standingPolicy : {\n"
+                "\t\t\t\t\t...standingPolicy,\n"
+                "\t\t\t\t\tmode: approvedMode\n"
+                "\t\t\t\t};\n"
+                "\t\t\t\tconst cwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
+                "\t\t\t\tconst workdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\tconst dshEnv = ctx.shellEnv.collect(exec);",
+                "\t\t\tasync execute(args, exec) {\n"
+                "\t\t\t\tconst standingPolicy = resolveSandboxPolicy(exec);\n"
+                "\t\t\t\tvalidateBashArgs(args, standingPolicy?.mode);\n"
+                "\t\t\t\tlet cwd;\n"
+                "\t\t\t\tlet workdir;\n"
+                "\t\t\t\tconst __sgWantsEsc = args.sandbox_permissions !== void 0 && args.justification !== void 0;\n"
+                "\t\t\t\tconst __sgNeedsPreCwd = __sgWantsEsc && standingPolicy !== void 0 && standingPolicy.mode !== \"danger-full-access\" && args.sandbox_permissions !== standingPolicy.mode && (standingPolicy.mode === \"read-only\" ? (args.sandbox_permissions === \"workspace-write\" || args.sandbox_permissions === \"danger-full-access\") : (standingPolicy.mode === \"workspace-write\" && args.sandbox_permissions === \"danger-full-access\"));\n"
+                "\t\t\t\tif (__sgNeedsPreCwd) {\n"
+                "\t\t\t\t\tcwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
+                "\t\t\t\t\tworkdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tconst approvedMode = __sgWantsEsc ? await approveBashEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy, __sgBashTool, cwd) : void 0;\n"
+                "\t\t\t\tconst policy = approvedMode === void 0 ? standingPolicy : {\n"
+                "\t\t\t\t\t...standingPolicy,\n"
+                "\t\t\t\t\tmode: approvedMode\n"
+                "\t\t\t\t};\n"
+                "\t\t\t\tif (!__sgNeedsPreCwd) {\n"
+                "\t\t\t\t\tcwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
+                "\t\t\t\t\tworkdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tconst dshEnv = Object.freeze({ ...ctx.shellEnv.collect(exec) });\n"
+                "\t\t\t\tconst __sgStandingMode = (standingPolicy ?? ctx.get?.(\"sandboxPolicy\")?.resolve(exec.agent ? { session: exec.agent.session } : {}))?.mode;\n"
+                "\t\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\t\tconst __sgPost = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sgPost !== void 0 && typeof __sgPost.verifyShellExecutionBeforeSpawn === \"function\") await __sgPost.verifyShellExecutionBeforeSpawn(exec, { cwd: workdir ?? cwd ?? process.cwd(), command: args.command, dialect: \"bash\", dshEnv });\n"
+                "\t\t\t\t}",
+            ),
+            (
+                "bashTool return",
+                "\t\t\tpresentCall: presentBashCall,\n"
+                "\t\t\tpresentResult: presentBashResult\n"
+                "\t\t});\n"
+                "\t};",
+                "\t\t\tpresentCall: presentBashCall,\n"
+                "\t\t\tpresentResult: presentBashResult\n"
+                "\t\t});\n"
+                "\t\tconst __sgBashMeta = {\n"
+                "\t\t\tkind: \"exec\",\n"
+                "\t\t\ttoolName: \"bash\",\n"
+                "\t\t\tpreResolve: async (exec, opts) => {\n"
+                "\t\t\t\tconst a = exec.arguments;\n"
+                "\t\t\t\tif (!a || typeof a !== \"object\" || typeof a.command !== \"string\") return null;\n"
+                "\t\t\t\tconst standing = resolveSandboxPolicy(exec);\n"
+                "\t\t\t\tconst effectiveMode = opts?.effectiveMode ?? standing?.mode ?? \"workspace-write\";\n"
+                "\t\t\t\tconst cwdVal = opts?.preResolvedCwd ?? (exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal));\n"
+                "\t\t\t\tconst wd = resolveWorkdir(a.workdir, cwdVal) ?? cwdVal ?? process.cwd();\n"
+                "\t\t\t\tconst dshEnv = ctx.shellEnv.collect(exec);\n"
+                "\t\t\t\treturn {\n"
+                "\t\t\t\t\tkind: \"exec\",\n"
+                "\t\t\t\t\ttoolName: \"bash\",\n"
+                "\t\t\t\t\tproviderIdentity: ctx.shell,\n"
+                "\t\t\t\t\tcommand: a.command,\n"
+                "\t\t\t\t\tcwd: wd,\n"
+                "\t\t\t\t\teffectiveMode,\n"
+                "\t\t\t\t\trequestedMode: opts?.requestedMode ?? effectiveMode,\n"
+                "\t\t\t\t\tworkspaceKey: standing?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? \"\",\n"
+                "\t\t\t\t\tdshEnv,\n"
+                "\t\t\t\t\trunInBackground: a.run_in_background === true,\n"
+                "\t\t\t\t\tnetworkAllowed: standing?.network === true,\n"
+                "\t\t\t\t\tprogramHint: typeof ctx.shell?.bashPath === \"string\" ? ctx.shell.bashPath : void 0\n"
+                "\t\t\t\t};\n"
+                "\t\t\t}\n"
+                "\t\t};\n"
+                "\t\tif (typeof ctx.inject === \"function\") {\n"
+                "\t\t\tctx.inject([\"sessionGrants\"], (sgCtx) => {\n"
+                "\t\t\t\tconst off = (sgCtx.sessionGrants ?? sgCtx.get?.(\"sessionGrants\"))?.registerTrustedTool?.(__sgBashTool, __sgBashMeta);\n"
+                "\t\t\t\tif (typeof off === \"function\" && typeof sgCtx.effect === \"function\") sgCtx.effect(() => off);\n"
+                "\t\t\t});\n"
+                "\t\t} else ctx.get?.(\"sessionGrants\")?.registerTrustedTool?.(__sgBashTool, __sgBashMeta);\n"
+                "\t\treturn __sgBashTool;\n"
+                "\t};",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_TOOL_BASH_MARKER,
+            required_snippets=("_dshSoraPrepareGrant",),
+            replacements=[
+                (
+                    "src approveBashEscalation",
+                    "  const approveBashEscalation = (\n"
+                    "    mode: string,\n"
+                    "    justification: string,\n"
+                    "    exec: ToolExecution,\n"
+                    "    standingPolicy: SandboxExecutionPolicy | undefined,\n"
+                    "  ): Promise<SandboxMode> => {",
+                    f"  {_M4_TOOL_BASH_MARKER}\n"
+                    "  const approveBashEscalation = (\n"
+                    "    mode: string,\n"
+                    "    justification: string,\n"
+                    "    exec: ToolExecution,\n"
+                    "    standingPolicy: SandboxExecutionPolicy | undefined,\n"
+                    "    __sgToolDef?: unknown,\n"
+                    "    __sgPreCwd?: string,\n"
+                    "  ): Promise<SandboxMode> => {\n"
+                    "    void __sgToolDef; void __sgPreCwd;",
+                ),
+                (
+                    "src approveBashEscalation call",
+                    "        toolName: 'bash',\n"
+                    "        signal: exec.signal,\n"
+                    "      },",
+                    "        toolName: 'bash',\n"
+                    "        signal: exec.signal,\n"
+                    "        ...(__sgToolDef ? { _dshSoraPrepareGrant: async (__sgReq: any, __sgModes: any) => { const __sg = (ctx as any).get?.('sessionGrants'); if (__sg?.prepareApprovalContext) await __sg.prepareApprovalContext(__sgReq, { source: 'sandbox-escalation', exec, tool: __sgToolDef, effectiveMode: __sgModes.effectiveMode, requestedMode: __sgModes.requestedMode, preResolvedCwd: __sgPreCwd }) } } : {}),\n"
+                    "      } as any,",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_tool_pwsh_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-tool-pwsh` (`lib/index.js` + `src/index.ts` if present)
+    to register ONLY native `dsh-tool-pwsh` `defineTool()` instances (excluding
+    persistent shells), pre-resolve canonical `cwd/workdir` before escalation approval,
+    and re-verify before spawn.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-tool-pwsh entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_TOOL_PWSH_MARKER,
+        required_snippets=(
+            "__sgPwshTool",
+            "_dshSoraPrepareGrant",
+            "verifyShellExecutionBeforeSpawn",
+            "registerTrustedTool",
+        ),
+        replacements=[
+            (
+                "approvePwshEscalation",
+                "\tconst approvePwshEscalation = (mode, justification, exec, standingPolicy) => {\n"
+                "\t\tif (escalationModes.length === 0) throw new SandboxEscalationError(\"sandbox_permissions is not available in this composition (no sandboxing executor to escalate)\", \"SANDBOX_ESCALATION_UNAVAILABLE\");\n"
+                "\t\tconst effectiveMode = standingPolicy.mode;\n"
+                "\t\treturn approveEscalation({\n"
+                "\t\t\trequestedMode: mode,\n"
+                "\t\t\tjustification,\n"
+                "\t\t\teffectiveMode,\n"
+                "\t\t\tsubject: \"command\"\n"
+                "\t\t}, {\n"
+                "\t\t\tapprover: ctx.get(\"approval\"),\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\ttoolName: \"pwsh\",\n"
+                "\t\t\tsignal: exec.signal\n"
+                "\t\t});\n"
+                "\t};",
+                f"\t{_M4_TOOL_PWSH_MARKER}\n"
+                "\tconst approvePwshEscalation = (mode, justification, exec, standingPolicy, __sgToolDef, __sgPreCwd) => {\n"
+                "\t\tif (escalationModes.length === 0) throw new SandboxEscalationError(\"sandbox_permissions is not available in this composition (no sandboxing executor to escalate)\", \"SANDBOX_ESCALATION_UNAVAILABLE\");\n"
+                "\t\tconst effectiveMode = standingPolicy.mode;\n"
+                "\t\treturn approveEscalation({\n"
+                "\t\t\trequestedMode: mode,\n"
+                "\t\t\tjustification,\n"
+                "\t\t\teffectiveMode,\n"
+                "\t\t\tsubject: \"command\"\n"
+                "\t\t}, {\n"
+                "\t\t\tapprover: ctx.get(\"approval\"),\n"
+                "\t\t\tagent: exec.agent,\n"
+                "\t\t\tcallId: exec.callId,\n"
+                "\t\t\ttoolName: \"pwsh\",\n"
+                "\t\t\tsignal: exec.signal,\n"
+                "\t\t\t...(__sgToolDef ? {\n"
+                "\t\t\t\t_dshSoraPrepareGrant: async (__sgReq, __sgModes) => {\n"
+                "\t\t\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sg !== void 0 && typeof __sg.prepareApprovalContext === \"function\") await __sg.prepareApprovalContext(__sgReq, {\n"
+                "\t\t\t\t\t\tsource: \"sandbox-escalation\",\n"
+                "\t\t\t\t\t\texec,\n"
+                "\t\t\t\t\t\ttool: __sgToolDef,\n"
+                "\t\t\t\t\t\teffectiveMode: __sgModes.effectiveMode,\n"
+                "\t\t\t\t\t\trequestedMode: __sgModes.requestedMode,\n"
+                "\t\t\t\t\t\tpreResolvedCwd: __sgPreCwd\n"
+                "\t\t\t\t\t});\n"
+                "\t\t\t\t}\n"
+                "\t\t\t} : {})\n"
+                "\t\t});\n"
+                "\t};",
+            ),
+            (
+                "pwshTool defineTool",
+                "\t\treturn defineTool({\n"
+                "\t\t\tname: \"pwsh\",\n"
+                "\t\t\tdescription: pwshDescription(escalationModes.length > 0),",
+                "\t\tconst __sgPwshTool = defineTool({\n"
+                "\t\t\tname: \"pwsh\",\n"
+                "\t\t\tdescription: pwshDescription(escalationModes.length > 0),",
+            ),
+            (
+                "pwshTool execute",
+                "\t\t\tasync execute(args, exec) {\n"
+                "\t\t\t\tvalidatePwshArgs(args);\n"
+                "\t\t\t\tconst standingPolicy = resolveSandboxPolicy(exec);\n"
+                "\t\t\t\tconst approvedMode = args.sandbox_permissions !== void 0 && args.justification !== void 0 ? await approvePwshEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy) : void 0;\n"
+                "\t\t\t\tconst policy = approvedMode === void 0 ? standingPolicy : {\n"
+                "\t\t\t\t\t...standingPolicy,\n"
+                "\t\t\t\t\tmode: approvedMode\n"
+                "\t\t\t\t};\n"
+                "\t\t\t\tconst cwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
+                "\t\t\t\tconst workdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\tconst request = {\n"
+                "\t\t\t\t\tcommand: args.command,\n"
+                "\t\t\t\t\t...workdir !== void 0 ? { workdir } : {},\n"
+                "\t\t\t\t\t...args.timeoutMs !== void 0 ? { timeoutMs: args.timeoutMs } : {},\n"
+                "\t\t\t\t\tdshEnv: ctx.shellEnv.collect(exec),\n"
+                "\t\t\t\t\t...policy !== void 0 ? { sandboxPolicy: policy } : {}\n"
+                "\t\t\t\t};",
+                "\t\t\tasync execute(args, exec) {\n"
+                "\t\t\t\tvalidatePwshArgs(args);\n"
+                "\t\t\t\tconst standingPolicy = resolveSandboxPolicy(exec);\n"
+                "\t\t\t\tlet cwd;\n"
+                "\t\t\t\tlet workdir;\n"
+                "\t\t\t\tconst __sgWantsEsc = args.sandbox_permissions !== void 0 && args.justification !== void 0;\n"
+                "\t\t\t\tconst __sgNeedsPreCwd = __sgWantsEsc && standingPolicy !== void 0 && standingPolicy.mode !== \"danger-full-access\" && args.sandbox_permissions !== standingPolicy.mode && (standingPolicy.mode === \"read-only\" ? (args.sandbox_permissions === \"workspace-write\" || args.sandbox_permissions === \"danger-full-access\") : (standingPolicy.mode === \"workspace-write\" && args.sandbox_permissions === \"danger-full-access\"));\n"
+                "\t\t\t\tif (__sgNeedsPreCwd) {\n"
+                "\t\t\t\t\tcwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
+                "\t\t\t\t\tworkdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tconst approvedMode = __sgWantsEsc ? await approvePwshEscalation(args.sandbox_permissions, args.justification, exec, standingPolicy, __sgPwshTool, cwd) : void 0;\n"
+                "\t\t\t\tconst policy = approvedMode === void 0 ? standingPolicy : {\n"
+                "\t\t\t\t\t...standingPolicy,\n"
+                "\t\t\t\t\tmode: approvedMode\n"
+                "\t\t\t\t};\n"
+                "\t\t\t\tif (!__sgNeedsPreCwd) {\n"
+                "\t\t\t\t\tcwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
+                "\t\t\t\t\tworkdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tconst dshEnv = Object.freeze({ ...ctx.shellEnv.collect(exec) });\n"
+                "\t\t\t\tconst __sgStandingMode = (standingPolicy ?? ctx.get?.(\"sandboxPolicy\")?.resolve(exec.agent ? { session: exec.agent.session } : {}))?.mode;\n"
+                "\t\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\t\tconst __sgPost = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sgPost !== void 0 && typeof __sgPost.verifyShellExecutionBeforeSpawn === \"function\") await __sgPost.verifyShellExecutionBeforeSpawn(exec, { cwd: workdir ?? cwd ?? process.cwd(), command: args.command, dialect: \"pwsh\", dshEnv });\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tconst request = {\n"
+                "\t\t\t\t\tcommand: args.command,\n"
+                "\t\t\t\t\t...workdir !== void 0 ? { workdir } : {},\n"
+                "\t\t\t\t\t...args.timeoutMs !== void 0 ? { timeoutMs: args.timeoutMs } : {},\n"
+                "\t\t\t\t\tdshEnv,\n"
+                "\t\t\t\t\t...policy !== void 0 ? { sandboxPolicy: policy } : {}\n"
+                "\t\t\t\t};",
+            ),
+            (
+                "pwshTool return",
+                "\t\t\t\t\t...exit\n"
+                "\t\t\t\t};\n"
+                "\t\t\t}\n"
+                "\t\t});\n"
+                "\t};",
+                "\t\t\t\t\t...exit\n"
+                "\t\t\t\t};\n"
+                "\t\t\t}\n"
+                "\t\t});\n"
+                "\t\tconst __sgPwshMeta = {\n"
+                "\t\t\tkind: \"exec\",\n"
+                "\t\t\ttoolName: \"pwsh\",\n"
+                "\t\t\tpreResolve: async (exec, opts) => {\n"
+                "\t\t\t\tconst a = exec.arguments;\n"
+                "\t\t\t\tif (!a || typeof a !== \"object\" || typeof a.command !== \"string\") return null;\n"
+                "\t\t\t\tconst standing = resolveSandboxPolicy(exec);\n"
+                "\t\t\t\tconst effectiveMode = opts?.effectiveMode ?? standing?.mode ?? \"workspace-write\";\n"
+                "\t\t\t\tconst cwdVal = opts?.preResolvedCwd ?? (exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal));\n"
+                "\t\t\t\tconst wd = resolveWorkdir(a.workdir, cwdVal) ?? cwdVal ?? process.cwd();\n"
+                "\t\t\t\tconst dshEnv = ctx.shellEnv.collect(exec);\n"
+                "\t\t\t\treturn {\n"
+                "\t\t\t\t\tkind: \"exec\",\n"
+                "\t\t\t\t\ttoolName: \"pwsh\",\n"
+                "\t\t\t\t\tproviderIdentity: ctx.shell,\n"
+                "\t\t\t\t\tcommand: a.command,\n"
+                "\t\t\t\t\tcwd: wd,\n"
+                "\t\t\t\t\teffectiveMode,\n"
+                "\t\t\t\t\trequestedMode: opts?.requestedMode ?? effectiveMode,\n"
+                "\t\t\t\t\tworkspaceKey: standing?.workspaceRoot ?? exec.agent?.session?.header?.cwd ?? \"\",\n"
+                "\t\t\t\t\tdshEnv,\n"
+                "\t\t\t\t\trunInBackground: a.run_in_background === true,\n"
+                "\t\t\t\t\tnetworkAllowed: standing?.network === true,\n"
+                "\t\t\t\t\tprogramHint: typeof ctx.shell?.pwshPath === \"string\" ? ctx.shell.pwshPath : void 0\n"
+                "\t\t\t\t};\n"
+                "\t\t\t}\n"
+                "\t\t};\n"
+                "\t\tif (typeof ctx.inject === \"function\") {\n"
+                "\t\t\tctx.inject([\"sessionGrants\"], (sgCtx) => {\n"
+                "\t\t\t\tconst off = (sgCtx.sessionGrants ?? sgCtx.get?.(\"sessionGrants\"))?.registerTrustedTool?.(__sgPwshTool, __sgPwshMeta);\n"
+                "\t\t\t\tif (typeof off === \"function\" && typeof sgCtx.effect === \"function\") sgCtx.effect(() => off);\n"
+                "\t\t\t});\n"
+                "\t\t} else ctx.get?.(\"sessionGrants\")?.registerTrustedTool?.(__sgPwshTool, __sgPwshMeta);\n"
+                "\t\treturn __sgPwshTool;\n"
+                "\t};",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_TOOL_PWSH_MARKER,
+            required_snippets=("_dshSoraPrepareGrant",),
+            replacements=[
+                (
+                    "src approvePwshEscalation",
+                    "  const approvePwshEscalation = (\n"
+                    "    mode: string,\n"
+                    "    justification: string,\n"
+                    "    exec: ToolExecution,\n"
+                    "    standingPolicy: SandboxExecutionPolicy | undefined,\n"
+                    "  ): Promise<SandboxMode> => {",
+                    f"  {_M4_TOOL_PWSH_MARKER}\n"
+                    "  const approvePwshEscalation = (\n"
+                    "    mode: string,\n"
+                    "    justification: string,\n"
+                    "    exec: ToolExecution,\n"
+                    "    standingPolicy: SandboxExecutionPolicy | undefined,\n"
+                    "    __sgToolDef?: unknown,\n"
+                    "    __sgPreCwd?: string,\n"
+                    "  ): Promise<SandboxMode> => {\n"
+                    "    void __sgToolDef; void __sgPreCwd;",
+                ),
+                (
+                    "src approvePwshEscalation call",
+                    "        toolName: 'pwsh',\n"
+                    "        signal: exec.signal,\n"
+                    "      },",
+                    "        toolName: 'pwsh',\n"
+                    "        signal: exec.signal,\n"
+                    "        ...(__sgToolDef ? { _dshSoraPrepareGrant: async (__sgReq: any, __sgModes: any) => { const __sg = (ctx as any).get?.('sessionGrants'); if (__sg?.prepareApprovalContext) await __sg.prepareApprovalContext(__sgReq, { source: 'sandbox-escalation', exec, tool: __sgToolDef, effectiveMode: __sgModes.effectiveMode, requestedMode: __sgModes.requestedMode, preResolvedCwd: __sgPreCwd }) } } : {}),\n"
+                    "      } as any,",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_user_approval_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-user-approval` (`lib/index.js` + `src/index.ts` if present)
+    so `ApprovalService.request()` binds pending approval state before `approval/asked`,
+    commits in-memory session grants ONLY synchronously after `approval/decided` commits
+    with `'allowed-once'`, and always releases pending listeners in `finally`.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-user-approval entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_USER_APPROVAL_MARKER,
+        required_snippets=("beginPendingApproval", "commitPendingApproval", "finishPendingApproval"),
+        replacements=[
+            (
+                "ApprovalService.request",
+                "\t\tconst id = ApprovalRequestId(randomUUID());\n"
+                "\t\tsession.append(\"approval/asked\", {\n"
+                "\t\t\tid,\n"
+                "\t\t\ttoolName: req.toolName,\n"
+                "\t\t\t...req.callId !== void 0 ? { callId: req.callId } : {},\n"
+                "\t\t\t...req.reason !== void 0 ? { reason: req.reason } : {}\n"
+                "\t\t});\n"
+                "\t\tconst outcome = await this.decide(req, session);\n"
+                "\t\tsession.append(\"approval/decided\", {\n"
+                "\t\t\tid,\n"
+                "\t\t\toutcome\n"
+                "\t\t});\n"
+                "\t\treturn outcome;",
+                f"\t\t{_M4_USER_APPROVAL_MARKER}\n"
+                "\t\tconst id = ApprovalRequestId(randomUUID());\n"
+                "\t\tconst __sg = this.ctx.get(\"sessionGrants\");\n"
+                "\t\t__sg?.beginPendingApproval?.(req, { requestId: id, session });\n"
+                "\t\ttry {\n"
+                "\t\t\tsession.append(\"approval/asked\", {\n"
+                "\t\t\t\tid,\n"
+                "\t\t\t\ttoolName: req.toolName,\n"
+                "\t\t\t\t...req.callId !== void 0 ? { callId: req.callId } : {},\n"
+                "\t\t\t\t...req.reason !== void 0 ? { reason: req.reason } : {}\n"
+                "\t\t\t});\n"
+                "\t\t\tconst outcome = await this.decide(req, session);\n"
+                "\t\t\tsession.append(\"approval/decided\", {\n"
+                "\t\t\t\tid,\n"
+                "\t\t\t\toutcome\n"
+                "\t\t\t});\n"
+                "\t\t\t__sg?.commitPendingApproval?.(req, outcome);\n"
+                "\t\t\treturn outcome;\n"
+                "\t\t} finally {\n"
+                "\t\t\t__sg?.finishPendingApproval?.(req);\n"
+                "\t\t}",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_USER_APPROVAL_MARKER,
+            required_snippets=("beginPendingApproval", "commitPendingApproval", "finishPendingApproval"),
+            replacements=[
+                (
+                    "src ApprovalService.request",
+                    "    const id = ApprovalRequestId(randomUUID())\n"
+                    "    session.append('approval/asked', {\n"
+                    "      id,\n"
+                    "      toolName: req.toolName,\n"
+                    "      ...req.callId !== undefined ? { callId: req.callId } : {},\n"
+                    "      ...req.reason !== undefined ? { reason: req.reason } : {},\n"
+                    "    })\n"
+                    "    const outcome = await this.decide(req, session)\n"
+                    "    session.append('approval/decided', { id, outcome })\n"
+                    "    return outcome",
+                    f"    {_M4_USER_APPROVAL_MARKER}\n"
+                    "    const id = ApprovalRequestId(randomUUID())\n"
+                    "    const __sg = (this.ctx as any).get?.('sessionGrants')\n"
+                    "    __sg?.beginPendingApproval?.(req, { requestId: id, session })\n"
+                    "    try {\n"
+                    "      session.append('approval/asked', {\n"
+                    "        id,\n"
+                    "        toolName: req.toolName,\n"
+                    "        ...req.callId !== undefined ? { callId: req.callId } : {},\n"
+                    "        ...req.reason !== undefined ? { reason: req.reason } : {},\n"
+                    "      })\n"
+                    "      const outcome = await this.decide(req, session)\n"
+                    "      session.append('approval/decided', { id, outcome })\n"
+                    "      __sg?.commitPendingApproval?.(req, outcome)\n"
+                    "      return outcome\n"
+                    "    } finally {\n"
+                    "      __sg?.finishPendingApproval?.(req)\n"
+                    "    }",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_api_remotes_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-api-remotes` (`lib/index.js` + `src/{remote-events,index}.ts`)
+    to:
+      1. Forward `dsh-sora/session-grants-changed` emit notifications;
+      2. Consult `sessionGrants.tryResolveBeforeRemote(request, agent)` right before
+         `forwardWaterfall()` on `approval/request` (strictly after `dsh-auto-approve`
+         prepend classifier).
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-api-remotes entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_API_REMOTES_MARKER,
+        required_snippets=("dsh-sora/session-grants-changed", "tryResolveBeforeRemote"),
+        replacements=[
+            (
+                "API_REMOTE_FORWARDED_EVENTS",
+                "\t{\n"
+                "\t\tevent: \"approval/request\",\n"
+                "\t\tmode: \"waterfall\"\n"
+                "\t},",
+                f"\t{_M4_API_REMOTES_MARKER}\n"
+                "\t{\n"
+                "\t\tevent: \"dsh-sora/session-grants-changed\",\n"
+                "\t\tmode: \"emit\"\n"
+                "\t},\n"
+                "\t{\n"
+                "\t\tevent: \"approval/request\",\n"
+                "\t\tmode: \"waterfall\"\n"
+                "\t},",
+            ),
+            (
+                "forwardWaterfall hook",
+                "\t\t\t\treturn forwardWaterfall(queue, event, request, {\n"
+                "\t\t\t\t\tvalue: agent.ctx,\n"
+                "\t\t\t\t\tsubject: agent,\n"
+                "\t\t\t\t\tagentId: agent.id\n"
+                "\t\t\t\t}, next);",
+                "\t\t\t\tif (event === \"approval/request\") {\n"
+                "\t\t\t\t\tconst __sg = ctx.get(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sg !== void 0 && typeof __sg.tryResolveBeforeRemote === \"function\") {\n"
+                "\t\t\t\t\t\tconst __sgHit = __sg.tryResolveBeforeRemote(request, agent);\n"
+                "\t\t\t\t\t\tif (__sgHit !== void 0) return __sgHit;\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\treturn forwardWaterfall(queue, event, request, {\n"
+                "\t\t\t\t\tvalue: agent.ctx,\n"
+                "\t\t\t\t\tsubject: agent,\n"
+                "\t\t\t\t\tagentId: agent.id\n"
+                "\t\t\t\t}, next);",
+            ),
+        ],
+    )
+
+    src_patched = False
+    src_events = pkg_dir / "src" / "remote-events.ts"
+    if src_events.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_events,
+            marker=_M4_API_REMOTES_MARKER,
+            required_snippets=("dsh-sora/session-grants-changed",),
+            replacements=[
+                (
+                    "src remote-events",
+                    "  { event: 'approval/request', mode: 'waterfall' },",
+                    f"  {_M4_API_REMOTES_MARKER}\n"
+                    "  { event: 'dsh-sora/session-grants-changed', mode: 'emit' } as any,\n"
+                    "  { event: 'approval/request', mode: 'waterfall' },",
+                ),
+            ],
+        ) or src_patched
+
+    src_index = pkg_dir / "src" / "index.ts"
+    if src_index.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_index,
+            marker=_M4_API_REMOTES_MARKER,
+            required_snippets=("tryResolveBeforeRemote",),
+            replacements=[
+                (
+                    "src forwardWaterfall",
+                    "        return forwardWaterfall(\n"
+                    "          queue,\n"
+                    "          event,\n"
+                    "          request,\n"
+                    "          { value: agent.ctx, subject: agent, agentId: agent.id },\n"
+                    "          next,\n"
+                    "        )",
+                    f"        {_M4_API_REMOTES_MARKER}\n"
+                    "        if (event === 'approval/request') {\n"
+                    "          const __sg = (ctx as any).get?.('sessionGrants')\n"
+                    "          if (__sg !== undefined && typeof __sg.tryResolveBeforeRemote === 'function') {\n"
+                    "            const __sgHit = __sg.tryResolveBeforeRemote(request, agent)\n"
+                    "            if (__sgHit !== undefined) return __sgHit\n"
+                    "          }\n"
+                    "        }\n"
+                    "        return forwardWaterfall(\n"
+                    "          queue,\n"
+                    "          event,\n"
+                    "          request,\n"
+                    "          { value: agent.ctx, subject: agent, agentId: agent.id },\n"
+                    "          next,\n"
+                    "        )",
+                ),
+            ],
+        ) or src_patched
+
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_api_gateway_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-api-gateway` (`lib/index.js` + `src/index.ts` if present)
+    to:
+      1. Strictly restrict `dsh-sora/session-grants-changed` broadcasts to Owner peers;
+      2. Validate extended `{ decision: "allow_session" }` replies in
+         `receiveRemoteEventResult()` ONLY on `approval/request` after all native
+         Owner/Peer/clientId/delivery checks have passed, mapping back to strict
+         4-value outcomes via `sessionGrants.recordWebAllowSessionIntent()`.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-api-gateway entry missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_API_GATEWAY_MARKER,
+        required_snippets=("dsh-sora/session-grants-changed", "recordWebAllowSessionIntent", 'pending.source.event === "approval/request"'),
+        replacements=[
+            (
+                "broadcastRemoteEvent owner-only guard",
+                "\t\tfor (const client of this.remoteEventClients.values()) {\n"
+                "\t\t\tif (!client.answers) {",
+                f"\t\t{_M4_API_GATEWAY_MARKER}\n"
+                "\t\tfor (const client of this.remoteEventClients.values()) {\n"
+                "\t\t\tif (frame.event === \"dsh-sora/session-grants-changed\" && (!client.answers || client.principal?.kind !== \"owner\")) continue;\n"
+                "\t\t\tif (!client.answers) {",
+            ),
+            (
+                "receiveRemoteEventResult allow_session mapping",
+                "\t\tif (result.outcome.kind === \"result\") this.settleRemoteEvent(pending, {\n"
+                "\t\t\tkind: \"result\",\n"
+                "\t\t\tvalue: result.outcome.value\n"
+                "\t\t});",
+                "\t\tif (result.outcome.kind === \"result\") {\n"
+                "\t\t\tlet __sgVal = result.outcome.value;\n"
+                "\t\t\tif (pending.source.event === \"approval/request\" && __sgVal !== null && typeof __sgVal === \"object\") {\n"
+                "\t\t\t\tconst __sg = this.ctx.get(\"sessionGrants\");\n"
+                "\t\t\t\t__sgVal = __sg !== void 0 && typeof __sg.recordWebAllowSessionIntent === \"function\" ? __sg.recordWebAllowSessionIntent(pending.source.request, __sgVal, { event: pending.source.event, peerKind: client.peer?.principal?.kind }) : \"unavailable\";\n"
+                "\t\t\t}\n"
+                "\t\t\tthis.settleRemoteEvent(pending, {\n"
+                "\t\t\t\tkind: \"result\",\n"
+                "\t\t\t\tvalue: __sgVal\n"
+                "\t\t\t});\n"
+                "\t\t}",
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "index.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_API_GATEWAY_MARKER,
+            required_snippets=("dsh-sora/session-grants-changed", "recordWebAllowSessionIntent"),
+            replacements=[
+                (
+                    "src broadcastRemoteEvent",
+                    "    for (const client of this.remoteEventClients.values()) {\n"
+                    "      if (!client.answers) {",
+                    f"    {_M4_API_GATEWAY_MARKER}\n"
+                    "    for (const client of this.remoteEventClients.values()) {\n"
+                    "      if (frame.event === 'dsh-sora/session-grants-changed' && (!client.answers || client.principal?.kind !== 'owner')) continue\n"
+                    "      if (!client.answers) {",
+                ),
+                (
+                    "src receiveRemoteEventResult",
+                    "    if (result.outcome.kind === 'result') {\n"
+                    "      this.settleRemoteEvent(pending, {\n"
+                    "        kind: 'result',\n"
+                    "        value: result.outcome.value,\n"
+                    "      })\n"
+                    "    }",
+                    "    if (result.outcome.kind === 'result') {\n"
+                    "      let __sgVal: unknown = result.outcome.value\n"
+                    "      if (pending.source.event === 'approval/request' && __sgVal !== null && typeof __sgVal === 'object') {\n"
+                    "        const __sg = (this.ctx as any).get?.('sessionGrants')\n"
+                    "        __sgVal = __sg !== undefined && typeof __sg.recordWebAllowSessionIntent === 'function'\n"
+                    "          ? __sg.recordWebAllowSessionIntent(pending.source.request, __sgVal, { event: pending.source.event, peerKind: client.peer?.principal?.kind })\n"
+                    "          : 'unavailable'\n"
+                    "      }\n"
+                    "      this.settleRemoteEvent(pending, {\n"
+                    "        kind: 'result',\n"
+                    "        value: __sgVal,\n"
+                    "      })\n"
+                    "    }",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `dsh-auto-approve/index.js` so:
+      1. `resolved.sessionMemory` is locked to `false` (blocking legacy user profile
+         overrides from resurrecting implicit memory);
+      2. At the original `memory.lookup` checkpoint (strictly after danger list and
+         outside-workspace-write checks), records in-memory `markAutoPrecheckPassed(req, session)`
+         and disables implicit `memoryKey` lookup/remember even for direct callers.
+    """
+    index_js = pkg_dir / "index.js"
+    if not index_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-auto-approve entry missing: {index_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        index_js,
+        marker=_M4_AUTO_APPROVE_MARKER,
+        required_snippets=("sessionMemory: false", "markAutoPrecheckPassed"),
+        replacements=[
+            (
+                "createApprovalHandler memory checkpoint",
+                "      const memoryKey = config.sessionMemory && memory !== undefined && toolArguments !== undefined\n"
+                "        ? commandMemoryKey(req.toolName, toolArguments)\n"
+                "        : undefined",
+                f"      {_M4_AUTO_APPROVE_MARKER}\n"
+                "      ctx.get?.('sessionGrants')?.markAutoPrecheckPassed?.(req, session)\n"
+                "      const memoryKey = false && config.sessionMemory && memory !== undefined && toolArguments !== undefined\n"
+                "        ? commandMemoryKey(req.toolName, toolArguments)\n"
+                "        : undefined",
+            ),
+            (
+                "apply resolved.sessionMemory lock",
+                "  const resolved = Config(config)",
+                "  const resolved = { ...Config(config), sessionMemory: false }",
+            ),
+        ],
+    )
+    return {"indexJsPatched": js_patched}
+
+
+def patch_official_bundles_protected_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-official-bundles` (`lib/index.js` + `src/plugin-manager.ts`
+    if present) to add `@dsh-sora/dsh-session-grants` to `PROTECTED_PLUGINS`.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-official-bundles runtime missing: {lib_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_M4_OFFICIAL_BUNDLES_PROTECTED_MARKER,
+        required_snippets=('"@dsh-sora/dsh-session-grants"', "PROTECTED_PLUGINS"),
+        replacements=[
+            (
+                "PROTECTED_PLUGINS",
+                '\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr"\n]);',
+                f'\t"@deepseek-ai/dsh-tools",\n\t"@deepseek-ai/dsh-hmr",\n\t{_M4_OFFICIAL_BUNDLES_PROTECTED_MARKER} "@dsh-sora/dsh-session-grants"\n]);',
+            ),
+        ],
+    )
+
+    src_ts = pkg_dir / "src" / "plugin-manager.ts"
+    src_patched = False
+    if src_ts.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_ts,
+            marker=_M4_OFFICIAL_BUNDLES_PROTECTED_MARKER,
+            required_snippets=("'@dsh-sora/dsh-session-grants'", "PROTECTED_PLUGINS"),
+            replacements=[
+                (
+                    "src PROTECTED_PLUGINS",
+                    "  '@deepseek-ai/dsh-host-frontend-static', '@deepseek-ai/dsh-tools',\n  '@deepseek-ai/dsh-hmr',\n])",
+                    f"  '@deepseek-ai/dsh-host-frontend-static', '@deepseek-ai/dsh-tools',\n  '@deepseek-ai/dsh-hmr',\n  {_M4_OFFICIAL_BUNDLES_PROTECTED_MARKER} '@dsh-sora/dsh-session-grants',\n])",
+                ),
+            ],
+        )
+    return {"libJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+def patch_client_ui_approval_session_grants(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-approval` (`lib/client.js` + `src/client/locales.ts`
+    if present) to render a 3-state approval card when `canAllowSession === true`:
+      - Passes `canAllowSession` and safe `grantPreview` through `answerApproval` / `PendingApproval` / `ApprovalPanel`;
+      - Uses dedicated `allowSession` copy (zh: 本次会话允许 / en: Allow for this session)
+        without altering upstream `allowAlways`;
+      - Hides the 3rd button when `canAllowSession` is false or omitted;
+      - Keeps default focus & Enter bound to `allowOnce`, Escape bound to `reject`,
+        preserving IME composition / repeat / double-click guards;
+      - Disables added animations under `html[data-motion="off"]`.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(f"Expected dsh-client-ui-approval client bundle missing: {client_js}")
+
+    js_patched = _apply_strict_marker_patch(
+        client_js,
+        marker=_M4_CLIENT_UI_APPROVAL_MARKER,
+        required_snippets=(
+            "allowSession:`本次会话允许`",
+            "allowSession:`Allow for this session`",
+            "onAllowSession",
+            "allow_session",
+            "canAllowSession",
+            "grantPreview",
+            'html[data-motion="off"]',
+        ),
+        replacements=[
+            (
+                "CSS motion-off and grantPreview style",
+                ".mna1RW_withSubject .mna1RW_actionRow{flex-wrap:wrap}`",
+                '.mna1RW_withSubject .mna1RW_actionRow{flex-wrap:wrap}.mna1RW_grantPreview{font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-subtle,rgba(127,127,127,.08));border-radius:6px;padding:4px 8px;word-break:break-all}html[data-motion="off"] .mna1RW_card,html[data-motion="off"] .mna1RW_card *{animation:none!important;transition:none!important}`',
+            ),
+            (
+                "ApprovalFlow props & allowOnce default focus",
+                "const{requestKey,title,description,subject,warning,allowLabel,canAnswer,onAllow,onReject,onAlways,t}=props;",
+                f"{_M4_CLIENT_UI_APPROVAL_MARKER}const{{requestKey,title,description,subject,warning,allowLabel,canAnswer,onAllow,onReject,onAlways,onAllowSession,grantPreview,t}}=props;const allowOnceRef=(0,react.useRef)(null);(0,react.useEffect)(()=>{{const el=allowOnceRef.current;if(el&&typeof el.focus===`function`&&(!document.activeElement||document.activeElement===document.body||el.closest(`[data-approval-key]`)?.contains(document.activeElement)))el.focus({{preventScroll:true}})}},[requestKey]);",
+            ),
+            (
+                "ApprovalFlow grantPreview & 3-state actionRow",
+                "detail!==null&&(0,react_jsx_runtime.jsx)(`div`,{className:ApprovalPanel_module_css_default.command,children:detail})]}),(0,react_jsx_runtime.jsxs)(`div`,{className:ApprovalPanel_module_css_default.actionRow,children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`outline`,className:ApprovalPanel_module_css_default.reject,disabled:answered,onClick:()=>{answer(onReject)},children:t(`reject`)}),(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:onAlways===void 0?`primary`:`outline`,disabled:answered,onClick:()=>{answer(onAllow)},children:allowLabel??t(`allowOnce`)}),onAlways!==void 0&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`primary`,disabled:answered,onClick:()=>{answer(onAlways)},children:t(`allowAlways`)})]})]})})}",
+                "grantPreview!==void 0&&typeof grantPreview.scopeLabel===`string`&&grantPreview.scopeLabel.length>0&&(0,react_jsx_runtime.jsx)(`div`,{className:`mna1RW_grantPreview`,\"data-approval-grant-preview\":`true`,\"data-grant-kind\":grantPreview.kind,\"data-grant-target-mode\":grantPreview.requestedMode,children:grantPreview.scopeLabel}),detail!==null&&(0,react_jsx_runtime.jsx)(`div`,{className:ApprovalPanel_module_css_default.command,children:detail})]}),(0,react_jsx_runtime.jsxs)(`div`,{className:ApprovalPanel_module_css_default.actionRow,children:[(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`outline`,className:ApprovalPanel_module_css_default.reject,\"data-approval-action\":`reject`,disabled:answered,onClick:()=>{answer(onReject)},children:t(`reject`)}),onAllowSession!==void 0&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`outline`,\"data-approval-action\":`allow-session`,disabled:answered,onClick:()=>{answer(onAllowSession)},children:t(`allowSession`)}),(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{ref:allowOnceRef,variant:onAlways===void 0?`primary`:`outline`,\"data-approval-action\":`allow-once`,disabled:answered,onClick:()=>{answer(onAllow)},children:allowLabel??t(`allowOnce`)}),onAlways!==void 0&&(0,react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.Button,{variant:`primary`,\"data-approval-action\":`allow-always`,disabled:answered,onClick:()=>{answer(onAlways)},children:t(`allowAlways`)})]})]})})}",
+            ),
+            (
+                "ApprovalPanel callback forwarding",
+                "onAllow:()=>approval.answer(`allowed-once`),onReject:()=>approval.answer(`rejected`)})",
+                "onAllow:()=>approval.answer(`allowed-once`),onReject:()=>approval.answer(`rejected`),...approval.canAllowSession===true?{onAllowSession:()=>approval.answer({decision:`allow_session`}),...approval.grantPreview!==void 0?{grantPreview:approval.grantPreview}:{}}:{}})",
+            ),
+            (
+                "PendingApproval fields",
+                "this.reason=request.reason;this.displayReason=request.displayReason;",
+                "this.reason=request.reason;this.displayReason=request.displayReason;this.canAllowSession=request.canAllowSession===true;this.grantPreview=request.grantPreview;",
+            ),
+            (
+                "locales allowSession",
+                "allowOnce:`允许一次`,allowAlways:`始终允许`};const en={waiting:`Waiting for approval`,\"detail.aria\":`Approval details`,escalation:`Tool {toolName} requests privileged execution`,reject:`Reject`,allow:`Allow`,allowOnce:`Allow once`,allowAlways:`Always allow`};const ja={\"waiting\":`承認待ち`,\"detail.aria\":`承認の詳細`,\"escalation\":`ツール {toolName} が特権実行を要求しています`,\"reject\":`拒否`,\"allow\":`許可`,\"allowOnce\":`1 回だけ許可`,\"allowAlways\":`常に許可`};const es={waiting:`Esperando aprobación`,\"detail.aria\":`Detalles de aprobación`,escalation:`La herramienta {toolName} solicita ejecución privilegiada`,reject:`Rechazar`,allow:`Permitir`,allowOnce:`permitir una vez`,allowAlways:`Permitir siempre`};const fr={waiting:`En attente d'approbation`,\"detail.aria\":`Détails de l'approbation`,escalation:`L'outil {toolName} demande une exécution privilégiée`,reject:`Rejeter`,allow:`Autoriser`,allowOnce:`Autoriser une fois`,allowAlways:`Toujours autoriser`};const de={waiting:`Warten auf Genehmigung`,\"detail.aria\":`Einzelheiten zur Genehmigung`,escalation:`Tool {toolName} fordert privilegierte Ausführung an`,reject:`Ablehnen`,allow:`Erlauben`,allowOnce:`Einmal zulassen`,allowAlways:`Immer zulassen`};const ru={waiting:`Ожидание одобрения`,\"detail.aria\":`Детали утверждения`,escalation:`Инструмент {toolName} запрашивает привилегированное выполнение`,reject:`Отклонить`,allow:`Разрешить`,allowOnce:`Разрешить один раз`,allowAlways:`Всегда разрешать`};const pt={waiting:`Aguardando aprovação`,\"detail.aria\":`Detalhes de aprovação`,escalation:`A ferramenta {toolName} solicita execução privilegiada`,reject:`Rejeitar`,allow:`Permitir`,allowOnce:`Permitir uma vez`,allowAlways:`Sempre permitir`};",
+                "allowOnce:`允许一次`,allowAlways:`始终允许`,allowSession:`本次会话允许`};const en={waiting:`Waiting for approval`,\"detail.aria\":`Approval details`,escalation:`Tool {toolName} requests privileged execution`,reject:`Reject`,allow:`Allow`,allowOnce:`Allow once`,allowAlways:`Always allow`,allowSession:`Allow for this session`};const ja={\"waiting\":`承認待ち`,\"detail.aria\":`承認の詳細`,\"escalation\":`ツール {toolName} が特権実行を要求しています`,\"reject\":`拒否`,\"allow\":`許可`,\"allowOnce\":`1 回だけ許可`,\"allowAlways\":`常に許可`,\"allowSession\":`このセッションで許可`};const es={waiting:`Esperando aprobación`,\"detail.aria\":`Detalles de aprobación`,escalation:`La herramienta {toolName} solicita ejecución privilegiada`,reject:`Rechazar`,allow:`Permitir`,allowOnce:`permitir una vez`,allowAlways:`Permitir siempre`,allowSession:`Permitir en esta sesión`};const fr={waiting:`En attente d'approbation`,\"detail.aria\":`Détails de l'approbation`,escalation:`L'outil {toolName} demande une exécution privilégiée`,reject:`Rejeter`,allow:`Autoriser`,allowOnce:`Autoriser une fois`,allowAlways:`Toujours autoriser`,allowSession:`Autoriser pour cette session`};const de={waiting:`Warten auf Genehmigung`,\"detail.aria\":`Einzelheiten zur Genehmigung`,escalation:`Tool {toolName} fordert privilegierte Ausführung an`,reject:`Ablehnen`,allow:`Erlauben`,allowOnce:`Einmal zulassen`,allowAlways:`Immer zulassen`,allowSession:`Für diese Sitzung zulassen`};const ru={waiting:`Ожидание одобрения`,\"detail.aria\":`Детали утверждения`,escalation:`Инструмент {toolName} запрашивает привилегированное выполнение`,reject:`Отклонить`,allow:`Разрешить`,allowOnce:`Разрешить один раз`,allowAlways:`Всегда разрешать`,allowSession:`Разрешить на эту сессию`};const pt={waiting:`Aguardando aprovação`,\"detail.aria\":`Detalhes de aprovação`,escalation:`A ferramenta {toolName} solicita execução privilegiada`,reject:`Rejeitar`,allow:`Permitir`,allowOnce:`Permitir uma vez`,allowAlways:`Sempre permitir`,allowSession:`Permitir nesta sessão`};",
+            ),
+            (
+                "answerApproval forward canAllowSession & grantPreview",
+                "...request.displayReason===void 0?{}:{displayReason:request.displayReason},...request.signal===void 0?{}:{signal:request.signal}})",
+                "...request.displayReason===void 0?{}:{displayReason:request.displayReason},...request.canAllowSession===true?{canAllowSession:true}:{},...request.grantPreview!==void 0?{grantPreview:request.grantPreview}:{},...request.signal===void 0?{}:{signal:request.signal}})",
+            ),
+        ],
+    )
+
+    src_locales = pkg_dir / "src" / "client" / "locales.ts"
+    src_patched = False
+    if src_locales.is_file():
+        src_patched = _apply_strict_marker_patch(
+            src_locales,
+            marker=_M4_CLIENT_UI_APPROVAL_MARKER,
+            required_snippets=("allowSession: '本次会话允许'", "allowSession: 'Allow for this session'"),
+            replacements=[
+                (
+                    "src locales zh",
+                    "  allowOnce: '允许一次',\n  allowAlways: '始终允许',\n} satisfies Record<string, string>",
+                    f"  {_M4_CLIENT_UI_APPROVAL_MARKER}\n  allowOnce: '允许一次',\n  allowAlways: '始终允许',\n  allowSession: '本次会话允许',\n}} satisfies Record<string, string>",
+                ),
+                (
+                    "src locales en",
+                    "  allowOnce: 'Allow once',\n  allowAlways: 'Always allow',\n} satisfies Record<ApprovalKey, string>",
+                    "  allowOnce: 'Allow once',\n  allowAlways: 'Always allow',\n  allowSession: 'Allow for this session',\n} satisfies Record<ApprovalKey, string>",
+                ),
+                (
+                    "src locales ja",
+                    "  'allowOnce': '1 回だけ許可',\n  'allowAlways': '常に許可',\n}",
+                    "  'allowOnce': '1 回だけ許可',\n  'allowAlways': '常に許可',\n  'allowSession': 'このセッションで許可',\n}",
+                ),
+                (
+                    "src locales es",
+                    "  allowOnce: 'permitir una vez',\n  allowAlways: 'Permitir siempre',\n}",
+                    "  allowOnce: 'permitir una vez',\n  allowAlways: 'Permitir siempre',\n  allowSession: 'Permitir en esta sesión',\n}",
+                ),
+                (
+                    "src locales fr",
+                    "  allowOnce: 'Autoriser une fois',\n  allowAlways: 'Toujours autoriser',\n}",
+                    "  allowOnce: 'Autoriser une fois',\n  allowAlways: 'Toujours autoriser',\n  allowSession: 'Autoriser pour cette session',\n}",
+                ),
+                (
+                    "src locales de",
+                    "  allowOnce: 'Einmal zulassen',\n  allowAlways: 'Immer zulassen',\n}",
+                    "  allowOnce: 'Einmal zulassen',\n  allowAlways: 'Immer zulassen',\n  allowSession: 'Für diese Sitzung zulassen',\n}",
+                ),
+                (
+                    "src locales ru",
+                    "  allowOnce: 'Разрешить один раз',\n  allowAlways: 'Всегда разрешать',\n}",
+                    "  allowOnce: 'Разрешить один раз',\n  allowAlways: 'Всегда разрешать',\n  allowSession: 'Разрешить на эту сессию',\n}",
+                ),
+                (
+                    "src locales pt",
+                    "  allowOnce: 'Permitir uma vez',\n  allowAlways: 'Sempre permitir',\n}",
+                    "  allowOnce: 'Permitir uma vez',\n  allowAlways: 'Sempre permitir',\n  allowSession: 'Permitir nesta sessão',\n}",
+                ),
+            ],
+        )
+
+    return {"clientJsPatched": js_patched, "srcTsPatched": src_patched}

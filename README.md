@@ -1,6 +1,12 @@
-# DSH Sora (`v0.2.4`)
+# DSH Sora (`v0.2.5-rc`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
+
+## Changes in v0.2.5-rc
+
+- **Runtime Permission Engine — Explicit Session Grants (`@dsh-sora/dsh-session-grants`)**: Adds pure in-memory (`WeakMap<Session, SessionGrantState>`) "Allow for this session" (`本次会话允许`) approval scoped strictly by host-computed canonical keys (direct parent directory for `write`/`edit` with pinned-dir `(dev, ino)` & Go `os.OpenRoot` / POSIX `O_NOFOLLOW` TOCTOU defense; conservative finite-lexer allowlist for read-only Bash/PowerShell commands), while preserving zero-intervention native `danger-full-access`, full `Sandboxed Auto` classifier & danger/write-scope checks, strict 4-value `ApprovalOutcome` & clean V4 audit logs, and disabling implicit `sessionMemory` across configs and runtime.
+- **3-State Approval Card & Composer Footer Grant Manager**: Extends `@deepseek-ai/dsh-client-ui-approval` with dedicated `allowSession` bilingual copy (keeping Enter/default focus on `Allow once` and Escape on `Reject`, hiding the 3rd button when ineligible) and mounts a real-time multi-tab synced `会话授权 n` popover in `conversation.input.left` backed by 3 fail-closed Owner-authenticated, Peer-CSRF & CAS-protected exact HTTP endpoints.
+- **Enforced Assembly & Release Hygiene**: Enforces `@dsh-sora/dsh-session-grants` in `cordis.base-clean.yml` and `PROTECTED_PLUGINS`, upgrades all 6 built-in `@dsh-sora/*` plugins and bundle defaults to `0.2.5-rc`, and splits macOS `Info.plist` release display (`0.2.5-rc`) from Apple-compliant numeric `CFBundleShortVersionString` (`0.2.5`) and `CFBundleVersion`.
 
 ## Changes in v0.2.4
 

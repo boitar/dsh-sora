@@ -104,3 +104,11 @@
 # Pruned from lean main runtime (available in optional office-addon package)
 - id: skill-office
   disabled: true
+
+# ── 8. Enforced in-memory session-grants runtime service ─────────────────────
+# Mounted in the immutable enforced layer so runtime permission-grant security
+# hooks and owner-authenticated revocation APIs cannot be disabled via profile edits.
+- insert:
+    - id: dsh-sora-session-grants
+      name: '@dsh-sora/dsh-session-grants'
+      config: {}

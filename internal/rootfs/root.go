@@ -14,6 +14,10 @@ const (
 	CodeSymlinkRejected = "SYMLINK_REJECTED"
 	// CodeTOCTOUDetected indicates a directory or file identity drifted mid-operation.
 	CodeTOCTOUDetected = "TOCTOU_DETECTED"
+	// CodeAlreadyExists indicates createIfAbsent refused to overwrite an existing entry.
+	CodeAlreadyExists = "ALREADY_EXISTS"
+	// CodeStaleVersion indicates an expectedVersion CAS check failed.
+	CodeStaleVersion = "STALE_VERSION"
 	// CodeInvalidPath indicates a malformed or disallowed path or segment.
 	CodeInvalidPath = "INVALID_PATH"
 	// CodeFileTooLarge indicates a read or write exceeded its strict byte cap.

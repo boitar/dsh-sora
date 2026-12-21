@@ -72,6 +72,11 @@
           "name": "@dsh-sora/dsh-prompt-stash",
           "path": "plugins/prompt-stash",
           "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-session-grants",
+          "path": "plugins/session-grants",
+          "license": "MIT"
         }
       ],
       "communityPlugins": []
@@ -105,6 +110,11 @@
         {
           "name": "@dsh-sora/dsh-prompt-stash",
           "path": "plugins/prompt-stash",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-session-grants",
+          "path": "plugins/session-grants",
           "license": "MIT"
         }
       ],

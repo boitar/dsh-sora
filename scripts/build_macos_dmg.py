@@ -38,24 +38,70 @@ def slugify_app_name(app_name: str) -> str:
     return slug or "DSH-Sora"
 
 
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+_APPLE_NUMERIC_VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,2}$")
+
+
+def normalize_apple_bundle_versions(
+    version: str,
+    build_version: str | None = None,
+) -> tuple[str, str, str]:
+    """
+    Split a product release version (e.g. ``"0.2.5-rc"`` or ``"0.2.5"``) into:
+      1. ``release_version``: display/release version string (e.g. ``"0.2.5-rc"``)
+      2. ``short_version``: Apple-compliant numeric ``CFBundleShortVersionString`` (``"0.2.5"``)
+      3. ``bundle_version``: strictly numeric ``CFBundleVersion`` build number
+         (e.g. ``"20500"`` for ``0.2.5-rc``, ``"20501"`` for ``0.2.5-rc.1``,
+         ``"20599"`` for final ``0.2.5``) unless explicitly overridden.
+    """
+    release = version.strip()
+    match = _SEMVER_RE.fullmatch(release)
+    if not match:
+        raise ValueError(f"Unsupported macOS bundle version format: {version!r}")
+    major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+    prerelease = match.group(4)
+    short_version = f"{major}.{minor}.{patch}"
+
+    if build_version is not None:
+        cleaned_build = build_version.strip()
+        if not _APPLE_NUMERIC_VERSION_RE.fullmatch(cleaned_build):
+            raise ValueError(f"CFBundleVersion must be 1-3 period-separated integers: {build_version!r}")
+        return release, short_version, cleaned_build
+
+    if prerelease is None:
+        rc_offset = 99
+    else:
+        rc_match = re.search(r"(\d+)$", prerelease)
+        rc_offset = min(98, int(rc_match.group(1))) if rc_match else 0
+    numeric_build = str(major * 1_000_000 + minor * 10_000 + patch * 100 + rc_offset)
+    return release, short_version, numeric_build
+
+
 def render_info_plist(
     *,
     app_name: str,
     app_id: str,
     executable_name: str,
-    version: str = "0.2.4",
+    version: str = "0.2.5-rc",
+    build_version: str | None = None,
 ) -> bytes:
+    release_version, short_version, bundle_version = normalize_apple_bundle_versions(
+        version,
+        build_version=build_version,
+    )
     plist_data = {
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": app_name,
         "CFBundleExecutable": executable_name,
+        "CFBundleGetInfoString": f"{app_name} {release_version}",
         "CFBundleIconFile": "AppIcon",
         "CFBundleIdentifier": app_id,
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleName": app_name,
         "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": version,
-        "CFBundleVersion": version,
+        "CFBundleShortVersionString": short_version,
+        "CFBundleVersion": bundle_version,
+        "DSHSoraReleaseVersion": release_version,
         "LSArchitecturePriority": ["arm64"],
         "LSMinimumSystemVersion": "13.0",
         "NSHighResolutionCapable": True,
