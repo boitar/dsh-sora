@@ -368,21 +368,24 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-slot="conversation.input.permission"]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-composer-card]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('overflow: visible'))
-    // Only the macOS duplicate brand logoRow may use display: none — native DSH Composer controls are never hidden
+    // Only the macOS duplicate brand mark/name inside .hHd-Xa_logoRow may use display: none —
+    // the .hHd-Xa_logoRow container (holding the sidebar toggle) and native DSH Composer controls are never hidden
     const cssWithoutComments = MINIMAL_SHELL_CSS.replace(/\/\*[\s\S]*?\*\//g, '')
     const displayNoneMatches = [...cssWithoutComments.matchAll(/([^{}]+)\{([^{}]*display\s*:\s*none[^{}]*)\}/g)]
-    assert.equal(displayNoneMatches.length, 1, 'Only macOS .hHd-Xa_logoRow may use display: none in MINIMAL_SHELL_CSS')
+    assert.equal(displayNoneMatches.length, 1, 'Only macOS .hHd-Xa_logoRow .hHd-Xa_brand may use display: none in MINIMAL_SHELL_CSS')
     assert.equal(
       displayNoneMatches[0][1].trim(),
-      'html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow',
+      'html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow .hHd-Xa_brand',
       'Unexpected display: none target in MINIMAL_SHELL_CSS',
     )
-    // Header blank border cleanup & platform-gated frameless titlebar rules
+    // Header blank border cleanup & platform-gated frameless titlebar rules (zero data-platform dependency)
+    assert.ok(!cssWithoutComments.includes('data-platform'), 'MINIMAL_SHELL_CSS must not depend on Electron data-platform')
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme] header[data-window-drag]:not([class*="headerBlank"])'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] .pI_x6G_frame[data-rightbar-collapsed] header[data-window-drag]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] [data-dockkit-strip]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] header.wSkVaW_headerBlank'))
-    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] .hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_logoRow'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"]:not([data-fullscreen]) .hHd-Xa_root.hHd-Xa_collapsed'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] .pI_x6G_leadingSeat'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root'))
     // Old 740px / +28px overrides removed

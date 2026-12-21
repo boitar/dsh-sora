@@ -692,37 +692,57 @@ html[data-sora-win-titlebar="true"][data-fullscreen] .pI_x6G_frame[data-rightbar
   padding-right: 16px;
 }
 
-/* macOS native hidden title bar (strictly gated by data-sora-mac-titlebar) */
-html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow {
+/* macOS native hidden title bar (strictly gated by data-sora-mac-titlebar; never relies on Electron data-platform) */
+html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow .hHd-Xa_brand {
   display: none !important;
 }
 
-html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip {
+html[data-sora-mac-titlebar="true"] .hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_logoRow {
   height: max(44px, var(--mygo-titlebar-height, 44px));
   min-height: max(44px, var(--mygo-titlebar-height, 44px));
   margin: -6px calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) 4px;
-  padding: 0 12px;
+  padding: 0 12px 0 calc(var(--mygo-titlebar-inset-left, 70px) + 8px);
   align-items: center;
+  justify-content: flex-end;
   --app-region: drag;
   -webkit-app-region: drag;
 }
 
-html[data-sora-mac-titlebar="true"] .hHd-Xa_root.hHd-Xa_collapsed {
-  padding-top: 6px;
-}
-
-html[data-sora-mac-titlebar="true"] .hHd-Xa_root.hHd-Xa_collapsed .hHd-Xa_topStrip {
-  justify-content: flex-start;
-  padding-left: calc(var(--mygo-titlebar-inset-left, 0px) + 12px);
-}
-
-html[data-sora-mac-titlebar="true"][data-fullscreen] .hHd-Xa_root.hHd-Xa_collapsed .hHd-Xa_topStrip {
+html[data-sora-mac-titlebar="true"][data-fullscreen] .hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_logoRow {
   padding-left: 12px;
+}
+
+/* Collapsed 56px narrow icon rail on macOS (non-Electron mode): reserve a transparent
+   draggable top strip so rail icons start cleanly below native traffic lights;
+   automatically collapses back in native fullscreen. */
+html[data-sora-mac-titlebar="true"]:not([data-fullscreen]) .hHd-Xa_root.hHd-Xa_collapsed {
+  position: relative;
+  padding-top: max(44px, var(--mygo-titlebar-height, 44px));
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-fullscreen]) .hHd-Xa_root.hHd-Xa_collapsed::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: max(44px, var(--mygo-titlebar-height, 44px));
+  background: transparent;
+  --app-region: drag;
+  -webkit-app-region: drag;
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-fullscreen]) .pI_x6G_frame[data-sidebar-collapsed]:not([data-sidebar-drawer]) {
+  --dsh-frame-leading-clearance: max(0px, calc(var(--mygo-titlebar-inset-left, 70px) - 56px + 16px));
+}
+
+html[data-sora-mac-titlebar="true"]:not([data-fullscreen]) .pI_x6G_frame[data-sidebar-drawer] {
+  --dsh-frame-leading-clearance: calc(var(--mygo-titlebar-inset-left, 70px) + 48px);
 }
 
 html[data-sora-mac-titlebar="true"] .pI_x6G_leadingSeat,
 html[data-sora-mac-titlebar="true"] .pI_x6G_frame[data-sidebar-drawer] .pI_x6G_leadingSeat {
-  left: calc(var(--mygo-titlebar-inset-left, 0px) + 12px);
+  left: calc(var(--mygo-titlebar-inset-left, 70px) + 12px);
   top: calc((max(44px, var(--mygo-titlebar-height, 44px)) - 28px) / 2);
   --app-region: no-drag;
   -webkit-app-region: no-drag;
@@ -734,7 +754,7 @@ html[data-sora-mac-titlebar="true"][data-fullscreen] .pI_x6G_frame[data-sidebar-
 }
 
 html[data-sora-mac-titlebar="true"] [data-window-drag],
-html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip,
+html[data-sora-mac-titlebar="true"] .hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_logoRow,
 html[data-sora-mac-titlebar="true"] [data-dockkit-strip],
 html[data-sora-mac-titlebar="true"] .pI_x6G_mainPanel[data-global-panel] {
   --app-region: drag;
@@ -768,9 +788,9 @@ html[data-sora-mac-titlebar="true"] [data-window-drag] textarea,
 html[data-sora-mac-titlebar="true"] [data-window-drag] [role="button"],
 html[data-sora-mac-titlebar="true"] [data-window-drag] [role="tab"],
 html[data-sora-mac-titlebar="true"] [data-window-drag] [role="menuitem"],
-html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip button,
-html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip a,
-html[data-sora-mac-titlebar="true"] .hHd-Xa_topStrip [role="button"],
+html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow button,
+html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow a,
+html[data-sora-mac-titlebar="true"] .hHd-Xa_logoRow [role="button"],
 html[data-sora-mac-titlebar="true"] [data-dockkit-strip] button,
 html[data-sora-mac-titlebar="true"] [data-dockkit-strip] a,
 html[data-sora-mac-titlebar="true"] [data-dockkit-strip] input,

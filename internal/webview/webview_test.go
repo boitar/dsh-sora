@@ -115,7 +115,6 @@ func TestBuildWindowOptionsCrossPlatform(t *testing.T) {
 		}
 		script := opts.Page.PreloadScript
 		for _, want := range []string{
-			"d.dataset.platform='win32'",
 			"d.dataset.soraWinTitlebar='true'",
 			"DOMContentLoaded",
 			"window.mygo.on('mygo:title-bar'",
@@ -126,8 +125,10 @@ func TestBuildWindowOptionsCrossPlatform(t *testing.T) {
 				t.Errorf("windows preload script missing %q:\n%s", want, script)
 			}
 		}
-		if strings.Contains(script, "soraMacTitlebar") {
-			t.Errorf("windows preload script must not set soraMacTitlebar")
+		for _, forbidden := range []string{"soraMacTitlebar", "dataset.platform", "data-platform"} {
+			if strings.Contains(script, forbidden) {
+				t.Errorf("windows preload script must not contain %q:\n%s", forbidden, script)
+			}
 		}
 	})
 
@@ -147,8 +148,8 @@ func TestBuildWindowOptionsCrossPlatform(t *testing.T) {
 		}
 		script := opts.Page.PreloadScript
 		for _, want := range []string{
-			"d.dataset.platform='darwin'",
 			"d.dataset.soraMacTitlebar='true'",
+			"DOMContentLoaded",
 			"window.mygo.on('mygo:title-bar'",
 			"insetLeft===0&&height===0",
 			"toggleAttribute('data-fullscreen'",
@@ -157,8 +158,10 @@ func TestBuildWindowOptionsCrossPlatform(t *testing.T) {
 				t.Errorf("darwin preload script missing %q:\n%s", want, script)
 			}
 		}
-		if strings.Contains(script, "soraWinTitlebar") {
-			t.Errorf("darwin preload script must not set soraWinTitlebar")
+		for _, forbidden := range []string{"soraWinTitlebar", "dataset.platform", "data-platform"} {
+			if strings.Contains(script, forbidden) {
+				t.Errorf("darwin preload script must not contain %q:\n%s", forbidden, script)
+			}
 		}
 	})
 

@@ -242,7 +242,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         if (url.pathname === '/harness.html') {
           const isMacInit = url.searchParams.get('platform') === 'darwin'
           const htmlAttrs = isMacInit
-            ? 'lang="zh-CN" data-platform="darwin" data-sora-mac-titlebar="true" data-dsh-theme="light-default" style="--mygo-titlebar-inset-left: 78px; --mygo-titlebar-height: 44px;"'
+            ? 'lang="zh-CN" data-sora-mac-titlebar="true" data-dsh-theme="light-default" style="--mygo-titlebar-inset-left: 78px; --mygo-titlebar-height: 44px;"'
             : 'lang="zh-CN"'
           res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
           res.end(`<!doctype html>
@@ -1543,10 +1543,10 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       await page.evaluate(() => window.__REAL_M2__.setHeroBlank(false))
       await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
 
-      // Windows frameless hidden title bar (`data-sora-win-titlebar="true"`) verification
+      // Windows frameless hidden title bar (`data-sora-win-titlebar="true"`, strictly without `data-platform`) verification
       const winCollapsedCheck = await page.evaluate(() => {
         const root = document.documentElement
-        root.dataset.platform = 'win32'
+        delete root.dataset.platform
         root.dataset.soraWinTitlebar = 'true'
         root.style.setProperty('--mygo-titlebar-inset-right', '138px')
         root.style.setProperty('--mygo-titlebar-height', '48px')
@@ -1555,6 +1555,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         const panels = document.querySelector('.dsh-hdr-panels')
         const afterCs = getComputedStyle(panels, '::after')
         return {
+          hasDataPlatform: root.hasAttribute('data-platform'),
           hdrPadRight: getComputedStyle(hdr).paddingRight,
           hdrRegion: getComputedStyle(hdr).getPropertyValue('--app-region').trim(),
           btnRegion: getComputedStyle(btn).getPropertyValue('--app-region').trim(),
@@ -1563,6 +1564,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           afterHeight: afterCs.height,
         }
       })
+      assert.equal(winCollapsedCheck.hasDataPlatform, false, 'Windows mygo shell must never set data-platform')
       assert.equal(winCollapsedCheck.hdrPadRight, '154px', 'Windows collapsed rightbar header must clear 138px + 16px')
       assert.equal(winCollapsedCheck.hdrRegion, 'drag')
       assert.equal(winCollapsedCheck.btnRegion, 'no-drag')
@@ -1771,7 +1773,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         window.__MAC_CTX__ = ctx
       })
 
-      await macPage.waitForSelector('.hHd-Xa_topStrip')
+      await macPage.waitForSelector('.hHd-Xa_logoRow [data-sidebar-toggle]')
       const macCheck = await macPage.evaluate(() => {
         const isOpaque = (cssColor) => {
           const m = String(cssColor).match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/)
@@ -1779,17 +1781,25 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           return m[4] === undefined ? true : Number(m[4]) === 1
         }
         const logoRow = document.querySelector('.hHd-Xa_logoRow')
+        const brandEl = logoRow?.querySelector('.hHd-Xa_brand')
         const topStrip = document.querySelector('.hHd-Xa_topStrip')
-        const toggleBtn = topStrip?.querySelector('button')
+        const toggleBtn = logoRow?.querySelector('[data-sidebar-toggle]')
+        const toggleRect = toggleBtn?.getBoundingClientRect()
         const frame = document.querySelector('.pI_x6G_frame')
         const sidebarCol = document.querySelector('.pI_x6G_sidebarCol')
         const sidebarRoot = document.querySelector('.hHd-Xa_root')
         const newSessionBtn = document.querySelector('.hHd-Xa_newSession')
         const blankHeader = document.querySelector('header.wSkVaW_headerBlank')
         return {
+          hasDataPlatform: document.documentElement.hasAttribute('data-platform'),
+          hasTopStrip: Boolean(topStrip),
           logoRowDisplay: getComputedStyle(logoRow).display,
-          topStripHeight: Math.round(topStrip.getBoundingClientRect().height),
-          topStripRegion: getComputedStyle(topStrip).getPropertyValue('--app-region').trim(),
+          logoRowHeight: Math.round(logoRow.getBoundingClientRect().height),
+          logoRowPadLeft: getComputedStyle(logoRow).paddingLeft,
+          logoRowRegion: getComputedStyle(logoRow).getPropertyValue('--app-region').trim(),
+          brandDisplay: brandEl ? getComputedStyle(brandEl).display : 'missing',
+          toggleVisible: Boolean(toggleRect && toggleRect.width > 0 && toggleRect.height > 0),
+          toggleLeft: toggleRect ? Math.round(toggleRect.left) : -1,
           toggleRegion: toggleBtn ? getComputedStyle(toggleBtn).getPropertyValue('--app-region').trim() : '',
           htmlOpaque: isOpaque(getComputedStyle(document.documentElement).backgroundColor),
           bodyOpaque: isOpaque(getComputedStyle(document.body).backgroundColor),
@@ -1802,9 +1812,15 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           blankHeaderRegion: getComputedStyle(blankHeader).getPropertyValue('--app-region').trim(),
         }
       })
-      assert.equal(macCheck.logoRowDisplay, 'none', 'macOS must hide duplicate .hHd-Xa_logoRow')
-      assert.equal(macCheck.topStripHeight, 44, 'macOS .hHd-Xa_topStrip must be compact 44px single row')
-      assert.equal(macCheck.topStripRegion, 'drag')
+      assert.equal(macCheck.hasDataPlatform, false, 'macOS mygo shell must never set data-platform')
+      assert.equal(macCheck.hasTopStrip, false, 'non-Electron macOS sidebar renders .hHd-Xa_logoRow instead of Electron .hHd-Xa_topStrip')
+      assert.notEqual(macCheck.logoRowDisplay, 'none', 'macOS must keep .hHd-Xa_logoRow container visible for sidebar toggle')
+      assert.equal(macCheck.logoRowHeight, 44, 'macOS expanded .hHd-Xa_logoRow must be compact 44px single row')
+      assert.equal(macCheck.logoRowPadLeft, '86px', 'macOS expanded .hHd-Xa_logoRow must clear traffic lights (78px + 8px)')
+      assert.equal(macCheck.logoRowRegion, 'drag')
+      assert.equal(macCheck.brandDisplay, 'none', 'macOS must hide duplicate .hHd-Xa_brand inside .hHd-Xa_logoRow')
+      assert.equal(macCheck.toggleVisible, true, 'macOS sidebar collapse toggle must remain visible')
+      assert.ok(macCheck.toggleLeft >= 78, `macOS sidebar collapse toggle left=${macCheck.toggleLeft}px must not overlap traffic lights`)
       assert.equal(macCheck.toggleRegion, 'no-drag')
       assert.equal(macCheck.htmlOpaque, true, 'macOS html background must be opaque solid skin color')
       assert.equal(macCheck.bodyOpaque, true, 'macOS body background must be opaque solid skin color')
@@ -1816,8 +1832,48 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.equal(macCheck.blankHeaderBorderBottom, '0px')
       assert.equal(macCheck.blankHeaderRegion, 'drag')
 
-      // Collapse sidebar in macOS mode -> .pI_x6G_leadingSeat clears traffic lights (78 + 12 = 90px) & resets to 12px in fullscreen
-      await macPage.evaluate(() => window.__MAC_CTX__.get('layout').toggleSidebar())
+      // Collapse sidebar in macOS non-Electron mode -> 56px narrow rail clears traffic lights (>= 44px top)
+      // and automatically restores standard padding in native fullscreen
+      await macPage.click('.hHd-Xa_logoRow [data-sidebar-toggle]')
+      await macPage.waitForSelector('.hHd-Xa_root.hHd-Xa_collapsed')
+      const macRailCheck = await macPage.evaluate(() => {
+        const rootEl = document.querySelector('.hHd-Xa_root.hHd-Xa_collapsed')
+        const colEl = document.querySelector('.pI_x6G_sidebarCol')
+        const toggleBtn = rootEl?.querySelector('[data-sidebar-toggle]')
+        const beforeCs = getComputedStyle(rootEl, '::before')
+        const normal = {
+          colWidth: Math.round(colEl.getBoundingClientRect().width),
+          railPadTop: getComputedStyle(rootEl).paddingTop,
+          toggleTop: Math.round(toggleBtn.getBoundingClientRect().top),
+          toggleRegion: getComputedStyle(toggleBtn).getPropertyValue('--app-region').trim(),
+          beforeHeight: beforeCs.height,
+          beforeRegion: beforeCs.getPropertyValue('--app-region').trim(),
+        }
+        document.documentElement.toggleAttribute('data-fullscreen', true)
+        document.documentElement.style.setProperty('--mygo-titlebar-inset-left', '0px')
+        document.documentElement.style.setProperty('--mygo-titlebar-height', '0px')
+        const fullscreen = {
+          railPadTop: getComputedStyle(rootEl).paddingTop,
+          beforeContent: getComputedStyle(rootEl, '::before').content,
+        }
+        return { normal, fullscreen }
+      })
+      assert.equal(macRailCheck.normal.colWidth, 56, 'non-Electron macOS collapsed sidebar must render 56px icon rail')
+      assert.equal(macRailCheck.normal.railPadTop, '44px', 'macOS collapsed 56px rail must reserve 44px top clearance')
+      assert.ok(macRailCheck.normal.toggleTop >= 44, `macOS collapsed rail top icon top=${macRailCheck.normal.toggleTop}px must stay below 44px traffic-light zone`)
+      assert.equal(macRailCheck.normal.toggleRegion, 'no-drag')
+      assert.equal(macRailCheck.normal.beforeHeight, '44px')
+      assert.equal(macRailCheck.normal.beforeRegion, 'drag')
+      assert.equal(macRailCheck.fullscreen.railPadTop, '18px', 'macOS fullscreen collapsed rail must remove extra 44px top clearance')
+      assert.equal(macRailCheck.fullscreen.beforeContent, 'none', 'macOS fullscreen collapsed rail must remove top drag strip')
+
+      // Narrow drawer mode (< 768px) -> .pI_x6G_leadingSeat clears traffic lights (78 + 12 = 90px) & resets to 12px in fullscreen
+      await macPage.evaluate(() => {
+        document.documentElement.toggleAttribute('data-fullscreen', false)
+        document.documentElement.style.setProperty('--mygo-titlebar-inset-left', '78px')
+        document.documentElement.style.setProperty('--mygo-titlebar-height', '44px')
+      })
+      await macPage.setViewportSize({ width: 700, height: 800 })
       await macPage.waitForSelector('.pI_x6G_leadingSeat')
       const macLeadingCheck = await macPage.evaluate(() => {
         const seat = document.querySelector('.pI_x6G_leadingSeat')
@@ -1834,7 +1890,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         }
         return { normal, fullscreen }
       })
-      assert.equal(macLeadingCheck.normal.left, '90px', 'macOS collapsed .pI_x6G_leadingSeat must clear traffic lights (78px + 12px)')
+      assert.equal(macLeadingCheck.normal.left, '90px', 'macOS drawer .pI_x6G_leadingSeat must clear traffic lights (78px + 12px)')
       assert.equal(macLeadingCheck.normal.top, '8px', 'macOS .pI_x6G_leadingSeat must center vertically in 44px strip')
       assert.equal(macLeadingCheck.normal.region, 'no-drag')
       assert.equal(macLeadingCheck.fullscreen.left, '12px', 'macOS fullscreen .pI_x6G_leadingSeat must flush back to 12px')

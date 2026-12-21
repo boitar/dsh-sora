@@ -179,8 +179,14 @@ type RunOptions struct {
 }
 
 // buildTitleBarPreloadScript returns the AtDocumentStart script that marks the
-// desktop shell platform attributes synchronously on the first frame and keeps
+// desktop shell titlebar attributes synchronously on the first frame and keeps
 // `data-fullscreen` aligned with mygo's `mygo:title-bar` geometry events.
+//
+// IMPORTANT: Never assign `document.documentElement.dataset.platform` (or any
+// `data-platform` attribute) here. Upstream `@deepseek-ai/dsh-client-shortcuts`
+// treats any defined `dataset.platform` as an Electron desktop shell and throws
+// `Error: Desktop keyboard bridge unavailable` during web boot when Electron's
+// `window.dshDesktop.keyboard` preload bridge is absent.
 func buildTitleBarPreloadScript(goos string) string {
 	switch goos {
 	case "windows":
@@ -188,7 +194,6 @@ func buildTitleBarPreloadScript(goos string) string {
 			`function applyRoot(){` +
 			`var d=document.documentElement;` +
 			`if(!d)return null;` +
-			`d.dataset.platform='win32';` +
 			`d.dataset.soraWinTitlebar='true';` +
 			`return d;` +
 			`}` +
@@ -210,7 +215,6 @@ func buildTitleBarPreloadScript(goos string) string {
 			`function applyRoot(){` +
 			`var d=document.documentElement;` +
 			`if(!d)return null;` +
-			`d.dataset.platform='darwin';` +
 			`d.dataset.soraMacTitlebar='true';` +
 			`return d;` +
 			`}` +
