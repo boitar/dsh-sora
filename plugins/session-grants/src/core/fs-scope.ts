@@ -445,22 +445,39 @@ export async function isPathStrictlyInsideCwd(
 
   // Check lexical containment first
   const normResolved = normalizeCanonicalDirKey(resolved, platform)
-  if (normResolved !== normCwd) {
-    const prefix = normCwd.endsWith('/') || normCwd.endsWith('\\')
-      ? normCwd
-      : `${normCwd}${platform === 'win32' ? '\\' : '/'}`
-    if (!normResolved.startsWith(prefix)) return false
+  const cwdPrefix = normCwd.endsWith('/') || normCwd.endsWith('\\')
+    ? normCwd
+    : `${normCwd}${platform === 'win32' ? '\\' : '/'}`
+  if (normResolved !== normCwd && !normResolved.startsWith(cwdPrefix)) {
+    return false
   }
 
-  // Realpath containment check (rejects symlinks inside cwd pointing outside cwd!)
+  // Top-down symlink rejection inside cwd: reject ANY symlink segment under cwd
+  // (even one currently pointing inside cwd) so a granted command cannot be
+  // redirected outside cwd via subsequent symlink retargeting.
+  const relFromCwd = api.relative(cwdCanonical, resolved)
+  if (relFromCwd && relFromCwd !== '.') {
+    const segments = relFromCwd.split(/[\\/]+/).filter((s) => s.length > 0 && s !== '.')
+    let walkCursor = cwdCanonical
+    for (const seg of segments) {
+      if (seg === '..') return false
+      walkCursor = api.join(walkCursor, seg)
+      try {
+        const segLstat = await lstat(walkCursor, { bigint: true })
+        if (segLstat.isSymbolicLink()) return false
+      } catch (segErr) {
+        if (isMissingErrno(segErr)) break
+        return false
+      }
+    }
+  }
+
+  // Realpath containment check (double-confirms resolved target remains inside cwd)
   try {
     const realTarget = await realpathNative(resolved)
     const normReal = normalizeCanonicalDirKey(realTarget, platform)
     if (normReal === normCwd) return true
-    const prefix = normCwd.endsWith('/') || normCwd.endsWith('\\')
-      ? normCwd
-      : `${normCwd}${platform === 'win32' ? '\\' : '/'}`
-    return normReal.startsWith(prefix)
+    return normReal.startsWith(cwdPrefix)
   } catch (error) {
     if (!isMissingErrno(error)) return false
     // Missing target: check if it's a dangling symlink, and verify nearest existing ancestor is inside cwd
@@ -475,10 +492,7 @@ export async function isPathStrictlyInsideCwd(
         const realAnc = await realpathNative(cursor)
         const normAnc = normalizeCanonicalDirKey(realAnc, platform)
         if (normAnc === normCwd) return true
-        const prefix = normCwd.endsWith('/') || normCwd.endsWith('\\')
-          ? normCwd
-          : `${normCwd}${platform === 'win32' ? '\\' : '/'}`
-        return normAnc.startsWith(prefix)
+        return normAnc.startsWith(cwdPrefix)
       } catch (ancErr) {
         if (!isMissingErrno(ancErr)) return false
         const parent = api.dirname(cursor)
