@@ -1,0 +1,38 @@
+{
+  "name": "@dsh-sora/dsh-session-grants",
+  "version": "0.2.4",
+  "description": "In-memory per-session explicit permission grants engine and composer status UI for DSH Sora.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./src": "./src/index.ts",
+    "./state": "./lib/core/state.js",
+    "./grant-spec": "./lib/core/grant-spec.js",
+    "./fs-scope": "./lib/core/fs-scope.js",
+    "./shell-scope": "./lib/core/shell-scope.js",
+    "./http": "./lib/core/http.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-approval",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.mjs"
+  }
+}
