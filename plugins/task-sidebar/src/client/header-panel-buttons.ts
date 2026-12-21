@@ -431,6 +431,12 @@ const HEADER_PANELS_CSS = `
   pointer-events: none;
 }
 /* Group bottom-bar toggle (⬓) beside right-sidebar toggle (◨) with a restrained hairline divider */
+.wSkVaW_headerUtilities [data-dsh-ctx-entry] {
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.wSkVaW_headerUtilities [data-dsh-ctx-entry]:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary, #18181b);
+}
 .wSkVaW_headerUtilities [data-dsh-bottom-toggle] {
   position: relative;
   border-radius: var(--dsw-radius-sm, 6px);
