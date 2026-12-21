@@ -839,16 +839,72 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           )
         }
 
-        // Register a mock BetterSidebar bottom-bar toggle (`⬓`, order: 20) in `conversation.session.header.utilities`
-        // to verify peaceful coexistence alongside our 4 quick panel buttons (order: 10) + native ExpandButton (`◨`) in `corner`!
+        // Register mock utilities mirroring standard runtime order:
+        //   order 5:   HeaderPanelButtons ([context, artifact, memory, prompt-stash])
+        //   order 20:  dsh-better-sidebar:context-diagnostics
+        //   order 500: dsh-sora:session-header-more (⋯)
+        //   order 990: dsh-better-sidebar:bottom-toggle (⬓) — immediately left of native corner ExpandButton (◨)!
         slots.inject('conversation.session.header.utilities', () =>
           slots.register(
-            { name: 'conversation.session.header.utilities', id: 'mock-better-sidebar', order: 20 },
+            { name: 'conversation.session.header.utilities', id: 'mock-context-diagnostics', order: 20 },
             () =>
               React.createElement(
                 'button',
-                { type: 'button', 'data-mock-bottom-bar-toggle': 'true', title: 'Bottom bar toggle' },
-                '⬓',
+                {
+                  type: 'button',
+                  'data-dsh-ctx-entry': 'session',
+                  title: 'Context diagnostics',
+                  style: { width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
+                },
+                React.createElement('svg', { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1 }),
+              ),
+          ),
+        )
+        slots.inject('conversation.session.header.utilities', () =>
+          slots.register(
+            { name: 'conversation.session.header.utilities', id: 'dsh-sora:session-header-more', order: 500 },
+            () =>
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'wSkVaW_headerMenuButton',
+                  'aria-label': 'More actions',
+                  style: { width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center' },
+                },
+                '⋯',
+              ),
+          ),
+        )
+        slots.inject('conversation.session.header.utilities', () =>
+          slots.register(
+            { name: 'conversation.session.header.utilities', id: 'dsh-better-sidebar:bottom-toggle', order: 990 },
+            () =>
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  'data-dsh-bottom-toggle': '',
+                  'data-mock-bottom-bar-toggle': 'true',
+                  title: 'Bottom bar toggle',
+                  style: { width: '28px', height: '28px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', border: 'none', background: 'transparent' },
+                },
+                React.createElement(
+                  'svg',
+                  {
+                    width: 15,
+                    height: 15,
+                    viewBox: '0 0 16 16',
+                    fill: 'none',
+                    strokeWidth: 1,
+                    'data-dsh-sora-icon': 'panel-bottom-outline',
+                  },
+                  React.createElement('path', {
+                    d: 'M13.5 1.5H2.5C1.94772 1.5 1.5 1.94772 1.5 2.5V13.5C1.5 14.0523 1.94772 14.5 2.5 14.5H13.5C14.0523 14.5 14.5 14.0523 14.5 13.5V2.5C14.5 1.94772 14.0523 1.5 13.5 1.5Z',
+                    stroke: 'currentColor',
+                  }),
+                  React.createElement('path', { d: 'M1.5 10.5H14.5', stroke: 'currentColor' }),
+                ),
               ),
           ),
         )
@@ -882,7 +938,11 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
                 { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
                 React.createElement(
                   'div',
-                  { className: 'wSkVaW_headerUtilities', 'data-conversation-header-utilities': '' },
+                  {
+                    className: 'wSkVaW_headerUtilities',
+                    'data-conversation-header-utilities': '',
+                    style: { display: 'flex', alignItems: 'center', gap: '8px' },
+                  },
                   renderSlot('conversation.session.header.utilities', { hideChrome: heroBlank }),
                 ),
                 React.createElement(
@@ -1030,6 +1090,31 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         const inUtilities = Boolean(document.querySelector('[data-conversation-header-utilities] [data-dsh-sora-header-panels="true"]'))
         const bottomBarToggle = Boolean(document.querySelector('[data-conversation-header-utilities] [data-mock-bottom-bar-toggle="true"]'))
         const nativeCornerExpand = Boolean(document.querySelector('[data-conversation-header-corner] button'))
+        const allTopRightButtons = [
+          ...document.querySelectorAll('[data-conversation-header-utilities] button, [data-conversation-header-corner] button'),
+        ].map((el) => {
+          const r = el.getBoundingClientRect()
+          const svg = el.querySelector('svg')
+          const sr = svg?.getBoundingClientRect()
+          return {
+            key:
+              el.getAttribute('data-header-panel')
+              ?? (el.hasAttribute('data-dsh-ctx-entry') ? 'context-diagnostics' : null)
+              ?? (el.classList.contains('wSkVaW_headerMenuButton') ? 'more' : null)
+              ?? (el.hasAttribute('data-dsh-bottom-toggle') ? 'bottom-toggle' : null)
+              ?? (el.closest('[data-conversation-header-corner]') ? 'right-sidebar-expand' : 'other'),
+            x: Math.round(r.left),
+            right: Math.round(r.right),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            svgWidth: sr ? Math.round(sr.width) : 0,
+            svgHeight: sr ? Math.round(sr.height) : 0,
+            svgViewBox: svg?.getAttribute('viewBox') ?? null,
+            svgStrokeWidth: svg?.getAttribute('stroke-width') ?? null,
+          }
+        })
+        const bottomToggleEl = document.querySelector('.wSkVaW_headerUtilities [data-dsh-bottom-toggle]')
+        const bottomDividerCs = bottomToggleEl ? getComputedStyle(bottomToggleEl, '::before') : null
         const activeSectionTitle = document.querySelector('[data-task-section="active"] .dsh-ts-section-head-left')?.textContent?.trim() ?? ''
         const dockTriggers = [...document.querySelectorAll('[data-dock-trigger]')].map((el) => ({
           key: el.getAttribute('data-dock-trigger'),
@@ -1044,6 +1129,10 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           firstTaskTop: firstTask?.getBoundingClientRect().top ?? 9999,
           headerBtnKinds: headerBtns.map((b) => b.getAttribute('data-header-panel')),
           headerBtnWidths: headerBtns.map((b) => Math.round(b.getBoundingClientRect().width)),
+          allTopRightButtons,
+          bottomDividerContent: bottomDividerCs?.content ?? 'none',
+          bottomDividerWidth: bottomDividerCs?.width ?? '0px',
+          bottomDividerHeight: bottomDividerCs?.height ?? '0px',
           inUtilities,
           bottomBarToggle,
           nativeCornerExpand,
@@ -1077,6 +1166,30 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.equal(initial1440.hasWhisperDivider, false, 'WhisperChevronDivider must be completely removed')
       assert.deepEqual(initial1440.headerBtnKinds, ['context', 'artifact', 'memory', 'prompt-stash'])
       assert.deepEqual(initial1440.headerBtnWidths, [28, 28, 28, 28])
+      assert.deepEqual(
+        initial1440.allTopRightButtons.map((b) => b.key),
+        ['context', 'artifact', 'memory', 'prompt-stash', 'context-diagnostics', 'more', 'bottom-toggle', 'right-sidebar-expand'],
+        'top-right header buttons must follow semantic order with bottom-toggle immediately left of right-sidebar-expand',
+      )
+      for (let i = 1; i < initial1440.allTopRightButtons.length; i += 1) {
+        assert.ok(
+          initial1440.allTopRightButtons[i].x > initial1440.allTopRightButtons[i - 1].x,
+          `top-right button ${initial1440.allTopRightButtons[i].key} must have strictly increasing x coordinate`,
+        )
+      }
+      for (const panelBtn of initial1440.allTopRightButtons.slice(0, 4)) {
+        assert.equal(panelBtn.svgWidth, 15, `${panelBtn.key} SVG width must be 15px`)
+        assert.equal(panelBtn.svgHeight, 15, `${panelBtn.key} SVG height must be 15px`)
+        assert.equal(panelBtn.svgViewBox, '0 0 16 16', `${panelBtn.key} SVG must use 16x16 viewBox`)
+        assert.equal(panelBtn.svgStrokeWidth, '1.15', `${panelBtn.key} SVG stroke-width must align to 1.15`)
+      }
+      const bottomBtnMeta = initial1440.allTopRightButtons.find((b) => b.key === 'bottom-toggle')
+      assert.equal(bottomBtnMeta.svgWidth, 15)
+      assert.equal(bottomBtnMeta.svgHeight, 15)
+      assert.equal(bottomBtnMeta.svgViewBox, '0 0 16 16')
+      assert.notEqual(initial1440.bottomDividerContent, 'none', 'hairline divider between ⋯ and ⬓ must render')
+      assert.equal(initial1440.bottomDividerWidth, '1px')
+      assert.equal(initial1440.bottomDividerHeight, '14px')
       assert.equal(initial1440.hasSpinKeyframes, false, 'zero dsh-ts-spin permitted')
       assert.deepEqual(initial1440.dockTriggers.map((d) => d.key), ['working', 'snoozed', 'settled'])
       assert.ok(initial1440.dockTriggers[1].text.includes('暂缓') && !initial1440.dockTriggers[1].text.includes('已暂缓'))

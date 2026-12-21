@@ -607,7 +607,7 @@ test('client plugin registers sidebar.workspaces at priority -10 without re-decl
   assert.equal(registeredSlots[0].spec.children, undefined)
   assert.equal(typeof registeredSlots[0].comp, 'function')
   assert.equal(registeredSlots[3].spec.id, 'dsh-sora-header-panels')
-  assert.equal(registeredSlots[3].spec.order, 10)
+  assert.equal(registeredSlots[3].spec.order, 5)
   assert.equal(registeredSlots[4].spec.key, 'dsh-sora-fleet')
   assert.equal(registeredSlots[5].spec.id, 'dsh-sora-fleet')
 

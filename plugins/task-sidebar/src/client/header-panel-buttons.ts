@@ -1,12 +1,14 @@
 /**
- * Topbar 4-panel button group (`conversation.session.header.utilities`, `order: 10`).
+ * Topbar 4-panel button group (`conversation.session.header.utilities`, `order: 5`).
  *
- * - Registers in `conversation.session.header.utilities` (alongside Forge /
- *   Schedule / BetterSidebar bottom-bar toggle `⬓`), returning the single
- *   `conversation.session.header.corner` slot to upstream
+ * - Registers in `conversation.session.header.utilities` ahead of context
+ *   diagnostics (`order: 20`), the session overflow menu `⋯` (`order: 500`),
+ *   and BetterSidebar's bottom-bar toggle `⬓` (`order: 990`), returning the
+ *   single `conversation.session.header.corner` slot to upstream
  *   `dsh-client-ui-sidebar-right`'s native `ExpandButton` (`◨`, `⌘⌥B`) so
- *   both the bottom-bar toggle and right-sidebar toggle remain freely available.
- * - Renders up to 4 equal-width restrained `1.55px` stroke SVG icon buttons:
+ *   both layout toggles (`⬓` & `◨`) sit side by side at the far right.
+ * - Renders up to 4 equal-width `15×15` (`viewBox="0 0 16 16"`, `1.15px` stroke)
+ *   SVG icon buttons optically aligned to native DSH product icons:
  *   1. Context (`dsh-context`)
  *   2. Artifacts (`artifact`, opened without `params.path` for session list view)
  *   3. Memory (`dsh-mneme:memory`)
@@ -28,7 +30,7 @@ declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const HEADER_UTILITIES_SLOT = 'conversation.session.header.utilities'
 export const HEADER_PANELS_ID = 'dsh-sora-header-panels'
-export const HEADER_PANELS_ORDER = 10
+export const HEADER_PANELS_ORDER = 5
 export const HEADER_PANELS_STYLE_ID = 'dsh-sora-header-panel-buttons-styles'
 export const PROMPT_STASH_COUNT_EVENT = 'dsh-sora:prompt-stash:count'
 
@@ -313,60 +315,60 @@ function readPromptStashCount(): number {
 
 function renderPanelIcon(React: ReactLike, kind: HeaderPanelKind): unknown {
   const baseProps = {
-    width: 16,
-    height: 16,
-    viewBox: '0 0 18 18',
+    width: 15,
+    height: 15,
+    viewBox: '0 0 16 16',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.55,
+    strokeWidth: 1.15,
     strokeLinecap: 'round',
     strokeLinejoin: 'round',
     'aria-hidden': 'true',
   }
   switch (kind) {
     case 'dsh-context':
-      // Stacked context layers icon
+      // Stacked context layers icon (optically matched to native 16×16 product icons)
       return React.createElement(
         'svg',
         baseProps,
-        React.createElement('path', { d: 'M9 2.75 2.75 6 9 9.25 15.25 6 9 2.75Z' }),
-        React.createElement('path', { d: 'M2.75 9.5 9 12.75 15.25 9.5' }),
-        React.createElement('path', { d: 'M2.75 12.75 9 16 15.25 12.75' }),
+        React.createElement('path', { d: 'M8 2.25 2 5.25 8 8.25 14 5.25 8 2.25Z' }),
+        React.createElement('path', { d: 'M2 8.25 8 11.25 14 8.25' }),
+        React.createElement('path', { d: 'M2 11 8 14 14 11' }),
       )
     case 'artifact':
       // Document / artifact card icon
       return React.createElement(
         'svg',
         baseProps,
-        React.createElement('path', { d: 'M5 2.5h5.5L14 6v9.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1Z' }),
-        React.createElement('path', { d: 'M10.5 2.5V6H14' }),
-        React.createElement('path', { d: 'M6.75 9.75h4.5' }),
-        React.createElement('path', { d: 'M6.75 12.75h3' }),
+        React.createElement('path', { d: 'M4.25 1.75h5L13 5.5v7.5a1.25 1.25 0 0 1-1.25 1.25h-7.5A1.25 1.25 0 0 1 3 13V3a1.25 1.25 0 0 1 1.25-1.25Z' }),
+        React.createElement('path', { d: 'M9.25 1.75V5.5H13' }),
+        React.createElement('path', { d: 'M5.5 8.5h5' }),
+        React.createElement('path', { d: 'M5.5 11.25h3.25' }),
       )
     case 'dsh-mneme:memory':
       // Memory / semantic node icon
       return React.createElement(
         'svg',
         baseProps,
-        React.createElement('circle', { cx: 9, cy: 9, r: 2.25 }),
-        React.createElement('circle', { cx: 4, cy: 4.5, r: 1.4 }),
-        React.createElement('circle', { cx: 14, cy: 4.5, r: 1.4 }),
-        React.createElement('circle', { cx: 4.25, cy: 13.75, r: 1.4 }),
-        React.createElement('circle', { cx: 13.75, cy: 13.75, r: 1.4 }),
-        React.createElement('path', { d: 'M5.1 5.5 7.3 7.4' }),
-        React.createElement('path', { d: 'M12.9 5.5 10.7 7.4' }),
-        React.createElement('path', { d: 'M5.3 12.7 7.3 10.6' }),
-        React.createElement('path', { d: 'M12.7 12.7 10.7 10.6' }),
+        React.createElement('circle', { cx: 8, cy: 8, r: 2 }),
+        React.createElement('circle', { cx: 3.5, cy: 3.75, r: 1.25 }),
+        React.createElement('circle', { cx: 12.5, cy: 3.75, r: 1.25 }),
+        React.createElement('circle', { cx: 3.5, cy: 12.25, r: 1.25 }),
+        React.createElement('circle', { cx: 12.5, cy: 12.25, r: 1.25 }),
+        React.createElement('path', { d: 'M4.5 4.7 6.5 6.6' }),
+        React.createElement('path', { d: 'M11.5 4.7 9.5 6.6' }),
+        React.createElement('path', { d: 'M4.5 11.3 6.5 9.4' }),
+        React.createElement('path', { d: 'M11.5 11.3 9.5 9.4' }),
       )
     case 'prompt-stash':
       // Stacked prompt cards icon
       return React.createElement(
         'svg',
         baseProps,
-        React.createElement('rect', { x: 3, y: 2.5, width: 10, height: 11.5, rx: 2 }),
-        React.createElement('path', { d: 'M6 5.75h4.5' }),
-        React.createElement('path', { d: 'M6 8.5h4.5' }),
-        React.createElement('path', { d: 'M13 5.5h1.25A1.25 1.25 0 0 1 15.5 6.75v8A1.25 1.25 0 0 1 14.25 16h-7.5A1.25 1.25 0 0 1 5.5 14.75V14' }),
+        React.createElement('rect', { x: 2.25, y: 2, width: 9, height: 10, rx: 1.5 }),
+        React.createElement('path', { d: 'M4.75 5h4' }),
+        React.createElement('path', { d: 'M4.75 7.5h4' }),
+        React.createElement('path', { d: 'M11.25 4.75h1.25A1.25 1.25 0 0 1 13.75 6v6.75A1.25 1.25 0 0 1 12.5 14H5.75A1.25 1.25 0 0 1 4.5 12.75V12' }),
       )
   }
 }
@@ -375,9 +377,8 @@ const HEADER_PANELS_CSS = `
 .dsh-hdr-panels {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 9px;
+  gap: 4px;
+  padding: 0;
   --app-region: no-drag;
   -webkit-app-region: no-drag;
 }
@@ -390,7 +391,7 @@ const HEADER_PANELS_CSS = `
   width: 28px;
   height: 28px;
   padding: 0;
-  border-radius: 7px;
+  border-radius: var(--dsw-radius-sm, 6px);
   border: 1px solid transparent;
   background: transparent;
   color: var(--dsw-alias-label-secondary, #71717a);
@@ -398,9 +399,17 @@ const HEADER_PANELS_CSS = `
   flex-shrink: 0;
   transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
+.dsh-hdr-panel-btn svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+}
 .dsh-hdr-panel-btn:hover {
   background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
   color: var(--dsw-alias-label-primary, #18181b);
+}
+.dsh-hdr-panel-btn:active {
+  background: var(--dsw-alias-interactive-bg-active, rgba(128, 128, 128, 0.18));
 }
 .dsh-hdr-panel-btn:focus-visible {
   outline: 2px solid var(--dsw-alias-state-business-primary, #2b5ce6);
@@ -419,6 +428,26 @@ const HEADER_PANELS_CSS = `
   height: 5px;
   border-radius: 999px;
   background: var(--dsw-alias-state-business-primary, #2b5ce6);
+  pointer-events: none;
+}
+/* Group bottom-bar toggle (⬓) beside right-sidebar toggle (◨) with a restrained hairline divider */
+.wSkVaW_headerUtilities [data-dsh-bottom-toggle] {
+  position: relative;
+  border-radius: var(--dsw-radius-sm, 6px);
+  color: var(--dsw-alias-label-secondary, #71717a);
+}
+.wSkVaW_headerUtilities [data-dsh-bottom-toggle]:not(:first-child) {
+  margin-left: 9px;
+}
+.wSkVaW_headerUtilities [data-dsh-bottom-toggle]:not(:first-child)::before {
+  content: "";
+  position: absolute;
+  left: -9px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 1px;
+  height: 14px;
+  background: var(--dsh-line, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.24)));
   pointer-events: none;
 }
 html[data-motion="off"] .dsh-hdr-panel-btn {

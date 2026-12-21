@@ -5828,3 +5828,189 @@ def patch_client_ui_approval_session_grants(pkg_dir: Path) -> dict[str, bool]:
         )
 
     return {"clientJsPatched": js_patched, "srcTsPatched": src_patched}
+
+
+# ── Conversation Header Utilities Order & Symmetrical Bottom-Toggle Icon ──────
+
+_CONVERSATION_HEADER_MORE_ORDER_MARKER = "/* dsh-sora:conversation-header-more-order:v1 */"
+_BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER = "/* dsh-sora:better-sidebar-bottom-toggle:v1 */"
+
+_CONV_HEADER_UTILITIES_ANCHOR = (
+    "(0,react_jsx_runtime.jsxs)(`div`,{className:ConversationRoot_module_css_default.headerUtilities,"
+    "children:[renderSlot(`conversation.session.header.utilities`,{}),"
+    "renderFactorySlot(`contextMenu.button`,{target:{kind:`sessionHeader`,value:{sessionId}},"
+    "label:t(`header.more`),className:ConversationRoot_module_css_default.headerMenuButton,size:`sm`})]})"
+)
+
+_CONV_HEADER_UTILITIES_REPLACEMENT = (
+    "(0,react_jsx_runtime.jsx)(`div`,{className:ConversationRoot_module_css_default.headerUtilities,"
+    f"children:{_CONVERSATION_HEADER_MORE_ORDER_MARKER}"
+    "renderSlot(`conversation.session.header.utilities`,{})})"
+)
+
+_CONV_REGISTER_SESSION_HEADER_ANCHOR = "yield registerSessionHeader();yield registerComposerBar()"
+
+_CONV_REGISTER_SESSION_HEADER_REPLACEMENT = (
+    "yield registerSessionHeader();"
+    "yield slots.register({name:`conversation.session.header.utilities`,id:`dsh-sora:session-header-more`,"
+    "order:500,locale:NS},({sessionId,renderFactorySlot,t})=>"
+    "renderFactorySlot(`contextMenu.button`,{target:{kind:`sessionHeader`,value:{sessionId}},"
+    "label:t(`header.more`),className:ConversationRoot_module_css_default.headerMenuButton,size:`sm`}));"
+    "yield registerComposerBar()"
+)
+
+
+def patch_conversation_header_more_order(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `@deepseek-ai/dsh-client-ui-conversation/lib/client.js` so the session
+    header overflow menu (`⋯`) participates in `conversation.session.header.utilities`
+    at `order: 500` instead of being hardcoded after all utilities.
+
+    This preserves exact default behavior on `minimal` (where `⋯` remains the last
+    utility left of `headerCorner`) while allowing layout toggles such as
+    `dsh-better-sidebar:bottom-toggle` (`order: 990`) to sit strictly to the right
+    of `⋯` and immediately adjacent to the native right-sidebar toggle (`◨`) in
+    both real DOM order and keyboard Tab order.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-client-ui-conversation client bundle missing: {client_js}"
+        )
+
+    js_patched = _apply_strict_marker_patch(
+        client_js,
+        marker=_CONVERSATION_HEADER_MORE_ORDER_MARKER,
+        required_snippets=(
+            "id:`dsh-sora:session-header-more`,order:500,locale:NS",
+            "target:{kind:`sessionHeader`,value:{sessionId}}",
+            "ConversationRoot_module_css_default.headerMenuButton",
+        ),
+        replacements=[
+            (
+                "header utilities container",
+                _CONV_HEADER_UTILITIES_ANCHOR,
+                _CONV_HEADER_UTILITIES_REPLACEMENT,
+            ),
+            (
+                "register session header more utility",
+                _CONV_REGISTER_SESSION_HEADER_ANCHOR,
+                _CONV_REGISTER_SESSION_HEADER_REPLACEMENT,
+            ),
+        ],
+    )
+    return {"clientJsPatched": js_patched}
+
+
+_BS_BOTTOM_TOGGLE_ANCHOR = (
+    'function registerBottomToggle(ctx, store) {\n'
+    '\t\t\treturn ctx.slots.inject("conversation.session.header.utilities", () => ctx.slots.register({\n'
+    '\t\t\t\tname: "conversation.session.header.utilities",\n'
+    '\t\t\t\tid: "dsh-better-sidebar:bottom-toggle",\n'
+    '\t\t\t\torder: 10,\n'
+    '\t\t\t\tregistrant: "dsh-better-sidebar"\n'
+    '\t\t\t}, () => /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BottomDockToggle, { store })));\n'
+    '\t\t}'
+)
+
+_BS_BOTTOM_TOGGLE_REPLACEMENT = (
+    'function registerBottomToggle(ctx, store) {\n'
+    f'\t\t\t{_BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER}\n'
+    '\t\t\treturn ctx.slots.inject("conversation.session.header.utilities", () => ctx.slots.register({\n'
+    '\t\t\t\tname: "conversation.session.header.utilities",\n'
+    '\t\t\t\tid: "dsh-better-sidebar:bottom-toggle",\n'
+    '\t\t\t\torder: 990,\n'
+    '\t\t\t\tregistrant: "dsh-better-sidebar"\n'
+    '\t\t\t}, () => /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BottomDockToggle, { store })));\n'
+    '\t\t}'
+)
+
+_BS_BOTTOM_ICON_ANCHOR = (
+    'const IconPanelBottomOutline16 = ({ size = 16, className }) => /* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {\n'
+    '\t\t\tclassName,\n'
+    '\t\t\tstyle: {\n'
+    '\t\t\t\tdisplay: "inline-flex",\n'
+    '\t\t\t\twidth: size,\n'
+    '\t\t\t\theight: size,\n'
+    '\t\t\t\ttransform: "rotate(-90deg)"\n'
+    '\t\t\t},\n'
+    '\t\t\tchildren: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(_deepseek_ai_dsh_client_ui_primitives.IconPanelLeftOutlineRegular, { size })\n'
+    '\t\t});'
+)
+
+_BS_BOTTOM_ICON_REPLACEMENT = (
+    'const IconPanelBottomOutline16 = ({ size = 16, className }) => /* @__PURE__ */ (0, react_jsx_runtime.jsxs)("svg", {\n'
+    '\t\t\twidth: size,\n'
+    '\t\t\theight: size,\n'
+    '\t\t\tclassName,\n'
+    '\t\t\tviewBox: "0 0 16 16",\n'
+    '\t\t\tfill: "none",\n'
+    '\t\t\tstrokeWidth: "1",\n'
+    '\t\t\t"aria-hidden": "true",\n'
+    '\t\t\t"data-dsh-sora-icon": "panel-bottom-outline",\n'
+    '\t\t\tchildren: [\n'
+    '\t\t\t\t/* @__PURE__ */ (0, react_jsx_runtime.jsx)("path", {\n'
+    '\t\t\t\t\td: "M13.5 1.5H2.5C1.94772 1.5 1.5 1.94772 1.5 2.5V13.5C1.5 14.0523 1.94772 14.5 2.5 14.5H13.5C14.0523 14.5 14.5 14.0523 14.5 13.5V2.5C14.5 1.94772 14.0523 1.5 13.5 1.5Z",\n'
+    '\t\t\t\t\tstroke: "currentColor"\n'
+    '\t\t\t\t}),\n'
+    '\t\t\t\t/* @__PURE__ */ (0, react_jsx_runtime.jsx)("path", {\n'
+    '\t\t\t\t\td: "M1.5 10.5H14.5",\n'
+    '\t\t\t\t\tstroke: "currentColor"\n'
+    '\t\t\t\t})\n'
+    '\t\t\t]\n'
+    '\t\t});'
+)
+
+_BS_BOTTOM_TOGGLE_REQUIRED_SNIPPETS = (
+    'id: "dsh-better-sidebar:bottom-toggle",\n\t\t\t\torder: 990,',
+    '"data-dsh-sora-icon": "panel-bottom-outline"',
+    'd: "M1.5 10.5H14.5"',
+)
+
+
+def patch_better_sidebar_bottom_toggle(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `dsh-better-sidebar` (`lib/client.js` and optional `lib/client-registry.js`):
+      1. Raise `dsh-better-sidebar:bottom-toggle` slot order from `10` to `990`
+         so it renders at the far right of `conversation.session.header.utilities`,
+         immediately beside the native right-sidebar toggle (`◨`) in DOM & Tab order.
+      2. Replace the rotated `IconPanelBottomOutline16` span with an un-rotated,
+         strictly homologous 16×16 SVG matching `IconPanelLeftOutlineRegular`
+         (identical `viewBox`, outer 13×13 rounded frame, `strokeWidth="1"`, and
+         symmetric `y = 10.5` bottom pane divider).
+
+    Idempotent with strict `count == 1` marker & required_snippets integrity checks.
+    Callers on `minimal` presets without `dsh-better-sidebar` skip invoking this helper.
+    """
+    client_js = pkg_dir / "lib" / "client.js"
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-better-sidebar client bundle missing: {client_js}"
+        )
+
+    replacements = [
+        ("registerBottomToggle order 990", _BS_BOTTOM_TOGGLE_ANCHOR, _BS_BOTTOM_TOGGLE_REPLACEMENT),
+        ("IconPanelBottomOutline16 symmetric 16x16 SVG", _BS_BOTTOM_ICON_ANCHOR, _BS_BOTTOM_ICON_REPLACEMENT),
+    ]
+
+    client_patched = _apply_strict_marker_patch(
+        client_js,
+        marker=_BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER,
+        required_snippets=_BS_BOTTOM_TOGGLE_REQUIRED_SNIPPETS,
+        replacements=replacements,
+    )
+
+    registry_js = pkg_dir / "lib" / "client-registry.js"
+    registry_patched = False
+    if registry_js.is_file():
+        registry_patched = _apply_strict_marker_patch(
+            registry_js,
+            marker=_BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER,
+            required_snippets=_BS_BOTTOM_TOGGLE_REQUIRED_SNIPPETS,
+            replacements=replacements,
+        )
+
+    return {
+        "clientJsPatched": client_patched,
+        "clientRegistryJsPatched": registry_patched,
+    }

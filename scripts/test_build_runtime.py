@@ -2700,6 +2700,181 @@ async function run() {
         self.assertIn("sessionMemory: false", (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8"))
         self.assertNotIn("sessionMemory: true", (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8"))
 
+    def test_header_bottom_toggle_and_more_order_five_way_contracts_and_minimal_skip(self) -> None:
+        import base64
+        import subprocess
+        import tarfile
+        import build_common as bc
+
+        node = bc.find_host_node24()
+        self.assertIsNotNone(node)
+
+        # 1. Synthetic + real-tarball 5-way contracts for `patch_better_sidebar_bottom_toggle`
+        #    and `patch_conversation_header_more_order`, plus minimal skip verification.
+        with tempfile.TemporaryDirectory(prefix="header-polish-5way-") as tmp:
+            root = Path(tmp)
+
+            # 1a. Synthetic dsh-better-sidebar package (both lib/client.js & lib/client-registry.js)
+            bs_pkg = root / "dsh-better-sidebar"
+            (bs_pkg / "lib").mkdir(parents=True)
+            bs_stub = (
+                "const react_jsx_runtime = { jsx() {}, jsxs() {} };\n"
+                "const _deepseek_ai_dsh_client_ui_primitives = { IconPanelLeftOutlineRegular() {} };\n"
+                "function BottomDockToggle() {}\n"
+                f"{bc._BS_BOTTOM_ICON_ANCHOR}\n"
+                f"{bc._BS_BOTTOM_TOGGLE_ANCHOR}\n"
+            )
+            (bs_pkg / "lib" / "client.js").write_text(bs_stub, encoding="utf-8")
+            (bs_pkg / "lib" / "client-registry.js").write_text(bs_stub, encoding="utf-8")
+
+            # Contract 1: first apply returns True for both files + valid JS syntax
+            r1 = bc.patch_better_sidebar_bottom_toggle(bs_pkg)
+            self.assertEqual(r1, {"clientJsPatched": True, "clientRegistryJsPatched": True})
+            subprocess.run([str(node), "--check", str(bs_pkg / "lib" / "client.js")], check=True)
+            subprocess.run([str(node), "--check", str(bs_pkg / "lib" / "client-registry.js")], check=True)
+
+            # Contract 2: second apply is idempotent (False)
+            r2 = bc.patch_better_sidebar_bottom_toggle(bs_pkg)
+            self.assertEqual(r2, {"clientJsPatched": False, "clientRegistryJsPatched": False})
+
+            patched_bs = (bs_pkg / "lib" / "client.js").read_text(encoding="utf-8")
+            self.assertEqual(patched_bs.count(bc._BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER), 1)
+            self.assertIn("order: 990", patched_bs)
+            self.assertNotIn("rotate(-90deg)", patched_bs)
+            self.assertIn('d: "M1.5 10.5H14.5"', patched_bs)
+            self.assertIn('"data-dsh-sora-icon": "panel-bottom-outline"', patched_bs)
+
+            # Contract 3: duplicate marker fails loud
+            (bs_pkg / "lib" / "client.js").write_text(
+                f"{bc._BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER}\n{patched_bs}", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
+                bc.patch_better_sidebar_bottom_toggle(bs_pkg)
+
+            # Contract 4: missing required snippet fails loud
+            (bs_pkg / "lib" / "client.js").write_text(
+                f"{bc._BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER}\n// truncated\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                bc.patch_better_sidebar_bottom_toggle(bs_pkg)
+
+            # Contract 5: missing anchor fails loud
+            (bs_pkg / "lib" / "client.js").write_text("// no anchor\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bc.patch_better_sidebar_bottom_toggle(bs_pkg)
+
+            # Missing lib/client.js raises FileNotFoundError
+            empty_bs = root / "missing-better-sidebar"
+            empty_bs.mkdir()
+            with self.assertRaises(FileNotFoundError):
+                bc.patch_better_sidebar_bottom_toggle(empty_bs)
+
+            # 1b. Synthetic @deepseek-ai/dsh-client-ui-conversation 5-way contracts
+            conv_pkg = root / "dsh-client-ui-conversation"
+            (conv_pkg / "lib").mkdir(parents=True)
+            conv_stub = (
+                "const react_jsx_runtime = { jsx() {}, jsxs() {} };\n"
+                "const ConversationRoot_module_css_default = { headerUtilities: 'u', headerMenuButton: 'm' };\n"
+                "const NS = 'conversation';\n"
+                "function render(renderSlot, renderFactorySlot, sessionId, t) {\n"
+                f"  return {bc._CONV_HEADER_UTILITIES_ANCHOR};\n"
+                "}\n"
+                "function* wire(slots, registerSessionHeader, registerComposerBar) {\n"
+                f"  {bc._CONV_REGISTER_SESSION_HEADER_ANCHOR};\n"
+                "}\n"
+            )
+            (conv_pkg / "lib" / "client.js").write_text(conv_stub, encoding="utf-8")
+
+            c1 = bc.patch_conversation_header_more_order(conv_pkg)
+            self.assertEqual(c1, {"clientJsPatched": True})
+            subprocess.run([str(node), "--check", str(conv_pkg / "lib" / "client.js")], check=True)
+            self.assertEqual(bc.patch_conversation_header_more_order(conv_pkg), {"clientJsPatched": False})
+
+            patched_conv = (conv_pkg / "lib" / "client.js").read_text(encoding="utf-8")
+            self.assertEqual(patched_conv.count(bc._CONVERSATION_HEADER_MORE_ORDER_MARKER), 1)
+            self.assertIn("id:`dsh-sora:session-header-more`,order:500,locale:NS", patched_conv)
+
+            (conv_pkg / "lib" / "client.js").write_text(
+                f"{bc._CONVERSATION_HEADER_MORE_ORDER_MARKER}\n{patched_conv}", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
+                bc.patch_conversation_header_more_order(conv_pkg)
+
+            (conv_pkg / "lib" / "client.js").write_text(
+                f"{bc._CONVERSATION_HEADER_MORE_ORDER_MARKER}\n// truncated\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                bc.patch_conversation_header_more_order(conv_pkg)
+
+            (conv_pkg / "lib" / "client.js").write_text("// empty\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bc.patch_conversation_header_more_order(conv_pkg)
+
+            # 1c. Minimal preset skip contract: when community_plugins omits dsh-better-sidebar
+            #     and node_modules has no dsh-better-sidebar directory, build_runtime skips safely.
+            minimal_nm = root / "minimal-node-modules"
+            minimal_nm.mkdir()
+            community_minimal: list[dict[str, str]] = []
+            found_bs = [
+                p for p in minimal_nm.rglob("dsh-better-sidebar") if (p / "lib" / "client.js").is_file()
+            ]
+            self.assertEqual(found_bs, [])
+            self.assertFalse(any(p["name"] == "dsh-better-sidebar" for p in community_minimal))
+            build_rt_src = (Path(__file__).resolve().parent / "build_runtime.py").read_text(encoding="utf-8")
+            self.assertIn('if any(p["name"] == "dsh-better-sidebar" for p in community_plugins) and not better_sidebar_dirs:', build_rt_src)
+
+            # 2. Real cached upstream tarballs (when npm cache exists): apply + node --check + idempotency
+            npm_cache = bc.DEFAULT_CACHE_DIR / "npm" / "_cacache"
+            if (npm_cache / "index-v5").is_dir():
+                wanted = {
+                    "dsh-better-sidebar": ("dsh-better-sidebar-0.33.0.tgz",),
+                    "dsh-client-ui-conversation": ("dsh-client-ui-conversation-0.2.2-rc.5.tgz",),
+                }
+                found_tar: dict[str, str] = {}
+                for idx_file in (npm_cache / "index-v5").rglob("*"):
+                    if not idx_file.is_file():
+                        continue
+                    try:
+                        text = idx_file.read_text("utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    for line in text.splitlines():
+                        if "\t" not in line:
+                            continue
+                        try:
+                            entry = json.loads(line.split("\t", 1)[1])
+                        except Exception:
+                            continue
+                        key = entry.get("key", "")
+                        sri = entry.get("integrity", "")
+                        if not sri.startswith("sha512-"):
+                            continue
+                        for label, toks in wanted.items():
+                            if label not in found_tar and all(t in key for t in toks):
+                                found_tar[label] = sri
+
+                content_root = npm_cache / "content-v2" / "sha512"
+                for label, patch_fn, rel_files in (
+                    ("dsh-better-sidebar", bc.patch_better_sidebar_bottom_toggle, ("lib/client.js", "lib/client-registry.js")),
+                    ("dsh-client-ui-conversation", bc.patch_conversation_header_more_order, ("lib/client.js",)),
+                ):
+                    if label not in found_tar:
+                        continue
+                    hx = base64.b64decode(found_tar[label].split("sha512-", 1)[1]).hex()
+                    blob = content_root / hx[:2] / hx[2:4] / hx[4:]
+                    dest = root / f"real-{label}"
+                    dest.mkdir(parents=True, exist_ok=True)
+                    with tarfile.open(blob, "r:gz") as tf:
+                        tf.extractall(dest, filter="data")
+                    pkg_dir = dest / "package"
+                    res1 = patch_fn(pkg_dir)
+                    self.assertTrue(any(res1.values()), f"real {label} first apply must patch")
+                    for rel in rel_files:
+                        if (pkg_dir / rel).is_file():
+                            subprocess.run([str(node), "--check", str(pkg_dir / rel)], check=True)
+                    res2 = patch_fn(pkg_dir)
+                    self.assertFalse(any(res2.values()), f"real {label} second apply must be idempotent")
+
 
 if __name__ == "__main__":
     unittest.main()

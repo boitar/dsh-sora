@@ -55,9 +55,11 @@ from build_common import (
     patch_api_gateway_session_grants,
     patch_api_remotes_session_grants,
     patch_auto_approve_session_memory_off,
+    patch_better_sidebar_bottom_toggle,
     patch_brand_document_title,
     patch_client_ui_approval_session_grants,
     patch_context_meter_display_mode,
+    patch_conversation_header_more_order,
     patch_dsh_annotation_fail_closed,
     patch_dsh_artifact,
     patch_dsh_mneme_memory_dir,
@@ -1483,6 +1485,7 @@ def build_runtime(
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-conversation/lib/client.js")
     preview_patch_results = [patch_remove_preview_badge(p) for p in ui_conv_dirs]
     context_meter_patch_results = [patch_context_meter_display_mode(p) for p in ui_conv_dirs]
+    conv_header_more_order_results = [patch_conversation_header_more_order(p) for p in ui_conv_dirs]
     verify_patched_js_dirs(host_node, ui_conv_dirs, ("lib/client.js",))
 
     ui_general_dirs = [
@@ -1626,6 +1629,22 @@ def build_runtime(
         mneme_patch_results.append(patch_dsh_mneme_memory_dir(mneme_dir))
     if mneme_dirs:
         verify_patched_js_dirs(host_node, mneme_dirs, ("lib/paths.js",))
+
+    # 6e. Patch `dsh-better-sidebar` (order 990 for bottom-toggle + symmetrical 16x16 SVG).
+    # Safely skipped on `minimal` presets that omit community plugins.
+    better_sidebar_dirs = [
+        p for p in dsh_nm.rglob("dsh-better-sidebar") if (p / "lib" / "client.js").is_file()
+    ]
+    better_sidebar_patch_results: list[dict[str, bool]] = []
+    if any(p["name"] == "dsh-better-sidebar" for p in community_plugins) and not better_sidebar_dirs:
+        raise RuntimeError("Installed standard runtime is missing dsh-better-sidebar/lib/client.js")
+    for bs_dir in better_sidebar_dirs:
+        better_sidebar_patch_results.append(patch_better_sidebar_bottom_toggle(bs_dir))
+    if better_sidebar_dirs:
+        verify_patched_js_dirs(host_node, better_sidebar_dirs, ("lib/client.js",))
+        bs_registry_dirs = [p for p in better_sidebar_dirs if (p / "lib" / "client-registry.js").is_file()]
+        if bs_registry_dirs:
+            verify_patched_js_dirs(host_node, bs_registry_dirs, ("lib/client-registry.js",))
     if artifact_dirs:
         verify_patched_js_dirs(host_node, artifact_dirs, ("lib/index.js", "lib/text.js", "lib/client.js"))
         primary_art = artifact_dirs[0]
@@ -1718,6 +1737,7 @@ def build_runtime(
         "sessionForkReasoningEffort": session_fork_patch_results,
         "previewBadgeRemoved": preview_patch_results,
         "contextMeterDisplayMode": context_meter_patch_results,
+        "conversationHeaderMoreOrder": conv_header_more_order_results,
         "settingsGeneralVersionLabel": version_label_patch_results,
         "brandDocumentTitle": brand_title_patch_results,
         "layoutThreeColumn360px": layout_three_col_patch_results,
@@ -1732,6 +1752,7 @@ def build_runtime(
         "dshAnnotationFailClosed": annotation_patch_results,
         "dshArtifactEnhanced": artifact_patch_results,
         "dshMnemeMemoryDir": mneme_patch_results,
+        "dshBetterSidebarBottomToggle": better_sidebar_patch_results,
     }
     size_report["skills"] = skills_info
     size_report["skins"] = skins_info
