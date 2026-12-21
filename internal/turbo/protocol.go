@@ -429,7 +429,7 @@ func (fw *frameWriter) Abort(err error) {
 }
 
 func safeFallbackResponseID(id string) string {
-	if len(id) > 64 {
+	if len(id) > MaxRequestIDLen {
 		return ""
 	}
 	return id
@@ -455,7 +455,7 @@ func encodeFrame(resp Response) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if len(encoded) > MaxFrameBytes {
+	if len(encoded)+1 > MaxFrameBytes {
 		fallback := Response{
 			ID: safeFallbackResponseID(resp.ID),
 			OK: false,
@@ -469,7 +469,7 @@ func encodeFrame(resp Response) ([]byte, error) {
 			return nil, err
 		}
 		// Re-verify fallback frame itself respects MaxFrameBytes (I02).
-		if len(encoded) > MaxFrameBytes {
+		if len(encoded)+1 > MaxFrameBytes {
 			return nil, errFrameTooLarge
 		}
 	}

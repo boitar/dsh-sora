@@ -31,9 +31,11 @@ const STRICT_SPILL_NAME_RE = /^spill-[a-zA-Z0-9_-]{1,24}-\d{1,20}-[0-9a-f]{8}\.t
 // eslint-disable-next-line no-control-regex
 const OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
 // eslint-disable-next-line no-control-regex
+const C1_OSC_RE = /\x9d[^\x9c]*(?:\x9c|\x07)/g
+// eslint-disable-next-line no-control-regex
 const CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g
 // eslint-disable-next-line no-control-regex
-const ESC_SINGLE_RE = /\x1b[@-Z\\-_]/g
+const ESC_SINGLE_RE = /\x1b[@-Z\\-_a-z]/g
 
 // Linear, bounded diagnostic patterns with zero nested/unanchored `\S+` backtracking (I06).
 const IMPORTANT_KEYWORD_RE =
@@ -281,6 +283,7 @@ async function enforceSpillQuota(
 export function stripAnsiAndOsc(input: string): string {
   return input
     .replace(OSC_RE, '')
+    .replace(C1_OSC_RE, '')
     .replace(CSI_RE, '')
     .replace(ESC_SINGLE_RE, '')
     .replace(/\r\n/g, '\n')
@@ -505,8 +508,14 @@ export async function finalizeBudgetedOutput(
       const incomingBytes = Buffer.byteLength(cleaned, 'utf8')
       if (incomingBytes <= MAX_SPILL_TOTAL_BYTES) {
         const id = await assertOwnedPrivateDir(options.spillDir)
-        await enforceSpillQuota(options.spillDir, MAX_SPILL_FILES - 1, Math.max(0, MAX_SPILL_TOTAL_BYTES - incomingBytes))
-        spillPath = await writeExclusiveSpillFile(options.spillDir, options.label ?? 'output', cleaned, id)
+        const hasQuota = await enforceSpillQuota(
+          options.spillDir,
+          MAX_SPILL_FILES - 1,
+          Math.max(0, MAX_SPILL_TOTAL_BYTES - incomingBytes),
+        )
+        if (hasQuota) {
+          spillPath = await writeExclusiveSpillFile(options.spillDir, options.label ?? 'output', cleaned, id)
+        }
       }
     } catch {
       spillPath = null

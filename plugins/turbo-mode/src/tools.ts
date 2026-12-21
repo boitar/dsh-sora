@@ -586,7 +586,7 @@ export function registerTurboTools(deps: RegisterTurboToolsDeps): RegisteredTurb
           signal: fusedSignal,
           authorizeExec,
           requireTurboHelper,
-          allowUnpinnedNodeFallback,
+          allowUnpinnedNodeFallback: allowUnpinnedNodeFallback === true,
           concurrencyPool,
         },
       )

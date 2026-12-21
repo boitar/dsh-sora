@@ -699,14 +699,15 @@ export class TurboHelperClient {
             } else {
               next.entry.queueItem = undefined
             }
-            let msg = 'Authorization callback threw non-stringifiable error'
+            let message = 'Authorization callback threw non-stringifiable error'
             try {
-              msg = authErr instanceof Error ? authErr.message : String(authErr)
+              const rawMessage = authErr instanceof Error ? authErr.message : authErr
+              message = `Pre-write authorization threw: ${String(rawMessage)}`
             } catch {
-              msg = 'Authorization callback threw non-stringifiable error'
+              message = 'Authorization callback threw non-stringifiable error'
             }
             if (active === next.entry) {
-              active.reject(new TurboHelperError('PERMISSION_REVOKED', `Pre-write authorization threw: ${msg}`, 'APPLICATION'))
+              active.reject(new TurboHelperError('PERMISSION_REVOKED', message, 'APPLICATION'))
             }
             continue
           }
@@ -1154,7 +1155,7 @@ export class TurboHelperClient {
         numCpu: null,
         defaultWorkers: null,
         cache: null,
-        lastError: 'DSH_SORA_TURBO_HELPER not set (using Phase-1 Node 24 concurrent read-only engine)',
+        lastError: 'DSH_SORA_TURBO_HELPER not set (Go helper is offline; Node fallback requires explicit opt-in)',
         restartsInWindow: this.restartTimestamps.length,
       }
     }

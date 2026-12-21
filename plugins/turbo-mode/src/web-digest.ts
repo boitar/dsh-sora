@@ -1945,6 +1945,11 @@ export class WebDigestService {
     this.memBytes = Math.max(0, this.memBytes - existing.byteLength)
   }
 
+  private deleteMemCachedIfSame(key: string, expected: DigestedWebPage): void {
+    if (this.memCache.get(key) !== expected) return
+    this.deleteMemCached(key, expected.version)
+  }
+
   private putMemCached(key: string, entry: DigestedWebPage): void {
     if (this.disposed) return
     const existing = this.memCache.get(key)
@@ -2427,7 +2432,7 @@ export class WebDigestService {
           page = memHit
           cacheHit = true
         } else {
-          this.deleteMemCached(key, memHit.version)
+          this.deleteMemCachedIfSame(key, memHit)
           await this.removeDiskCached(key, memHit.version)
         }
       } else {
@@ -2442,8 +2447,9 @@ export class WebDigestService {
             args.signal,
           )
           if (stillValid) {
-            this.putMemCached(key, diskHit)
-            page = diskHit
+            const newerMemHit = this.getMemCached(key, Date.now())
+            page = newerMemHit ?? diskHit
+            if (!newerMemHit) this.putMemCached(key, diskHit)
             cacheHit = true
           } else {
             await this.removeDiskCached(key, diskHit.version)

@@ -843,6 +843,19 @@ test('Hardened Node read-only fallback: exec fails closed (B04), subpath & trail
     assert.equal(defaultDenied.ok, false)
     assert.equal(defaultDenied.results[0].status, 'error')
     assert.equal(defaultDenied.results[0].error.code, 'TURBO_HELPER_REQUIRED')
+
+    const coercedOptIn = await runTurboBatch(
+      { jobs: [{ id: 'coerced-scan', op: 'scan' }] },
+      {
+        workspaceRoot: ws,
+        defaultMaxParallel: 1,
+        helperClient: null,
+        requireTurboHelper: false,
+        allowUnpinnedNodeFallback: 'true',
+      },
+    )
+    assert.equal(coercedOptIn.results[0].status, 'error')
+    assert.equal(coercedOptIn.results[0].error.code, 'TURBO_HELPER_REQUIRED')
   } finally {
     await defaultStrictHandle.dispose()
   }
@@ -859,7 +872,7 @@ test('Hardened Node read-only fallback: exec fails closed (B04), subpath & trail
     const batchDef = host.registeredTools.get('sora_turbo_batch').def
 
     // 1. Read-only jobs degrade safely to Node (with trailing-space workspaceRoot preserved & subpath enforced!),
-    //    while `exec` MUST fail closed (`EXEC_REQUIRES_TURBO_HELPER`, B04)!
+    //    while `exec` MUST fail closed (`TURBO_HELPER_REQUIRED`, B04)!
     const res = await batchDef.execute(
       {
         jobs: [
@@ -895,7 +908,7 @@ test('Hardened Node read-only fallback: exec fails closed (B04), subpath & trail
     assert.equal(byId.outline.data.files[0].symbols.length, 2)
     // B04: exec MUST NOT run on Node fallback!
     assert.equal(byId.execNoHelper.status, 'error')
-    assert.equal(byId.execNoHelper.error.code, 'EXEC_REQUIRES_TURBO_HELPER')
+    assert.equal(byId.execNoHelper.error.code, 'TURBO_HELPER_REQUIRED')
 
     // 2. B07: Global shared worker token budget across parallel jobs never exceeds maxParallel (4)
     const workerSum =
@@ -946,7 +959,10 @@ test('Output ANSI strip, linear diagnostic folding (I06), surrogate-safe truncat
   const privateMgr = new PrivateSpillManager()
   try {
     // 1. ANSI/OSC strip
-    assert.equal(stripAnsiAndOsc('\x1b]0;WindowTitle\x07\x1b[31mERROR\x1b[0m ok\r\n'), 'ERROR ok\n')
+    assert.equal(
+      stripAnsiAndOsc('\x1b]0;WindowTitle\x07\x1b[31mERROR\x1b[0m ok\x9dC1Title\x9c\x1bc\r\n'),
+      'ERROR ok\n',
+    )
 
     // 2. Repetitive build line folding keeps errors intact + linear speed on adversarial line (I06)
     const noisyLines = [
@@ -1025,6 +1041,24 @@ test('Output ANSI strip, linear diagnostic folding (I06), surrogate-safe truncat
     const ownedDir = privateMgr.activeDir
     await privateMgr.dispose()
     await assert.rejects(() => access(ownedDir), 'PrivateSpillManager.dispose() must delete its private mkdtemp dir')
+
+    const explicitQuotaDir = await mkdtemp(join(tmpdir(), 'turbo-explicit-quota-'))
+    try {
+      for (let i = 0; i < 64; i++) {
+        await writeFile(join(explicitQuotaDir, `spill-existing-${1700000000000 + i}-abcdef01.txt`), 'existing', 'utf8')
+      }
+      await chmod(explicitQuotaDir, 0o500)
+      const quotaResult = await finalizeBudgetedOutput('x'.repeat(9000), {
+        maxOutputBytes: 4096,
+        spillDir: explicitQuotaDir,
+        label: 'quota',
+      })
+      assert.equal(quotaResult.spillPath, null, 'explicit spillDir must refuse a 65th file when quota cleanup cannot proceed')
+      assert.equal((await readdir(explicitQuotaDir)).length, 64)
+    } finally {
+      await chmod(explicitQuotaDir, 0o700).catch(() => {})
+      await rm(explicitQuotaDir, { recursive: true, force: true })
+    }
   } finally {
     await privateMgr.dispose()
     await rm(spillDir, { recursive: true, force: true })

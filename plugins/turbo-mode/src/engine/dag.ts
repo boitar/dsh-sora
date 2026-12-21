@@ -648,7 +648,7 @@ async function runSingleReadonlyJobViaNode(
     case 'outline':
       return await nodeOutline(workspaceRoot, payload as unknown as NodeOutlinePayload, perJobParallel, signal)
     case 'exec':
-      throw new NodeEngineError('EXEC_REQUIRES_TURBO_HELPER', 'Direct exec requires the Go turbo helper and cannot degrade to Node')
+      throw new NodeEngineError('TURBO_HELPER_REQUIRED', 'Direct exec requires the Go turbo helper and cannot degrade to Node')
   }
 }
 
@@ -799,9 +799,11 @@ async function executeOneJob(
   // Node fallback is ONLY reachable when explicitly opted in via `allowUnpinnedNodeFallback: true`
   // AND `DSH_SORA_REQUIRE_TURBO_HELPER` is NOT `'1'`.
   const envStrictHelper = process.env.DSH_SORA_REQUIRE_TURBO_HELPER === '1'
-  const requireHelper =
-    envStrictHelper ||
-    (runtime.requireTurboHelper ?? !Boolean(runtime.allowUnpinnedNodeFallback))
+  const allowNodeFallback =
+    runtime.allowUnpinnedNodeFallback === true &&
+    runtime.requireTurboHelper !== true &&
+    !envStrictHelper
+  const requireHelper = !allowNodeFallback
 
   // Exec strictly requires Go Helper (B04 + I04), NEVER replays after dispatch (B02),
   // and re-authorizes synchronously right before stdin.write() (R2-B02).
@@ -814,7 +816,7 @@ async function executeOneJob(
         engine: 'none',
         durationMs: Date.now() - startedAt,
         error: {
-          code: helper?.isClosed ? 'TURBO_HELPER_CLOSED' : 'EXEC_REQUIRES_TURBO_HELPER',
+          code: 'TURBO_HELPER_REQUIRED',
           message: helper?.isClosed
             ? 'Turbo helper is closed; direct exec aborted.'
             : 'Direct exec requires an active Go turbo helper (DSH_SORA_TURBO_HELPER); Node fallback for exec is disabled.',
@@ -863,7 +865,7 @@ async function executeOneJob(
           code = 'DISPATCHED_UNKNOWN'
           phaseNote = ' (command was already dispatched; refusing automatic replay)'
         } else if (err.phase === 'NOT_DISPATCHED' && err.transportFailure) {
-          code = 'EXEC_REQUIRES_TURBO_HELPER'
+          code = 'TURBO_HELPER_REQUIRED'
         } else {
           code = err.code
         }

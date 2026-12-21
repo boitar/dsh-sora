@@ -282,7 +282,7 @@ const STYLES = {
   segBtnActive: {
     appearance: 'none',
     border: 0,
-    background: 'var(--dsh-accent, #2b5ce6)',
+    background: 'var(--dsh-accent, #2f5bd8)',
     color: 'var(--dsh-accent-fg, #ffffff)',
     fontSize: '12px',
     fontWeight: 600,
