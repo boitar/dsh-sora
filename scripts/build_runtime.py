@@ -52,25 +52,37 @@ from build_common import (
     find_host_node24,
     find_symlinks,
     inspect_binary_arch,
+    patch_api_gateway_session_grants,
+    patch_api_remotes_session_grants,
+    patch_auto_approve_session_memory_off,
     patch_brand_document_title,
     patch_context_meter_display_mode,
     patch_dsh_annotation_fail_closed,
     patch_dsh_artifact,
     patch_dsh_mneme_memory_dir,
     patch_entry_customization_visible_pin,
+    patch_fs_local_session_grants,
+    patch_fs_sandbox_session_grants,
     patch_layout_three_column_360px,
     patch_llm_pi_ai_package,
+    patch_official_bundles_protected_grants,
     patch_official_bundles_web_template,
     patch_primitives_animated_rows_motion,
     patch_primitives_fence_line_numbers,
     patch_remove_preview_badge,
     patch_remove_welcome_notice,
+    patch_sandbox_session_grants,
     patch_session_fork_reasoning_effort,
     patch_settings_general_version_label,
     patch_settings_models_default_reasoning,
     patch_sidebar_panel_prefs,
     patch_sidebar_right_overlay_mode,
+    patch_tool_bash_session_grants,
+    patch_tool_fs_session_grants,
+    patch_tool_pwsh_session_grants,
+    patch_tools_session_grants,
     patch_ui_plugin_manager_offline,
+    patch_user_approval_session_grants,
     patch_web_frontend_animated_rows_motion,
     patch_web_frontend_boot_motion,
     patch_web_frontend_fence_line_numbers,
@@ -1326,6 +1338,102 @@ def build_runtime(
     official_bundles_patch_results = [
         patch_official_bundles_web_template(p, DEPLOYMENT_BUNDLE_NAME) for p in official_bundles_dirs
     ]
+    official_bundles_protected_grants_results = [
+        patch_official_bundles_protected_grants(p) for p in official_bundles_dirs
+    ]
+    verify_patched_js_dirs(host_node, official_bundles_dirs, ("lib/index.js",))
+
+    # 6a-m4. Milestone 4 runtime permission-engine session-grants patches (strict fail-closed).
+    tools_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-tools") if (p / "lib" / "pipeline.js").is_file()
+    ]
+    if not tools_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-tools/lib/pipeline.js")
+    tools_session_grants_results = [patch_tools_session_grants(p) for p in tools_dirs]
+    verify_patched_js_dirs(host_node, tools_dirs, ("lib/pipeline.js",))
+
+    sandbox_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-sandbox") if (p / "lib" / "index.js").is_file()
+    ]
+    if not sandbox_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-sandbox/lib/index.js")
+    sandbox_session_grants_results = [patch_sandbox_session_grants(p) for p in sandbox_dirs]
+    verify_patched_js_dirs(host_node, sandbox_dirs, ("lib/index.js",))
+
+    tool_fs_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-tool-fs") if (p / "lib" / "index.js").is_file()
+    ]
+    if not tool_fs_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-tool-fs/lib/index.js")
+    tool_fs_session_grants_results = [patch_tool_fs_session_grants(p) for p in tool_fs_dirs]
+    verify_patched_js_dirs(host_node, tool_fs_dirs, ("lib/index.js",))
+
+    fs_sandbox_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-fs-sandbox") if (p / "lib" / "index.js").is_file()
+    ]
+    if not fs_sandbox_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-fs-sandbox/lib/index.js")
+    fs_sandbox_session_grants_results = [patch_fs_sandbox_session_grants(p) for p in fs_sandbox_dirs]
+    verify_patched_js_dirs(host_node, fs_sandbox_dirs, ("lib/index.js",))
+
+    fs_local_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-fs-local") if (p / "lib" / "index.js").is_file()
+    ]
+    if not fs_local_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-fs-local/lib/index.js")
+    fs_local_session_grants_results = [patch_fs_local_session_grants(p) for p in fs_local_dirs]
+    verify_patched_js_dirs(host_node, fs_local_dirs, ("lib/index.js",))
+
+    tool_bash_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-tool-bash") if (p / "lib" / "index.js").is_file()
+    ]
+    if not tool_bash_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-tool-bash/lib/index.js")
+    tool_bash_session_grants_results = [patch_tool_bash_session_grants(p) for p in tool_bash_dirs]
+    verify_patched_js_dirs(host_node, tool_bash_dirs, ("lib/index.js",))
+
+    tool_pwsh_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-tool-pwsh") if (p / "lib" / "index.js").is_file()
+    ]
+    if not tool_pwsh_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-tool-pwsh/lib/index.js")
+    tool_pwsh_session_grants_results = [patch_tool_pwsh_session_grants(p) for p in tool_pwsh_dirs]
+    verify_patched_js_dirs(host_node, tool_pwsh_dirs, ("lib/index.js",))
+
+    user_approval_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-user-approval") if (p / "lib" / "index.js").is_file()
+    ]
+    if not user_approval_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-user-approval/lib/index.js")
+    user_approval_session_grants_results = [patch_user_approval_session_grants(p) for p in user_approval_dirs]
+    verify_patched_js_dirs(host_node, user_approval_dirs, ("lib/index.js",))
+
+    api_remotes_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-api-remotes") if (p / "lib" / "index.js").is_file()
+    ]
+    if not api_remotes_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-api-remotes/lib/index.js")
+    api_remotes_session_grants_results = [patch_api_remotes_session_grants(p) for p in api_remotes_dirs]
+    verify_patched_js_dirs(host_node, api_remotes_dirs, ("lib/index.js",))
+
+    api_gateway_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-api-gateway") if (p / "lib" / "index.js").is_file()
+    ]
+    if not api_gateway_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-api-gateway/lib/index.js")
+    api_gateway_session_grants_results = [patch_api_gateway_session_grants(p) for p in api_gateway_dirs]
+    verify_patched_js_dirs(host_node, api_gateway_dirs, ("lib/index.js",))
+
+    auto_approve_dirs = [
+        p for p in dsh_nm.rglob("dsh-auto-approve") if (p / "index.js").is_file()
+    ]
+    auto_approve_patch_results: list[dict[str, bool]] = []
+    if any(p["name"] == "dsh-auto-approve" for p in community_plugins) and not auto_approve_dirs:
+        raise RuntimeError("Installed standard runtime is missing dsh-auto-approve/index.js")
+    for aa_dir in auto_approve_dirs:
+        auto_approve_patch_results.append(patch_auto_approve_session_memory_off(aa_dir))
+    if auto_approve_dirs:
+        verify_patched_js_dirs(host_node, auto_approve_dirs, ("index.js",))
 
     # 6b. Patch ui-plugin-manager (disable public registry pings while preserving local plugin config UI),
     # ui-settings-models (remove RC preview notice modal), and ui-conversation (remove hero preview badge).
@@ -1576,6 +1684,18 @@ def build_runtime(
     size_report["patchResults"] = patch_results
     size_report["uiOfflinePatches"] = {
         "officialBundlesWebTemplate": official_bundles_patch_results,
+        "officialBundlesProtectedGrants": official_bundles_protected_grants_results,
+        "toolsSessionGrants": tools_session_grants_results,
+        "sandboxSessionGrants": sandbox_session_grants_results,
+        "toolFsSessionGrants": tool_fs_session_grants_results,
+        "fsSandboxSessionGrants": fs_sandbox_session_grants_results,
+        "fsLocalSessionGrants": fs_local_session_grants_results,
+        "toolBashSessionGrants": tool_bash_session_grants_results,
+        "toolPwshSessionGrants": tool_pwsh_session_grants_results,
+        "userApprovalSessionGrants": user_approval_session_grants_results,
+        "apiRemotesSessionGrants": api_remotes_session_grants_results,
+        "apiGatewaySessionGrants": api_gateway_session_grants_results,
+        "autoApproveSessionMemoryOff": auto_approve_patch_results,
         "uiPluginManager": ui_pm_patch_results,
         "welcomeNoticeRemoved": welcome_patch_results,
         "settingsModelsDefaultReasoning": settings_models_default_reasoning_results,

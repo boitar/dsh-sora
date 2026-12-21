@@ -544,7 +544,14 @@ async function run() {
         with tempfile.TemporaryDirectory() as tmp:
             dest_nm = Path(tmp) / "node_modules"
             dest_nm.mkdir()
-            for rel in ("plugins/brand", "plugins/task-sidebar", "plugins/session-import", "plugins/offline-skins", "plugins/prompt-stash"):
+            for rel in (
+                "plugins/brand",
+                "plugins/task-sidebar",
+                "plugins/session-import",
+                "plugins/offline-skins",
+                "plugins/prompt-stash",
+                "plugins/session-grants",
+            ):
                 out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
                 pkg = json.loads((out / "package.json").read_text(encoding="utf-8"))
                 self.assertTrue((out / "lib" / "index.js").is_file(), f"missing lib/index.js in {out}")
@@ -2559,6 +2566,129 @@ async function run() {
             (pkg_b / "lib" / "client.js").write_text("export const broken = ;\n", encoding="utf-8")
             with self.assertRaises(subprocess.CalledProcessError):
                 verify_patched_js_dirs(node, [pkg_a, pkg_b], ("lib/client.js",))
+
+    def test_m4_host_session_grants_patches_five_way_contracts_and_syntax(self) -> None:
+        import base64
+        import subprocess
+        import tarfile
+        import build_common as bc
+
+        node = bc.find_host_node24()
+        self.assertIsNotNone(node)
+        npm_cache = bc.DEFAULT_CACHE_DIR / "npm" / "_cacache"
+        if not (npm_cache / "index-v5").is_dir():
+            self.skipTest("Cached npm tarballs unavailable")
+
+        wanted = {
+            "dsh-tools": ("dsh-tools-0.2.2-rc.5.tgz",),
+            "dsh-sandbox": ("dsh-sandbox-0.2.2-rc.5.tgz",),
+            "dsh-tool-fs": ("dsh-tool-fs-0.2.2-rc.5.tgz",),
+            "dsh-fs-sandbox": ("dsh-fs-sandbox-0.2.2-rc.5.tgz",),
+            "dsh-fs-local": ("dsh-fs-local-0.2.2-rc.5.tgz",),
+            "dsh-tool-bash": ("dsh-tool-bash-0.2.2-rc.5.tgz",),
+            "dsh-tool-pwsh": ("dsh-tool-pwsh-0.2.2-rc.5.tgz",),
+            "dsh-user-approval": ("dsh-user-approval-0.2.2-rc.5.tgz",),
+            "dsh-api-remotes": ("dsh-api-remotes-0.2.2-rc.5.tgz",),
+            "dsh-api-gateway": ("dsh-api-gateway-0.2.2-rc.5.tgz",),
+            "dsh-auto-approve": ("dsh-auto-approve-0.8.0.tgz",),
+            "dsh-official-bundles": ("dsh-official-bundles-0.2.2-rc.5.tgz",),
+        }
+        found: dict[str, str] = {}
+        for idx_file in (npm_cache / "index-v5").rglob("*"):
+            if not idx_file.is_file():
+                continue
+            try:
+                text = idx_file.read_text("utf-8", errors="ignore")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if "\t" not in line:
+                    continue
+                try:
+                    entry = json.loads(line.split("\t", 1)[1])
+                except Exception:
+                    continue
+                key = entry.get("key", "")
+                sri = entry.get("integrity", "")
+                if not sri.startswith("sha512-"):
+                    continue
+                for label, toks in wanted.items():
+                    if label not in found and all(t in key for t in toks):
+                        found[label] = sri
+
+        self.assertEqual(set(found.keys()), set(wanted.keys()), f"Missing tarballs: {set(wanted) - set(found)}")
+        content_root = npm_cache / "content-v2" / "sha512"
+
+        matrix = [
+            ("dsh-tools", bc.patch_tools_session_grants, "lib/pipeline.js", bc._M4_TOOLS_MARKER, "verifyBeforeExecute"),
+            ("dsh-sandbox", bc.patch_sandbox_session_grants, "lib/index.js", bc._M4_SANDBOX_MARKER, "_dshSoraPrepareGrant"),
+            ("dsh-tool-fs", bc.patch_tool_fs_session_grants, "lib/index.js", bc._M4_TOOL_FS_MARKER, "writeTextPinned"),
+            ("dsh-fs-sandbox", bc.patch_fs_sandbox_session_grants, "lib/index.js", bc._M4_FS_SANDBOX_MARKER, "isPathContained"),
+            ("dsh-fs-local", bc.patch_fs_local_session_grants, "lib/index.js", bc._M4_FS_LOCAL_MARKER, "writeTextPinned"),
+            ("dsh-tool-bash", bc.patch_tool_bash_session_grants, "lib/index.js", bc._M4_TOOL_BASH_MARKER, "verifyShellExecutionBeforeSpawn"),
+            ("dsh-tool-pwsh", bc.patch_tool_pwsh_session_grants, "lib/index.js", bc._M4_TOOL_PWSH_MARKER, "verifyShellExecutionBeforeSpawn"),
+            ("dsh-user-approval", bc.patch_user_approval_session_grants, "lib/index.js", bc._M4_USER_APPROVAL_MARKER, "commitPendingApproval"),
+            ("dsh-api-remotes", bc.patch_api_remotes_session_grants, "lib/index.js", bc._M4_API_REMOTES_MARKER, "tryResolveBeforeRemote"),
+            ("dsh-api-gateway", bc.patch_api_gateway_session_grants, "lib/index.js", bc._M4_API_GATEWAY_MARKER, "recordWebAllowSessionIntent"),
+            ("dsh-auto-approve", bc.patch_auto_approve_session_memory_off, "index.js", bc._M4_AUTO_APPROVE_MARKER, "markAutoPrecheckPassed"),
+            ("dsh-official-bundles", bc.patch_official_bundles_web_template, "lib/index.js", bc._OFFICIAL_BUNDLES_WEB_TEMPLATE_MARKER, "@dsh-sora/dsh-deployment-bundle"),
+            ("dsh-official-bundles", bc.patch_official_bundles_protected_grants, "lib/index.js", bc._M4_OFFICIAL_BUNDLES_PROTECTED_MARKER, "@dsh-sora/dsh-session-grants"),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="m4-patches-5way-") as tmp:
+            root = Path(tmp)
+            for idx, (label, patch_fn, rel_js, marker, req_snippet) in enumerate(matrix):
+                sri = found[label]
+                hx = base64.b64decode(sri.split("sha512-", 1)[1]).hex()
+                blob = content_root / hx[:2] / hx[2:4] / hx[4:]
+                dest = root / f"case-{idx}-{label}"
+                dest.mkdir(parents=True, exist_ok=True)
+                with tarfile.open(blob, "r:gz") as tf:
+                    tf.extractall(dest, filter="data")
+                pkg_dir = dest / "package"
+                target_js = pkg_dir / rel_js
+
+                # 1. First apply -> True
+                r1 = patch_fn(pkg_dir)
+                self.assertTrue(any(r1.values()), f"{patch_fn.__name__} first apply expected True: {r1}")
+                # Node 24 syntax check
+                subprocess.run([str(node), "--check", str(target_js)], check=True)
+
+                # 2. Second apply -> False (idempotent)
+                r2 = patch_fn(pkg_dir)
+                self.assertFalse(any(r2.values()), f"{patch_fn.__name__} second apply expected False: {r2}")
+
+                patched_raw = target_js.read_text(encoding="utf-8")
+                self.assertEqual(patched_raw.count(marker), 1)
+                self.assertIn(req_snippet, patched_raw)
+
+                # 3. Duplicate marker -> raises RuntimeError
+                target_js.write_text(f"{marker}\n{patched_raw}", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
+                    patch_fn(pkg_dir)
+
+                # 4. Missing required snippet -> raises RuntimeError
+                target_js.write_text(f"{marker}\n// truncated\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                    patch_fn(pkg_dir)
+
+                # 5. Missing anchor -> raises RuntimeError
+                target_js.write_text("// empty stub without anchor\n", encoding="utf-8")
+                with self.assertRaises(RuntimeError):
+                    patch_fn(pkg_dir)
+
+        # Also assert enforced cordis layer contains dsh-sora-session-grants and stays disjoint
+        repo_root = Path(__file__).resolve().parent.parent
+        enforced = (repo_root / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+        bundle = (
+            (repo_root / "runtime" / "cordis.bundle-base.yml").read_text(encoding="utf-8")
+            + "\n"
+            + (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8")
+        )
+        self.assertIn("dsh-sora-session-grants", bc.extract_cordis_plugin_ids(enforced))
+        bc.assert_disjoint_cordis_layers(enforced, bundle)
+        self.assertIn("sessionMemory: false", (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("sessionMemory: true", (repo_root / "runtime" / "cordis.standard.yml").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
