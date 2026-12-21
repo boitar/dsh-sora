@@ -195,7 +195,7 @@ describe('Milestone 4 Real Upstream Approval UI + Session Grants React 18 Playwr
           }
         },
       }
-      const disposeHost = applyHost(hostCtx)
+      const disposeHost = applyHost(hostCtx, { rootfsHelperBin: '/mock/dsh-sora-rootfs-helper' })
       const engine = services.get('sessionGrants')
       const trustedWriteTool = { name: 'write' }
       const fsProvider = {}

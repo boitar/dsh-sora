@@ -28,15 +28,19 @@ const (
 
 // Request is a single JSON-lines command received over stdin.
 type Request struct {
-	ID         string `json:"id,omitempty"`
-	Op         string `json:"op"`
-	RelPath    string `json:"relPath,omitempty"`
-	RelDir     string `json:"relDir,omitempty"`
-	RelName    string `json:"relName,omitempty"`
-	DataBase64 string `json:"dataBase64,omitempty"`
-	MaxBytes   int64  `json:"maxBytes,omitempty"`
-	Mode       uint32 `json:"mode,omitempty"`
-	CreateDirs bool   `json:"createDirs,omitempty"`
+	ID              string  `json:"id,omitempty"`
+	Op              string  `json:"op"`
+	RelPath         string  `json:"relPath,omitempty"`
+	RelDir          string  `json:"relDir,omitempty"`
+	RelName         string  `json:"relName,omitempty"`
+	DataBase64      string  `json:"dataBase64,omitempty"`
+	MaxBytes        int64   `json:"maxBytes,omitempty"`
+	Mode            uint32  `json:"mode,omitempty"`
+	CreateDirs      bool    `json:"createDirs,omitempty"`
+	CreateIfAbsent  bool    `json:"createIfAbsent,omitempty"`
+	ExpectedVersion string  `json:"expectedVersion,omitempty"`
+	ExpectedDirDev  *uint64 `json:"expectedDirDev,omitempty"`
+	ExpectedDirIno  *uint64 `json:"expectedDirIno,omitempty"`
 }
 
 // DirEntryInfo describes a single entry returned by list_dir.
@@ -59,6 +63,11 @@ type Response struct {
 	IsDir      bool           `json:"isDir,omitempty"`
 	IsSymlink  bool           `json:"isSymlink,omitempty"`
 	Size       int64          `json:"size,omitempty"`
+	Mode       uint32         `json:"mode,omitempty"`
+	Version    string         `json:"version,omitempty"`
+	Operation  string         `json:"operation,omitempty"`
+	DirDev     uint64         `json:"dirDev,omitempty"`
+	DirIno     uint64         `json:"dirIno,omitempty"`
 	DataBase64 string         `json:"dataBase64,omitempty"`
 	Removed    bool           `json:"removed,omitempty"`
 	Entries    []DirEntryInfo `json:"entries,omitempty"`
@@ -124,6 +133,8 @@ func (s *Server) Handle(req Request) Response {
 	switch req.Op {
 	case "ping":
 		return Response{ID: req.ID, OK: true, Pong: true}
+	case "stat_root":
+		return s.handleStatRoot(req)
 	case "stat":
 		return s.handleStat(req)
 	case "read":
@@ -136,6 +147,45 @@ func (s *Server) Handle(req Request) Response {
 		return s.handleListDir(req)
 	default:
 		return errorResponse(req.ID, opErr(CodeInvalidRequest, "unsupported op %q", req.Op))
+	}
+}
+
+func verifyPinnedRootIdentity(base *os.Root, req Request) (uint64, uint64, error) {
+	st, err := base.Stat(".")
+	if err != nil {
+		return 0, 0, opErr(CodeIOError, "stat pinned root: %v", err)
+	}
+	if !st.IsDir() {
+		return 0, 0, opErr(CodeTOCTOUDetected, "pinned root is no longer a directory")
+	}
+	dev, ino, hasID := fileIdentity(st)
+	if hasID {
+		if req.ExpectedDirDev != nil && dev != *req.ExpectedDirDev {
+			return 0, 0, opErr(CodeTOCTOUDetected, "pinned root device mismatch (got %d, want %d)", dev, *req.ExpectedDirDev)
+		}
+		if req.ExpectedDirIno != nil && ino != *req.ExpectedDirIno {
+			return 0, 0, opErr(CodeTOCTOUDetected, "pinned root inode mismatch (got %d, want %d)", ino, *req.ExpectedDirIno)
+		}
+	}
+	return dev, ino, nil
+}
+
+func (s *Server) handleStatRoot(req Request) Response {
+	base, err := s.ensurePinned(false)
+	if err != nil {
+		return errorResponse(req.ID, err)
+	}
+	dev, ino, err := verifyPinnedRootIdentity(base, req)
+	if err != nil {
+		return errorResponse(req.ID, err)
+	}
+	return Response{
+		ID:     req.ID,
+		OK:     true,
+		Exists: true,
+		IsDir:  true,
+		DirDev: dev,
+		DirIno: ino,
 	}
 }
 
@@ -180,6 +230,9 @@ func (s *Server) handleStat(req Request) Response {
 		}
 		return errorResponse(req.ID, err)
 	}
+	if _, _, err := verifyPinnedRootIdentity(base, req); err != nil {
+		return errorResponse(req.ID, err)
+	}
 
 	subRoot, owned, err := openDescendantDir(base, parentSegs, false)
 	if err != nil {
@@ -207,6 +260,8 @@ func (s *Server) handleStat(req Request) Response {
 		IsDir:     lst.IsDir(),
 		IsRegular: lst.Mode().IsRegular(),
 		Size:      lst.Size(),
+		Mode:      uint32(lst.Mode().Perm()),
+		Version:   fileVersion(lst),
 	}
 }
 
@@ -231,6 +286,9 @@ func (s *Server) handleRead(req Request) Response {
 		if errors.Is(err, os.ErrNotExist) {
 			return Response{ID: req.ID, OK: true, Exists: false}
 		}
+		return errorResponse(req.ID, err)
+	}
+	if _, _, err := verifyPinnedRootIdentity(base, req); err != nil {
 		return errorResponse(req.ID, err)
 	}
 
@@ -294,7 +352,10 @@ func (s *Server) handleRead(req Request) Response {
 		ID:         req.ID,
 		OK:         true,
 		Exists:     true,
+		IsRegular:  true,
 		Size:       int64(len(data)),
+		Mode:       uint32(fst.Mode().Perm()),
+		Version:    fileVersion(fst),
 		DataBase64: base64.StdEncoding.EncodeToString(data),
 	}
 }
@@ -328,6 +389,9 @@ func (s *Server) handleWriteAtomic(req Request) Response {
 	if err != nil {
 		return errorResponse(req.ID, err)
 	}
+	if _, _, err := verifyPinnedRootIdentity(base, req); err != nil {
+		return errorResponse(req.ID, err)
+	}
 
 	subRoot, owned, err := openDescendantDir(base, dirSegs, req.CreateDirs)
 	if err != nil {
@@ -337,11 +401,23 @@ func (s *Server) handleWriteAtomic(req Request) Response {
 		defer subRoot.Close()
 	}
 
+	opKind := "create"
 	if existing, err := subRoot.Lstat(req.RelName); err == nil {
 		if existing.Mode()&os.ModeSymlink != 0 || !existing.Mode().IsRegular() {
 			return errorResponse(req.ID, opErr(CodeSymlinkRejected, "refusing to overwrite symlink or non-regular file %q", req.RelName))
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+		if req.CreateIfAbsent {
+			return errorResponse(req.ID, opErr(CodeAlreadyExists, "target %q already exists (createIfAbsent)", req.RelName))
+		}
+		if req.ExpectedVersion != "" && fileVersion(existing) != req.ExpectedVersion {
+			return errorResponse(req.ID, opErr(CodeStaleVersion, "target %q version changed before write", req.RelName))
+		}
+		opKind = "update"
+	} else if errors.Is(err, os.ErrNotExist) {
+		if req.ExpectedVersion != "" {
+			return errorResponse(req.ID, opErr(CodeStaleVersion, "target %q no longer exists for versioned write", req.RelName))
+		}
+	} else {
 		return errorResponse(req.ID, err)
 	}
 
@@ -388,24 +464,57 @@ func (s *Server) handleWriteAtomic(req Request) Response {
 		return errorResponse(req.ID, err)
 	}
 
-	// Re-verify target inside pinned subRoot immediately before rename.
-	if existing, err := subRoot.Lstat(req.RelName); err == nil {
-		if existing.Mode()&os.ModeSymlink != 0 || !existing.Mode().IsRegular() {
-			return errorResponse(req.ID, opErr(CodeSymlinkRejected, "refusing to replace symlink or non-regular file %q", req.RelName))
+	// Publish strictly inside the SAME pinned subRoot (*os.Root):
+	// - createIfAbsent uses kernel-atomic Link(tmpName, RelName) + Remove(tmpName),
+	//   which never overwrites existing entries, never follows symlinks, and never
+	//   re-resolves parent directory paths.
+	// - overwrite/CAS re-checks Lstat + expectedVersion inside subRoot then Rename.
+	if req.CreateIfAbsent {
+		if err := subRoot.Link(tmpName, req.RelName); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return errorResponse(req.ID, opErr(CodeAlreadyExists, "target %q already exists (createIfAbsent)", req.RelName))
+			}
+			return errorResponse(req.ID, err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return errorResponse(req.ID, err)
+		_ = subRoot.Remove(tmpName)
+		cleanupTmp = false
+	} else {
+		if existing, err := subRoot.Lstat(req.RelName); err == nil {
+			if existing.Mode()&os.ModeSymlink != 0 || !existing.Mode().IsRegular() {
+				return errorResponse(req.ID, opErr(CodeSymlinkRejected, "refusing to replace symlink or non-regular file %q", req.RelName))
+			}
+			if req.ExpectedVersion != "" && fileVersion(existing) != req.ExpectedVersion {
+				return errorResponse(req.ID, opErr(CodeStaleVersion, "target %q version changed before rename", req.RelName))
+			}
+			opKind = "update"
+		} else if errors.Is(err, os.ErrNotExist) {
+			if req.ExpectedVersion != "" {
+				return errorResponse(req.ID, opErr(CodeStaleVersion, "target %q vanished before rename", req.RelName))
+			}
+		} else {
+			return errorResponse(req.ID, err)
+		}
+
+		if err := subRoot.Rename(tmpName, req.RelName); err != nil {
+			return errorResponse(req.ID, err)
+		}
+		cleanupTmp = false
 	}
 
-	if err := subRoot.Rename(tmpName, req.RelName); err != nil {
-		return errorResponse(req.ID, err)
+	var afterVer string
+	var afterMode uint32
+	if afterInfo, aerr := subRoot.Lstat(req.RelName); aerr == nil {
+		afterVer = fileVersion(afterInfo)
+		afterMode = uint32(afterInfo.Mode().Perm())
 	}
-	cleanupTmp = false
 
 	return Response{
-		ID:   req.ID,
-		OK:   true,
-		Size: int64(len(data)),
+		ID:        req.ID,
+		OK:        true,
+		Size:      int64(len(data)),
+		Mode:      afterMode,
+		Version:   afterVer,
+		Operation: opKind,
 	}
 }
 

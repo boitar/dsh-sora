@@ -336,6 +336,158 @@ func TestLargePayloadAndCleanEOFExit(t *testing.T) {
 	}
 }
 
+func TestPinnedCreateIfAbsentAndEditCASZeroOutsideWritesOnParentSwap(t *testing.T) {
+	sandbox := t.TempDir()
+	parentDir := filepath.Join(sandbox, "src")
+	movedDir := filepath.Join(sandbox, "src-moved")
+	outsideDir := filepath.Join(sandbox, "outside")
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	editFile := filepath.Join(parentDir, "edit.txt")
+	if err := os.WriteFile(editFile, []byte("hello world"), 0o600); err != nil {
+		t.Fatalf("seed edit.txt: %v", err)
+	}
+
+	srv, err := NewServer(parentDir, "")
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	rootStat := srv.Handle(Request{ID: "sr", Op: "stat_root"})
+	if !rootStat.OK || !rootStat.IsDir {
+		t.Fatalf("stat_root failed: %+v", rootStat)
+	}
+	wantDev := rootStat.DirDev
+	wantIno := rootStat.DirIno
+
+	// Read edit.txt version BEFORE parent swap over the SAME pinned *os.Root.
+	rEdit := srv.Handle(Request{
+		ID:             "re",
+		Op:             "read",
+		RelPath:        "edit.txt",
+		ExpectedDirDev: &wantDev,
+		ExpectedDirIno: &wantIno,
+	})
+	if !rEdit.OK || !rEdit.Exists || rEdit.Version == "" {
+		t.Fatalf("pinned read edit.txt failed: %+v", rEdit)
+	}
+
+	// B1 ATTACK: After parent dir is opened & verified, replace parentDir with a symlink to outsideDir!
+	if err := os.Rename(parentDir, movedDir); err != nil {
+		t.Fatalf("rename parentDir: %v", err)
+	}
+	if err := os.Symlink(outsideDir, parentDir); err != nil {
+		t.Fatalf("symlink parentDir -> outsideDir: %v", err)
+	}
+
+	// 1. createIfAbsent over the pinned *os.Root MUST stay in the original pinned dir, NEVER outsideDir!
+	wNew := srv.Handle(Request{
+		ID:             "w-new",
+		Op:             "write_atomic",
+		RelDir:         "",
+		RelName:        "new.txt",
+		DataBase64:     base64.StdEncoding.EncodeToString([]byte("created-safely")),
+		Mode:           0o600,
+		CreateIfAbsent: true,
+		ExpectedDirDev: &wantDev,
+		ExpectedDirIno: &wantIno,
+	})
+	if !wNew.OK || wNew.Operation != "create" || wNew.Version == "" {
+		t.Fatalf("pinned createIfAbsent failed: %+v", wNew)
+	}
+	// Repeat createIfAbsent MUST fail with ALREADY_EXISTS.
+	wDup := srv.Handle(Request{
+		ID:             "w-dup",
+		Op:             "write_atomic",
+		RelDir:         "",
+		RelName:        "new.txt",
+		DataBase64:     base64.StdEncoding.EncodeToString([]byte("overwrite-attempt")),
+		Mode:           0o600,
+		CreateIfAbsent: true,
+		ExpectedDirDev: &wantDev,
+		ExpectedDirIno: &wantIno,
+	})
+	if wDup.OK || wDup.Code != CodeAlreadyExists {
+		t.Fatalf("expected ALREADY_EXISTS on repeat createIfAbsent, got %+v", wDup)
+	}
+
+	// 2. Stale expectedVersion CAS MUST fail with STALE_VERSION.
+	wStale := srv.Handle(Request{
+		ID:              "w-stale",
+		Op:              "write_atomic",
+		RelDir:          "",
+		RelName:         "edit.txt",
+		DataBase64:      base64.StdEncoding.EncodeToString([]byte("stale")),
+		Mode:            0o600,
+		ExpectedVersion: "0:0:0:0:0",
+		ExpectedDirDev:  &wantDev,
+		ExpectedDirIno:  &wantIno,
+	})
+	if wStale.OK || wStale.Code != CodeStaleVersion {
+		t.Fatalf("expected STALE_VERSION on mismatched expectedVersion, got %+v", wStale)
+	}
+
+	// 3. Valid expectedVersion CAS edit over SAME pinned *os.Root MUST stay in original pinned dir, NEVER outsideDir!
+	wEdit := srv.Handle(Request{
+		ID:              "w-edit",
+		Op:              "write_atomic",
+		RelDir:          "",
+		RelName:         "edit.txt",
+		DataBase64:      base64.StdEncoding.EncodeToString([]byte("hello pinned")),
+		Mode:            0o600,
+		ExpectedVersion: rEdit.Version,
+		ExpectedDirDev:  &wantDev,
+		ExpectedDirIno:  &wantIno,
+	})
+	if !wEdit.OK || wEdit.Operation != "update" || wEdit.Version == "" {
+		t.Fatalf("pinned CAS edit failed: %+v", wEdit)
+	}
+
+	// 4. A fresh NewServer after the swap MUST fail immediately with SYMLINK_REJECTED.
+	if badSrv, err := NewServer(parentDir, ""); err == nil {
+		_ = badSrv.Close()
+		t.Fatalf("expected NewServer to reject swapped symlink parentDir")
+	}
+
+	// 5. Replacing parentDir with a DIFFERENT real directory MUST fail TOCTOU_DETECTED on expectedDirDev/Ino.
+	if err := os.Remove(parentDir); err != nil {
+		t.Fatalf("remove symlink parentDir: %v", err)
+	}
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		t.Fatalf("mkdir replacement parentDir: %v", err)
+	}
+	repSrv, err := NewServer(parentDir, "")
+	if err != nil {
+		t.Fatalf("NewServer on replacement dir: %v", err)
+	}
+	defer repSrv.Close()
+	if wantIno != 0 {
+		repResp := repSrv.Handle(Request{
+			ID:             "rep-w",
+			Op:             "write_atomic",
+			RelDir:         "",
+			RelName:        "escape.txt",
+			DataBase64:     base64.StdEncoding.EncodeToString([]byte("nope")),
+			Mode:           0o600,
+			CreateIfAbsent: true,
+			ExpectedDirDev: &wantDev,
+			ExpectedDirIno: &wantIno,
+		})
+		if repResp.OK || repResp.Code != CodeTOCTOUDetected {
+			t.Fatalf("expected TOCTOU_DETECTED for swapped real dir inode, got %+v", repResp)
+		}
+		assertDirEmpty(t, parentDir)
+	}
+
+	// CRITICAL B1 INVARIANT: outsideDir MUST remain 100% empty (0 created, 0 modified)!
+	assertDirEmpty(t, outsideDir)
+}
+
 func assertDirEmpty(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)

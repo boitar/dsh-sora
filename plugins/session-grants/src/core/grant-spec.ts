@@ -52,6 +52,7 @@ export interface GrantKeySpec {
   readonly source: GrantSource
   readonly toolName: SupportedGrantToolName
   readonly providerIdentity: object
+  readonly agentIdentity?: object
   readonly effectiveMode: string
   readonly requestedMode: string
   readonly workspaceKey: string
@@ -68,6 +69,7 @@ export interface GrantCandidate {
   readonly preview: GrantPreviewDto
   readonly pinnedDir?: PinnedDirIdentity
   readonly commandFamily?: string
+  readonly dshEnvFingerprint?: string
 }
 
 export interface PublicGrantRecordDto {
@@ -88,6 +90,7 @@ export interface GrantRecord {
   readonly source: GrantSource
   readonly toolName: SupportedGrantToolName
   readonly providerIdentityId: string
+  readonly agentIdentityId: string
   readonly effectiveMode: string
   readonly requestedMode: string
   readonly workspaceKey: string
@@ -111,6 +114,9 @@ export interface SessionGrantsChangedPayload {
 const providerIds = new WeakMap<object, string>()
 let providerCounter = 0
 
+const agentIds = new WeakMap<object, string>()
+let agentCounter = 0
+
 /**
  * Resolve a process-private opaque identity token for a live provider object
  * (`ctx.fs` or `ctx.shell`). Distinct instances never share an identity token.
@@ -128,6 +134,24 @@ export function getProviderIdentityId(provider: object): string {
   return id
 }
 
+/**
+ * Resolve a process-private opaque identity token for a live Agent instance.
+ * Ensures a main Agent and a subagent sharing the same Session object NEVER
+ * cross-reuse each other's session grants (B3).
+ */
+export function getAgentIdentityId(agent: object): string {
+  if ((typeof agent !== 'object' && typeof agent !== 'function') || agent === null) {
+    throw new TypeError('session-grants: agentIdentity must be a non-null object')
+  }
+  let id = agentIds.get(agent)
+  if (id === undefined) {
+    agentCounter += 1
+    id = `agent:${agentCounter}:${randomUUID()}`
+    agentIds.set(agent, id)
+  }
+  return id
+}
+
 function assertNonEmptyField(label: string, value: string): string {
   if (typeof value !== 'string' || value.length === 0 || value.includes('\0')) {
     throw new TypeError(`session-grants: invalid grant key field "${label}"`)
@@ -141,6 +165,7 @@ function assertNonEmptyField(label: string, value: string): string {
 export function encodeGrantKey(spec: GrantKeySpec): {
   readonly grantKey: string
   readonly providerIdentityId: string
+  readonly agentIdentityId: string
 } {
   if (spec.kind !== 'edit' && spec.kind !== 'exec') {
     throw new TypeError(`session-grants: unsupported grant kind ${String(spec.kind)}`)
@@ -155,12 +180,16 @@ export function encodeGrantKey(spec: GrantKeySpec): {
     throw new TypeError('session-grants: v1 grants strictly forbid network-scoped reuse')
   }
   const providerIdentityId = getProviderIdentityId(spec.providerIdentity)
+  const agentIdentityId = spec.agentIdentity !== undefined
+    ? getAgentIdentityId(spec.agentIdentity)
+    : 'agent:unbound'
   const tuple = [
     'dsh-sora:grant:v1',
     spec.kind,
     spec.source,
     spec.toolName,
     providerIdentityId,
+    agentIdentityId,
     assertNonEmptyField('effectiveMode', spec.effectiveMode),
     assertNonEmptyField('requestedMode', spec.requestedMode),
     typeof spec.workspaceKey === 'string' && !spec.workspaceKey.includes('\0') ? spec.workspaceKey : '',
@@ -172,6 +201,7 @@ export function encodeGrantKey(spec: GrantKeySpec): {
   return {
     grantKey: JSON.stringify(tuple),
     providerIdentityId,
+    agentIdentityId,
   }
 }
 
@@ -180,6 +210,7 @@ export function buildGrantCandidate(params: {
   readonly scopeLabel: string
   readonly pinnedDir?: PinnedDirIdentity
   readonly commandFamily?: string
+  readonly dshEnvFingerprint?: string
 }): GrantCandidate {
   const { grantKey } = encodeGrantKey(params.keySpec)
   const preview: GrantPreviewDto = {
@@ -197,6 +228,7 @@ export function buildGrantCandidate(params: {
     preview,
     ...(params.pinnedDir !== undefined ? { pinnedDir: params.pinnedDir } : {}),
     ...(params.commandFamily !== undefined ? { commandFamily: params.commandFamily } : {}),
+    ...(params.dshEnvFingerprint !== undefined ? { dshEnvFingerprint: params.dshEnvFingerprint } : {}),
   }
 }
 

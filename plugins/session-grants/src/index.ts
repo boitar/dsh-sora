@@ -17,6 +17,7 @@ import {
   API_CLEAR_PATH,
   API_GRANTS_PATH,
   API_REVOKE_PATH,
+  clampMaxPostBytes,
   createSessionGrantsHttpHandlers,
   PeerCsrfStore,
   type ConnectionServiceLike,
@@ -143,7 +144,7 @@ export function apply(ctx: SessionGrantsHostContext, config: SessionGrantsPlugin
 
     addDisposer(ctx.on('agent/disposed', (payloadArg) => {
       const payload = payloadArg as { readonly agent?: AgentLike } | undefined
-      engine.invalidateSession(payload?.agent?.session, { dispose: false })
+      engine.invalidateAgent(payload?.agent)
     }))
 
     addDisposer(ctx.on('workspace/session-archived', (payloadArg) => {
@@ -187,7 +188,7 @@ export function apply(ctx: SessionGrantsHostContext, config: SessionGrantsPlugin
       csrfStore,
       () => resolveService('connection', wsCtx, ctx) as ConnectionServiceLike | undefined,
       {
-        maxPostBytes: config.maxPostBytes,
+        maxPostBytes: clampMaxPostBytes(config.maxPostBytes),
         bodyTimeoutMs: config.bodyTimeoutMs,
         protocol,
       },

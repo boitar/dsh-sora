@@ -34,8 +34,18 @@ export const API_CLEAR_PATH = '/api/dsh-sora/session-grants/clear'
 
 export const GRANTS_CUSTOM_HEADER = 'x-dsh-sora-grants'
 export const GRANTS_CSRF_HEADER = 'x-dsh-sora-grants-csrf'
-export const MAX_GRANTS_POST_BYTES = 4096 // 4 KiB
+export const HARD_MAX_POST_BYTES = 4096 // Hard 4 KiB ceiling — cannot be raised by config (I3)
+export const MAX_GRANTS_POST_BYTES = HARD_MAX_POST_BYTES
 export const DEFAULT_GRANTS_BODY_TIMEOUT_MS = 10_000
+
+export function clampMaxPostBytes(configured?: number): number {
+  if (typeof configured !== 'number' || !Number.isFinite(configured)) {
+    return HARD_MAX_POST_BYTES
+  }
+  const floored = Math.floor(configured)
+  if (floored < 1) return 1
+  return Math.min(HARD_MAX_POST_BYTES, floored)
+}
 
 export interface AdmittedPeerLike {
   readonly id?: string
@@ -569,7 +579,7 @@ export function createSessionGrantsHttpHandlers(
   getConnection: () => ConnectionServiceLike | undefined,
   options: GrantsHttpHandlerOptions = {},
 ): GrantsRouteHandlers {
-  const maxPostBytes = options.maxPostBytes ?? MAX_GRANTS_POST_BYTES
+  const maxPostBytes = clampMaxPostBytes(options.maxPostBytes)
   const bodyTimeoutMs = options.bodyTimeoutMs ?? DEFAULT_GRANTS_BODY_TIMEOUT_MS
   const expectedProtocol = options.protocol ?? 'http:'
 

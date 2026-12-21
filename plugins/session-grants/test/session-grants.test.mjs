@@ -43,10 +43,12 @@ import {
   API_REVOKE_PATH,
   GRANTS_CSRF_HEADER,
   GRANTS_CUSTOM_HEADER,
+  HARD_MAX_POST_BYTES,
   SESSION_GRANTS_CHANGED_EVENT,
   SessionGrantEngine,
   apply as applyHost,
   canSafelyPinDirectory,
+  clampMaxPostBytes,
   encodeGrantKey,
   isAllowSessionWirePayload,
   isStrictDirectChildPath,
@@ -214,7 +216,9 @@ def extract_pkg(pkg_name, preferred_suffix=None):
     if pkg_json_path.is_file():
         try:
             meta = json.loads(pkg_json_path.read_text("utf-8"))
-            for dep in (meta.get("dependencies") or {}).keys():
+            for dep in list((meta.get("dependencies") or {}).keys()) + [
+                k for k in (meta.get("peerDependencies") or {}).keys() if k.startswith("@deepseek-ai/")
+            ]:
                 if dep not in extracted:
                     queue.append(dep)
         except Exception:
@@ -259,6 +263,8 @@ function createHostHarness({
   sandboxMode = 'workspace-write',
   approvalPolicy = 'ask',
   cwd = '/tmp',
+  rootfsHelperBin = '/mock/dsh-sora-rootfs-helper',
+  maxPostBytes,
 } = {}) {
   const session = { id: 'sess-alpha', header: { cwd } }
   const agent = { id: 'sess-alpha', session }
@@ -329,7 +335,7 @@ function createHostHarness({
     },
   }
 
-  const dispose = applyHost(ctx)
+  const dispose = applyHost(ctx, { rootfsHelperBin, ...(maxPostBytes !== undefined ? { maxPostBytes } : {}) })
   const engine = services.get('sessionGrants')
 
   return {
@@ -795,18 +801,21 @@ describe('@dsh-sora/dsh-session-grants RFC §12 full security matrix (M4.4)', ()
       await symlink(join(outsideDir, 'missing.txt'), join(srcDir, 'dangling.txt'))
       await symlink(outsideDir, join(srcDir, 'linkdir'))
 
-      // F01-F03: direct parent only
-      const sA = await resolveDirectParentScope({ displayPath: join(srcDir, 'a.txt'), targetKey: join(srcDir, 'a.txt') })
+      // F01-F03: direct parent only (requires rootfsHelperBin on ALL platforms — B1)
+      assert.equal(canSafelyPinDirectory({ platform: 'darwin', rootfsHelperBin: '' }), false, 'B1: darwin must fail-closed without rootfs helper')
+      assert.equal(canSafelyPinDirectory({ platform: 'linux', rootfsHelperBin: '' }), false, 'B1: linux must fail-closed without rootfs helper')
+      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'a.txt'), targetKey: join(srcDir, 'a.txt') }, { rootfsHelperBin: '' }), null)
+      const sA = await resolveDirectParentScope({ displayPath: join(srcDir, 'a.txt'), targetKey: join(srcDir, 'a.txt') }, { rootfsHelperBin: '/mock/dsh-sora' })
       assert.ok(sA)
       assert.equal(isStrictDirectChildPath(join(srcDir, 'b.txt'), sA.pinnedDir.parentDir), true)
       assert.equal(isStrictDirectChildPath(join(subDir, 'c.txt'), sA.pinnedDir.parentDir), false)
       assert.equal(isStrictDirectChildPath(join(src2Dir, 'a.txt'), sA.pinnedDir.parentDir), false)
 
       // F05-F06: symlinks, dangling symlinks, missing parent rejected
-      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'link.txt'), targetKey: join(outsideDir, 'secret.txt') }), null)
-      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'dangling.txt'), targetKey: join(outsideDir, 'missing.txt') }), null)
-      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'linkdir', 'x.txt'), targetKey: join(srcDir, 'linkdir', 'x.txt') }), null)
-      assert.equal(await resolveDirectParentScope({ displayPath: join(realRoot, 'no-such-dir', 'a.txt'), targetKey: join(realRoot, 'no-such-dir', 'a.txt') }), null)
+      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'link.txt'), targetKey: join(outsideDir, 'secret.txt') }, { rootfsHelperBin: '/mock/dsh-sora' }), null)
+      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'dangling.txt'), targetKey: join(outsideDir, 'missing.txt') }, { rootfsHelperBin: '/mock/dsh-sora' }), null)
+      assert.equal(await resolveDirectParentScope({ displayPath: join(srcDir, 'linkdir', 'x.txt'), targetKey: join(srcDir, 'linkdir', 'x.txt') }, { rootfsHelperBin: '/mock/dsh-sora' }), null)
+      assert.equal(await resolveDirectParentScope({ displayPath: join(realRoot, 'no-such-dir', 'a.txt'), targetKey: join(realRoot, 'no-such-dir', 'a.txt') }, { rootfsHelperBin: '/mock/dsh-sora' }), null)
 
       // F08: Windows fail-closed without rootfs helper, case-insensitive direct child with helper
       assert.equal(canSafelyPinDirectory({ platform: 'win32', rootfsHelperBin: '' }), false)
@@ -1272,46 +1281,58 @@ describe('@dsh-sora/dsh-session-grants RFC §12 full security matrix (M4.4)', ()
       assert.equal(memoryRememberCalled, false)
       assert.equal(autoLogs.some((l) => l.includes('internal-error')), false, `Unexpected internal-error in auto-approve logs: ${autoLogs.join(' | ')}`)
 
-      // 5. F07: Real patched @deepseek-ai/dsh-fs-local + dsh-fs-sandbox TOCTOU parent-swap defense!
-      const fsLocalMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-fs-local', 'lib', 'index.js')).href)
-      const fsSandboxMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-fs-sandbox', 'lib', 'index.js')).href)
-      const sfs = Object.create(fsSandboxMod.SandboxedFileSystem.prototype)
-      sfs.config = { cwd: realWork, diffBasisMaxBytes: 1024 * 1024 }
-      sfs.internals = {}
-      sfs.locks = new Map()
-      sfs.defaultMode = 'workspace-write'
-      sfs.ctx = { sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: realWork }) } }
+      // 5. F07: Real patched @deepseek-ai/dsh-fs-local + dsh-fs-sandbox TOCTOU parent-swap defense (with real Go helper)!
+      const helperBin = join(realWork, 'dsh-sora-int-bin')
+      execFileSync('go', ['build', '-o', helperBin, './cmd/dsh-sora'], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, CGO_ENABLED: '0' },
+      })
+      const prevHelper = process.env.DSH_SORA_ROOTFS_HELPER
+      process.env.DSH_SORA_ROOTFS_HELPER = helperBin
+      try {
+        const fsLocalMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-fs-local', 'lib', 'index.js')).href)
+        const fsSandboxMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-fs-sandbox', 'lib', 'index.js')).href)
+        const sfs = Object.create(fsSandboxMod.SandboxedFileSystem.prototype)
+        sfs.config = { cwd: realWork, diffBasisMaxBytes: 1024 * 1024 }
+        sfs.internals = {}
+        sfs.locks = new Map()
+        sfs.defaultMode = 'workspace-write'
+        sfs.ctx = { sandboxPolicy: { resolve: () => ({ mode: 'workspace-write', workspaceRoot: realWork }) } }
 
-      // Confirm exposed isPathContained works
-      assert.equal(await sfs.isPathContained(fileA, srcDir), true)
-      assert.equal(await sfs.isPathContained(join(outsideDir, 'x.txt'), srcDir), false)
+        // Confirm exposed isPathContained works
+        assert.equal(await sfs.isPathContained(fileA, srcDir), true)
+        assert.equal(await sfs.isPathContained(join(outsideDir, 'x.txt'), srcDir), false)
 
-      // Capture legitimate pinnedDir for srcDir/b.txt
-      const targetB = await sfs.resolve(join(srcDir, 'b.txt'))
-      const scopeB = await resolveDirectParentScope(targetB)
-      assert.ok(scopeB)
+        // Capture legitimate pinnedDir for srcDir/b.txt
+        const targetB = await sfs.resolve(join(srcDir, 'b.txt'))
+        const scopeB = await resolveDirectParentScope(targetB)
+        assert.ok(scopeB)
 
-      // Happy path: writeTextPinned succeeds inside real physical srcDir
-      const writeRes = await sfs.writeTextPinned(targetB, 'safe-pinned-write', undefined, undefined, { mode: 'workspace-write', workspaceRoot: realWork }, scopeB.pinnedDir)
-      assert.equal(writeRes.operation, 'create')
-      assert.equal(await readFile(join(srcDir, 'b.txt'), 'utf8'), 'safe-pinned-write')
+        // Happy path: writeTextPinned succeeds inside real physical srcDir
+        const writeRes = await sfs.writeTextPinned(targetB, 'safe-pinned-write', undefined, undefined, { mode: 'workspace-write', workspaceRoot: realWork }, scopeB.pinnedDir)
+        assert.equal(writeRes.operation, 'create')
+        assert.equal(await readFile(join(srcDir, 'b.txt'), 'utf8'), 'safe-pinned-write')
 
-      // editTextPinned succeeds inside real physical srcDir
-      const editRes = await sfs.editTextPinned(targetB, { oldString: 'safe-pinned', newString: 'edited-pinned', replaceAll: false }, undefined, undefined, { mode: 'workspace-write', workspaceRoot: realWork }, scopeB.pinnedDir)
-      assert.equal(editRes.after, 'edited-pinned-write')
-      assert.equal(await readFile(join(srcDir, 'b.txt'), 'utf8'), 'edited-pinned-write')
+        // editTextPinned succeeds inside real physical srcDir
+        const editRes = await sfs.editTextPinned(targetB, { oldString: 'safe-pinned', newString: 'edited-pinned', replaceAll: false }, undefined, undefined, { mode: 'workspace-write', workspaceRoot: realWork }, scopeB.pinnedDir)
+        assert.equal(editRes.after, 'edited-pinned-write')
+        assert.equal(await readFile(join(srcDir, 'b.txt'), 'utf8'), 'edited-pinned-write')
 
-      // TOCTOU Attack: swap `src` directory for a symlink pointing to `outsideDir`!
-      const backupDir = join(realWork, 'src-old')
-      await rename(srcDir, backupDir)
-      await symlink(outsideDir, srcDir)
-      await assert.rejects(
-        () => sfs.writeTextPinned(targetB, 'pwned', undefined, undefined, { mode: 'danger-full-access', workspaceRoot: realWork }, scopeB.pinnedDir),
-        /TOCTOU|symlink|identity changed|permission denied/i,
-        'F07: writeTextPinned must reject parent symlink swap!',
-      )
-      assert.equal(existsSync(join(outsideDir, 'b.txt')), false, 'F07: outside directory must remain untouched!')
-      assert.ok(fsLocalMod.LocalFileSystem)
+        // TOCTOU Attack: swap `src` directory for a symlink pointing to `outsideDir`!
+        const backupDir = join(realWork, 'src-old')
+        await rename(srcDir, backupDir)
+        await symlink(outsideDir, srcDir)
+        await assert.rejects(
+          () => sfs.writeTextPinned(targetB, 'pwned', undefined, undefined, { mode: 'danger-full-access', workspaceRoot: realWork }, scopeB.pinnedDir),
+          /TOCTOU|symlink|identity changed|permission denied/i,
+          'F07: writeTextPinned must reject parent symlink swap!',
+        )
+        assert.equal(existsSync(join(outsideDir, 'b.txt')), false, 'F07: outside directory must remain untouched!')
+        assert.ok(fsLocalMod.LocalFileSystem)
+      } finally {
+        if (prevHelper === undefined) delete process.env.DSH_SORA_ROOTFS_HELPER
+        else process.env.DSH_SORA_ROOTFS_HELPER = prevHelper
+      }
 
       // 6. A02 & A03: Real patched @deepseek-ai/dsh-tools ToolExecutionPipeline!
       // Verify tools/pre-execute deny AND checkGuards ALWAYS override an active session grant!
@@ -1507,6 +1528,554 @@ describe('@dsh-sora/dsh-session-grants RFC §12 full security matrix (M4.4)', ()
       else process.env.DSH_SORA_ROOTFS_HELPER = prevEnv
       await rm(workRoot, { recursive: true, force: true })
       await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('Codex Round-1 B1: mid-operation parent-swap TOCTOU on write(createIfAbsent) & edit produces ZERO outside files and fails closed without helper', { skip: !HAS_NPM_CACHE }, async () => {
+    const fixture = preparePatchedUpstreamModules()
+    const workRoot = await mkdtemp(join(tmpdir(), 'sg-b1-race-'))
+    const binPath = join(workRoot, 'dsh-sora-b1-bin')
+    const prevEnv = process.env.DSH_SORA_ROOTFS_HELPER
+    try {
+      execFileSync('go', ['build', '-o', binPath, './cmd/dsh-sora'], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, CGO_ENABLED: '0' },
+      })
+      const realWork = await realpath(workRoot)
+      const fsLocalMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-fs-local', 'lib', 'index.js')).href)
+
+      // 1. Fail-closed WITHOUT helper: writeTextPinned & editTextPinned MUST refuse (NEVER fall back to writeFileAtomic!)
+      delete process.env.DSH_SORA_ROOTFS_HELPER
+      const dirNoHelper = join(realWork, 'no-helper')
+      await mkdir(dirNoHelper, { recursive: true })
+      const seedNoHelper = join(dirNoHelper, 'seed.txt')
+      await writeFile(seedNoHelper, 'orig')
+      const lfsNoHelper = Object.create(fsLocalMod.LocalFileSystem.prototype)
+      lfsNoHelper.config = { cwd: realWork, diffBasisMaxBytes: 1024 * 1024 }
+      lfsNoHelper.internals = {}
+      lfsNoHelper.locks = new Map()
+      const scopeNH = await resolveDirectParentScope({ displayPath: join(dirNoHelper, 'new.txt'), targetKey: join(dirNoHelper, 'new.txt') }, { rootfsHelperBin: binPath })
+      assert.ok(scopeNH)
+      await assert.rejects(
+        () => lfsNoHelper.writeTextPinned({ displayPath: join(dirNoHelper, 'new.txt'), targetKey: join(dirNoHelper, 'new.txt') }, 'bad', { kind: 'createIfAbsent' }, undefined, scopeNH.pinnedDir),
+        /rootfs helper unavailable|FS_PERMISSION_DENIED/i,
+        'B1: writeTextPinned(createIfAbsent) must fail closed without helper',
+      )
+      assert.equal(existsSync(join(dirNoHelper, 'new.txt')), false)
+      const scopeEditNH = await resolveDirectParentScope({ displayPath: seedNoHelper, targetKey: seedNoHelper }, { rootfsHelperBin: binPath })
+      await assert.rejects(
+        () => lfsNoHelper.editTextPinned({ displayPath: seedNoHelper, targetKey: seedNoHelper }, { oldString: 'orig', newString: 'bad', replaceAll: false }, undefined, undefined, scopeEditNH.pinnedDir),
+        /rootfs helper unavailable|FS_PERMISSION_DENIED/i,
+        'B1: editTextPinned must fail closed without helper',
+      )
+      assert.equal(await readFile(seedNoHelper, 'utf8'), 'orig')
+
+      // 2. Real mid-operation parent-swap race on write(createIfAbsent):
+      //    Swap `dirCreate` -> symlink(`outsideCreate`) RIGHT AFTER pinned *os.Root opens & verifies, BEFORE publish!
+      process.env.DSH_SORA_ROOTFS_HELPER = binPath
+      const dirCreate = join(realWork, 'race-create')
+      const movedCreate = join(realWork, 'race-create-moved')
+      const outsideCreate = join(realWork, 'outside-create')
+      await mkdir(dirCreate, { recursive: true })
+      await mkdir(outsideCreate, { recursive: true })
+
+      let swappedCreate = false
+      const lfsCreate = Object.create(fsLocalMod.LocalFileSystem.prototype)
+      lfsCreate.config = { cwd: realWork, diffBasisMaxBytes: 1024 * 1024 }
+      lfsCreate.locks = new Map()
+      lfsCreate.internals = {
+        async beforePinnedPublish() {
+          if (!swappedCreate) {
+            swappedCreate = true
+            await rename(dirCreate, movedCreate)
+            await symlink(outsideCreate, dirCreate)
+          }
+        },
+      }
+      const targetNew = await lfsCreate.resolve(join(dirCreate, 'new.txt'))
+      const scopeNew = await resolveDirectParentScope(targetNew)
+      assert.ok(scopeNew)
+      const createRes = await lfsCreate.writeTextPinned(targetNew, 'pinned-only', { kind: 'createIfAbsent' }, undefined, scopeNew.pinnedDir)
+      assert.equal(createRes.operation, 'create')
+      assert.equal(swappedCreate, true)
+      // CRITICAL B1 INVARIANT: outsideCreate MUST have ZERO files created!
+      assert.equal(existsSync(join(outsideCreate, 'new.txt')), false, 'B1: outside dir MUST NOT receive new.txt on mid-op parent swap!')
+      assert.equal(await readFile(join(movedCreate, 'new.txt'), 'utf8'), 'pinned-only', 'write stayed strictly inside original pinned directory')
+
+      // Repeat createIfAbsent on existing file inside original dir MUST reject with FS_NOT_OBSERVED!
+      const targetDup = await lfsCreate.resolve(join(movedCreate, 'new.txt'))
+      const scopeDup = await resolveDirectParentScope(targetDup)
+      lfsCreate.internals = {}
+      await assert.rejects(
+        () => lfsCreate.writeTextPinned(targetDup, 'overwrite', { kind: 'createIfAbsent' }, undefined, scopeDup.pinnedDir),
+        /without reading it first|FS_NOT_OBSERVED/i,
+      )
+
+      // 3. Real mid-operation parent-swap race on editTextPinned:
+      //    Swap `dirEdit` -> symlink(`outsideEdit`) RIGHT AFTER pinned read, BEFORE atomic rename!
+      const dirEdit = join(realWork, 'race-edit')
+      const movedEdit = join(realWork, 'race-edit-moved')
+      const outsideEdit = join(realWork, 'outside-edit')
+      await mkdir(dirEdit, { recursive: true })
+      await mkdir(outsideEdit, { recursive: true })
+      await writeFile(join(dirEdit, 'note.txt'), 'before-edit')
+      await writeFile(join(outsideEdit, 'note.txt'), 'outside-untouched')
+
+      let swappedEdit = false
+      const lfsEdit = Object.create(fsLocalMod.LocalFileSystem.prototype)
+      lfsEdit.config = { cwd: realWork, diffBasisMaxBytes: 1024 * 1024 }
+      lfsEdit.locks = new Map()
+      lfsEdit.internals = {
+        async beforePinnedPublish() {
+          if (!swappedEdit) {
+            swappedEdit = true
+            await rename(dirEdit, movedEdit)
+            await symlink(outsideEdit, dirEdit)
+          }
+        },
+      }
+      const targetEdit = await lfsEdit.resolve(join(dirEdit, 'note.txt'))
+      const scopeEdit = await resolveDirectParentScope(targetEdit)
+      assert.ok(scopeEdit)
+      const editRes = await lfsEdit.editTextPinned(targetEdit, { oldString: 'before-edit', newString: 'after-pinned-edit', replaceAll: false }, undefined, undefined, scopeEdit.pinnedDir)
+      assert.equal(editRes.after, 'after-pinned-edit')
+      assert.equal(swappedEdit, true)
+      // CRITICAL B1 INVARIANT: outsideEdit/note.txt MUST remain completely untouched!
+      assert.equal(await readFile(join(outsideEdit, 'note.txt'), 'utf8'), 'outside-untouched', 'B1: outside file MUST NOT be modified on mid-op parent swap!')
+      assert.equal(await readFile(join(movedEdit, 'note.txt'), 'utf8'), 'after-pinned-edit', 'edit stayed strictly inside original pinned directory')
+    } finally {
+      if (prevEnv === undefined) delete process.env.DSH_SORA_ROOTFS_HELPER
+      else process.env.DSH_SORA_ROOTFS_HELPER = prevEnv
+      await rm(workRoot, { recursive: true, force: true })
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('Codex Round-1 B2 & I1: strict shell env allowlist (GIT_TRACE*/custom PATH) and git diff/log pre-dash path containment', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'sg-b2-i1-'))
+    const outsideBase = await mkdtemp(join(tmpdir(), 'sg-b2-i1-out-'))
+    const prevGitTrace = process.env.GIT_TRACE
+    try {
+      const realRoot = await realpath(root)
+      const outsideDir = await realpath(outsideBase)
+      await mkdir(join(realRoot, '.git'), { recursive: true })
+      await writeFile(join(realRoot, '.git', 'config'), '[core]\n\trepositoryformatversion = 0\n')
+      await mkdir(join(realRoot, 'src'), { recursive: true })
+      await writeFile(join(realRoot, 'src', 'a.txt'), 'a')
+      await writeFile(join(outsideDir, 'outside.txt'), 'secret')
+      await symlink(join(outsideDir, 'outside.txt'), join(realRoot, 'src', 'link.txt'))
+
+      // B2: All GIT_TRACE* variants and custom PATH must strip session-grant eligibility (dshEnv & env)
+      const forbiddenEnvCases = [
+        { GIT_TRACE: join(outsideDir, 'trace.log') },
+        { GIT_TRACE_PACKET: join(outsideDir, 'packet.log') },
+        { GIT_TRACE2: join(outsideDir, 'trace2.log') },
+        { GIT_TRACE2_PERF: join(outsideDir, 'perf.log') },
+        { GIT_TRACE_SETUP: join(outsideDir, 'setup.log') },
+        { PATH: '/tmp/evil-bin:/usr/bin' },
+        { RIPGREP_CONFIG_PATH: join(outsideDir, 'rg.conf') },
+        { TMPDIR: outsideDir },
+        { XDG_CONFIG_HOME: outsideDir },
+      ]
+      for (const badEnv of forbiddenEnvCases) {
+        assert.equal(
+          await parseSafeShellCommand('bash', 'git status', { cwd: realRoot, dshEnv: badEnv, programHint: '/bin/bash' }),
+          null,
+          `B2: dshEnv ${JSON.stringify(badEnv)} must reject git status`,
+        )
+        assert.equal(
+          await parseSafeShellCommand('bash', 'git status', { cwd: realRoot, env: badEnv, programHint: '/bin/bash' }),
+          null,
+          `B2: env ${JSON.stringify(badEnv)} must reject git status`,
+        )
+      }
+
+      // Safe allowlisted env passes cleanly
+      assert.ok(
+        await parseSafeShellCommand('bash', 'git status', {
+          cwd: realRoot,
+          dshEnv: { LANG: 'en_US.UTF-8', LC_ALL: 'C', DSH_SHELL: '1', NO_COLOR: '1' },
+          programHint: '/bin/bash',
+        }),
+      )
+
+      // Ambient process.env.GIT_TRACE blocks BOTH new grant eligibility AND hitting an existing grant AND verifyShellExecutionBeforeSpawn!
+      const h = createHostHarness({ cwd: realRoot })
+      const bashTool = { name: 'bash' }
+      const shellProv = {}
+      let currentDshEnv = { DSH_SHELL: '1' }
+      h.engine.registerTrustedTool(bashTool, {
+        kind: 'exec',
+        toolName: 'bash',
+        preResolve: () => ({
+          kind: 'exec',
+          toolName: 'bash',
+          providerIdentity: shellProv,
+          command: 'git status',
+          cwd: realRoot,
+          effectiveMode: 'workspace-write',
+          requestedMode: 'workspace-write',
+          workspaceKey: realRoot,
+          dshEnv: currentDshEnv,
+          programHint: '/bin/bash',
+        }),
+      })
+      // Create legitimate git status grant first
+      const req1 = { agent: h.agent, toolName: 'bash', callId: 'b2-1', reason: 'git status' }
+      const exec1 = { callId: 'b2-1', rootCallId: 'b2-1', name: 'bash', arguments: { command: 'git status' }, agent: h.agent }
+      await h.engine.prepareApprovalContext(req1, { source: 'pre-execute', exec: exec1, tool: bashTool })
+      assert.equal(req1.canAllowSession, true)
+      h.engine.beginPendingApproval(req1, { requestId: 'r-b2-1', session: h.session })
+      assert.equal(h.engine.recordWebAllowSessionIntent(req1, { decision: 'allow_session' }, { event: 'approval/request', peerKind: 'owner' }), 'allowed-once')
+      h.engine.commitPendingApproval(req1, 'allowed-once')
+      h.engine.finishPendingApproval(req1)
+
+      // Now set GIT_TRACE in dshEnv -> MUST NOT be eligible AND MUST NOT hit existing grant!
+      currentDshEnv = { DSH_SHELL: '1', GIT_TRACE: join(outsideDir, 'trace.log') }
+      const req2 = { agent: h.agent, toolName: 'bash', callId: 'b2-2', reason: 'git status' }
+      const exec2 = { callId: 'b2-2', rootCallId: 'b2-2', name: 'bash', arguments: { command: 'git status' }, agent: h.agent }
+      await h.engine.prepareApprovalContext(req2, { source: 'pre-execute', exec: exec2, tool: bashTool })
+      assert.equal('canAllowSession' in req2, false, 'B2: GIT_TRACE in dshEnv must disable canAllowSession')
+      assert.equal(h.engine.tryResolveBeforeRemote(req2, h.agent), undefined, 'B2: GIT_TRACE must never hit existing grant')
+
+      // Now restore clean dshEnv, hit grant, then poison ambient process.env.GIT_TRACE before spawn -> verifyShellExecutionBeforeSpawn MUST throw!
+      currentDshEnv = { DSH_SHELL: '1' }
+      const req3 = { agent: h.agent, toolName: 'bash', callId: 'b2-3', reason: 'git status' }
+      const exec3 = { callId: 'b2-3', rootCallId: 'b2-3', name: 'bash', arguments: { command: 'git status' }, agent: h.agent }
+      await h.engine.prepareApprovalContext(req3, { source: 'pre-execute', exec: exec3, tool: bashTool })
+      assert.equal(h.engine.tryResolveBeforeRemote(req3, h.agent), 'allowed-once')
+      h.engine.commitPendingApproval(req3, 'allowed-once')
+      process.env.GIT_TRACE = join(outsideDir, 'ambient-trace.log')
+      await assert.rejects(
+        () => h.engine.verifyShellExecutionBeforeSpawn(exec3, { cwd: realRoot, command: 'git status', dialect: 'bash', dshEnv: currentDshEnv }),
+        /allowlist/i,
+        'B2: ambient process.env.GIT_TRACE must be blocked before spawn',
+      )
+      if (prevGitTrace === undefined) delete process.env.GIT_TRACE
+      else process.env.GIT_TRACE = prevGitTrace
+
+      // Also verify dshEnv drift between approval and spawn throws!
+      await assert.rejects(
+        () => h.engine.verifyShellExecutionBeforeSpawn(exec3, { cwd: realRoot, command: 'git status', dialect: 'bash', dshEnv: { DSH_SHELL: '1', LANG: 'C' } }),
+        /dshEnv drifted/i,
+      )
+      h.dispose()
+
+      // I1: git diff / git log pre-`--` positional path traversal & symlink containment!
+      const forbiddenGitCmds = [
+        'git diff ../outside.txt',
+        'git diff /etc/hosts',
+        'git diff -- ../outside.txt',
+        'git diff src/link.txt',
+        'git diff HEAD:../outside.txt',
+        'git diff ..',
+        'git log ../outside.txt',
+        'git log /etc/hosts',
+        'git log src/link.txt',
+        'git status ../outside.txt',
+      ]
+      for (const cmd of forbiddenGitCmds) {
+        assert.equal(
+          await parseSafeShellCommand('bash', cmd, { cwd: realRoot, programHint: '/bin/bash' }),
+          null,
+          `I1: must reject escaping/symlink git command: ${cmd}`,
+        )
+      }
+      // Safe git diff revisions & in-cwd files still work!
+      assert.ok(await parseSafeShellCommand('bash', 'git diff main..HEAD', { cwd: realRoot, programHint: '/bin/bash' }))
+      assert.ok(await parseSafeShellCommand('bash', 'git diff HEAD^..HEAD', { cwd: realRoot, programHint: '/bin/bash' }))
+      assert.ok(await parseSafeShellCommand('bash', 'git diff --stat HEAD', { cwd: realRoot, programHint: '/bin/bash' }))
+      assert.ok(await parseSafeShellCommand('bash', 'git diff src/a.txt', { cwd: realRoot, programHint: '/bin/bash' }))
+    } finally {
+      if (prevGitTrace === undefined) delete process.env.GIT_TRACE
+      else process.env.GIT_TRACE = prevGitTrace
+      await rm(root, { recursive: true, force: true })
+      await rm(outsideBase, { recursive: true, force: true })
+    }
+  })
+
+  it('Codex Round-1 B3: same-Session main Agent vs subagent isolation & scoped agent/disposed cleanup', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sg-b3-'))
+    const realDir = await realpath(dir)
+    try {
+      const h = createHostHarness({ cwd: realDir })
+      const mainAgent = h.agent
+      const subAgent = { id: 'sub-agent-1', session: h.session } // Distinct agent instance sharing the SAME session!
+      h.agentsMap.set(subAgent.id, subAgent)
+
+      const bashTool = { name: 'bash' }
+      const shellProv = {}
+      h.engine.registerTrustedTool(bashTool, {
+        kind: 'exec',
+        toolName: 'bash',
+        preResolve: () => ({
+          kind: 'exec',
+          toolName: 'bash',
+          providerIdentity: shellProv,
+          command: 'pwd',
+          cwd: realDir,
+          effectiveMode: 'workspace-write',
+          requestedMode: 'workspace-write',
+          workspaceKey: realDir,
+          programHint: '/bin/bash',
+        }),
+      })
+
+      // 1. Main Agent approves `pwd` for this session
+      const mainReq1 = { agent: mainAgent, toolName: 'bash', callId: 'm1', reason: 'pwd' }
+      await h.engine.prepareApprovalContext(mainReq1, {
+        source: 'pre-execute',
+        exec: { callId: 'm1', rootCallId: 'm1', name: 'bash', arguments: { command: 'pwd' }, agent: mainAgent },
+        tool: bashTool,
+      })
+      h.engine.beginPendingApproval(mainReq1, { requestId: 'rm1', session: h.session })
+      assert.equal(h.engine.recordWebAllowSessionIntent(mainReq1, { decision: 'allow_session' }, { event: 'approval/request', peerKind: 'owner' }), 'allowed-once')
+      h.engine.commitPendingApproval(mainReq1, 'allowed-once')
+      h.engine.finishPendingApproval(mainReq1)
+
+      // 2. Subagent on the EXACT SAME session requests identical `pwd` -> MUST MISS!
+      const subReq1 = { agent: subAgent, toolName: 'bash', callId: 's1', reason: 'pwd' }
+      await h.engine.prepareApprovalContext(subReq1, {
+        source: 'pre-execute',
+        exec: { callId: 's1', rootCallId: 's1', name: 'bash', arguments: { command: 'pwd' }, agent: subAgent },
+        tool: bashTool,
+      })
+      assert.equal(
+        h.engine.tryResolveBeforeRemote(subReq1, subAgent),
+        undefined,
+        'B3: subagent in same Session MUST NEVER reuse main Agent grant!',
+      )
+
+      // 3. Original main Agent STILL hits its own grant!
+      const mainReq2 = { agent: mainAgent, toolName: 'bash', callId: 'm2', reason: 'pwd' }
+      await h.engine.prepareApprovalContext(mainReq2, {
+        source: 'pre-execute',
+        exec: { callId: 'm2', rootCallId: 'm2', name: 'bash', arguments: { command: 'pwd' }, agent: mainAgent },
+        tool: bashTool,
+      })
+      assert.equal(h.engine.tryResolveBeforeRemote(mainReq2, mainAgent), 'allowed-once', 'B3: main Agent must still hit its own grant')
+
+      // 4. Subagent obtains its own grant, then subagent disposes -> ONLY subagent grant is removed; main Agent grant remains!
+      h.engine.beginPendingApproval(subReq1, { requestId: 'rs1', session: h.session })
+      assert.equal(h.engine.recordWebAllowSessionIntent(subReq1, { decision: 'allow_session' }, { event: 'approval/request', peerKind: 'owner' }), 'allowed-once')
+      h.engine.commitPendingApproval(subReq1, 'allowed-once')
+      h.engine.finishPendingApproval(subReq1)
+      assert.equal(h.engine.getSessionSnapshot(h.session.id).snapshot.grants.length, 2)
+
+      h.fireEvent('agent/disposed', { agent: subAgent })
+      assert.equal(h.engine.getSessionSnapshot(h.session.id).snapshot.grants.length, 1, 'B3: disposing subagent must remove only subagent grants')
+
+      const mainReq3 = { agent: mainAgent, toolName: 'bash', callId: 'm3', reason: 'pwd' }
+      await h.engine.prepareApprovalContext(mainReq3, {
+        source: 'pre-execute',
+        exec: { callId: 'm3', rootCallId: 'm3', name: 'bash', arguments: { command: 'pwd' }, agent: mainAgent },
+        tool: bashTool,
+      })
+      assert.equal(h.engine.tryResolveBeforeRemote(mainReq3, mainAgent), 'allowed-once')
+      h.dispose()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('Codex Round-1 I2 (P05): danger-full-access dispatch invokes ctx.get("sessionGrants") and verifyBeforeExecute strictly 0 times', { skip: !HAS_NPM_CACHE }, async () => {
+    const fixture = preparePatchedUpstreamModules()
+    const workRoot = await mkdtemp(join(tmpdir(), 'sg-i2-p05-'))
+    try {
+      const realWork = await realpath(workRoot)
+      const fileA = join(realWork, 'a.txt')
+      await writeFile(fileA, 'initial')
+
+      let sgLookupCount = 0
+      let verifyBeforeExecuteCount = 0
+      let verifyFsCount = 0
+      let verifyShellCount = 0
+      const spyEngine = {
+        registerTrustedTool() {},
+        async prepareApprovalContext() { throw new Error('must not be called under danger-full-access') },
+        async verifyBeforeExecute() { verifyBeforeExecuteCount += 1 },
+        async verifyFsExecutionPinnedDir() { verifyFsCount += 1; return undefined },
+        async verifyShellExecutionBeforeSpawn() { verifyShellCount += 1 },
+      }
+
+      // 1. Real patched @deepseek-ai/dsh-tools ToolExecutionPipeline under danger-full-access
+      const toolsPipelineMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-tools', 'lib', 'pipeline.js')).href)
+      const pipe = Object.create(toolsPipelineMod.ToolExecutionPipeline.prototype)
+      pipe.deferredContexts = new WeakMap()
+      pipe.concludingExecutions = new WeakSet()
+      pipe.cancellationStates = new WeakMap()
+      pipe.contentFinalizers = new WeakMap()
+      pipe.preparedContents = new WeakMap()
+      let toolExecuted = 0
+      const dummyTool = {
+        name: 'write',
+        async execute() {
+          toolExecuted += 1
+          return { content: [{ type: 'text', text: 'ok' }] }
+        },
+      }
+      pipe.ctx = {
+        get(k) {
+          if (k === 'sessionGrants') { sgLookupCount += 1; return spyEngine }
+          return undefined
+        },
+        waterfall: async (_c, ev, _exec, fallback) => (ev === 'tools/pre-execute' ? { kind: 'allow' } : fallback?.()),
+        emit() {},
+      }
+      pipe.tools = {
+        executable: () => dummyTool,
+        checkGuards: () => undefined,
+      }
+      pipe.source = {}
+      pipe.callerCancelled = () => false
+      pipe.materializeFinalResult = (r) => r
+      const fullAccessSession = { id: 'fa-1', header: { cwd: realWork } }
+      const fullAccessAgent = { id: 'fa-1', session: fullAccessSession }
+      const execObj = {
+        callId: 'fa-c1',
+        rootCallId: 'fa-c1',
+        name: 'write',
+        arguments: { file_path: fileA, content: 'updated' },
+        agent: fullAccessAgent,
+        signal: new AbortController().signal,
+        context: {},
+      }
+      pipe.createExecution = () => {
+        pipe.cancellationStates.set(execObj, { callerSignal: execObj.signal, bodyInvoked: false })
+        return { kind: 'ready', exec: execObj }
+      }
+      pipe.createSuccessResult = (_exec, _tool, returned) => returned
+      const prep = await pipe.prepare({ callId: 'fa-c1', name: 'write', arguments: execObj.arguments, agent: fullAccessAgent })
+      assert.equal(prep.kind, 'dispatch')
+      await pipe.dispatchToolBody(execObj)
+      assert.equal(toolExecuted, 1)
+      assert.equal(sgLookupCount, 0, 'I2: pipeline dispatch in danger-full-access must make 0 ctx.get("sessionGrants") calls')
+      assert.equal(verifyBeforeExecuteCount, 0, 'I2: pipeline dispatch in danger-full-access must make 0 verifyBeforeExecute calls')
+
+      // 2. Real patched @deepseek-ai/dsh-tool-fs write & edit execute under danger-full-access
+      const toolFsMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-tool-fs', 'lib', 'index.js')).href)
+      const registeredFsTools = new Map()
+      const fsCtx = {
+        tools: { register: (t) => registeredFsTools.set(t.name, t), get: (n) => registeredFsTools.get(n) },
+        fs: {
+          resolve: async (p) => ({ displayPath: p, targetKey: p }),
+          processPath: (t) => t.targetKey,
+          writeText: async (_t, c) => ({ operation: 'update', version: 'v2', before: 'initial', after: c }),
+          editText: async () => ({ version: 'v3', before: 'updated', after: 'edited' }),
+        },
+        sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: realWork }) },
+        workingDirectory: { ensure: async () => realWork },
+        systemPrompt: { getSectionOrder: () => 0, section: () => () => {} },
+        waterfall: async (_ev, _t, _e, fb) => fb(),
+        emit() {},
+        on() { return () => {} },
+        inject: () => {},
+        get(k) {
+          if (k === 'sessionGrants') { sgLookupCount += 1; return spyEngine }
+          if (k === 'sandboxPolicy') return this.sandboxPolicy
+          return undefined
+        },
+      }
+      toolFsMod.apply(fsCtx, toolFsMod.Config({}))
+      // Reset any registration-time lookup (none since inject is no-op, just be explicit before dispatch)
+      sgLookupCount = 0
+      await registeredFsTools.get('write').execute({ file_path: fileA, content: 'updated' }, execObj)
+      await registeredFsTools.get('edit').execute({ file_path: fileA, old_string: 'updated', new_string: 'edited' }, execObj)
+      assert.equal(sgLookupCount, 0, 'I2: dsh-tool-fs write/edit in danger-full-access must make 0 ctx.get("sessionGrants") calls')
+      assert.equal(verifyFsCount, 0, 'I2: dsh-tool-fs write/edit in danger-full-access must make 0 verifyFsExecutionPinnedDir calls')
+
+      // 3. Real patched @deepseek-ai/dsh-tool-bash execute under danger-full-access
+      const toolBashMod = await import(pathToFileURL(join(fixture.nm, '@deepseek-ai', 'dsh-tool-bash', 'lib', 'index.js')).href)
+      let registeredBashTool = null
+      const bashCtx = {
+        tools: { register: (t) => { registeredBashTool = t } },
+        shell: {
+          resolve: (req) => ({ ...req, workdir: req.workdir ?? realWork }),
+          execute: async () => ({
+            result: async () => ({
+              aborted: false,
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              stdout: { text: 'ok\n', truncated: false },
+              stderr: { text: '', truncated: false },
+            }),
+          }),
+        },
+        shellEnv: { collect: () => ({ DSH_SHELL: '1' }) },
+        workingDirectory: { ensure: async () => realWork },
+        sandboxPolicy: { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: realWork }) },
+        systemPrompt: { getSectionOrder: () => 0, section: () => () => {} },
+        fiber: { state: 'active' },
+        logger: { warn() {}, info() {} },
+        emit() {},
+        on() { return () => {} },
+        inject: () => {},
+        get(k) {
+          if (k === 'sessionGrants') { sgLookupCount += 1; return spyEngine }
+          if (k === 'sandboxPolicy') return this.sandboxPolicy
+          return undefined
+        },
+      }
+      toolBashMod.apply(bashCtx, toolBashMod.Config({ enableRunInBackground: false, promoteOnTimeout: false }))
+      sgLookupCount = 0
+      await registeredBashTool.execute({ command: 'pwd', description: 'print cwd' }, {
+        ...execObj,
+        name: 'bash',
+        arguments: { command: 'pwd', description: 'print cwd' },
+      })
+      assert.equal(sgLookupCount, 0, 'I2: dsh-tool-bash execute in danger-full-access must make 0 ctx.get("sessionGrants") calls')
+      assert.equal(verifyShellCount, 0, 'I2: dsh-tool-bash execute in danger-full-access must make 0 verifyShellExecutionBeforeSpawn calls')
+    } finally {
+      await rm(workRoot, { recursive: true, force: true })
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('Codex Round-1 I3: maxPostBytes is hard-capped at 4 KiB even when config passes 16384', async () => {
+    assert.equal(HARD_MAX_POST_BYTES, 4096)
+    assert.equal(clampMaxPostBytes(16384), 4096)
+    assert.equal(clampMaxPostBytes(Number.POSITIVE_INFINITY), 4096)
+    assert.equal(clampMaxPostBytes(256), 256)
+    assert.equal(clampMaxPostBytes(0), 1)
+
+    const h = createHostHarness({ maxPostBytes: 16384 })
+    try {
+      const listH = h.routes.get(API_GRANTS_PATH).handler
+      const clearH = h.routes.get(API_CLEAR_PATH).handler
+
+      const rGet = makeMockRes()
+      await listH(makeMockReq({
+        method: 'GET',
+        url: `${API_GRANTS_PATH}?sessionId=${h.session.id}`,
+        headers: { host: '127.0.0.1:3080', [GRANTS_CUSTOM_HEADER]: '1' },
+      }), rGet)
+      assert.equal(rGet.status, 200)
+      const { instanceId, epoch, revision, csrfToken } = rGet.json
+
+      // Build an exact 5103-byte JSON body (> 4096 hard cap, < 16384 attempted override)
+      const base = JSON.stringify({ sessionId: h.session.id, instanceId, epoch, revision })
+      const padLen = 5103 - base.length
+      assert.ok(padLen > 0)
+      const body5103 = base + ' '.repeat(padLen)
+      assert.equal(Buffer.byteLength(body5103, 'utf8'), 5103)
+
+      const r413 = makeMockRes()
+      await clearH(makeMockReq({
+        method: 'POST',
+        url: API_CLEAR_PATH,
+        headers: {
+          host: '127.0.0.1:3080',
+          origin: 'http://127.0.0.1:3080',
+          'content-type': 'application/json',
+          [GRANTS_CUSTOM_HEADER]: '1',
+          [GRANTS_CSRF_HEADER]: csrfToken,
+        },
+        body: body5103,
+      }), r413)
+      assert.equal(r413.status, 413, 'I3: 5103-byte POST must strictly return 413 even when config sets maxPostBytes=16384')
+    } finally {
+      h.dispose()
     }
   })
 })

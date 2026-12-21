@@ -74,17 +74,14 @@ export function normalizeCanonicalDirKey(rawDir: string, platform: NodeJS.Platfo
  * Check whether this host runtime can safely pin a directory handle against
  * parent-replacement TOCTOU during session-grant-reused file writes.
  *
- * - POSIX: supports `O_DIRECTORY | O_NOFOLLOW` pinned dirfd + `O_NOFOLLOW` checks
- *   (and optionally Go's `os.OpenRoot` helper when `DSH_SORA_ROOTFS_HELPER` is set).
- * - Windows: requires Go's `--internal-rootfs-helper` (`os.OpenRoot` NT handle).
- *   When absent on Windows, fail-closed so file writes degrade to single-shot.
+ * Requires Go's `--internal-rootfs-helper` (`os.OpenRoot` kernel-pinned directory
+ * capability) on ALL platforms (macOS, Linux, and Windows) so file creation
+ * (`createIfAbsent`), CAS reading, and atomic publication never fall back to
+ * string-path `writeFileAtomic`. When absent, fail-closed -> single-shot approval.
  */
 export function canSafelyPinDirectory(options: FsScopeOptions = {}): boolean {
-  const platform = options.platform ?? process.platform
   const helper = (options.rootfsHelperBin ?? process.env.DSH_SORA_ROOTFS_HELPER ?? '').trim()
-  if (helper.length > 0) return true
-  if (platform === 'win32') return false
-  return typeof fsConstants.O_NOFOLLOW === 'number' && typeof fsConstants.O_DIRECTORY === 'number'
+  return helper.length > 0
 }
 
 function isMissingErrno(error: unknown): boolean {
@@ -303,7 +300,7 @@ export async function runRootfsHelperSingleOp(
   helperBin: string,
   parentDir: string,
   request: {
-    readonly op: 'stat' | 'read' | 'write_atomic'
+    readonly op: 'stat_root' | 'stat' | 'read' | 'write_atomic'
     readonly relPath?: string
     readonly relDir?: string
     readonly relName?: string
@@ -311,6 +308,10 @@ export async function runRootfsHelperSingleOp(
     readonly maxBytes?: number
     readonly mode?: number
     readonly createDirs?: boolean
+    readonly createIfAbsent?: boolean
+    readonly expectedVersion?: string
+    readonly expectedDirDev?: number
+    readonly expectedDirIno?: number
   },
   signal?: AbortSignal,
 ): Promise<{
@@ -321,6 +322,11 @@ export async function runRootfsHelperSingleOp(
   readonly isRegular?: boolean
   readonly isSymlink?: boolean
   readonly size?: number
+  readonly mode?: number
+  readonly version?: string
+  readonly operation?: string
+  readonly dirDev?: number
+  readonly dirIno?: number
   readonly dataBase64?: string
 }> {
   if (signal?.aborted) {

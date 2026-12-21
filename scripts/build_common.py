@@ -3974,8 +3974,13 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
     js_patched = _apply_strict_marker_patch(
         lib_js,
         marker=_M4_TOOLS_MARKER,
-        required_snippets=("prepareApprovalContext", "verifyBeforeExecute", 'source: "pre-execute"'),
+        required_snippets=("__sgAskedExecs", "prepareApprovalContext", "verifyBeforeExecute", 'source: "pre-execute"'),
         replacements=[
+            (
+                "ToolExecutionPipeline WeakSet guard",
+                "var ToolExecutionPipeline = class {",
+                f"{_M4_TOOLS_MARKER}\nconst __sgAskedExecs = new WeakSet();\nvar ToolExecutionPipeline = class {{",
+            ),
             (
                 "dispatchToolBody",
                 "\t\t\tconst tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
@@ -3983,8 +3988,10 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\tstate.bodyInvoked = true;",
                 "\t\t\tconst tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
                 "\t\t\tif (!tool) throw new ToolNotFoundError(exec.name);\n"
-                "\t\t\tconst __sgExec = this.ctx.get(\"sessionGrants\");\n"
-                "\t\t\tif (__sgExec !== void 0 && typeof __sgExec.verifyBeforeExecute === \"function\") await __sgExec.verifyBeforeExecute(exec, tool);\n"
+                "\t\t\tif (__sgAskedExecs.has(exec)) {\n"
+                "\t\t\t\tconst __sgExec = this.ctx.get(\"sessionGrants\");\n"
+                "\t\t\t\tif (__sgExec !== void 0 && typeof __sgExec.verifyBeforeExecute === \"function\") await __sgExec.verifyBeforeExecute(exec, tool);\n"
+                "\t\t\t}\n"
                 "\t\t\tstate.bodyInvoked = true;",
             ),
             (
@@ -3997,7 +4004,6 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\t...ask.displayReason !== void 0 ? { displayReason: ask.displayReason } : {},\n"
                 "\t\t\tsignal: exec.signal\n"
                 "\t\t});",
-                f"\t\t{_M4_TOOLS_MARKER}\n"
                 "\t\tconst __sgReq = {\n"
                 "\t\t\tagent: exec.agent,\n"
                 "\t\t\ttoolName: exec.name,\n"
@@ -4006,10 +4012,13 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\t...ask.displayReason !== void 0 ? { displayReason: ask.displayReason } : {},\n"
                 "\t\t\tsignal: exec.signal\n"
                 "\t\t};\n"
-                "\t\tconst __sg = this.ctx.get(\"sessionGrants\");\n"
-                "\t\tif (__sg !== void 0 && typeof __sg.prepareApprovalContext === \"function\") {\n"
-                "\t\t\tconst __sgTool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
-                "\t\t\tawait __sg.prepareApprovalContext(__sgReq, { source: \"pre-execute\", exec, tool: __sgTool });\n"
+                "\t\tif (approval.effectivePolicy?.(exec.agent?.session) !== \"never\") {\n"
+                "\t\t\tconst __sg = this.ctx.get(\"sessionGrants\");\n"
+                "\t\t\tif (__sg !== void 0 && typeof __sg.prepareApprovalContext === \"function\") {\n"
+                "\t\t\t\t__sgAskedExecs.add(exec);\n"
+                "\t\t\t\tconst __sgTool = this.resolveExecution(exec.name, exec.agent, exec.parent !== void 0, exec.toolSet);\n"
+                "\t\t\t\tawait __sg.prepareApprovalContext(__sgReq, { source: \"pre-execute\", exec, tool: __sgTool });\n"
+                "\t\t\t}\n"
                 "\t\t}\n"
                 "\t\tconst outcome = await approval.request(__sgReq);",
             ),
@@ -4022,8 +4031,13 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
         src_patched = _apply_strict_marker_patch(
             src_ts,
             marker=_M4_TOOLS_MARKER,
-            required_snippets=("prepareApprovalContext", "verifyBeforeExecute", "source: 'pre-execute'"),
+            required_snippets=("__sgAskedExecs", "prepareApprovalContext", "verifyBeforeExecute", "source: 'pre-execute'"),
             replacements=[
+                (
+                    "src ToolExecutionPipeline WeakSet guard",
+                    "export class ToolExecutionPipeline {",
+                    f"{_M4_TOOLS_MARKER}\nconst __sgAskedExecs = new WeakSet<object>()\nexport class ToolExecutionPipeline {{",
+                ),
                 (
                     "src dispatchToolBody",
                     "      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
@@ -4031,8 +4045,10 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
                     "      state.bodyInvoked = true",
                     "      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
                     "      if (!tool) throw new ToolNotFoundError(exec.name)\n"
-                    "      const __sgExec = (this.ctx as any).get?.('sessionGrants')\n"
-                    "      if (__sgExec !== undefined && typeof __sgExec.verifyBeforeExecute === 'function') await __sgExec.verifyBeforeExecute(exec, tool)\n"
+                    "      if (__sgAskedExecs.has(exec)) {\n"
+                    "        const __sgExec = (this.ctx as any).get?.('sessionGrants')\n"
+                    "        if (__sgExec !== undefined && typeof __sgExec.verifyBeforeExecute === 'function') await __sgExec.verifyBeforeExecute(exec, tool)\n"
+                    "      }\n"
                     "      state.bodyInvoked = true",
                 ),
                 (
@@ -4045,7 +4061,6 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
                     "      ...ask.displayReason !== undefined ? { displayReason: ask.displayReason } : {},\n"
                     "      signal: exec.signal,\n"
                     "    })",
-                    f"    {_M4_TOOLS_MARKER}\n"
                     "    const __sgReq: any = {\n"
                     "      agent: exec.agent,\n"
                     "      toolName: exec.name,\n"
@@ -4054,10 +4069,13 @@ def patch_tools_session_grants(pkg_dir: Path) -> dict[str, bool]:
                     "      ...ask.displayReason !== undefined ? { displayReason: ask.displayReason } : {},\n"
                     "      signal: exec.signal,\n"
                     "    }\n"
-                    "    const __sg = (this.ctx as any).get?.('sessionGrants')\n"
-                    "    if (__sg !== undefined && typeof __sg.prepareApprovalContext === 'function') {\n"
-                    "      const __sgTool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
-                    "      await __sg.prepareApprovalContext(__sgReq, { source: 'pre-execute', exec, tool: __sgTool })\n"
+                    "    if ((approval as any).effectivePolicy?.(exec.agent?.session) !== 'never') {\n"
+                    "      const __sg = (this.ctx as any).get?.('sessionGrants')\n"
+                    "      if (__sg !== undefined && typeof __sg.prepareApprovalContext === 'function') {\n"
+                    "        __sgAskedExecs.add(exec)\n"
+                    "        const __sgTool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined, exec.toolSet)\n"
+                    "        await __sg.prepareApprovalContext(__sgReq, { source: 'pre-execute', exec, tool: __sgTool })\n"
+                    "      }\n"
                     "    }\n"
                     "    const outcome = await approval.request(__sgReq)",
                 ),
@@ -4196,14 +4214,18 @@ def patch_tool_fs_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t},",
                 "\t\tasync execute(args, exec) {\n"
                 "\t\t\tconst input = parseWriteArgs(args);\n"
-                "\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\tconst __sgStandingMode = (sandbox.policy ?? ctx.get?.(\"sandboxPolicy\"))?.resolve(exec.agent ? { session: exec.agent.session } : {})?.mode;\n"
                 "\t\t\tconst sandboxPolicy = await sandbox.resolvePolicy(\"write\", args, exec, {\n"
                 "\t\t\t\ttoolDef: __sgWriteTool,\n"
                 "\t\t\t\tpreResolveTarget: async () => ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec))\n"
                 "\t\t\t});\n"
                 "\t\t\tconst target = await ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec));\n"
                 "\t\t\tconst intent = await ctx.waterfall(\"fs/write-intent\", target, exec, () => void 0);\n"
-                "\t\t\tconst __sgPinnedDir = __sg !== void 0 && typeof __sg.verifyFsExecutionPinnedDir === \"function\" ? await __sg.verifyFsExecutionPinnedDir(exec, target, ctx.fs) : void 0;\n"
+                "\t\t\tlet __sgPinnedDir;\n"
+                "\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\tif (__sg !== void 0 && typeof __sg.verifyFsExecutionPinnedDir === \"function\") __sgPinnedDir = await __sg.verifyFsExecutionPinnedDir(exec, target, ctx.fs);\n"
+                "\t\t\t}\n"
                 "\t\t\tlet outcome;\n"
                 "\t\t\ttry {\n"
                 "\t\t\t\toutcome = __sgPinnedDir !== void 0 && typeof ctx.fs.writeTextPinned === \"function\" ? await ctx.fs.writeTextPinned(target, input.content, intent, exec.signal, sandboxPolicy, __sgPinnedDir) : await ctx.fs.writeText(target, input.content, intent, exec.signal, sandboxPolicy);\n"
@@ -4291,13 +4313,17 @@ def patch_tool_fs_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t},",
                 "\t\tasync execute(args, exec) {\n"
                 "\t\t\tconst input = parseEditArgs(args);\n"
-                "\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\tconst __sgStandingMode = (sandbox.policy ?? ctx.get?.(\"sandboxPolicy\"))?.resolve(exec.agent ? { session: exec.agent.session } : {})?.mode;\n"
                 "\t\t\tconst sandboxPolicy = await sandbox.resolvePolicy(\"edit\", args, exec, {\n"
                 "\t\t\t\ttoolDef: __sgEditTool,\n"
                 "\t\t\t\tpreResolveTarget: async () => ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec))\n"
                 "\t\t\t});\n"
                 "\t\t\tconst target = await ctx.fs.resolve(input.filePath, await sessionResolveOptions(ctx, exec));\n"
-                "\t\t\tconst __sgPinnedDir = __sg !== void 0 && typeof __sg.verifyFsExecutionPinnedDir === \"function\" ? await __sg.verifyFsExecutionPinnedDir(exec, target, ctx.fs) : void 0;\n"
+                "\t\t\tlet __sgPinnedDir;\n"
+                "\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\tconst __sg = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\tif (__sg !== void 0 && typeof __sg.verifyFsExecutionPinnedDir === \"function\") __sgPinnedDir = await __sg.verifyFsExecutionPinnedDir(exec, target, ctx.fs);\n"
+                "\t\t\t}\n"
                 "\t\t\tlet outcome;\n"
                 "\t\t\ttry {\n"
                 "\t\t\t\tconst intent = await ctx.waterfall(\"fs/edit-intent\", target, exec, () => void 0);\n"
@@ -4580,64 +4606,135 @@ def patch_fs_sandbox_session_grants(pkg_dir: Path) -> dict[str, bool]:
 
 
 _FS_LOCAL_PINNED_METHODS_JS = r"""
-async function __sgRunRootfsSingleOp(helperBin, parentDir, request, signal) {
-	if (signal?.aborted) throw new FsError("write aborted", "FS_ABORTED");
-	return await new Promise((resolvePromise, rejectPromise) => {
-		const child = __sgSpawn(helperBin, ["--internal-rootfs-helper", "--root", parentDir], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
-		let stdout = "";
-		let stderr = "";
-		let settled = false;
-		const onAbort = () => {
-			try { child.kill(); } catch {}
-			if (!settled) { settled = true; rejectPromise(new FsError("write aborted", "FS_ABORTED")); }
-		};
-		if (signal) signal.addEventListener("abort", onAbort, { once: true });
-		const timer = setTimeout(() => {
-			try { child.kill(); } catch {}
-			if (!settled) { settled = true; if (signal) signal.removeEventListener("abort", onAbort); rejectPromise(new FsError("rootfs helper timed out", "FS_IO_ERROR")); }
-		}, 15000);
-		timer.unref?.();
-		child.stdout.setEncoding("utf8");
-		child.stderr.setEncoding("utf8");
-		child.stdout.on("data", (c) => { stdout += c; });
-		child.stderr.on("data", (c) => { stderr += c; });
-		child.on("error", (err) => {
-			if (settled) return;
-			settled = true; clearTimeout(timer); if (signal) signal.removeEventListener("abort", onAbort);
-			rejectPromise(new FsError(`rootfs helper failed: ${errorMessage(err)}`, "FS_PERMISSION_DENIED", { cause: err }));
-		});
-		child.on("close", () => {
-			if (settled) return;
-			settled = true; clearTimeout(timer); if (signal) signal.removeEventListener("abort", onAbort);
-			const line = stdout.split("\n").find((l) => l.trim().length > 0);
-			if (!line) { rejectPromise(new FsError(`rootfs helper empty output: ${stderr.trim()}`, "FS_PERMISSION_DENIED")); return; }
-			try { resolvePromise(JSON.parse(line)); } catch (err) { rejectPromise(new FsError(`rootfs helper invalid JSON: ${errorMessage(err)}`, "FS_IO_ERROR", { cause: err })); }
-		});
-		child.stdin.end(JSON.stringify({ id: "1", ...request }) + "\n", "utf8");
-	});
-}
-async function __sgVerifyPinnedParent(target, pinnedDir) {
-	if (!pinnedDir || typeof pinnedDir.parentDir !== "string" || typeof pinnedDir.leafName !== "string") throw new FsError(`cannot write "${target.displayPath}": missing pinned directory scope`, "FS_PERMISSION_DENIED");
+function __sgCheckPinnedLeaf(target, pinnedDir) {
+	if (!pinnedDir || typeof pinnedDir.parentDir !== "string" || typeof pinnedDir.leafName !== "string") {
+		throw new FsError(`cannot write "${target.displayPath}": missing pinned directory scope`, "FS_PERMISSION_DENIED");
+	}
 	const dirName = dirname(target.targetKey);
 	const leafName = basename(target.targetKey);
 	const norm = (p) => process.platform === "win32" ? p.toLowerCase() : p;
-	if (norm(dirName) !== norm(pinnedDir.parentDir) || norm(leafName) !== norm(pinnedDir.leafName)) throw new FsError(`cannot write "${target.displayPath}": target escaped granted parent directory`, "FS_PERMISSION_DENIED");
-	if (!leafName || leafName === "." || leafName === ".." || leafName.includes("/") || leafName.includes("\\")) throw new FsError(`cannot write "${target.displayPath}": invalid relative leaf`, "FS_PERMISSION_DENIED");
-	try {
-		const dl = await lstat(target.displayPath, { bigint: true });
-		if (dl.isSymbolicLink()) throw new FsError(`cannot write "${target.displayPath}": refusing symlink target under session grant`, "FS_PERMISSION_DENIED");
-	} catch (err) { if (err instanceof FsError) throw err; if (!isENOENT(err) && !isENOTDIR(err)) throw writeIoError(target.displayPath, err); }
-	if (target.displayPath !== target.targetKey) {
-		try {
-			const tl = await lstat(target.targetKey, { bigint: true });
-			if (tl.isSymbolicLink()) throw new FsError(`cannot write "${target.displayPath}": refusing symlink target under session grant`, "FS_PERMISSION_DENIED");
-		} catch (err) { if (err instanceof FsError) throw err; if (!isENOENT(err) && !isENOTDIR(err)) throw writeIoError(target.displayPath, err); }
+	if (norm(dirName) !== norm(pinnedDir.parentDir) || norm(leafName) !== norm(pinnedDir.leafName)) {
+		throw new FsError(`cannot write "${target.displayPath}": target escaped granted parent directory`, "FS_PERMISSION_DENIED");
 	}
-	let pl;
-	try { pl = await lstat(pinnedDir.parentDir, { bigint: true }); } catch (err) { throw new FsError(`cannot write "${target.displayPath}": pinned parent unavailable`, "FS_PERMISSION_DENIED", { cause: err }); }
-	if (pl.isSymbolicLink() || !pl.isDirectory() || pl.dev !== pinnedDir.dirDev || pl.ino !== pinnedDir.dirIno) throw new FsError(`cannot write "${target.displayPath}": parent directory identity changed (TOCTOU)`, "FS_PERMISSION_DENIED");
-	const realParent = await realpath$1(pinnedDir.parentDir);
-	if (norm(realParent) !== norm(pinnedDir.parentDir)) throw new FsError(`cannot write "${target.displayPath}": parent directory symlink detected`, "FS_PERMISSION_DENIED");
+	if (!leafName || leafName === "." || leafName === ".." || leafName.includes("/") || leafName.includes("\\")) {
+		throw new FsError(`cannot write "${target.displayPath}": invalid relative leaf`, "FS_PERMISSION_DENIED");
+	}
+}
+function __sgRootIdentityFields(pinnedDir) {
+	if (process.platform === "win32") return {};
+	const devNum = typeof pinnedDir.dirDev === "bigint" ? Number(pinnedDir.dirDev) : Number(pinnedDir.dirDev);
+	const inoNum = typeof pinnedDir.dirIno === "bigint" ? Number(pinnedDir.dirIno) : Number(pinnedDir.dirIno);
+	const out = {};
+	if (Number.isSafeInteger(devNum) && devNum >= 0) out.expectedDirDev = devNum;
+	if (Number.isSafeInteger(inoNum) && inoNum >= 0) out.expectedDirIno = inoNum;
+	return out;
+}
+function __sgMapRootfsError(verb, displayPath, resp) {
+	const code = resp?.code || "";
+	if (code === "ALREADY_EXISTS") return new FsError(`cannot overwrite existing "${displayPath}" without reading it first`, "FS_NOT_OBSERVED");
+	if (code === "STALE_VERSION") return new FsError(`cannot ${verb} "${displayPath}": file changed since it was read`, "FS_STALE_VERSION");
+	if (code === "FILE_TOO_LARGE") return new FsError(`cannot ${verb} "${displayPath}": ${resp.error || "file exceeds ceiling"}`, "FS_IO_ERROR");
+	return new FsError(`cannot ${verb} "${displayPath}": ${resp?.error || code || "pinned rootfs operation rejected"}`, "FS_PERMISSION_DENIED");
+}
+async function __sgOpenRootfsSession(helperBin, parentDir, pinnedDir, signal, verb, displayPath) {
+	if (signal?.aborted) throw new FsError(`${verb} aborted`, "FS_ABORTED");
+	if (!helperBin) throw new FsError(`cannot ${verb} "${displayPath}": kernel-pinned rootfs helper unavailable`, "FS_PERMISSION_DENIED");
+	const child = __sgSpawn(helperBin, ["--internal-rootfs-helper", "--root", parentDir], {
+		stdio: ["pipe", "pipe", "pipe"],
+		windowsHide: true
+	});
+	const idFields = __sgRootIdentityFields(pinnedDir);
+	let stdoutBuf = "";
+	let stderrBuf = "";
+	let closed = false;
+	let reqSeq = 0;
+	const pending = [];
+	const failAll = (err) => {
+		while (pending.length > 0) {
+			const entry = pending.shift();
+			clearTimeout(entry.timer);
+			entry.reject(err);
+		}
+	};
+	const onAbort = () => {
+		try { child.kill(); } catch {}
+		failAll(new FsError(`${verb} aborted`, "FS_ABORTED"));
+	};
+	if (signal) signal.addEventListener("abort", onAbort, { once: true });
+	child.stdout.setEncoding("utf8");
+	child.stderr.setEncoding("utf8");
+	child.stderr.on("data", (chunk) => { stderrBuf += chunk; });
+	child.stdout.on("data", (chunk) => {
+		stdoutBuf += chunk;
+		while (true) {
+			const nl = stdoutBuf.indexOf("\n");
+			if (nl < 0) break;
+			const line = stdoutBuf.slice(0, nl).trim();
+			stdoutBuf = stdoutBuf.slice(nl + 1);
+			if (!line) continue;
+			const entry = pending.shift();
+			if (!entry) continue;
+			clearTimeout(entry.timer);
+			try {
+				entry.resolve(JSON.parse(line));
+			} catch (err) {
+				entry.reject(new FsError(`rootfs helper invalid JSON: ${errorMessage(err)}`, "FS_IO_ERROR", { cause: err }));
+			}
+		}
+	});
+	child.on("error", (err) => {
+		closed = true;
+		if (signal) signal.removeEventListener("abort", onAbort);
+		failAll(new FsError(`rootfs helper failed: ${errorMessage(err)}`, "FS_PERMISSION_DENIED", { cause: err }));
+	});
+	child.on("close", () => {
+		closed = true;
+		if (signal) signal.removeEventListener("abort", onAbort);
+		const rem = stdoutBuf.trim();
+		if (rem && pending.length > 0) {
+			const entry = pending.shift();
+			clearTimeout(entry.timer);
+			try { entry.resolve(JSON.parse(rem)); } catch (err) { entry.reject(new FsError(`rootfs helper invalid JSON: ${errorMessage(err)}`, "FS_IO_ERROR", { cause: err })); }
+		}
+		failAll(new FsError(`rootfs helper exited unexpectedly: ${stderrBuf.trim() || "closed"}`, "FS_PERMISSION_DENIED"));
+	});
+	const send = (request) => {
+		if (signal?.aborted) return Promise.reject(new FsError(`${verb} aborted`, "FS_ABORTED"));
+		if (closed) return Promise.reject(new FsError(`rootfs helper already closed`, "FS_PERMISSION_DENIED"));
+		reqSeq += 1;
+		return new Promise((resolvePromise, rejectPromise) => {
+			const timer = setTimeout(() => {
+				const idx = pending.findIndex((p) => p.reject === rejectPromise);
+				if (idx >= 0) pending.splice(idx, 1);
+				try { child.kill(); } catch {}
+				rejectPromise(new FsError("rootfs helper timed out", "FS_IO_ERROR"));
+			}, 15000);
+			timer.unref?.();
+			pending.push({ resolve: resolvePromise, reject: rejectPromise, timer });
+			child.stdin.write(JSON.stringify({ id: String(reqSeq), ...idFields, ...request }) + "\n", "utf8");
+		});
+	};
+	const close = async () => {
+		if (signal) signal.removeEventListener("abort", onAbort);
+		if (closed) return;
+		await new Promise((done) => {
+			const t = setTimeout(() => { try { child.kill(); } catch {} done(); }, 2000);
+			t.unref?.();
+			child.once("close", () => { clearTimeout(t); done(); });
+			try { child.stdin.end(); } catch { try { child.kill(); } catch {} clearTimeout(t); done(); }
+		});
+	};
+	try {
+		const rootCheck = await send({ op: "stat_root" });
+		if (!rootCheck.ok) {
+			await close();
+			throw __sgMapRootfsError(verb, displayPath, rootCheck);
+		}
+		return { send, close };
+	} catch (err) {
+		await close();
+		throw err;
+	}
 }
 """
 
@@ -4645,11 +4742,14 @@ async function __sgVerifyPinnedParent(target, pinnedDir) {
 def patch_fs_local_session_grants(pkg_dir: Path) -> dict[str, bool]:
     """
     Patch `@deepseek-ai/dsh-fs-local` (`lib/index.js` + `src/index.ts` if present)
-    to add TOCTOU-hardened `writeTextPinned()` and `editTextPinned()` for
-    session-grant-reused writes (using Go `--internal-rootfs-helper` `os.OpenRoot`
-    when configured, or POSIX `O_DIRECTORY | O_NOFOLLOW` pinned dirfd + symlink
-    rejection; failing closed on Windows without helper). Native `writeText` /
-    `editText` remain 100% untouched for full-access and single-shot execution.
+    to add TOCTOU-immune `writeTextPinned()` and `editTextPinned()` for
+    session-grant-reused writes. ALL stat/read/CAS/createIfAbsent/rename
+    operations run end-to-end inside a SINGLE kernel-pinned Go
+    `--internal-rootfs-helper` (`os.OpenRoot`) session — NEVER falling back to
+    string-path `writeFileAtomic` or path-based `probe`. Fails closed with
+    `FS_PERMISSION_DENIED` whenever `DSH_SORA_ROOTFS_HELPER` is unavailable.
+    Native `writeText` / `editText` remain 100% untouched for full-access and
+    single-shot execution.
     """
     lib_js = pkg_dir / "lib" / "index.js"
     if not lib_js.is_file():
@@ -4659,11 +4759,12 @@ def patch_fs_local_session_grants(pkg_dir: Path) -> dict[str, bool]:
         lib_js,
         marker=_M4_FS_LOCAL_MARKER,
         required_snippets=(
-            "__sgRunRootfsSingleOp",
-            "__sgVerifyPinnedParent",
+            "__sgOpenRootfsSession",
+            "__sgCheckPinnedLeaf",
             "writeTextPinned",
             "editTextPinned",
-            "O_NOFOLLOW",
+            "createIfAbsent",
+            "expectedVersion",
         ),
         replacements=[
             (
@@ -4671,7 +4772,7 @@ def patch_fs_local_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 'import { createReadStream, realpath } from "node:fs";',
                 f'{_M4_FS_LOCAL_MARKER}\n'
                 'import { spawn as __sgSpawn } from "node:child_process";\n'
-                'import { constants as __sgFsConstants, createReadStream, realpath } from "node:fs";',
+                'import { createReadStream, realpath } from "node:fs";',
             ),
             (
                 "LocalFileSystem class helper hoist",
@@ -4683,106 +4784,87 @@ def patch_fs_local_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\tasync writeText(target, content, expected, signal) {",
                 "\tasync writeTextPinned(target, content, expected, signal, pinnedDir) {\n"
                 "\t\treturn this.withLock(target.targetKey, async () => {\n"
-                "\t\t\tawait __sgVerifyPinnedParent(target, pinnedDir);\n"
+                "\t\t\t__sgCheckPinnedLeaf(target, pinnedDir);\n"
                 "\t\t\tconst helperBin = (process.env.DSH_SORA_ROOTFS_HELPER || \"\").trim();\n"
-                "\t\t\tif (process.platform === \"win32\" && !helperBin) throw new FsError(`cannot write \"${target.displayPath}\": pinned directory handle unavailable on Windows`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\tlet dirHandle;\n"
-                "\t\t\tif (process.platform !== \"win32\") {\n"
-                "\t\t\t\tdirHandle = await open(pinnedDir.parentDir, __sgFsConstants.O_RDONLY | __sgFsConstants.O_DIRECTORY | __sgFsConstants.O_NOFOLLOW);\n"
-                "\t\t\t\tconst fdStat = await dirHandle.stat({ bigint: true });\n"
-                "\t\t\t\tif (!fdStat.isDirectory() || fdStat.dev !== pinnedDir.dirDev || fdStat.ino !== pinnedDir.dirIno) {\n"
-                "\t\t\t\t\tawait dirHandle.close();\n"
-                "\t\t\t\t\tthrow new FsError(`cannot write \"${target.displayPath}\": parent directory identity changed (TOCTOU)`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
+                "\t\t\tconst sess = await __sgOpenRootfsSession(helperBin, pinnedDir.parentDir, pinnedDir, signal, \"write\", target.displayPath);\n"
                 "\t\t\ttry {\n"
-                "\t\t\t\tconst existing = await this.writeTarget(target, expected);\n"
-                "\t\t\t\tconst before = existing !== null && Buffer.byteLength(content, \"utf8\") < this.config.diffBasisMaxBytes ? await readTextForDiff(target.targetKey, this.config.diffBasisMaxBytes, signal) : null;\n"
-                "\t\t\t\tawait __sgVerifyPinnedParent(target, pinnedDir);\n"
-                "\t\t\t\tif (helperBin && expected?.kind !== \"createIfAbsent\") {\n"
-                "\t\t\t\t\tconst resp = await __sgRunRootfsSingleOp(helperBin, pinnedDir.parentDir, {\n"
-                "\t\t\t\t\t\top: \"write_atomic\",\n"
-                "\t\t\t\t\t\trelDir: \"\",\n"
-                "\t\t\t\t\t\trelName: pinnedDir.leafName,\n"
-                "\t\t\t\t\t\tdataBase64: Buffer.from(content, \"utf8\").toString(\"base64\"),\n"
-                "\t\t\t\t\t\tmode: existing?.mode ?? 420,\n"
-                "\t\t\t\t\t\tcreateDirs: false\n"
-                "\t\t\t\t\t}, signal);\n"
-                "\t\t\t\t\tif (!resp.ok) throw new FsError(`cannot write \"${target.displayPath}\": ${resp.error || resp.code || \"rootfs write rejected\"}`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\t\t} else {\n"
-                "\t\t\t\t\tawait writeFileAtomic(target.targetKey, content, existing?.mode, signal, this.internals, {\n"
-                "\t\t\t\t\t\tdisplayPath: target.displayPath,\n"
-                "\t\t\t\t\t\tcreateIfAbsent: expected?.kind === \"createIfAbsent\"\n"
-                "\t\t\t\t\t});\n"
+                "\t\t\t\tconst st = await sess.send({ op: \"stat\", relPath: pinnedDir.leafName });\n"
+                "\t\t\t\tif (!st.ok) throw __sgMapRootfsError(\"write\", target.displayPath, st);\n"
+                "\t\t\t\tif (st.exists) {\n"
+                "\t\t\t\t\tif (st.isSymlink) throw new FsError(`cannot write \"${target.displayPath}\": refusing symlink target under session grant`, \"FS_PERMISSION_DENIED\");\n"
+                "\t\t\t\t\tif (!st.isRegular) throw new FsError(`cannot write \"${target.displayPath}\": not a regular file`, \"FS_NOT_REGULAR_FILE\");\n"
                 "\t\t\t\t}\n"
-                "\t\t\t\tconst after = await probe(target.targetKey);\n"
+                "\t\t\t\tif (expected?.kind === \"replaceIfVersion\") {\n"
+                "\t\t\t\t\tif (!st.exists) throw new FsError(`cannot write \"${target.displayPath}\": file no longer exists`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\t\tif (st.version && st.version !== expected.version) throw new FsError(`cannot write \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\t} else if (expected?.kind === \"createIfAbsent\" && st.exists) {\n"
+                "\t\t\t\t\tthrow new FsError(`cannot overwrite existing \"${target.displayPath}\" without reading it first`, \"FS_NOT_OBSERVED\");\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tlet before = null;\n"
+                "\t\t\t\tif (st.exists && Buffer.byteLength(content, \"utf8\") < this.config.diffBasisMaxBytes && (st.size ?? 0) < this.config.diffBasisMaxBytes) {\n"
+                "\t\t\t\t\tconst br = await sess.send({ op: \"read\", relPath: pinnedDir.leafName, maxBytes: this.config.diffBasisMaxBytes });\n"
+                "\t\t\t\t\tif (br.ok && br.exists) {\n"
+                "\t\t\t\t\t\tconst bbuf = Buffer.from(br.dataBase64 || \"\", \"base64\");\n"
+                "\t\t\t\t\t\tif (!bbuf.includes(0)) before = normalizeLineEndings(bbuf.toString(\"utf8\"));\n"
+                "\t\t\t\t\t}\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tif (typeof this.internals?.beforePinnedPublish === \"function\") await this.internals.beforePinnedPublish({ target, pinnedDir, op: \"write\" });\n"
+                "\t\t\t\tconst resp = await sess.send({\n"
+                "\t\t\t\t\top: \"write_atomic\",\n"
+                "\t\t\t\t\trelDir: \"\",\n"
+                "\t\t\t\t\trelName: pinnedDir.leafName,\n"
+                "\t\t\t\t\tdataBase64: Buffer.from(content, \"utf8\").toString(\"base64\"),\n"
+                "\t\t\t\t\tmode: st.exists && st.mode ? st.mode : 420,\n"
+                "\t\t\t\t\tcreateDirs: false,\n"
+                "\t\t\t\t\tcreateIfAbsent: expected?.kind === \"createIfAbsent\",\n"
+                "\t\t\t\t\t...expected?.kind === \"replaceIfVersion\" ? { expectedVersion: expected.version } : {}\n"
+                "\t\t\t\t});\n"
+                "\t\t\t\tif (!resp.ok) throw __sgMapRootfsError(\"write\", target.displayPath, resp);\n"
                 "\t\t\t\treturn {\n"
-                "\t\t\t\t\toperation: existing ? \"update\" : \"create\",\n"
-                "\t\t\t\t\tversion: this.versionAfterWrite(after, target),\n"
+                "\t\t\t\t\toperation: resp.operation === \"update\" ? \"update\" : \"create\",\n"
+                "\t\t\t\t\tversion: resp.version ? FsVersion(resp.version) : FsVersion(`missing:${target.targetKey}`),\n"
                 "\t\t\t\t\tbefore,\n"
                 "\t\t\t\t\tafter: normalizeLineEndings(content)\n"
                 "\t\t\t\t};\n"
                 "\t\t\t} finally {\n"
-                "\t\t\t\tif (dirHandle) await dirHandle.close();\n"
+                "\t\t\t\tawait sess.close();\n"
                 "\t\t\t}\n"
                 "\t\t});\n"
                 "\t}\n"
                 "\tasync editTextPinned(target, edit, expected, signal, pinnedDir) {\n"
                 "\t\treturn this.withLock(target.targetKey, async () => {\n"
-                "\t\t\tawait __sgVerifyPinnedParent(target, pinnedDir);\n"
+                "\t\t\t__sgCheckPinnedLeaf(target, pinnedDir);\n"
                 "\t\t\tconst helperBin = (process.env.DSH_SORA_ROOTFS_HELPER || \"\").trim();\n"
-                "\t\t\tif (process.platform === \"win32\" && !helperBin) throw new FsError(`cannot edit \"${target.displayPath}\": pinned directory handle unavailable on Windows`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\tlet dirHandle;\n"
-                "\t\t\tif (process.platform !== \"win32\") {\n"
-                "\t\t\t\tdirHandle = await open(pinnedDir.parentDir, __sgFsConstants.O_RDONLY | __sgFsConstants.O_DIRECTORY | __sgFsConstants.O_NOFOLLOW);\n"
-                "\t\t\t\tconst fdStat = await dirHandle.stat({ bigint: true });\n"
-                "\t\t\t\tif (!fdStat.isDirectory() || fdStat.dev !== pinnedDir.dirDev || fdStat.ino !== pinnedDir.dirIno) {\n"
-                "\t\t\t\t\tawait dirHandle.close();\n"
-                "\t\t\t\t\tthrow new FsError(`cannot edit \"${target.displayPath}\": parent directory identity changed (TOCTOU)`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\t\t}\n"
-                "\t\t\t}\n"
+                "\t\t\tconst sess = await __sgOpenRootfsSession(helperBin, pinnedDir.parentDir, pinnedDir, signal, \"edit\", target.displayPath);\n"
                 "\t\t\ttry {\n"
-                "\t\t\t\tconst existing = await probe(target.targetKey);\n"
-                "\t\t\t\tif (!existing) throw new FsError(`cannot edit \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
-                "\t\t\t\tif (existing.type !== \"file\") throw new FsError(`cannot edit \"${target.displayPath}\": not a regular file`, \"FS_NOT_REGULAR_FILE\");\n"
-                "\t\t\t\tif (expected && existing.version !== expected.version) throw new FsError(`cannot edit \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
-                "\t\t\t\tlet original;\n"
-                "\t\t\t\tif (helperBin) {\n"
-                "\t\t\t\t\tconst r = await __sgRunRootfsSingleOp(helperBin, pinnedDir.parentDir, { op: \"read\", relPath: pinnedDir.leafName }, signal);\n"
-                "\t\t\t\t\tif (!r.ok || !r.exists) throw new FsError(`cannot edit \"${target.displayPath}\": ${r.error || \"file unavailable\"}`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\t\t\tconst buf = Buffer.from(r.dataBase64 || \"\", \"base64\");\n"
-                "\t\t\t\t\tif (buf.includes(0)) throw new FsError(`cannot edit \"${target.displayPath}\": binary file`, \"FS_NOT_TEXT\");\n"
-                "\t\t\t\t\tconst rawStr = decodeUtf8(buf, \"edit\", target.displayPath);\n"
-                "\t\t\t\t\toriginal = { content: normalizeLineEndings(rawStr), lineEndings: detectLineEndings(rawStr) };\n"
-                "\t\t\t\t} else {\n"
-                "\t\t\t\t\tconst checkFd = await open(target.targetKey, __sgFsConstants.O_RDONLY | __sgFsConstants.O_NOFOLLOW);\n"
-                "\t\t\t\t\tawait checkFd.close();\n"
-                "\t\t\t\t\toriginal = await readForEdit(target.targetKey, target.displayPath, signal);\n"
-                "\t\t\t\t}\n"
+                "\t\t\t\tconst r = await sess.send({ op: \"read\", relPath: pinnedDir.leafName });\n"
+                "\t\t\t\tif (!r.ok) throw __sgMapRootfsError(\"edit\", target.displayPath, r);\n"
+                "\t\t\t\tif (!r.exists) throw new FsError(`cannot edit \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\tif (expected && r.version && r.version !== expected.version) throw new FsError(`cannot edit \"${target.displayPath}\": file changed since it was read`, \"FS_STALE_VERSION\");\n"
+                "\t\t\t\tconst buf = Buffer.from(r.dataBase64 || \"\", \"base64\");\n"
+                "\t\t\t\tif (buf.includes(0)) throw new FsError(`cannot edit \"${target.displayPath}\": binary file`, \"FS_NOT_TEXT\");\n"
+                "\t\t\t\tconst rawStr = decodeUtf8(buf, \"edit\", target.displayPath);\n"
+                "\t\t\t\tconst original = { content: normalizeLineEndings(rawStr), lineEndings: detectLineEndings(rawStr) };\n"
                 "\t\t\t\tconst edited = applyLiteralEdit(original.content, edit.oldString, edit.newString, edit.replaceAll, target.displayPath);\n"
                 "\t\t\t\tconst content = restoreLineEndings(edited.content, original.lineEndings);\n"
-                "\t\t\t\tawait __sgVerifyPinnedParent(target, pinnedDir);\n"
-                "\t\t\t\tif (helperBin) {\n"
-                "\t\t\t\t\tconst w = await __sgRunRootfsSingleOp(helperBin, pinnedDir.parentDir, {\n"
-                "\t\t\t\t\t\top: \"write_atomic\",\n"
-                "\t\t\t\t\t\trelDir: \"\",\n"
-                "\t\t\t\t\t\trelName: pinnedDir.leafName,\n"
-                "\t\t\t\t\t\tdataBase64: Buffer.from(content, \"utf8\").toString(\"base64\"),\n"
-                "\t\t\t\t\t\tmode: existing.mode,\n"
-                "\t\t\t\t\t\tcreateDirs: false\n"
-                "\t\t\t\t\t}, signal);\n"
-                "\t\t\t\t\tif (!w.ok) throw new FsError(`cannot edit \"${target.displayPath}\": ${w.error || w.code || \"rootfs write rejected\"}`, \"FS_PERMISSION_DENIED\");\n"
-                "\t\t\t\t} else {\n"
-                "\t\t\t\t\tawait writeFileAtomic(target.targetKey, content, existing.mode, signal, this.internals, { displayPath: target.displayPath });\n"
-                "\t\t\t\t}\n"
-                "\t\t\t\tconst after = await probe(target.targetKey);\n"
+                "\t\t\t\tif (typeof this.internals?.beforePinnedPublish === \"function\") await this.internals.beforePinnedPublish({ target, pinnedDir, op: \"edit\" });\n"
+                "\t\t\t\tconst w = await sess.send({\n"
+                "\t\t\t\t\top: \"write_atomic\",\n"
+                "\t\t\t\t\trelDir: \"\",\n"
+                "\t\t\t\t\trelName: pinnedDir.leafName,\n"
+                "\t\t\t\t\tdataBase64: Buffer.from(content, \"utf8\").toString(\"base64\"),\n"
+                "\t\t\t\t\tmode: r.mode || 420,\n"
+                "\t\t\t\t\tcreateDirs: false,\n"
+                "\t\t\t\t\t...r.version ? { expectedVersion: r.version } : {}\n"
+                "\t\t\t\t});\n"
+                "\t\t\t\tif (!w.ok) throw __sgMapRootfsError(\"edit\", target.displayPath, w);\n"
                 "\t\t\t\treturn {\n"
-                "\t\t\t\t\tversion: this.versionAfterWrite(after, target),\n"
+                "\t\t\t\t\tversion: w.version ? FsVersion(w.version) : FsVersion(`missing:${target.targetKey}`),\n"
                 "\t\t\t\t\tbefore: original.content,\n"
                 "\t\t\t\t\tafter: edited.content\n"
                 "\t\t\t\t};\n"
                 "\t\t\t} finally {\n"
-                "\t\t\t\tif (dirHandle) await dirHandle.close();\n"
+                "\t\t\t\tawait sess.close();\n"
                 "\t\t\t}\n"
                 "\t\t});\n"
                 "\t}\n"
@@ -4916,7 +4998,8 @@ def patch_tool_bash_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\t\t\tmode: approvedMode\n"
                 "\t\t\t\t};\n"
                 "\t\t\t\tconst cwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
-                "\t\t\t\tconst workdir = resolveWorkdir(args.workdir, cwd);",
+                "\t\t\t\tconst workdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\tconst dshEnv = ctx.shellEnv.collect(exec);",
                 "\t\t\tasync execute(args, exec) {\n"
                 "\t\t\t\tconst standingPolicy = resolveSandboxPolicy(exec);\n"
                 "\t\t\t\tvalidateBashArgs(args, standingPolicy?.mode);\n"
@@ -4937,8 +5020,12 @@ def patch_tool_bash_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\t\t\tcwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
                 "\t\t\t\t\tworkdir = resolveWorkdir(args.workdir, cwd);\n"
                 "\t\t\t\t}\n"
-                "\t\t\t\tconst __sgPost = ctx.get?.(\"sessionGrants\");\n"
-                "\t\t\t\tif (__sgPost !== void 0 && typeof __sgPost.verifyShellExecutionBeforeSpawn === \"function\") await __sgPost.verifyShellExecutionBeforeSpawn(exec, { cwd: workdir ?? cwd ?? process.cwd(), command: args.command, dialect: \"bash\" });",
+                "\t\t\t\tconst dshEnv = Object.freeze({ ...ctx.shellEnv.collect(exec) });\n"
+                "\t\t\t\tconst __sgStandingMode = (standingPolicy ?? ctx.get?.(\"sandboxPolicy\")?.resolve(exec.agent ? { session: exec.agent.session } : {}))?.mode;\n"
+                "\t\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\t\tconst __sgPost = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sgPost !== void 0 && typeof __sgPost.verifyShellExecutionBeforeSpawn === \"function\") await __sgPost.verifyShellExecutionBeforeSpawn(exec, { cwd: workdir ?? cwd ?? process.cwd(), command: args.command, dialect: \"bash\", dshEnv });\n"
+                "\t\t\t\t}",
             ),
             (
                 "bashTool return",
@@ -5120,7 +5207,14 @@ def patch_tool_pwsh_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\t\t\tmode: approvedMode\n"
                 "\t\t\t\t};\n"
                 "\t\t\t\tconst cwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
-                "\t\t\t\tconst workdir = resolveWorkdir(args.workdir, cwd);",
+                "\t\t\t\tconst workdir = resolveWorkdir(args.workdir, cwd);\n"
+                "\t\t\t\tconst request = {\n"
+                "\t\t\t\t\tcommand: args.command,\n"
+                "\t\t\t\t\t...workdir !== void 0 ? { workdir } : {},\n"
+                "\t\t\t\t\t...args.timeoutMs !== void 0 ? { timeoutMs: args.timeoutMs } : {},\n"
+                "\t\t\t\t\tdshEnv: ctx.shellEnv.collect(exec),\n"
+                "\t\t\t\t\t...policy !== void 0 ? { sandboxPolicy: policy } : {}\n"
+                "\t\t\t\t};",
                 "\t\t\tasync execute(args, exec) {\n"
                 "\t\t\t\tvalidatePwshArgs(args);\n"
                 "\t\t\t\tconst standingPolicy = resolveSandboxPolicy(exec);\n"
@@ -5141,8 +5235,19 @@ def patch_tool_pwsh_session_grants(pkg_dir: Path) -> dict[str, bool]:
                 "\t\t\t\t\tcwd = exec.agent === void 0 ? void 0 : await ctx.workingDirectory.ensure(exec.agent, exec.signal);\n"
                 "\t\t\t\t\tworkdir = resolveWorkdir(args.workdir, cwd);\n"
                 "\t\t\t\t}\n"
-                "\t\t\t\tconst __sgPost = ctx.get?.(\"sessionGrants\");\n"
-                "\t\t\t\tif (__sgPost !== void 0 && typeof __sgPost.verifyShellExecutionBeforeSpawn === \"function\") await __sgPost.verifyShellExecutionBeforeSpawn(exec, { cwd: workdir ?? cwd ?? process.cwd(), command: args.command, dialect: \"pwsh\" });",
+                "\t\t\t\tconst dshEnv = Object.freeze({ ...ctx.shellEnv.collect(exec) });\n"
+                "\t\t\t\tconst __sgStandingMode = (standingPolicy ?? ctx.get?.(\"sandboxPolicy\")?.resolve(exec.agent ? { session: exec.agent.session } : {}))?.mode;\n"
+                "\t\t\t\tif (__sgStandingMode !== \"danger-full-access\") {\n"
+                "\t\t\t\t\tconst __sgPost = ctx.get?.(\"sessionGrants\");\n"
+                "\t\t\t\t\tif (__sgPost !== void 0 && typeof __sgPost.verifyShellExecutionBeforeSpawn === \"function\") await __sgPost.verifyShellExecutionBeforeSpawn(exec, { cwd: workdir ?? cwd ?? process.cwd(), command: args.command, dialect: \"pwsh\", dshEnv });\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\tconst request = {\n"
+                "\t\t\t\t\tcommand: args.command,\n"
+                "\t\t\t\t\t...workdir !== void 0 ? { workdir } : {},\n"
+                "\t\t\t\t\t...args.timeoutMs !== void 0 ? { timeoutMs: args.timeoutMs } : {},\n"
+                "\t\t\t\t\tdshEnv,\n"
+                "\t\t\t\t\t...policy !== void 0 ? { sandboxPolicy: policy } : {}\n"
+                "\t\t\t\t};",
             ),
             (
                 "pwshTool return",

@@ -34,7 +34,78 @@ export type ShellDialect = 'bash' | 'pwsh'
 
 export const MAX_SHELL_COMMAND_CHARS = 2048
 
+export const SAFE_SHELL_ENV_ALLOWLIST: ReadonlySet<string> = new Set([
+  'LANG',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'TZ',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'PATHEXT',
+  // Standard read-only DSH session metadata emitted by `@deepseek-ai/dsh-shell-env`
+  'DSH_HOME',
+  'DSH_SHELL',
+  'DSH_NODE_EXECUTABLE',
+  'DSH_SESSION_ID',
+  'DSH_PROFILE',
+])
+
+const SAFE_LOCALE_ENV_RE = /^LC_[A-Z0-9_]+$/
+
+const DISALLOWED_AMBIENT_EXACT: ReadonlySet<string> = new Set([
+  'ENV',
+  'CDPATH',
+  'IFS',
+  'PROMPT_COMMAND',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'ZDOTDIR',
+  'PS0',
+  'PS1',
+  'PS2',
+  'PS3',
+  'PS4',
+  'PSMODULEPATH',
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_PATH',
+  'RIPGREP_CONFIG_PATH',
+  'LESSOPEN',
+  'LESSCLOSE',
+  'PERL5OPT',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'GOENV',
+  'GOFLAGS',
+  'CURL_HOME',
+  'WGETRC',
+  'SSH_ASKPASS',
+  'SUDO_ASKPASS',
+  'VISUAL',
+  'EDITOR',
+])
+
+/**
+ * Legacy export preserved for backwards compatibility; runtime shell grant
+ * eligibility now enforces the strict allowlist (`SAFE_SHELL_ENV_ALLOWLIST`)
+ * on all explicit env overrides and rejects all non-benign `GIT_*`/`BASH_*`/
+ * loader variables in ambient `process.env`.
+ */
 export const DANGEROUS_ENV_KEYS: ReadonlySet<string> = new Set([
+  'GIT_TRACE',
+  'GIT_TRACE_PACKET',
+  'GIT_TRACE2',
+  'GIT_TRACE2_PERF',
+  'GIT_TRACE2_EVENT',
+  'GIT_TRACE_SETUP',
+  'GIT_TRACE_PERFORMANCE',
+  'GIT_TRACE_CURL',
   'GIT_CONFIG',
   'GIT_CONFIG_PARAMETERS',
   'GIT_CONFIG_COUNT',
@@ -93,6 +164,7 @@ export interface ParsedShellGrant {
   readonly cwdKey: string
   readonly programKey: string
   readonly argv: readonly string[]
+  readonly dshEnvFingerprint: string
 }
 
 export interface ShellParseContext {
@@ -302,16 +374,67 @@ export function tokenizeSafePwshCommand(raw: string): readonly string[] | null {
   return tokens
 }
 
-function hasDangerousEnv(env?: Readonly<Record<string, string | undefined>>): boolean {
+export function isAllowedOverrideEnvKey(key: string): boolean {
+  if (typeof key !== 'string' || key.length === 0 || key.includes('\0')) return false
+  const upper = key.toUpperCase()
+  return SAFE_SHELL_ENV_ALLOWLIST.has(upper) || SAFE_LOCALE_ENV_RE.test(upper)
+}
+
+function hasDisallowedOverrideEnv(env?: Readonly<Record<string, string | undefined>>): boolean {
   if (!env) return false
   for (const [k, v] of Object.entries(env)) {
     if (v === undefined) continue
-    const upper = k.toUpperCase()
-    if (DANGEROUS_ENV_KEYS.has(upper)) return true
-    if (upper.startsWith('GIT_CONFIG')) return true
-    if (upper.startsWith('BASH_FUNC_')) return true
+    if (typeof v !== 'string' || v.includes('\0')) return true
+    if (!isAllowedOverrideEnvKey(k)) return true
   }
   return false
+}
+
+function hasDisallowedAmbientEnv(env: Readonly<Record<string, string | undefined>>): boolean {
+  for (const [k, v] of Object.entries(env)) {
+    if (v === undefined) continue
+    const upper = k.toUpperCase()
+    if (upper.startsWith('GIT_')) {
+      // Allow ONLY inert no-op pager/editor settings commonly inherited from non-interactive shells
+      if (upper === 'GIT_PAGER' && v === 'cat') continue
+      if (upper === 'GIT_EDITOR' && (v === 'false' || v === 'true' || v === ':')) continue
+      return true
+    }
+    if (upper === 'PAGER' && v !== 'cat') return true
+    if (upper.startsWith('BASH_')) return true
+    if (upper.startsWith('LD_') || upper.startsWith('DYLD_')) return true
+    if (DISALLOWED_AMBIENT_EXACT.has(upper)) return true
+  }
+  return false
+}
+
+/**
+ * Validate BOTH explicit override env maps (strict minimal allowlist — rejects
+ * custom `PATH`, all `GIT_*` including `GIT_TRACE*`, `BASH_*`, `LD_*`, `DYLD_*`,
+ * `NODE_*`, `PYTHON*`, `GO*`, `XDG_*`, `TMP*`, etc.) AND the ambient host
+ * `process.env` that child processes inherit.
+ */
+export function isSafeShellEnvForGrant(
+  env?: Readonly<Record<string, string | undefined>>,
+  dshEnv?: Readonly<Record<string, string | undefined>>,
+  ambientEnv: Readonly<Record<string, string | undefined>> = process.env,
+): boolean {
+  if (hasDisallowedOverrideEnv(env)) return false
+  if (hasDisallowedOverrideEnv(dshEnv)) return false
+  if (hasDisallowedAmbientEnv(ambientEnv)) return false
+  return true
+}
+
+/**
+ * Canonical deterministic fingerprint for an override env dictionary so
+ * execution-time verification detects any env drift between approval and spawn.
+ */
+export function fingerprintShellEnv(env?: Readonly<Record<string, string | undefined>>): string {
+  if (!env) return '{}'
+  const entries = Object.entries(env)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  return JSON.stringify(entries)
 }
 
 function normalizeCmdBase(cmd0: string): string {
@@ -466,7 +589,63 @@ function isSafeGitPathspec(token: string): boolean {
   return true
 }
 
-const SAFE_GIT_REV_RE = /^[A-Za-z0-9._/^~@-]+(?:\.\.\.?[A-Za-z0-9._/^~@-]+)?$/
+const STRICT_SINGLE_GIT_REF_RE = /^(?:[0-9a-fA-F]{4,40}|HEAD(?:[~^]\d*)*|[A-Za-z][A-Za-z0-9_.-]{0,63}(?:[~^]\d*)*)$/
+const STRICT_TWO_PART_GIT_REF_RE = /^[A-Za-z0-9_-]{1,32}\/[A-Za-z0-9_.-]{1,64}(?:[~^]\d*)*$/
+
+function isStrictSingleGitRef(part: string): boolean {
+  if (part.length === 0 || part.includes('..') || part.startsWith('.') || part.endsWith('.')) return false
+  return STRICT_SINGLE_GIT_REF_RE.test(part)
+}
+
+/**
+ * Validate a positional argument BEFORE `--` for `git diff` / `git log`.
+ * Strictly rejects any path traversal (`../outside.txt`), absolute path (`/etc/hosts`),
+ * Windows drive path, colon object-path syntax (`HEAD:../x`), leading dot, or
+ * symlinked path. Any token that contains `/` or exists on disk inside `cwd` MUST
+ * pass `isPathStrictlyInsideCwd`.
+ */
+async function isSafeGitPreDashPositional(
+  tok: string,
+  cwdCanonical: string,
+  platform: NodeJS.Platform,
+): Promise<boolean> {
+  if (!isSafeGitPathspec(tok)) return false
+  if (tok.includes('\\') || tok.includes('//') || /^[A-Za-z]:/.test(tok)) return false
+  if (tok.startsWith('/') || tok.startsWith('.') || tok.startsWith('~') || tok.endsWith('/') || tok.endsWith('.')) {
+    return false
+  }
+  if (tok.includes('../') || tok.includes('/..')) return false
+
+  // Case 1: Pure revision range `A..B` or `A...B` (zero slashes, both sides strict single refs)
+  if (tok.includes('..')) {
+    if (tok.includes('/')) return false
+    const sep = tok.includes('...') ? '...' : '..'
+    const parts = tok.split(sep)
+    if (parts.length !== 2) return false
+    if (!isStrictSingleGitRef(parts[0]) || !isStrictSingleGitRef(parts[1])) return false
+    return true
+  }
+
+  // Case 2: Slashless pure ref (e.g. `HEAD`, `HEAD~1`, `main`, commit sha)
+  if (!tok.includes('/')) {
+    if (!isStrictSingleGitRef(tok)) return false
+    // If a filesystem entry with this exact name exists in cwd (e.g. a symlink file!),
+    // enforce strict cwd containment so git cannot read through a symlink.
+    try {
+      await lstat(join(cwdCanonical, tok))
+      return await isPathStrictlyInsideCwd(tok, cwdCanonical, platform)
+    } catch {
+      return true
+    }
+  }
+
+  // Case 3: Slash-containing token (e.g. `origin/main` or `src/file.ts`):
+  // Must pass strict cwd containment (rejects symlinks & outside paths!) AND match safe syntax.
+  if (!(await isPathStrictlyInsideCwd(tok, cwdCanonical, platform))) return false
+  if (STRICT_TWO_PART_GIT_REF_RE.test(tok)) return true
+  // Also permit safe multi-segment in-cwd file pathspecs inside cwd
+  return true
+}
 
 async function validateGitReadOnly(
   argv: readonly string[],
@@ -492,6 +671,7 @@ async function validateGitReadOnly(
   // Validate per-subcommand strictly allowlisted flags and pathspecs
   let afterDoubleDash = false
   const pathCandidates: string[] = []
+  const preDashPositionals: string[] = []
 
   if (sub === 'status') {
     const allowed = new Set([
@@ -539,7 +719,7 @@ async function validateGitReadOnly(
         if (tok.startsWith('--unified=') && isSafeNonNegInt(tok.slice('--unified='.length), 1000)) continue
         return null
       }
-      if (!SAFE_GIT_REV_RE.test(tok) || tok.startsWith('-')) return null
+      preDashPositionals.push(tok)
     }
   } else if (sub === 'log') {
     const allowed = new Set([
@@ -573,10 +753,13 @@ async function validateGitReadOnly(
         }
         return null
       }
-      if (!SAFE_GIT_REV_RE.test(tok)) return null
+      preDashPositionals.push(tok)
     }
   }
 
+  for (const pos of preDashPositionals) {
+    if (!(await isSafeGitPreDashPositional(pos, cwdCanonical, platform))) return null
+  }
   for (const p of pathCandidates) {
     if (!(await isPathStrictlyInsideCwd(p, cwdCanonical, platform))) return null
   }
@@ -829,7 +1012,8 @@ export async function parseSafeShellCommand(
 ): Promise<ParsedShellGrant | null> {
   if (ctx.runInBackground === true) return null
   if (ctx.networkAllowed === true) return null
-  if (hasDangerousEnv(ctx.env) || hasDangerousEnv(ctx.dshEnv)) return null
+  if (!isSafeShellEnvForGrant(ctx.env, ctx.dshEnv)) return null
+  const dshEnvFingerprint = fingerprintShellEnv(ctx.dshEnv)
 
   const platform = ctx.platform ?? process.platform
   if (typeof ctx.cwd !== 'string' || ctx.cwd.trim().length === 0) return null
@@ -865,6 +1049,7 @@ export async function parseSafeShellCommand(
       cwdKey,
       programKey,
       argv,
+      dshEnvFingerprint,
     }
   }
   if (dialect === 'pwsh' && cmd === 'get-location' && argv.length === 1) {
@@ -876,6 +1061,7 @@ export async function parseSafeShellCommand(
       cwdKey,
       programKey,
       argv,
+      dshEnvFingerprint,
     }
   }
 
@@ -889,6 +1075,7 @@ export async function parseSafeShellCommand(
       cwdKey,
       programKey,
       argv,
+      dshEnvFingerprint,
     }
   }
   if (cmd === 'go' && argv.length === 2 && argv[1] === 'version') {
@@ -900,6 +1087,7 @@ export async function parseSafeShellCommand(
       cwdKey,
       programKey,
       argv,
+      dshEnvFingerprint,
     }
   }
   if (cmd === 'node' && argv.length === 2 && (argv[1] === '--version' || argv[1] === '-v')) {
@@ -911,6 +1099,7 @@ export async function parseSafeShellCommand(
       cwdKey,
       programKey,
       argv,
+      dshEnvFingerprint,
     }
   }
 
@@ -926,6 +1115,7 @@ export async function parseSafeShellCommand(
       cwdKey,
       programKey,
       argv,
+      dshEnvFingerprint,
     }
   }
 
@@ -941,6 +1131,7 @@ export async function parseSafeShellCommand(
         cwdKey,
         programKey,
         argv,
+        dshEnvFingerprint,
       }
     }
     if (cmd === 'cat') {
@@ -953,6 +1144,7 @@ export async function parseSafeShellCommand(
         cwdKey,
         programKey,
         argv,
+        dshEnvFingerprint,
       }
     }
     if (cmd === 'rg') {
@@ -965,6 +1157,7 @@ export async function parseSafeShellCommand(
         cwdKey,
         programKey,
         argv,
+        dshEnvFingerprint,
       }
     }
   } else {
@@ -978,6 +1171,7 @@ export async function parseSafeShellCommand(
         cwdKey,
         programKey,
         argv,
+        dshEnvFingerprint,
       }
     }
     if (cmd === 'get-content') {
@@ -990,6 +1184,7 @@ export async function parseSafeShellCommand(
         cwdKey,
         programKey,
         argv,
+        dshEnvFingerprint,
       }
     }
   }

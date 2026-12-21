@@ -26,6 +26,7 @@ const realpathNative = promisify(fsRealpath.native)
 import {
   buildGrantCandidate,
   encodeGrantKey,
+  getAgentIdentityId,
   isAllowSessionWirePayload,
   SESSION_GRANTS_CHANGED_EVENT,
   toPublicGrantDto,
@@ -45,7 +46,12 @@ import {
   type FsContainmentProviderLike,
   type ResolvedFsTargetLike,
 } from './fs-scope.ts'
-import { parseSafeShellCommand, type ShellDialect } from './shell-scope.ts'
+import {
+  fingerprintShellEnv,
+  isSafeShellEnvForGrant,
+  parseSafeShellCommand,
+  type ShellDialect,
+} from './shell-scope.ts'
 
 export interface SessionLike {
   readonly id: string
@@ -465,9 +471,33 @@ export class SessionGrantEngine {
     }
   }
 
+  /**
+   * Precisely remove ONLY grants created by the disposed `agent` instance inside its
+   * Session (preventing cross-agent side-effects while still bumping `epoch` & `revision`
+   * so any late approval for the disposed agent cannot commit).
+   */
+  invalidateAgent(agent: AgentLike | undefined): void {
+    if (!agent || typeof agent !== 'object') return
+    const session = agent.session
+    if (!session || typeof session !== 'object') return
+    const state = this.sessionStates.get(session)
+    if (state === undefined) return
+    const targetAgentId = getAgentIdentityId(agent)
+    for (const [grantKey, rec] of Array.from(state.grants.entries())) {
+      if (rec.agentIdentityId === targetAgentId) {
+        state.grants.delete(grantKey)
+        state.byGrantId.delete(rec.grantId)
+      }
+    }
+    state.epoch += 1
+    state.revision += 1
+    this.emitChanged(session.id, state)
+  }
+
   private async deriveCandidate(
     source: GrantSource,
     resolved: TrustedToolPreResolveResult,
+    agentIdentity: AgentLike,
   ): Promise<{ readonly candidate: GrantCandidate | null; readonly fsProvider?: FsContainmentProviderLike }> {
     if (!resolved) return { candidate: null }
 
@@ -483,6 +513,7 @@ export class SessionGrantEngine {
           source,
           toolName: resolved.toolName,
           providerIdentity: resolved.providerIdentity,
+          agentIdentity,
           effectiveMode: resolved.effectiveMode,
           requestedMode: resolved.requestedMode,
           workspaceKey: resolved.workspaceKey,
@@ -513,6 +544,7 @@ export class SessionGrantEngine {
         source,
         toolName: resolved.toolName,
         providerIdentity: resolved.providerIdentity,
+        agentIdentity,
         effectiveMode: resolved.effectiveMode,
         requestedMode: resolved.requestedMode,
         workspaceKey: resolved.workspaceKey,
@@ -523,6 +555,7 @@ export class SessionGrantEngine {
       },
       scopeLabel: parsed.scopeLabel,
       commandFamily: parsed.commandFamily,
+      dshEnvFingerprint: parsed.dshEnvFingerprint,
     })
     return { candidate }
   }
@@ -609,7 +642,7 @@ export class SessionGrantEngine {
     const archAfter = this.checkArchiveStatusSync(session.id)
     if (!archAfter.ready || archAfter.archived) return
 
-    const { candidate, fsProvider } = await this.deriveCandidate(input.source, resolved)
+    const { candidate, fsProvider } = await this.deriveCandidate(input.source, resolved, agent)
 
     const permAfter = this.readEffectivePermissionSnapshot(session)
     if (
@@ -769,9 +802,15 @@ export class SessionGrantEngine {
       return undefined
     }
 
-    // Lookup existing explicit grant for this exact canonical key
+    // Lookup existing explicit grant for this exact canonical key + exact Agent instance (B3)
     const existing = tctx.state.grants.get(tctx.candidate.grantKey)
     if (existing !== undefined) {
+      if (existing.agentIdentityId !== getAgentIdentityId(agent)) {
+        // Cross-agent reuse within the same Session is strictly forbidden!
+        req.canAllowSession = true
+        req.grantPreview = { ...tctx.candidate.preview }
+        return undefined
+      }
       // Extra directory identity check for edit grants
       if (tctx.candidate.pinnedDir !== undefined) {
         if (
@@ -883,8 +922,9 @@ export class SessionGrantEngine {
 
     // All 10 synchronous conditions verified -> commit immediately (0 awaits!)
     pending.consumed = true
-    const { grantKey, providerIdentityId } = encodeGrantKey(tctx.candidate.keySpec)
+    const { grantKey, providerIdentityId, agentIdentityId } = encodeGrantKey(tctx.candidate.keySpec)
     if (grantKey !== tctx.candidate.grantKey) return
+    if (agentIdentityId !== getAgentIdentityId(tctx.agent)) return
 
     const existing = tctx.state.grants.get(grantKey)
     const grantId = existing?.grantId ?? randomUUID()
@@ -895,6 +935,7 @@ export class SessionGrantEngine {
       source: tctx.candidate.keySpec.source,
       toolName: tctx.candidate.keySpec.toolName,
       providerIdentityId,
+      agentIdentityId,
       effectiveMode: tctx.candidate.keySpec.effectiveMode,
       requestedMode: tctx.candidate.keySpec.requestedMode,
       workspaceKey: tctx.candidate.keySpec.workspaceKey,
@@ -997,8 +1038,9 @@ export class SessionGrantEngine {
     if (binding.state.epoch !== binding.epoch) {
       throw new Error('session-grants: session grant was revoked or invalidated before execution')
     }
-    if (!binding.state.grants.has(binding.grantKey)) {
-      throw new Error('session-grants: session grant is no longer present')
+    const activeRec = binding.state.grants.get(binding.grantKey)
+    if (!activeRec || activeRec.agentIdentityId !== getAgentIdentityId(binding.agent)) {
+      throw new Error('session-grants: session grant is no longer present for this agent')
     }
     const arch = this.checkArchiveStatusSync(binding.session.id)
     if (!arch.ready || arch.archived) {
@@ -1019,7 +1061,7 @@ export class SessionGrantEngine {
       effectiveMode: binding.effectiveSandboxMode,
       requestedMode: binding.candidate.keySpec.requestedMode,
     })
-    const { candidate: freshCandidate } = await this.deriveCandidate(binding.source, reResolved)
+    const { candidate: freshCandidate } = await this.deriveCandidate(binding.source, reResolved, binding.agent)
     if (!freshCandidate || freshCandidate.grantKey !== binding.grantKey) {
       throw new Error('session-grants: canonical target scope drifted before execution')
     }
@@ -1070,19 +1112,38 @@ export class SessionGrantEngine {
    */
   async verifyShellExecutionBeforeSpawn(
     exec: ToolExecutionLike,
-    params: { readonly cwd: string; readonly command: string; readonly dialect: ShellDialect; readonly platform?: NodeJS.Platform },
+    params: {
+      readonly cwd: string
+      readonly command: string
+      readonly dialect: ShellDialect
+      readonly dshEnv?: Readonly<Record<string, string | undefined>>
+      readonly env?: Readonly<Record<string, string | undefined>>
+      readonly platform?: NodeJS.Platform
+    },
   ): Promise<void> {
     const binding = this.executionBindings.get(exec)
     if (!binding || !binding.usedGrant) return
     if (this.disposed || binding.state.disposed || binding.state.epoch !== binding.epoch) {
       throw new Error('session-grants: session grant invalidated before shell spawn')
     }
-    if (!binding.state.grants.has(binding.grantKey)) {
+    const activeRec = binding.state.grants.get(binding.grantKey)
+    if (!activeRec || activeRec.agentIdentityId !== getAgentIdentityId(binding.agent)) {
       throw new Error('session-grants: session grant revoked before shell spawn')
     }
     const arch = this.checkArchiveStatusSync(binding.session.id)
     if (!arch.ready || arch.archived) {
       throw new Error('session-grants: session archived before shell spawn')
+    }
+    // B2: Re-verify strict environment allowlist & exact dshEnv binding right before spawn
+    if (!isSafeShellEnvForGrant(params.env, params.dshEnv)) {
+      throw new Error('session-grants: shell environment failed allowlist check before spawn')
+    }
+    if (
+      binding.candidate.dshEnvFingerprint !== undefined
+      && params.dshEnv !== undefined
+      && fingerprintShellEnv(params.dshEnv) !== binding.candidate.dshEnvFingerprint
+    ) {
+      throw new Error('session-grants: shell dshEnv drifted before spawn')
     }
     const platform = params.platform ?? process.platform
     const cwdReal = await realpathNative(params.cwd)
