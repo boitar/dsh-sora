@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-offline-skins",
-  "version": "0.2.4",
+  "version": "0.2.5-rc",
   "description": "Zero-outbound minimalist shell, 10 WCAG pure-CSS themes, OKLab 4-color live palette editor, and JSON color extension loader for DSH Sora.",
   "license": "MIT",
   "type": "module",

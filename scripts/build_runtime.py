@@ -1534,11 +1534,15 @@ def build_runtime(
     ui_primitives_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-client-ui-primitives") if (p / "lib" / "index.js").is_file()
     ]
-    if not ui_primitives_dirs:
-        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-client-ui-primitives/lib/index.js")
+    if (
+        any(p["name"] in ("dsh-artifact", "@changfenhuang/dsh-genui") for p in community_plugins)
+        and not ui_primitives_dirs
+    ):
+        raise RuntimeError("Installed standard runtime is missing @deepseek-ai/dsh-client-ui-primitives/lib/index.js")
     primitives_line_numbers_results = [patch_primitives_fence_line_numbers(p) for p in ui_primitives_dirs]
     primitives_animated_rows_results = [patch_primitives_animated_rows_motion(p) for p in ui_primitives_dirs]
-    verify_patched_js_dirs(host_node, ui_primitives_dirs, ("lib/index.js",))
+    if ui_primitives_dirs:
+        verify_patched_js_dirs(host_node, ui_primitives_dirs, ("lib/index.js",))
 
     web_frontend_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-web-frontend") if (p / "dist" / "assets").is_dir()

@@ -1363,7 +1363,7 @@ def assemble_deployment_bundle(
     bundle_yaml: str,
     *,
     enforced_yaml: str | None = None,
-    version: str = "0.2.4",
+    version: str = "0.2.5-rc",
 ) -> Path:
     """
     Materialize the native DSH profile bundle `@dsh-sora/dsh-deployment-bundle`
