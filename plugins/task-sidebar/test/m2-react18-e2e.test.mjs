@@ -2465,13 +2465,18 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           source: () => createSnapshotStore(true),
         })
 
-        // Manual array order intentionally differs from recent, name, and created orders!
+        // Manual array order intentionally differs from completion-time (`none`), name, and created orders!
+        // All 3 non-pinned projects have distinct names, createdAt, and latest session completion times:
+        //   - Beta:  latest completion (now - 5s),  createdAt 2026-02-01
+        //   - Alpha: middle completion (now - 60s), createdAt 2026-01-01
+        //   - Gamma: oldest completion (now - 120s), createdAt 2026-03-01
         const sessionsListStore = createSnapshotStore({
-          ids: ['s-a1', 's-d1', 's-b1'],
+          ids: ['s-a1', 's-d1', 's-b1', 's-g1'],
           byId: {
             's-a1': { id: 's-a1', title: 'Alpha Task', updatedAt: nowTs - 60_000, retainedBy: { mainView: 1 } },
             's-d1': { id: 's-d1', title: 'Default Task', updatedAt: nowTs - 30_000, retainedBy: {} },
             's-b1': { id: 's-b1', title: 'Beta Latest Task', updatedAt: nowTs - 5_000, retainedBy: {} },
+            's-g1': { id: 's-g1', title: 'Gamma Earliest Task', updatedAt: nowTs - 120_000, retainedBy: {} },
           },
           phase: 'ready',
           projectionsBySession: {},
@@ -2491,7 +2496,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
               workspaceId: 'ws-gamma',
               path: paths.gamma,
               title: 'Gamma',
-              sessionIds: [],
+              sessionIds: ['s-g1'],
               createdAt: '2026-03-01T00:00:00.000Z',
               updatedAt: '2026-03-01T00:00:00.000Z',
             },
@@ -2691,21 +2696,126 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       )
       assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
 
-      // 5. Item 5: Sort by Name (defaults to asc) + direction flip + Created desc/asc + back to Recent
+      // 5. Item 5: Default `none` (completion time) + real direction click reversal +
+      //    `name` / `created` / `manual` + persistence verification without snapback!
+      assert.equal(
+        await page.getAttribute('[data-ws-sort-trigger="true"]', 'data-ws-sort-by'),
+        'none',
+        'Default Mode A workspaceSortBy must be "none"',
+      )
+      assert.equal(
+        await page.getAttribute('[data-ws-sort-direction-toggle="true"]', 'data-ws-sort-direction'),
+        'desc',
+        'Default Mode A workspaceSortDirection must be "desc"',
+      )
+      assert.equal(
+        (await page.locator('[data-ws-sort-trigger="true"]').textContent())?.trim(),
+        '默认',
+        'Default trigger pill must display concise "默认" label',
+      )
+
+      // Open sort menu and verify exact 4 options (none/name/created/manual, no duplicate recent)
+      await page.click('[data-ws-sort-trigger="true"]')
+      const sortOptionSnapshot = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[data-ws-sort-option]')).map((el) => ({
+          id: el.getAttribute('data-ws-sort-option'),
+          text: el.querySelector('span')?.textContent?.trim(),
+        })),
+      )
+      assert.deepEqual(sortOptionSnapshot, [
+        { id: 'none', text: '默认（按完成时间）' },
+        { id: 'name', text: '按名称' },
+        { id: 'created', text: '按创建时间' },
+        { id: 'manual', text: '手动排序' },
+      ])
+      // Close menu by clicking outside (or selecting current option)
+      await page.click('[data-ws-sort-option="none"]')
+
+      // Real click direction toggle under `none` (completion time): desc -> asc -> desc!
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
+      await page.click('[data-ws-sort-direction-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'asc',
+      )
+      assert.deepEqual(
+        await readWorkspaceOrder(),
+        ['ws-default', 'ws-gamma', 'ws-alpha', 'ws-beta'],
+        'Clicking direction toggle in default (none) sort must strictly reverse the 3 non-pinned projects',
+      )
+      // Verify backend persisted `none` + `asc` and did not snap back
+      const stateAfterNoneAsc = await page.evaluate(async () => (await fetch('/api/dsh-sora/task-sidebar/state')).json())
+      assert.equal(stateAfterNoneAsc.prefs.workspaceSortBy, 'none')
+      assert.equal(stateAfterNoneAsc.prefs.workspaceSortDirection, 'asc')
+
+      // Click direction toggle again -> restores desc order
+      await page.click('[data-ws-sort-direction-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'desc',
+      )
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
+
+      // Sort by Name (defaults to asc) + real direction click flip to desc + backend check
       await page.click('[data-ws-sort-trigger="true"]')
       await page.click('[data-ws-sort-option="name"]')
       assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-alpha', 'ws-beta', 'ws-gamma'])
       await page.click('[data-ws-sort-direction-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'desc',
+      )
       assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-gamma', 'ws-beta', 'ws-alpha'])
+      const stateAfterNameDesc = await page.evaluate(async () => (await fetch('/api/dsh-sora/task-sidebar/state')).json())
+      assert.equal(stateAfterNameDesc.prefs.workspaceSortBy, 'name')
+      assert.equal(stateAfterNameDesc.prefs.workspaceSortDirection, 'desc')
 
+      // Sort by Created (defaults to desc) + real direction click flip to asc + backend check
       await page.click('[data-ws-sort-trigger="true"]')
       await page.click('[data-ws-sort-option="created"]')
       assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-gamma', 'ws-beta', 'ws-alpha'])
       await page.click('[data-ws-sort-direction-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'asc',
+      )
       assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-alpha', 'ws-beta', 'ws-gamma'])
+      const stateAfterCreatedAsc = await page.evaluate(async () => (await fetch('/api/dsh-sora/task-sidebar/state')).json())
+      assert.equal(stateAfterCreatedAsc.prefs.workspaceSortBy, 'created')
+      assert.equal(stateAfterCreatedAsc.prefs.workspaceSortDirection, 'asc')
 
+      // Sort by Manual -> direction toggle must be disabled with clear tooltip
       await page.click('[data-ws-sort-trigger="true"]')
-      await page.click('[data-ws-sort-option="recent"]')
+      await page.click('[data-ws-sort-option="manual"]')
+      const manualDirState = await page.evaluate(() => {
+        const btn = document.querySelector('[data-ws-sort-direction-toggle="true"]')
+        return { disabled: btn?.disabled, title: btn?.getAttribute('title') }
+      })
+      assert.equal(manualDirState.disabled, true, 'Direction toggle must be disabled in manual mode')
+      assert.ok(manualDirState.title && manualDirState.title.includes('手动'), 'Manual mode tooltip must explain why toggle is disabled')
+
+      // Switch back to `none` -> flip to `asc` -> verify backend state + no snapback after settling -> flip back to `desc`
+      await page.click('[data-ws-sort-trigger="true"]')
+      await page.click('[data-ws-sort-option="none"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-trigger="true"]')?.getAttribute('data-ws-sort-by') === 'none'
+        && document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'desc',
+      )
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
+      await page.click('[data-ws-sort-direction-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'asc',
+      )
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-gamma', 'ws-alpha', 'ws-beta'])
+      await page.waitForTimeout(150)
+      const persistedNoneAsc = await stateStore.getState()
+      assert.equal(persistedNoneAsc.prefs.workspaceSortBy, 'none')
+      assert.equal(persistedNoneAsc.prefs.workspaceSortDirection, 'asc')
+      assert.deepEqual(
+        await readWorkspaceOrder(),
+        ['ws-default', 'ws-gamma', 'ws-alpha', 'ws-beta'],
+        'Reversed DOM order under none+asc must remain stable with zero snapback after backend persistence',
+      )
+      await page.click('[data-ws-sort-direction-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-ws-sort-direction-toggle="true"]')?.getAttribute('data-ws-sort-direction') === 'desc',
+      )
       assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
 
       // 6. Item 2: One-click Collapse All -> single project toggle -> Collapse All -> Expand All

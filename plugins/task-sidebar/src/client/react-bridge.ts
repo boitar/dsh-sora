@@ -70,7 +70,11 @@ export interface SessionSummaryLike {
   readonly running?: boolean
   readonly retainedBy?: Readonly<Record<string, number>>
   readonly blank?: boolean
-  readonly updatedAt?: number
+  readonly updatedAt?: number | string
+  readonly createdAt?: number | string
+  readonly completedAt?: number | string
+  readonly lastActivityAt?: number | string
+  readonly projectionValues?: Readonly<Record<string, unknown>>
 }
 
 export interface SessionListStateLike {

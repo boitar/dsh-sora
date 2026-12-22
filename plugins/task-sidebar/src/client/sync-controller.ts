@@ -19,6 +19,7 @@
 import {
   applyStatePatch,
   mergePendingPatches,
+  normalizeWorkspaceSortBy,
   type TaskSidebarPatchPayload,
   type TaskSidebarState,
 } from '../core/rules.ts'
@@ -150,14 +151,24 @@ export class TaskSidebarSyncController {
   hydrateFromServer(serverState: TaskSidebarState, generation = this.generation): void {
     if (!this.acceptsHydration(generation) || !Number.isSafeInteger(serverState.revision)
         || serverState.revision < this.lastConfirmedState.revision) return
+    const normalizedServerState: TaskSidebarState = {
+      ...serverState,
+      prefs: {
+        ...serverState.prefs,
+        workspaceSortBy: normalizeWorkspaceSortBy(serverState.prefs?.workspaceSortBy, 'none'),
+        workspaceSortDirection: serverState.prefs?.workspaceSortDirection === 'asc' ? 'asc' : 'desc',
+      },
+    }
     this.generation++
-    this.lastConfirmedState = serverState
+    this.lastConfirmedState = normalizedServerState
     if (this.pendingPatch) {
-      const replayed = applyStatePatch(serverState, this.pendingPatch, false)
-      const merged = replayed.ok ? { ...replayed.state, revision: serverState.revision } : serverState
+      const replayed = applyStatePatch(normalizedServerState, this.pendingPatch, false)
+      const merged = replayed.ok
+        ? { ...replayed.state, revision: normalizedServerState.revision }
+        : normalizedServerState
       this.setState(merged)
     } else {
-      this.setState(serverState)
+      this.setState(normalizedServerState)
     }
     this.setReadOnly(false)
   }

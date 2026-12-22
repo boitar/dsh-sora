@@ -369,7 +369,7 @@ export function computeSnoozePreset(
 }
 
 export const WORKSPACE_SORT_BY_VALUES: ReadonlySet<WorkspaceSortBy> = new Set<WorkspaceSortBy>([
-  'recent',
+  'none',
   'name',
   'created',
   'manual',
@@ -377,6 +377,18 @@ export const WORKSPACE_SORT_BY_VALUES: ReadonlySet<WorkspaceSortBy> = new Set<Wo
 
 export function isWorkspaceSortBy(value: unknown): value is WorkspaceSortBy {
   return typeof value === 'string' && WORKSPACE_SORT_BY_VALUES.has(value as WorkspaceSortBy)
+}
+
+/**
+ * Normalize raw `workspaceSortBy` values, smoothly migrating legacy `'recent'`
+ * persisted in older state files or patches to `'none'` (default completion-time sort).
+ */
+export function normalizeWorkspaceSortBy(
+  value: unknown,
+  fallback: WorkspaceSortBy = 'none',
+): WorkspaceSortBy {
+  if (value === 'recent') return 'none'
+  return isWorkspaceSortBy(value) ? value : fallback
 }
 
 export function isDefaultWorkspacePath(rawPath: string | null | undefined): boolean {
@@ -411,16 +423,17 @@ function parseTimestampMs(raw: string | null | undefined): number | null {
  * - When `pinDefaultWorkspaceTop === false`:
  *     Pinned workspaces (sorted) > Regular workspaces incl. default (sorted)
  *
- * Default sort is `recent` descending (max visible session `lastActivityAt`,
- * falling back to `updatedAt || createdAt || 0`).
+ * Default sort is `'none'` (completion / latest session activity time descending,
+ * falling back to `updatedAt || createdAt || 0`). Legacy `'recent'` maps to `'none'`.
  */
 export function sortWorkspacesForModeA<T extends WorkspaceSortInput>(
   workspaces: readonly T[],
   options: SortWorkspacesOptions,
 ): T[] {
   const pinnedSet = new Set(options.pinnedWorkspaceIds)
-  const sortBy: WorkspaceSortBy = isWorkspaceSortBy(options.sortBy) ? options.sortBy : 'recent'
+  const sortBy: WorkspaceSortBy = normalizeWorkspaceSortBy(options.sortBy, 'none')
   const direction: SortDirection = options.sortDirection === 'asc' ? 'asc' : 'desc'
+  const dirSign = direction === 'asc' ? 1 : -1
   const locale = options.locale || 'zh-CN'
 
   const tierOf = (ws: T): number => {
@@ -460,6 +473,13 @@ export function sortWorkspacesForModeA<T extends WorkspaceSortInput>(
   const compareTitle = (a: T, b: T): number =>
     a.title.localeCompare(b.title, locale, { numeric: true, sensitivity: 'base' })
 
+  const compareDirectionalTieBreak = (a: T, b: T): number => {
+    const nameCmp = compareTitle(a, b)
+    if (nameCmp !== 0) return nameCmp * dirSign
+    if (a.manualIndex !== b.manualIndex) return (a.manualIndex - b.manualIndex) * dirSign
+    return a.workspaceId.localeCompare(b.workspaceId) * dirSign
+  }
+
   return [...workspaces].sort((a, b) => {
     const tierDiff = tierOf(a) - tierOf(b)
     if (tierDiff !== 0) return tierDiff
@@ -471,29 +491,23 @@ export function sortWorkspacesForModeA<T extends WorkspaceSortInput>(
 
     if (sortBy === 'name') {
       const nameCmp = compareTitle(a, b)
-      if (nameCmp !== 0) return direction === 'asc' ? nameCmp : -nameCmp
-      if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
-      return a.workspaceId.localeCompare(b.workspaceId)
+      if (nameCmp !== 0) return nameCmp * dirSign
+      if (a.manualIndex !== b.manualIndex) return (a.manualIndex - b.manualIndex) * dirSign
+      return a.workspaceId.localeCompare(b.workspaceId) * dirSign
     }
 
     if (sortBy === 'created') {
       const aMs = createdMetric(a)
       const bMs = createdMetric(b)
-      if (aMs !== bMs) return direction === 'asc' ? aMs - bMs : bMs - aMs
-      const nameCmp = compareTitle(a, b)
-      if (nameCmp !== 0) return nameCmp
-      if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
-      return a.workspaceId.localeCompare(b.workspaceId)
+      if (aMs !== bMs) return (aMs - bMs) * dirSign
+      return compareDirectionalTieBreak(a, b)
     }
 
-    // Default: 'recent'
+    // Default: 'none' (completion / latest session activity time)
     const aMs = recentMetric(a)
     const bMs = recentMetric(b)
-    if (aMs !== bMs) return direction === 'asc' ? aMs - bMs : bMs - aMs
-    const nameCmp = compareTitle(a, b)
-    if (nameCmp !== 0) return nameCmp
-    if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
-    return a.workspaceId.localeCompare(b.workspaceId)
+    if (aMs !== bMs) return (aMs - bMs) * dirSign
+    return compareDirectionalTieBreak(a, b)
   })
 }
 
@@ -656,10 +670,13 @@ export function validateStatePatch(
       cleaned.pinDefaultWorkspaceTop = p.pinDefaultWorkspaceTop
     }
     if (p.workspaceSortBy !== undefined) {
-      if (!isWorkspaceSortBy(p.workspaceSortBy)) {
-        return { ok: false, error: 'prefs.workspaceSortBy must be "recent", "name", "created", or "manual"' }
+      if (p.workspaceSortBy === 'recent') {
+        cleaned.workspaceSortBy = 'none'
+      } else if (isWorkspaceSortBy(p.workspaceSortBy)) {
+        cleaned.workspaceSortBy = p.workspaceSortBy
+      } else {
+        return { ok: false, error: 'prefs.workspaceSortBy must be "none", "name", "created", or "manual"' }
       }
-      cleaned.workspaceSortBy = p.workspaceSortBy
     }
     if (p.workspaceSortDirection !== undefined) {
       if (p.workspaceSortDirection !== 'desc' && p.workspaceSortDirection !== 'asc') {
@@ -753,8 +770,10 @@ export function applyStatePatch(
             : [...(current.prefs.pinnedWorkspaceIds ?? [])],
         pinDefaultWorkspaceTop:
           patch.prefs.pinDefaultWorkspaceTop ?? (current.prefs.pinDefaultWorkspaceTop ?? true),
-        workspaceSortBy:
-          patch.prefs.workspaceSortBy ?? (current.prefs.workspaceSortBy ?? 'recent'),
+        workspaceSortBy: normalizeWorkspaceSortBy(
+          patch.prefs.workspaceSortBy ?? current.prefs.workspaceSortBy,
+          'none',
+        ),
         workspaceSortDirection:
           patch.prefs.workspaceSortDirection ?? (current.prefs.workspaceSortDirection ?? 'desc'),
       }
@@ -763,7 +782,7 @@ export function applyStatePatch(
         projectFilter: [...current.prefs.projectFilter],
         pinnedWorkspaceIds: [...(current.prefs.pinnedWorkspaceIds ?? [])],
         pinDefaultWorkspaceTop: current.prefs.pinDefaultWorkspaceTop ?? true,
-        workspaceSortBy: current.prefs.workspaceSortBy ?? 'recent',
+        workspaceSortBy: normalizeWorkspaceSortBy(current.prefs.workspaceSortBy, 'none'),
         workspaceSortDirection: current.prefs.workspaceSortDirection ?? 'desc',
       }
 

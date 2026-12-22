@@ -39,11 +39,13 @@ import {
   createDefaultPrefs,
   isDefaultWorkspace,
   isDefaultWorkspacePath,
+  normalizeWorkspaceSortBy,
   resolveDefaultWorkspaceId,
   sortWorkspacesForModeA,
   validateRawAdditionalDirPath,
   validateStatePatch,
 } from '../src/index.ts'
+import { extractSessionActivityAtMs } from '../src/client/index.ts'
 import { SessionGrantEngine } from '../../session-grants/src/core/state.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -54,12 +56,34 @@ const NPM_CACHE = join(homedir(), '.cache', 'dsh-sora', 'npm', '_cacache')
 // 1. Default sorting (recent activity desc), pinned workspaces & pinDefaultWorkspaceTop
 // ============================================================================
 
-test('Mode A workspace sorting defaults to recent session activity desc and honors pinDefaultWorkspaceTop + pinned tiers', () => {
+test('Mode A workspace sorting defaults to none (completion time desc), supports direction flip, legacy recent mapping, and honors pinDefaultWorkspaceTop + pinned tiers', () => {
   const defaults = createDefaultPrefs('workspace')
-  assert.equal(defaults.workspaceSortBy, 'recent')
+  assert.equal(defaults.workspaceSortBy, 'none')
   assert.equal(defaults.workspaceSortDirection, 'desc')
   assert.equal(defaults.pinDefaultWorkspaceTop, true)
   assert.deepEqual(defaults.pinnedWorkspaceIds, [])
+  assert.equal(normalizeWorkspaceSortBy('recent'), 'none')
+  assert.equal(normalizeWorkspaceSortBy('none'), 'none')
+  assert.equal(normalizeWorkspaceSortBy('unknown', 'none'), 'none')
+
+  // Session completion/activity timestamp extraction supports numeric, ISO string,
+  // completedAt, lastActivityAt, projectionValues.sessionListMetadata.lastPromptAt,
+  // and live realtime completion timestamps.
+  assert.equal(
+    extractSessionActivityAtMs({ id: 's1', updatedAt: 1000, completedAt: 2500 }),
+    2500,
+  )
+  assert.equal(
+    extractSessionActivityAtMs({ id: 's2', updatedAt: '2026-06-01T00:00:10.000Z' }),
+    Date.parse('2026-06-01T00:00:10.000Z'),
+  )
+  assert.equal(
+    extractSessionActivityAtMs(
+      { id: 's3', updatedAt: 1000, projectionValues: { sessionListMetadata: { lastPromptAt: 1500 } } },
+      3000,
+    ),
+    3000,
+  )
 
   const sample = [
     {
@@ -113,16 +137,38 @@ test('Mode A workspace sorting defaults to recent session activity desc and hono
     { ...sample[3], latestSessionActivityAt: null, updatedAt: '2026-05-01T00:00:00.000Z' },
   ]
 
-  // Default: pinDefaultWorkspaceTop=true, sortBy='recent', desc -> Default first, then Zeta 10 (90s), Alpha (10s), Zeta 2 (May 1 fallback)
+  // Default: pinDefaultWorkspaceTop=true, sortBy='none', desc -> Default first, then Zeta 10 (90s), Alpha (10s), Zeta 2 (May 1 fallback)
   const defaultOrder = sortWorkspacesForModeA(realistic, {
     defaultWorkspaceId: 'ws-default',
     pinDefaultWorkspaceTop: true,
     pinnedWorkspaceIds: [],
-    sortBy: 'recent',
+    sortBy: 'none',
     sortDirection: 'desc',
     locale: 'en-US',
   }).map((w) => w.workspaceId)
   assert.deepEqual(defaultOrder, ['ws-default', 'ws-zeta', 'ws-alpha', 'ws-empty'])
+
+  // Reversing 'none' to 'asc' strictly reverses the non-default projects!
+  const defaultOrderAsc = sortWorkspacesForModeA(realistic, {
+    defaultWorkspaceId: 'ws-default',
+    pinDefaultWorkspaceTop: true,
+    pinnedWorkspaceIds: [],
+    sortBy: 'none',
+    sortDirection: 'asc',
+    locale: 'en-US',
+  }).map((w) => w.workspaceId)
+  assert.deepEqual(defaultOrderAsc, ['ws-default', 'ws-empty', 'ws-alpha', 'ws-zeta'])
+
+  // Legacy 'recent' value maps identically to 'none'
+  const legacyRecentOrder = sortWorkspacesForModeA(realistic, {
+    defaultWorkspaceId: 'ws-default',
+    pinDefaultWorkspaceTop: true,
+    pinnedWorkspaceIds: [],
+    sortBy: /** @type {any} */ ('recent'),
+    sortDirection: 'desc',
+    locale: 'en-US',
+  }).map((w) => w.workspaceId)
+  assert.deepEqual(legacyRecentOrder, defaultOrder)
 
   // Pinned workspaces stay below Default (when pinDefaultWorkspaceTop=true) and above regular workspaces,
   // and sort internally by active sort rule!
@@ -130,18 +176,18 @@ test('Mode A workspace sorting defaults to recent session activity desc and hono
     defaultWorkspaceId: 'ws-default',
     pinDefaultWorkspaceTop: true,
     pinnedWorkspaceIds: ['ws-empty', 'ws-alpha'],
-    sortBy: 'recent',
+    sortBy: 'none',
     sortDirection: 'desc',
     locale: 'en-US',
   }).map((w) => w.workspaceId)
   assert.deepEqual(withPinned, ['ws-default', 'ws-alpha', 'ws-empty', 'ws-zeta'])
 
-  // pinDefaultWorkspaceTop=false -> Default falls into natural recent desc order (below pinned)
+  // pinDefaultWorkspaceTop=false -> Default falls into natural completion-time desc order (below pinned)
   const unpinnedDefault = sortWorkspacesForModeA(realistic, {
     defaultWorkspaceId: 'ws-default',
     pinDefaultWorkspaceTop: false,
     pinnedWorkspaceIds: ['ws-empty'],
-    sortBy: 'recent',
+    sortBy: 'none',
     sortDirection: 'desc',
     locale: 'en-US',
   }).map((w) => w.workspaceId)
@@ -152,11 +198,38 @@ test('Mode A workspace sorting defaults to recent session activity desc and hono
     defaultWorkspaceId: 'ws-default',
     pinDefaultWorkspaceTop: false,
     pinnedWorkspaceIds: ['ws-default', 'ws-empty'],
-    sortBy: 'recent',
+    sortBy: 'none',
     sortDirection: 'desc',
     locale: 'en-US',
   }).map((w) => w.workspaceId)
   assert.deepEqual(manualPinnedDefault, ['ws-default', 'ws-empty', 'ws-zeta', 'ws-alpha'])
+
+  // Identical timestamps still reverse cleanly on asc vs desc via directional tie-breaking
+  const tiedWorkspaces = [
+    { workspaceId: 'w-a', title: 'Alpha', path: '/p/a', latestSessionActivityAt: null, earliestSessionActivityAt: null, manualIndex: 0 },
+    { workspaceId: 'w-b', title: 'Beta', path: '/p/b', latestSessionActivityAt: null, earliestSessionActivityAt: null, manualIndex: 1 },
+    { workspaceId: 'w-c', title: 'Gamma', path: '/p/c', latestSessionActivityAt: null, earliestSessionActivityAt: null, manualIndex: 2 },
+  ]
+  assert.deepEqual(
+    sortWorkspacesForModeA(tiedWorkspaces, {
+      pinDefaultWorkspaceTop: true,
+      pinnedWorkspaceIds: [],
+      sortBy: 'none',
+      sortDirection: 'asc',
+      locale: 'en-US',
+    }).map((w) => w.workspaceId),
+    ['w-a', 'w-b', 'w-c'],
+  )
+  assert.deepEqual(
+    sortWorkspacesForModeA(tiedWorkspaces, {
+      pinDefaultWorkspaceTop: true,
+      pinnedWorkspaceIds: [],
+      sortBy: 'none',
+      sortDirection: 'desc',
+      locale: 'en-US',
+    }).map((w) => w.workspaceId),
+    ['w-c', 'w-b', 'w-a'],
+  )
 
   // Name sort asc (numeric natural: Zeta 2 before Zeta 10) & desc
   const byNameAsc = sortWorkspacesForModeA(realistic, {
@@ -229,13 +302,13 @@ test('TaskSidebarStateStore sanitizes legacy files and validates/persists Mode A
   const dir = await mkdtemp(join(tmpdir(), 'dsh-mode-a-state-'))
   let server = null
   try {
-    // Write legacy v1 file without Mode A fields
+    // Write legacy v1 file with historical workspaceSortBy: 'recent' to verify smooth migration to 'none'
     await writeFile(
       join(dir, STATE_FILENAME),
       JSON.stringify({
         version: 1,
         revision: 3,
-        prefs: { viewMode: 'workspace', sortDirection: 'asc' },
+        prefs: { viewMode: 'workspace', sortDirection: 'asc', workspaceSortBy: 'recent' },
         sessions: {},
       }),
       'utf8',
@@ -244,17 +317,20 @@ test('TaskSidebarStateStore sanitizes legacy files and validates/persists Mode A
     const store = new TaskSidebarStateStore(dir)
     const loaded = await store.getState()
     assert.equal(loaded.revision, 3)
-    assert.equal(loaded.prefs.workspaceSortBy, 'recent')
+    assert.equal(loaded.prefs.workspaceSortBy, 'none')
     assert.equal(loaded.prefs.workspaceSortDirection, 'desc')
     assert.equal(loaded.prefs.pinDefaultWorkspaceTop, true)
     assert.deepEqual(loaded.prefs.pinnedWorkspaceIds, [])
 
-    // Patch validation rejects bad types / unknown sortBy
+    // Patch validation rejects bad types / unknown sortBy, and maps legacy 'recent' -> 'none'
     assert.equal(validateStatePatch({ baseRevision: 3, prefs: { pinnedWorkspaceIds: 'not-arr' } }).ok, false)
     assert.equal(validateStatePatch({ baseRevision: 3, prefs: { pinnedWorkspaceIds: [''] } }).ok, false)
     assert.equal(validateStatePatch({ baseRevision: 3, prefs: { pinDefaultWorkspaceTop: 'yes' } }).ok, false)
     assert.equal(validateStatePatch({ baseRevision: 3, prefs: { workspaceSortBy: 'size' } }).ok, false)
     assert.equal(validateStatePatch({ baseRevision: 3, prefs: { workspaceSortDirection: 'up' } }).ok, false)
+    const legacyPatch = validateStatePatch({ baseRevision: 3, prefs: { workspaceSortBy: 'recent' } })
+    assert.equal(legacyPatch.ok, true)
+    assert.equal(legacyPatch.patch.prefs.workspaceSortBy, 'none')
 
     // Deduplicates pinnedWorkspaceIds cleanly
     const valid = validateStatePatch({
@@ -323,7 +399,7 @@ test('TaskSidebarStateStore sanitizes legacy files and validates/persists Mode A
     assert.equal(getResp.status, 200)
     const getBody = await getResp.json()
     assert.equal(getBody.defaultWorkspaceId, 'ws-def-live')
-    assert.equal(getBody.prefs.workspaceSortBy, 'recent')
+    assert.equal(getBody.prefs.workspaceSortBy, 'none')
     assert.equal(getBody.prefs.pinDefaultWorkspaceTop, true)
 
     const patchResp = await fetch(`http://127.0.0.1:${port}${API_STATE_PATH}`, {

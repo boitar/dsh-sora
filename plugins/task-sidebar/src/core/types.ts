@@ -16,7 +16,7 @@ export const SETTLED_PAGE_SIZE = SETTLED_LOAD_MORE_STEP
 
 export type ViewMode = 'workspace' | 'status'
 export type SortDirection = 'desc' | 'asc'
-export type WorkspaceSortBy = 'recent' | 'name' | 'created' | 'manual'
+export type WorkspaceSortBy = 'none' | 'name' | 'created' | 'manual'
 
 export type TaskSectionId =
   | 'archived'
@@ -139,7 +139,7 @@ export function createDefaultPrefs(defaultViewMode: ViewMode = 'status'): TaskSi
     projectFilter: [],
     pinnedWorkspaceIds: [],
     pinDefaultWorkspaceTop: true,
-    workspaceSortBy: 'recent',
+    workspaceSortBy: 'none',
     workspaceSortDirection: 'desc',
   }
 }

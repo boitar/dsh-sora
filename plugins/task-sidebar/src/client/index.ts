@@ -35,6 +35,7 @@ import {
   isDefaultWorkspace,
   isPendingInteraction,
   normalizeTaskState,
+  normalizeWorkspaceSortBy,
   parseIsoMs,
   pickAutoNextSessionId,
   sectionOf,
@@ -109,6 +110,7 @@ import {
   type RemoteServiceLike,
   type SessionListStateLike,
   type SessionStatusLike,
+  type SessionSummaryLike,
   type SessionsServiceLike,
   type SlotPropsLike,
   type TaskSidebarClientContext,
@@ -563,6 +565,44 @@ function renderStatusChipIcon(
   return null
 }
 
+function parseFlexibleTimestampMs(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw
+  }
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    const parsed = Date.parse(raw)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return 0
+}
+
+/**
+ * Extract the most recent completion / activity timestamp (epoch ms) for a
+ * session from all supported upstream summary fields (`completedAt`,
+ * `lastActivityAt`, `updatedAt`, `createdAt`, `projectionValues.sessionListMetadata.lastPromptAt`)
+ * plus live completion timestamps observed when `running` transitions `true -> false`.
+ */
+export function extractSessionActivityAtMs(
+  session: SessionSummaryLike | null | undefined,
+  realtimeCompletedAtMs?: number,
+): number {
+  if (!session) return parseFlexibleTimestampMs(realtimeCompletedAtMs)
+  const metaObj = session.projectionValues?.sessionListMetadata
+  const lastPromptAt =
+    metaObj && typeof metaObj === 'object'
+      ? (metaObj as { readonly lastPromptAt?: unknown }).lastPromptAt
+      : undefined
+  return Math.max(
+    0,
+    parseFlexibleTimestampMs(session.completedAt),
+    parseFlexibleTimestampMs(session.lastActivityAt),
+    parseFlexibleTimestampMs(session.updatedAt),
+    parseFlexibleTimestampMs(session.createdAt),
+    parseFlexibleTimestampMs(lastPromptAt),
+    parseFlexibleTimestampMs(realtimeCompletedAtMs),
+  )
+}
+
 export function createTaskSidebarComponent(
   ctx: TaskSidebarClientContext,
   stateBus?: TaskSidebarClientBus,
@@ -639,8 +679,10 @@ export function createTaskSidebarComponent(
       })
     }
 
-    // 3. Real-time error, read cutoff, woke badges, optimistic renames, wall clock
+    // 3. Real-time error, completion timestamps, read cutoff, woke badges, optimistic renames, wall clock
     const [realtimeErrors, setRealtimeErrors] = React.useState<Record<string, { at: number; message?: string }>>({})
+    const [realtimeCompletedAt, setRealtimeCompletedAt] = React.useState<Record<string, number>>({})
+    const prevRunningByIdRef = React.useRef<Map<string, boolean>>(new Map())
     const [locallyReadAt, setLocallyReadAt] = React.useState<Record<string, number>>({})
     const [wokeIds, setWokeIds] = React.useState<Record<string, number>>({})
     const [optimisticTitles, setOptimisticTitles] = React.useState<Record<string, string>>({})
@@ -811,7 +853,17 @@ export function createTaskSidebarComponent(
         setRealtimeErrors((prev) => ({ ...prev, [sid]: { at: Date.now(), message: msg } }))
       })
       const unsubStatus = remoteSvc.$on('api-session/status', (sid: unknown, running: unknown) => {
-        if (typeof sid !== 'string' || running !== true) return
+        if (typeof sid !== 'string' || !sid) return
+        const isRunning = running === true
+        const wasRunning = prevRunningByIdRef.current.get(sid) === true
+        prevRunningByIdRef.current.set(sid, isRunning)
+        if (wasRunning && !isRunning) {
+          const completedAt = Date.now()
+          setRealtimeCompletedAt((prev) =>
+            (prev[sid] ?? 0) >= completedAt ? prev : { ...prev, [sid]: completedAt },
+          )
+        }
+        if (!isRunning) return
         setRealtimeErrors((prev) => {
           if (!(sid in prev)) return prev
           const copy = { ...prev }
@@ -860,8 +912,7 @@ export function createTaskSidebarComponent(
         const pendingInteraction: PendingInteractionKind | null = isPendingInteraction(rawPending)
           ? rawPending
           : null
-        const updatedAt =
-          typeof s.updatedAt === 'number' && Number.isFinite(s.updatedAt) ? s.updatedAt : 0
+        const updatedAt = extractSessionActivityAtMs(s, realtimeCompletedAt[id])
         const rtErr = realtimeErrors[id]
         const persistentErr = hasPersistentContinuationError(projections[id])
         const hasError = Boolean(rtErr) || persistentErr
@@ -916,6 +967,7 @@ export function createTaskSidebarComponent(
       workspaceBySessionId,
       statusMap,
       realtimeErrors,
+      realtimeCompletedAt,
       locallyReadAt,
       optimisticTitles,
       activePanelId,
@@ -926,6 +978,29 @@ export function createTaskSidebarComponent(
     ])
 
     const enrichedSessions = enrichedBundle.sessions
+
+    // Track running -> idle completions observed via reactive status/session snapshots
+    // (upstream session.updatedAt tracks lastPromptAt rather than turn/end completion time).
+    React.useEffect(() => {
+      const byId = sessionList.byId ?? {}
+      const ids = sessionList.ids ?? Object.keys(byId)
+      const completedNow: Record<string, number> = {}
+      const now = Date.now()
+      for (const id of ids) {
+        const s = byId[id]
+        if (!s || s.origin === 'subagent') continue
+        const st = statusMap.get(id)
+        const curRunning = st?.running !== undefined ? Boolean(st.running) : Boolean(s.running)
+        const wasRunning = prevRunningByIdRef.current.get(id) === true
+        if (wasRunning && !curRunning) {
+          completedNow[id] = now
+        }
+        prevRunningByIdRef.current.set(id, curRunning)
+      }
+      if (Object.keys(completedNow).length > 0) {
+        setRealtimeCompletedAt((prev) => ({ ...prev, ...completedNow }))
+      }
+    }, [sessionList.ids, sessionList.byId, statusMap])
 
     // Schedule 2s Working exit grace expiry timer (one-shot, no 1s top-level polling)
     React.useEffect(() => {
@@ -1102,7 +1177,7 @@ export function createTaskSidebarComponent(
       [pinnedWorkspaceIds],
     )
     const pinDefaultWorkspaceTop = taskState.prefs.pinDefaultWorkspaceTop !== false
-    const wsSortBy: WorkspaceSortBy = taskState.prefs.workspaceSortBy ?? 'recent'
+    const wsSortBy: WorkspaceSortBy = normalizeWorkspaceSortBy(taskState.prefs.workspaceSortBy, 'none')
     const wsSortDirection: SortDirection = taskState.prefs.workspaceSortDirection === 'asc' ? 'asc' : 'desc'
 
     const sortedWorkspaces = React.useMemo(() => {
@@ -1331,17 +1406,18 @@ export function createTaskSidebarComponent(
         shiftGuardRef.current?.markUserAction(Date.now())
         setWsSortMenuOpen(false)
         if (readOnly) return
-        const currentBy = stateRef.current.prefs.workspaceSortBy ?? 'recent'
-        if (currentBy === nextSortBy) return
+        const normalizedNext = normalizeWorkspaceSortBy(nextSortBy, 'none')
+        const currentBy = normalizeWorkspaceSortBy(stateRef.current.prefs.workspaceSortBy, 'none')
+        if (currentBy === normalizedNext) return
         const nextDir: SortDirection =
-          nextSortBy === 'name'
+          normalizedNext === 'name'
             ? 'asc'
-            : nextSortBy === 'manual'
+            : normalizedNext === 'manual'
               ? stateRef.current.prefs.workspaceSortDirection ?? 'desc'
               : 'desc'
         commitPatch({
           prefs: {
-            workspaceSortBy: nextSortBy,
+            workspaceSortBy: normalizedNext,
             workspaceSortDirection: nextDir,
           },
         })
@@ -1350,11 +1426,14 @@ export function createTaskSidebarComponent(
     )
 
     const handleToggleWorkspaceSortDirection = React.useCallback(() => {
-      if (readOnly || wsSortBy === 'manual') return
+      const currentBy = normalizeWorkspaceSortBy(stateRef.current.prefs.workspaceSortBy, 'none')
+      if (readOnly || currentBy === 'manual') return
       shiftGuardRef.current?.markUserAction(Date.now())
-      const next: SortDirection = wsSortDirection === 'desc' ? 'asc' : 'desc'
+      const currentDir: SortDirection =
+        stateRef.current.prefs.workspaceSortDirection === 'asc' ? 'asc' : 'desc'
+      const next: SortDirection = currentDir === 'desc' ? 'asc' : 'desc'
       commitPatch({ prefs: { workspaceSortDirection: next } })
-    }, [readOnly, wsSortBy, wsSortDirection, commitPatch])
+    }, [readOnly, commitPatch])
 
     const handleToggleCollapseAllWorkspaces = React.useCallback(() => {
       if (sortedWorkspaces.length === 0) return
@@ -3012,20 +3091,32 @@ export function createTaskSidebarComponent(
     const sortLabel =
       sortDirection === 'desc' ? t(locale, 'sort.newest') : t(locale, 'sort.oldest')
 
-    const wsSortLabelKey: TaskSidebarLocaleKey =
+    const wsSortTriggerLabelKey: TaskSidebarLocaleKey =
       wsSortBy === 'name'
         ? 'workspace.sortName'
         : wsSortBy === 'created'
           ? 'workspace.sortCreated'
           : wsSortBy === 'manual'
             ? 'workspace.sortManual'
-            : 'workspace.sortRecent'
+            : 'workspace.sortNoneShort'
+    const wsSortFullLabelKey: TaskSidebarLocaleKey =
+      wsSortBy === 'name'
+        ? 'workspace.sortName'
+        : wsSortBy === 'created'
+          ? 'workspace.sortCreated'
+          : wsSortBy === 'manual'
+            ? 'workspace.sortManual'
+            : 'workspace.sortNone'
     const wsSortDirectionTooltip =
       wsSortBy === 'manual'
         ? t(locale, 'workspace.sortDirectionManual')
         : wsSortDirection === 'desc'
           ? t(locale, 'workspace.sortDirectionDesc')
           : t(locale, 'workspace.sortDirectionAsc')
+    const wsSortDirectionShortLabel =
+      wsSortDirection === 'desc'
+        ? t(locale, 'workspace.sortDirectionDescShort')
+        : t(locale, 'workspace.sortDirectionAscShort')
     const collapseAllLabel = anyWorkspaceExpanded
       ? t(locale, 'workspace.collapseAll')
       : t(locale, 'workspace.expandAll')
@@ -3215,8 +3306,8 @@ export function createTaskSidebarComponent(
                   'data-ws-sort-trigger': 'true',
                   'data-ws-sort-by': wsSortBy,
                   disabled: readOnly,
-                  title: t(locale, 'workspace.sortTitle'),
-                  'aria-label': `${t(locale, 'workspace.sortTitle')}: ${t(locale, wsSortLabelKey)}`,
+                  title: `${t(locale, 'workspace.sortTitle')}: ${t(locale, wsSortFullLabelKey)}`,
+                  'aria-label': `${t(locale, 'workspace.sortTitle')}: ${t(locale, wsSortFullLabelKey)}`,
                   'aria-haspopup': 'menu',
                   'aria-expanded': wsSortMenuOpen ? 'true' : 'false',
                   onClick: () => {
@@ -3224,7 +3315,7 @@ export function createTaskSidebarComponent(
                     setWsSortMenuOpen((v) => !v)
                   },
                 },
-                React.createElement('span', { className: 'dsh-ts-filter-pill-text' }, t(locale, wsSortLabelKey)),
+                React.createElement('span', { className: 'dsh-ts-filter-pill-text' }, t(locale, wsSortTriggerLabelKey)),
                 IconSvg(React, 10.5, ICONS.chevronDown),
               ),
               React.createElement(
@@ -3240,6 +3331,9 @@ export function createTaskSidebarComponent(
                   onClick: handleToggleWorkspaceSortDirection,
                 },
                 IconSvg(React, 12, wsSortDirection === 'desc' ? ICONS.sortDesc : ICONS.sortAsc),
+                wsSortBy === 'manual'
+                  ? null
+                  : React.createElement('span', null, wsSortDirectionShortLabel),
               ),
             ),
             React.createElement(
@@ -3420,12 +3514,12 @@ export function createTaskSidebarComponent(
               className: 'dsh-ts-popover',
               'data-dsh-ts-popover': 'true',
               'data-ws-sort-menu': 'true',
-              style: { top: '72px', left: '12px', minWidth: '176px' },
+              style: { top: '72px', left: '12px', minWidth: '196px' },
             },
             React.createElement('div', { className: 'dsh-ts-popover-title' }, t(locale, 'workspace.sortTitle')),
             ...(
               [
-                ['recent', 'workspace.sortRecent'],
+                ['none', 'workspace.sortNone'],
                 ['name', 'workspace.sortName'],
                 ['created', 'workspace.sortCreated'],
                 ['manual', 'workspace.sortManual'],

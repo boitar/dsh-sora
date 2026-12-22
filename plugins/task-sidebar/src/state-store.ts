@@ -16,7 +16,7 @@ import {
   createDefaultPrefs,
   createDefaultState,
   isValidIsoUtc,
-  isWorkspaceSortBy,
+  normalizeWorkspaceSortBy,
   type SortDirection,
   type TaskSessionMeta,
   type TaskSidebarPatchPayload,
@@ -123,9 +123,10 @@ function sanitizeLoadedState(
       ? rawPrefs.pinDefaultWorkspaceTop
       : defaults.pinDefaultWorkspaceTop
 
-  const workspaceSortBy: WorkspaceSortBy = isWorkspaceSortBy(rawPrefs.workspaceSortBy)
-    ? rawPrefs.workspaceSortBy
-    : defaults.workspaceSortBy
+  const workspaceSortBy: WorkspaceSortBy = normalizeWorkspaceSortBy(
+    rawPrefs.workspaceSortBy,
+    defaults.workspaceSortBy,
+  )
 
   const workspaceSortDirection: SortDirection =
     rawPrefs.workspaceSortDirection === 'asc' || rawPrefs.workspaceSortDirection === 'desc'
