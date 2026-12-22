@@ -10,6 +10,8 @@
  */
 
 import {
+  DEFAULT_WORKSPACE_DIR_BASENAME,
+  MAX_PINNED_WORKSPACES,
   MAX_PROJECT_FILTER_ITEMS,
   MAX_TASK_SESSIONS,
   TASK_SIDEBAR_STATE_VERSION,
@@ -18,6 +20,7 @@ import {
   type SessionNormalizationResult,
   type SnoozePresetId,
   type SortDirection,
+  type SortWorkspacesOptions,
   type TaskSectionId,
   type TaskSessionMeta,
   type TaskSessionMetaPatch,
@@ -27,6 +30,8 @@ import {
   type TaskSidebarState,
   type TransitionGuardResult,
   type ViewMode,
+  type WorkspaceSortBy,
+  type WorkspaceSortInput,
 } from './types.ts'
 
 export * from './types.ts'
@@ -363,6 +368,135 @@ export function computeSnoozePreset(
   return target.toISOString()
 }
 
+export const WORKSPACE_SORT_BY_VALUES: ReadonlySet<WorkspaceSortBy> = new Set<WorkspaceSortBy>([
+  'recent',
+  'name',
+  'created',
+  'manual',
+])
+
+export function isWorkspaceSortBy(value: unknown): value is WorkspaceSortBy {
+  return typeof value === 'string' && WORKSPACE_SORT_BY_VALUES.has(value as WorkspaceSortBy)
+}
+
+export function isDefaultWorkspacePath(rawPath: string | null | undefined): boolean {
+  if (typeof rawPath !== 'string') return false
+  const trimmed = rawPath.trim().replace(/[\\/]+$/, '')
+  if (!trimmed) return false
+  const lastSlash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
+  const base = lastSlash >= 0 ? trimmed.slice(lastSlash + 1) : trimmed
+  return base.toLowerCase() === DEFAULT_WORKSPACE_DIR_BASENAME
+}
+
+export function isDefaultWorkspace(
+  ws: Pick<WorkspaceSortInput, 'workspaceId' | 'path' | 'isDefault'>,
+  defaultWorkspaceId?: string | null,
+): boolean {
+  if (typeof defaultWorkspaceId === 'string' && defaultWorkspaceId.length > 0) {
+    return ws.workspaceId === defaultWorkspaceId
+  }
+  return ws.isDefault === true || isDefaultWorkspacePath(ws.path)
+}
+
+function parseTimestampMs(raw: string | null | undefined): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * Deterministic multi-dimensional Mode A workspace ordering:
+ * - When `pinDefaultWorkspaceTop === true`:
+ *     Default workspace > Pinned workspaces (sorted) > Regular workspaces (sorted)
+ * - When `pinDefaultWorkspaceTop === false`:
+ *     Pinned workspaces (sorted) > Regular workspaces incl. default (sorted)
+ *
+ * Default sort is `recent` descending (max visible session `lastActivityAt`,
+ * falling back to `updatedAt || createdAt || 0`).
+ */
+export function sortWorkspacesForModeA<T extends WorkspaceSortInput>(
+  workspaces: readonly T[],
+  options: SortWorkspacesOptions,
+): T[] {
+  const pinnedSet = new Set(options.pinnedWorkspaceIds)
+  const sortBy: WorkspaceSortBy = isWorkspaceSortBy(options.sortBy) ? options.sortBy : 'recent'
+  const direction: SortDirection = options.sortDirection === 'asc' ? 'asc' : 'desc'
+  const locale = options.locale || 'zh-CN'
+
+  const tierOf = (ws: T): number => {
+    const isDef = isDefaultWorkspace(ws, options.defaultWorkspaceId)
+    const isPinned = pinnedSet.has(ws.workspaceId)
+    if (options.pinDefaultWorkspaceTop) {
+      if (isDef) return 0
+      return isPinned ? 1 : 2
+    }
+    return isPinned ? 0 : 1
+  }
+
+  const recentMetric = (ws: T): number => {
+    if (
+      typeof ws.latestSessionActivityAt === 'number'
+      && Number.isFinite(ws.latestSessionActivityAt)
+      && ws.latestSessionActivityAt > 0
+    ) {
+      return ws.latestSessionActivityAt
+    }
+    return parseTimestampMs(ws.updatedAt) ?? parseTimestampMs(ws.createdAt) ?? 0
+  }
+
+  const createdMetric = (ws: T): number => {
+    const fromMeta = parseTimestampMs(ws.createdAt)
+    if (fromMeta !== null) return fromMeta
+    if (
+      typeof ws.earliestSessionActivityAt === 'number'
+      && Number.isFinite(ws.earliestSessionActivityAt)
+      && ws.earliestSessionActivityAt > 0
+    ) {
+      return ws.earliestSessionActivityAt
+    }
+    return 0
+  }
+
+  const compareTitle = (a: T, b: T): number =>
+    a.title.localeCompare(b.title, locale, { numeric: true, sensitivity: 'base' })
+
+  return [...workspaces].sort((a, b) => {
+    const tierDiff = tierOf(a) - tierOf(b)
+    if (tierDiff !== 0) return tierDiff
+
+    if (sortBy === 'manual') {
+      if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
+      return a.workspaceId.localeCompare(b.workspaceId)
+    }
+
+    if (sortBy === 'name') {
+      const nameCmp = compareTitle(a, b)
+      if (nameCmp !== 0) return direction === 'asc' ? nameCmp : -nameCmp
+      if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
+      return a.workspaceId.localeCompare(b.workspaceId)
+    }
+
+    if (sortBy === 'created') {
+      const aMs = createdMetric(a)
+      const bMs = createdMetric(b)
+      if (aMs !== bMs) return direction === 'asc' ? aMs - bMs : bMs - aMs
+      const nameCmp = compareTitle(a, b)
+      if (nameCmp !== 0) return nameCmp
+      if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
+      return a.workspaceId.localeCompare(b.workspaceId)
+    }
+
+    // Default: 'recent'
+    const aMs = recentMetric(a)
+    const bMs = recentMetric(b)
+    if (aMs !== bMs) return direction === 'asc' ? aMs - bMs : bMs - aMs
+    const nameCmp = compareTitle(a, b)
+    if (nameCmp !== 0) return nameCmp
+    if (a.manualIndex !== b.manualIndex) return a.manualIndex - b.manualIndex
+    return a.workspaceId.localeCompare(b.workspaceId)
+  })
+}
+
 /**
  * Pick the next active session to focus when settling/snoozing the currently active one
  * and `autoNext` is enabled.
@@ -417,6 +551,10 @@ export function validateStatePatch(
       'autoNext',
       'sortDirection',
       'projectFilter',
+      'pinnedWorkspaceIds',
+      'pinDefaultWorkspaceTop',
+      'workspaceSortBy',
+      'workspaceSortDirection',
     ])
     for (const key of Object.keys(p)) {
       if (!allowedPrefKeys.has(key)) {
@@ -430,6 +568,10 @@ export function validateStatePatch(
       autoNext?: boolean
       sortDirection?: SortDirection
       projectFilter?: string[]
+      pinnedWorkspaceIds?: string[]
+      pinDefaultWorkspaceTop?: boolean
+      workspaceSortBy?: WorkspaceSortBy
+      workspaceSortDirection?: SortDirection
     } = {}
     if (p.viewMode !== undefined) {
       if (p.viewMode !== 'workspace' && p.viewMode !== 'status') {
@@ -483,6 +625,47 @@ export function validateStatePatch(
         }
       }
       cleaned.projectFilter = deduped
+    }
+    if (p.pinnedWorkspaceIds !== undefined) {
+      if (!Array.isArray(p.pinnedWorkspaceIds)) {
+        return { ok: false, error: 'prefs.pinnedWorkspaceIds must be an array' }
+      }
+      if (p.pinnedWorkspaceIds.length > MAX_PINNED_WORKSPACES) {
+        return {
+          ok: false,
+          error: `prefs.pinnedWorkspaceIds exceeds maximum of ${MAX_PINNED_WORKSPACES} items`,
+        }
+      }
+      const deduped: string[] = []
+      const seen = new Set<string>()
+      for (const item of p.pinnedWorkspaceIds) {
+        if (typeof item !== 'string' || item.trim().length === 0 || item.length > 512) {
+          return { ok: false, error: 'prefs.pinnedWorkspaceIds entries must be non-empty strings (<=512 chars)' }
+        }
+        if (!seen.has(item)) {
+          seen.add(item)
+          deduped.push(item)
+        }
+      }
+      cleaned.pinnedWorkspaceIds = deduped
+    }
+    if (p.pinDefaultWorkspaceTop !== undefined) {
+      if (typeof p.pinDefaultWorkspaceTop !== 'boolean') {
+        return { ok: false, error: 'prefs.pinDefaultWorkspaceTop must be a boolean' }
+      }
+      cleaned.pinDefaultWorkspaceTop = p.pinDefaultWorkspaceTop
+    }
+    if (p.workspaceSortBy !== undefined) {
+      if (!isWorkspaceSortBy(p.workspaceSortBy)) {
+        return { ok: false, error: 'prefs.workspaceSortBy must be "recent", "name", "created", or "manual"' }
+      }
+      cleaned.workspaceSortBy = p.workspaceSortBy
+    }
+    if (p.workspaceSortDirection !== undefined) {
+      if (p.workspaceSortDirection !== 'desc' && p.workspaceSortDirection !== 'asc') {
+        return { ok: false, error: 'prefs.workspaceSortDirection must be "desc" or "asc"' }
+      }
+      cleaned.workspaceSortDirection = p.workspaceSortDirection
     }
     prefsPatch = cleaned
   }
@@ -564,8 +747,25 @@ export function applyStatePatch(
           patch.prefs.projectFilter !== undefined
             ? [...patch.prefs.projectFilter]
             : [...current.prefs.projectFilter],
+        pinnedWorkspaceIds:
+          patch.prefs.pinnedWorkspaceIds !== undefined
+            ? [...patch.prefs.pinnedWorkspaceIds]
+            : [...(current.prefs.pinnedWorkspaceIds ?? [])],
+        pinDefaultWorkspaceTop:
+          patch.prefs.pinDefaultWorkspaceTop ?? (current.prefs.pinDefaultWorkspaceTop ?? true),
+        workspaceSortBy:
+          patch.prefs.workspaceSortBy ?? (current.prefs.workspaceSortBy ?? 'recent'),
+        workspaceSortDirection:
+          patch.prefs.workspaceSortDirection ?? (current.prefs.workspaceSortDirection ?? 'desc'),
       }
-    : { ...current.prefs, projectFilter: [...current.prefs.projectFilter] }
+    : {
+        ...current.prefs,
+        projectFilter: [...current.prefs.projectFilter],
+        pinnedWorkspaceIds: [...(current.prefs.pinnedWorkspaceIds ?? [])],
+        pinDefaultWorkspaceTop: current.prefs.pinDefaultWorkspaceTop ?? true,
+        workspaceSortBy: current.prefs.workspaceSortBy ?? 'recent',
+        workspaceSortDirection: current.prefs.workspaceSortDirection ?? 'desc',
+      }
 
   const nextSessions: Record<string, TaskSessionMeta> = Object.create(null)
   for (const [sid, meta] of Object.entries(current.sessions)) {
@@ -614,6 +814,9 @@ export function applyStatePatch(
       revision: bumpRevision ? current.revision + 1 : current.revision,
       prefs: nextPrefs,
       sessions: plainSessions,
+      ...(current.defaultWorkspaceId !== undefined
+        ? { defaultWorkspaceId: current.defaultWorkspaceId }
+        : {}),
     },
   }
 }

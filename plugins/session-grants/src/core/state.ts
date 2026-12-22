@@ -439,8 +439,13 @@ export class SessionGrantEngine {
 
   /**
    * Clear all grants for `session` and bump both `epoch` and `revision`.
-   * Used on session/agent disposal, archive, unarchive, preset/mode/policy/cwd switch.
+   * Used on session/agent disposal, archive, unarchive, preset/mode/policy/cwd switch,
+   * and workspace additional-directory mutations.
    */
+  invalidate(session: SessionLike | undefined, options: { readonly dispose?: boolean } = {}): void {
+    this.invalidateSession(session, options)
+  }
+
   invalidateSession(session: SessionLike | undefined, options: { readonly dispose?: boolean } = {}): void {
     if (!session || typeof session !== 'object') return
     const state = this.sessionStates.get(session)

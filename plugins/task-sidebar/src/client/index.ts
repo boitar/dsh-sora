@@ -32,6 +32,7 @@ import {
   createDefaultState,
   hasPersistentContinuationError,
   isAttention,
+  isDefaultWorkspace,
   isPendingInteraction,
   normalizeTaskState,
   parseIsoMs,
@@ -42,6 +43,7 @@ import {
   sortSettledSessions,
   sortSnoozedSessions,
   sortWorkingSessions,
+  sortWorkspacesForModeA,
   type PendingInteractionKind,
   type SnoozePresetId,
   type SortDirection,
@@ -50,6 +52,8 @@ import {
   type TaskSidebarPatchPayload,
   type TaskSidebarState,
   type ViewMode,
+  type WorkspaceSortBy,
+  type WorkspaceSortInput,
 } from '../core/rules.ts'
 import {
   beginActionSweep,
@@ -59,6 +63,10 @@ import {
   type ActionSweepState,
   type SweepActionKind,
 } from './action-sweep.ts'
+import {
+  API_ADDITIONAL_DIRS_URL,
+  AdditionalDirsModal,
+} from './additional-dirs-modal.ts'
 import { CommandSearchModal } from './command-search.ts'
 import { ExternalRowSlot } from './external-slot.ts'
 import { registerFleetOverview } from './fleet-overview.ts'
@@ -96,6 +104,7 @@ import {
   formatSnoozeTarget,
   getReact,
   safeGetService,
+  type ContextMenusServiceLike,
   type EnrichedSession,
   type RemoteServiceLike,
   type SessionListStateLike,
@@ -115,6 +124,11 @@ import {
   SidebarNavSectionIcon,
   createSidebarNavSettingsSection,
 } from './sidebar-nav-settings.ts'
+import {
+  createTaskSidebarClientBus,
+  type AdditionalDirsModalTarget,
+  type TaskSidebarClientBus,
+} from './sidebar-state-bus.ts'
 import { TASK_SIDEBAR_CSS, TASK_SIDEBAR_STYLE_ID } from './styles.ts'
 import {
   BACKOFF_DELAYS_MS,
@@ -308,6 +322,23 @@ export {
   type HoverCardPosition,
 } from './hover-card.ts'
 export { TaskSidebarRail } from './rail-view.ts'
+export {
+  API_ADDITIONAL_DIRS_URL,
+  AdditionalDirsModal,
+  BRIDGE_CONFIG_URL,
+  MAX_ADDITIONAL_DIRS_UI_CAP,
+  PICK_DIRECTORY_URL,
+  pickAdditionalDirectoryViaBridge,
+  probeDesktopDirectoryPicker,
+  type AdditionalDirsModalProps,
+  type BridgePickProbe,
+  type BridgePickResult,
+} from './additional-dirs-modal.ts'
+export {
+  createTaskSidebarClientBus,
+  type AdditionalDirsModalTarget,
+  type TaskSidebarClientBus,
+} from './sidebar-state-bus.ts'
 export * from '../core/rules.ts'
 
 export const MAX_WAKE_TIMEOUT_CHUNK_MS = 24 * 60 * 60 * 1000 // 24h (< 2^31-1 ms 32-bit timer cap)
@@ -532,7 +563,10 @@ function renderStatusChipIcon(
   return null
 }
 
-export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
+export function createTaskSidebarComponent(
+  ctx: TaskSidebarClientContext,
+  stateBus?: TaskSidebarClientBus,
+) {
   return function TaskSidebarBrowser(slotProps: SlotPropsLike): unknown {
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
@@ -592,12 +626,14 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         backoffDelaysMs: BACKOFF_DELAYS_MS,
         onStateChange: (next) => {
           stateRef.current = next
+          stateBus?.publishState(next)
           setTaskState(next)
         },
         onSyncStatusChange: (nextStatus) => {
           setSyncStatus(nextStatus)
         },
         onReadOnlyChange: (nextReadOnly) => {
+          stateBus?.publishState(stateRef.current, nextReadOnly)
           setReadOnly(nextReadOnly)
         },
       })
@@ -625,6 +661,15 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
     const [filterMenuOpen, setFilterMenuOpen] = React.useState(false)
     const [filterSearch, setFilterSearch] = React.useState('')
     const [optionsMenuOpen, setOptionsMenuOpen] = React.useState(false)
+    const [wsSortMenuOpen, setWsSortMenuOpen] = React.useState(false)
+    const [additionalDirsByWorkspace, setAdditionalDirsByWorkspace] = React.useState<
+      Readonly<Record<string, readonly string[]>>
+    >({})
+    const [additionalDirsModalTarget, setAdditionalDirsModalTarget] =
+      React.useState<AdditionalDirsModalTarget | null>(null)
+    const additionalDirsPrevFocusRef = React.useRef<HTMLElement | null>(null)
+    const additionalDirsModalOpenRef = React.useRef(false)
+    additionalDirsModalOpenRef.current = additionalDirsModalTarget !== null
     const [snoozeMenu, setSnoozeMenu] = React.useState<{ sessionId: string; anchor: PopoverAnchor } | null>(null)
     const [customDt, setCustomDt] = React.useState<string>(defaultCustomDatetimeValue)
 
@@ -707,6 +752,38 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           }
         } catch {
           if (!cancelled && controller.acceptsHydration(generation)) controller.setReadOnly(true)
+        }
+      })()
+      return () => {
+        cancelled = true
+      }
+    }, [])
+
+    React.useEffect(() => {
+      if (typeof fetch !== 'function') return
+      let cancelled = false
+      ;(async () => {
+        try {
+          const resp = await fetch(API_ADDITIONAL_DIRS_URL, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' },
+          })
+          if (!resp.ok) return
+          const data = (await resp.json().catch(() => null)) as {
+            readonly workspaces?: Record<string, unknown>
+          } | null
+          if (cancelled || !data || !data.workspaces || typeof data.workspaces !== 'object') return
+          const sanitized: Record<string, readonly string[]> = {}
+          for (const [wsId, list] of Object.entries(data.workspaces)) {
+            if (Array.isArray(list)) {
+              const dirs = list.filter((d): d is string => typeof d === 'string' && d.length > 0)
+              if (dirs.length > 0) sanitized[wsId] = dirs
+            }
+          }
+          setAdditionalDirsByWorkspace(sanitized)
+        } catch {
+          // Non-fatal fallback when additional-dirs API is unavailable
         }
       })()
       return () => {
@@ -1017,6 +1094,77 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       return t(locale, 'filter.selectedCount', { count: filterSet.size })
     }, [filterSet, taskState.prefs.projectFilter, projectChoices, locale])
 
+    // 12b. Mode A sorted workspaces (default: recent session activity descending;
+    // respects pinDefaultWorkspaceTop & pinnedWorkspaceIds)
+    const pinnedWorkspaceIds = taskState.prefs.pinnedWorkspaceIds ?? []
+    const pinnedWorkspaceSet = React.useMemo(
+      () => new Set<string>(pinnedWorkspaceIds),
+      [pinnedWorkspaceIds],
+    )
+    const pinDefaultWorkspaceTop = taskState.prefs.pinDefaultWorkspaceTop !== false
+    const wsSortBy: WorkspaceSortBy = taskState.prefs.workspaceSortBy ?? 'recent'
+    const wsSortDirection: SortDirection = taskState.prefs.workspaceSortDirection === 'asc' ? 'asc' : 'desc'
+
+    const sortedWorkspaces = React.useMemo(() => {
+      const items = workspaceSnap.items ?? []
+      if (items.length === 0) return [] as WorkspaceViewLike[]
+      const byId = new Map<string, EnrichedSession>()
+      for (const s of enrichedSessions) byId.set(s.id, s)
+      const showArchived = taskState.prefs.showArchivedInWorkspace
+
+      const inputs: Array<WorkspaceSortInput & { readonly ws: WorkspaceViewLike }> = items.map(
+        (ws, manualIndex) => {
+          let latest: number | null = null
+          let earliest: number | null = null
+          for (const sid of ws.sessionIds ?? []) {
+            const s = byId.get(sid)
+            if (!s || s.blank) continue
+            if (!showArchived && s.archived) continue
+            if (s.lastActivityAt > 0) {
+              if (latest === null || s.lastActivityAt > latest) latest = s.lastActivityAt
+              if (earliest === null || s.lastActivityAt < earliest) earliest = s.lastActivityAt
+            }
+          }
+          return {
+            workspaceId: ws.workspaceId,
+            title: ws.title,
+            path: ws.path,
+            createdAt: ws.createdAt,
+            updatedAt: ws.updatedAt,
+            isDefault: ws.isDefault,
+            latestSessionActivityAt: latest,
+            earliestSessionActivityAt: earliest,
+            manualIndex,
+            ws,
+          }
+        },
+      )
+
+      return sortWorkspacesForModeA(inputs, {
+        defaultWorkspaceId: taskState.defaultWorkspaceId ?? null,
+        pinDefaultWorkspaceTop,
+        pinnedWorkspaceIds,
+        sortBy: wsSortBy,
+        sortDirection: wsSortDirection,
+        locale: locale === 'zh' ? 'zh-CN' : 'en-US',
+      }).map((entry) => entry.ws)
+    }, [
+      workspaceSnap.items,
+      enrichedSessions,
+      taskState.prefs.showArchivedInWorkspace,
+      taskState.defaultWorkspaceId,
+      pinDefaultWorkspaceTop,
+      pinnedWorkspaceIds,
+      wsSortBy,
+      wsSortDirection,
+      locale,
+    ])
+
+    const anyWorkspaceExpanded = React.useMemo(
+      () => sortedWorkspaces.some((ws) => !collapseState.workspaces[ws.workspaceId]),
+      [sortedWorkspaces, collapseState.workspaces],
+    )
+
     // 13. Ordered visible session list (for Alt 1–9 keycaps & Sweep lookup)
     const visibleOrderedEntries = React.useMemo(() => {
       const entries: Array<{ session: EnrichedSession; section: TaskSectionId }> = []
@@ -1040,7 +1188,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       const byId = new Map<string, EnrichedSession>()
       for (const s of enrichedSessions) byId.set(s.id, s)
       const showArchived = taskState.prefs.showArchivedInWorkspace
-      for (const ws of workspaceSnap.items ?? []) {
+      for (const ws of sortedWorkspaces) {
         if (collapseState.workspaces[ws.workspaceId]) continue
         for (const sid of ws.sessionIds ?? []) {
           const s = byId.get(sid)
@@ -1071,7 +1219,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       partitioned,
       collapseState,
       settledVisibleCount,
-      workspaceSnap.items,
+      sortedWorkspaces,
     ])
 
     const altJumpIndexById = React.useMemo(() => {
@@ -1163,6 +1311,125 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       const next: SortDirection = sortDirection === 'desc' ? 'asc' : 'desc'
       commitPatch({ prefs: { sortDirection: next } })
     }, [sortDirection, commitPatch])
+
+    const handleToggleWorkspacePin = React.useCallback(
+      (workspaceId: string) => {
+        if (readOnly || !workspaceId) return
+        shiftGuardRef.current?.markUserAction(Date.now())
+        const current = stateRef.current.prefs.pinnedWorkspaceIds ?? []
+        const exists = current.includes(workspaceId)
+        const nextPinned = exists
+          ? current.filter((id) => id !== workspaceId)
+          : [workspaceId, ...current]
+        commitPatch({ prefs: { pinnedWorkspaceIds: nextPinned } })
+      },
+      [readOnly, commitPatch],
+    )
+
+    const handleSetWorkspaceSortBy = React.useCallback(
+      (nextSortBy: WorkspaceSortBy) => {
+        shiftGuardRef.current?.markUserAction(Date.now())
+        setWsSortMenuOpen(false)
+        if (readOnly) return
+        const currentBy = stateRef.current.prefs.workspaceSortBy ?? 'recent'
+        if (currentBy === nextSortBy) return
+        const nextDir: SortDirection =
+          nextSortBy === 'name'
+            ? 'asc'
+            : nextSortBy === 'manual'
+              ? stateRef.current.prefs.workspaceSortDirection ?? 'desc'
+              : 'desc'
+        commitPatch({
+          prefs: {
+            workspaceSortBy: nextSortBy,
+            workspaceSortDirection: nextDir,
+          },
+        })
+      },
+      [readOnly, commitPatch],
+    )
+
+    const handleToggleWorkspaceSortDirection = React.useCallback(() => {
+      if (readOnly || wsSortBy === 'manual') return
+      shiftGuardRef.current?.markUserAction(Date.now())
+      const next: SortDirection = wsSortDirection === 'desc' ? 'asc' : 'desc'
+      commitPatch({ prefs: { workspaceSortDirection: next } })
+    }, [readOnly, wsSortBy, wsSortDirection, commitPatch])
+
+    const handleToggleCollapseAllWorkspaces = React.useCallback(() => {
+      if (sortedWorkspaces.length === 0) return
+      const collapseTarget = anyWorkspaceExpanded
+      updateCollapseState((prev) => {
+        const nextWorkspaces: Record<string, boolean> = { ...prev.workspaces }
+        for (const ws of sortedWorkspaces) {
+          nextWorkspaces[ws.workspaceId] = collapseTarget
+        }
+        return {
+          ...prev,
+          workspaces: nextWorkspaces,
+        }
+      })
+    }, [sortedWorkspaces, anyWorkspaceExpanded, updateCollapseState])
+
+    const openAdditionalDirsModal = React.useCallback(
+      (target: AdditionalDirsModalTarget) => {
+        clearHoverCard()
+        setSnoozeMenu(null)
+        setFilterMenuOpen(false)
+        setOptionsMenuOpen(false)
+        setWsSortMenuOpen(false)
+        if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+          additionalDirsPrevFocusRef.current = document.activeElement
+        }
+        setAdditionalDirsModalTarget(target)
+      },
+      [clearHoverCard],
+    )
+
+    const closeAdditionalDirsModal = React.useCallback(() => {
+      setAdditionalDirsModalTarget(null)
+      const prevEl = additionalDirsPrevFocusRef.current
+      additionalDirsPrevFocusRef.current = null
+      if (prevEl && typeof prevEl.focus === 'function') {
+        setTimeout(() => {
+          if (prevEl.isConnected !== false) {
+            try {
+              prevEl.focus()
+            } catch {
+              // ignore focus restore failure
+            }
+          }
+        }, 0)
+      }
+    }, [])
+
+    const handleAdditionalDirsUpdated = React.useCallback(
+      (workspaceId: string, nextDirs: readonly string[]) => {
+        setAdditionalDirsByWorkspace((prev) => {
+          const copy: Record<string, readonly string[]> = { ...prev }
+          if (nextDirs.length === 0) delete copy[workspaceId]
+          else copy[workspaceId] = [...nextDirs]
+          return copy
+        })
+      },
+      [],
+    )
+
+    // Sync live state & actions to shared plugin bus (for Settings & Workspace Context Menus)
+    React.useEffect(() => {
+      if (!stateBus) return
+      stateBus.publishState(taskState, readOnly)
+    }, [stateBus, taskState, readOnly])
+
+    React.useEffect(() => {
+      if (!stateBus) return
+      const offCommit = stateBus.registerCommitHandler(commitPatch)
+      const offModal = stateBus.registerOpenAdditionalDirsHandler(openAdditionalDirsModal)
+      return () => {
+        offCommit()
+        offModal()
+      }
+    }, [stateBus, commitPatch, openAdditionalDirsModal])
 
     const handleTogglePin = React.useCallback(
       async (session: EnrichedSession) => {
@@ -1453,6 +1720,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       setAltJumpVisible(false)
       setOptionsMenuOpen(false)
       setFilterMenuOpen(false)
+      setWsSortMenuOpen(false)
       setSnoozeMenu(null)
       setRenaming(null)
     }, [wide])
@@ -1550,6 +1818,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       setSnoozeMenu(null)
       setFilterMenuOpen(false)
       setOptionsMenuOpen(false)
+      setWsSortMenuOpen(false)
       if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
         previousFocusRef.current = document.activeElement
       }
@@ -1653,8 +1922,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           return
         }
 
-        // Escape -> close Command Search first, then cancel sweep, inline rename, popovers
+        // Escape -> close AdditionalDirs modal or Command Search first, then cancel sweep, inline rename, popovers
         if (e.key === 'Escape') {
+          if (additionalDirsModalOpenRef.current) {
+            return
+          }
           if (cur.commandSearchOpen) {
             e.preventDefault()
             e.stopPropagation()
@@ -1678,11 +1950,12 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           setSnoozeMenu(null)
           setFilterMenuOpen(false)
           setOptionsMenuOpen(false)
+          setWsSortMenuOpen(false)
           return
         }
 
-        // While Command Search overlay is open, do not trigger background sidebar shortcuts
-        if (cur.commandSearchOpen) {
+        // While Command Search or AdditionalDirs overlay is open, do not trigger background sidebar shortcuts
+        if (cur.commandSearchOpen || additionalDirsModalOpenRef.current) {
           return
         }
 
@@ -1748,7 +2021,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
     // 19. Dismiss popovers on outside click
     React.useEffect(() => {
-      if (!snoozeMenu && !filterMenuOpen && !optionsMenuOpen) return
+      if (!snoozeMenu && !filterMenuOpen && !optionsMenuOpen && !wsSortMenuOpen) return
       if (typeof document === 'undefined') return
       const onPointerDown = (e: MouseEvent) => {
         const target = e.target as HTMLElement | null
@@ -1756,10 +2029,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         setSnoozeMenu(null)
         setFilterMenuOpen(false)
         setOptionsMenuOpen(false)
+        setWsSortMenuOpen(false)
       }
       document.addEventListener('mousedown', onPointerDown)
       return () => document.removeEventListener('mousedown', onPointerDown)
-    }, [snoozeMenu, filterMenuOpen, optionsMenuOpen])
+    }, [snoozeMenu, filterMenuOpen, optionsMenuOpen, wsSortMenuOpen])
 
     // 21. FLIP 150ms motion + RowShiftGuard measurement + bottom releasePadding
     const rowOrderSignature = React.useMemo(
@@ -2255,7 +2529,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
               : null,
             // Light ⋯ context menu trigger (Pin / Rename / Archive live here & right-click)
             typeof slotProps.renderFactorySlot === 'function'
-              ? slotProps.renderFactorySlot('contextMenu.button', { target: menuTarget })
+              ? slotProps.renderFactorySlot('contextMenu.button', {
+                  target: menuTarget,
+                  label: t(locale, 'action.more'),
+                  className: 'dsh-ts-row-action-btn',
+                })
               : null,
           ),
           // Long-press Alt 1–9 keycap badge overlaid cleanly in-place
@@ -2287,6 +2565,20 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       },
     })
 
+    const additionalDirsModalEl = React.createElement(AdditionalDirsModal, {
+      open: additionalDirsModalTarget !== null,
+      target: additionalDirsModalTarget,
+      dirs: additionalDirsModalTarget
+        ? additionalDirsByWorkspace[additionalDirsModalTarget.workspaceId] ?? []
+        : [],
+      locale,
+      fallbackPickDirectory: uiWorkspaceSvc?.pickDirectory
+        ? () => uiWorkspaceSvc.pickDirectory!()
+        : undefined,
+      onDirsUpdated: handleAdditionalDirsUpdated,
+      onClose: closeAdditionalDirsModal,
+    })
+
     // -------------------------------------------------------------------------
     // COLLAPSED 56px RAIL RETURN (SAFE: ALL HOOKS ALREADY EXECUTED ABOVE!)
     // -------------------------------------------------------------------------
@@ -2302,6 +2594,7 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           onOpenCommandSearch: openCommandSearch,
         }),
         commandSearchEl,
+        additionalDirsModalEl,
       )
     }
 
@@ -2458,9 +2751,9 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       )
     }
 
-    // Mode A (Workspace Tree) — zero degradation + persisted workspace collapse
+    // Mode A (Workspace Tree) — sorted multi-dimensionally, pinnable, collapse-all & additional dirs
     const renderModeA = (): unknown => {
-      const wsItems = workspaceSnap.items ?? []
+      const wsItems = sortedWorkspaces
       const showArchived = taskState.prefs.showArchivedInWorkspace
       const byId = new Map<string, EnrichedSession>()
       for (const s of enrichedSessions) byId.set(s.id, s)
@@ -2473,9 +2766,13 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
         return React.createElement('div', { className: 'dsh-ts-empty' }, t(locale, 'empty.workspace'))
       }
 
+      const allowManualDrag = wsSortBy === 'manual'
       const groups: unknown[] = []
       for (const ws of wsItems) {
         const isCollapsed = Boolean(collapseState.workspaces[ws.workspaceId])
+        const isPinned = pinnedWorkspaceSet.has(ws.workspaceId)
+        const isDefault = isDefaultWorkspace(ws, taskState.defaultWorkspaceId ?? null)
+        const extraDirs = additionalDirsByWorkspace[ws.workspaceId] ?? []
         const rows: EnrichedSession[] = []
         for (const sid of ws.sessionIds ?? []) {
           const s = byId.get(sid)
@@ -2491,10 +2788,47 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           ? contextMenuApi.getTriggerProps(wsTarget)
           : {}
 
+        const wsDragProps: Record<string, unknown> = allowManualDrag
+          ? {
+              draggable: true,
+              'data-drag-over': dragOverKey === `ws:${ws.workspaceId}` ? 'true' : undefined,
+              onDragStart: () => setDragState({ kind: 'workspace', id: ws.workspaceId }),
+              onDragOver: (e: DragEvent) => {
+                if (dragState?.kind === 'workspace') {
+                  e.preventDefault()
+                  setDragOverKey(`ws:${ws.workspaceId}`)
+                }
+              },
+              onDragLeave: () => {
+                if (dragOverKey === `ws:${ws.workspaceId}`) setDragOverKey(null)
+              },
+              onDrop: (e: DragEvent) => {
+                e.preventDefault()
+                setDragOverKey(null)
+                if (
+                  dragState?.kind === 'workspace' &&
+                  dragState.id !== ws.workspaceId &&
+                  workspacesSvc?.insertBefore
+                ) {
+                  void workspacesSvc.insertBefore(dragState.id, ws.workspaceId)
+                }
+                setDragState(null)
+              },
+              onDragEnd: () => {
+                setDragState(null)
+                setDragOverKey(null)
+              },
+            }
+          : { draggable: false }
+
         groups.push(
           React.createElement(
             'div',
-            { key: `ws-${ws.workspaceId}`, className: 'dsh-ts-ws-group' },
+            {
+              key: `ws-${ws.workspaceId}`,
+              className: 'dsh-ts-ws-group',
+              'data-ws-group': ws.workspaceId,
+            },
             React.createElement(
               'div',
               {
@@ -2502,9 +2836,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                 role: 'treeitem',
                 'aria-expanded': isCollapsed ? 'false' : 'true',
                 'data-row-key': `workspace:${ws.workspaceId}`,
-                draggable: true,
-                'data-drag-over': dragOverKey === `ws:${ws.workspaceId}` ? 'true' : undefined,
+                'data-ws-id': ws.workspaceId,
+                'data-ws-pinned': isPinned ? 'true' : undefined,
+                'data-ws-default': isDefault ? 'true' : undefined,
                 ...wsTriggerProps,
+                ...wsDragProps,
                 onClick: () =>
                   updateCollapseState((prev) => ({
                     ...prev,
@@ -2513,36 +2849,51 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                       [ws.workspaceId]: !prev.workspaces[ws.workspaceId],
                     },
                   })),
-                onDragStart: () => setDragState({ kind: 'workspace', id: ws.workspaceId }),
-                onDragOver: (e: DragEvent) => {
-                  if (dragState?.kind === 'workspace') {
-                    e.preventDefault()
-                    setDragOverKey(`ws:${ws.workspaceId}`)
-                  }
-                },
-                onDragLeave: () => {
-                  if (dragOverKey === `ws:${ws.workspaceId}`) setDragOverKey(null)
-                },
-                onDrop: (e: DragEvent) => {
-                  e.preventDefault()
-                  setDragOverKey(null)
-                  if (
-                    dragState?.kind === 'workspace' &&
-                    dragState.id !== ws.workspaceId &&
-                    workspacesSvc?.insertBefore
-                  ) {
-                    void workspacesSvc.insertBefore(dragState.id, ws.workspaceId)
-                  }
-                  setDragState(null)
-                },
-                onDragEnd: () => {
-                  setDragState(null)
-                  setDragOverKey(null)
-                },
               },
               IconSvg(React, 11, isCollapsed ? ICONS.chevronRight : ICONS.chevronDown),
-              IconSvg(React, 13, ICONS.folder),
+              isPinned
+                ? React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ts-pin-micro',
+                      'data-ws-pinned-indicator': ws.workspaceId,
+                      title: t(locale, 'action.unpinWorkspace'),
+                      'aria-label': t(locale, 'action.unpinWorkspace'),
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation()
+                        handleToggleWorkspacePin(ws.workspaceId)
+                      },
+                    },
+                    IconSvg(React, 11, ICONS.pin),
+                  )
+                : IconSvg(React, 13, ICONS.folder),
               React.createElement('span', { className: 'dsh-ts-ws-name', title: ws.path }, ws.title),
+              extraDirs.length > 0
+                ? React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-ts-ws-extra-badge',
+                      'data-ws-extra-badge': ws.workspaceId,
+                      'data-ws-extra-count': String(extraDirs.length),
+                      title: `${t(locale, 'additionalDirs.badgeTitle')}:\n${extraDirs.join('\n')}`,
+                      'aria-label': t(locale, 'additionalDirs.badgeAria', {
+                        title: ws.title,
+                        count: extraDirs.length,
+                      }),
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation()
+                        openAdditionalDirsModal({
+                          workspaceId: ws.workspaceId,
+                          path: ws.path,
+                          title: ws.title,
+                        })
+                      },
+                    },
+                    `+${extraDirs.length}`,
+                  )
+                : null,
               React.createElement('span', { className: 'dsh-ts-count' }, String(rows.length)),
               React.createElement(
                 'div',
@@ -2566,6 +2917,20 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                   {
                     type: 'button',
                     className: 'dsh-ts-row-action-btn',
+                    'data-ws-pin-toggle': ws.workspaceId,
+                    'data-pinned': isPinned ? 'true' : 'false',
+                    disabled: readOnly,
+                    title: isPinned ? t(locale, 'action.unpinWorkspace') : t(locale, 'action.pinWorkspace'),
+                    'aria-label': isPinned ? t(locale, 'action.unpinWorkspace') : t(locale, 'action.pinWorkspace'),
+                    onClick: () => handleToggleWorkspacePin(ws.workspaceId),
+                  },
+                  IconSvg(React, 12, ICONS.pin),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ts-row-action-btn',
                     title: t(locale, 'action.renameWorkspace'),
                     'aria-label': t(locale, 'action.renameWorkspace'),
                     onClick: () => void handleRenameWorkspace(ws),
@@ -2573,7 +2938,11 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
                   IconSvg(React, 12, ICONS.pencil),
                 ),
                 typeof slotProps.renderFactorySlot === 'function'
-                  ? slotProps.renderFactorySlot('contextMenu.button', { target: wsTarget })
+                  ? slotProps.renderFactorySlot('contextMenu.button', {
+                      target: wsTarget,
+                      label: t(locale, 'action.more'),
+                      className: 'dsh-ts-row-action-btn',
+                    })
                   : null,
               ),
             ),
@@ -2637,10 +3006,32 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
       : null
 
     const showSubToolbar = taskState.prefs.viewMode === 'status'
+    const showWorkspaceSubToolbar = taskState.prefs.viewMode === 'workspace'
     const sortTooltip =
       sortDirection === 'desc' ? t(locale, 'sort.tooltipDesc') : t(locale, 'sort.tooltipAsc')
     const sortLabel =
       sortDirection === 'desc' ? t(locale, 'sort.newest') : t(locale, 'sort.oldest')
+
+    const wsSortLabelKey: TaskSidebarLocaleKey =
+      wsSortBy === 'name'
+        ? 'workspace.sortName'
+        : wsSortBy === 'created'
+          ? 'workspace.sortCreated'
+          : wsSortBy === 'manual'
+            ? 'workspace.sortManual'
+            : 'workspace.sortRecent'
+    const wsSortDirectionTooltip =
+      wsSortBy === 'manual'
+        ? t(locale, 'workspace.sortDirectionManual')
+        : wsSortDirection === 'desc'
+          ? t(locale, 'workspace.sortDirectionDesc')
+          : t(locale, 'workspace.sortDirectionAsc')
+    const collapseAllLabel = anyWorkspaceExpanded
+      ? t(locale, 'workspace.collapseAll')
+      : t(locale, 'workspace.expandAll')
+    const collapseAllTooltip = anyWorkspaceExpanded
+      ? t(locale, 'workspace.collapseAllTooltip')
+      : t(locale, 'workspace.expandAllTooltip')
 
     const sweepHintText =
       sweepState?.active && (sweepState.moved || sweepState.visitedIds.length > 1)
@@ -2808,6 +3199,70 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
           )
         : null,
 
+      // Mode A sub-toolbar: workspace sort selector + direction toggle + one-click collapse/expand all
+      showWorkspaceSubToolbar
+        ? React.createElement(
+            'div',
+            { className: 'dsh-ts-toolbar-sub', 'data-ws-subtoolbar': 'true' },
+            React.createElement(
+              'div',
+              { className: 'dsh-ts-toolbar-sub-left' },
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ts-filter-pill',
+                  'data-ws-sort-trigger': 'true',
+                  'data-ws-sort-by': wsSortBy,
+                  disabled: readOnly,
+                  title: t(locale, 'workspace.sortTitle'),
+                  'aria-label': `${t(locale, 'workspace.sortTitle')}: ${t(locale, wsSortLabelKey)}`,
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': wsSortMenuOpen ? 'true' : 'false',
+                  onClick: () => {
+                    clearHoverCard()
+                    setWsSortMenuOpen((v) => !v)
+                  },
+                },
+                React.createElement('span', { className: 'dsh-ts-filter-pill-text' }, t(locale, wsSortLabelKey)),
+                IconSvg(React, 10.5, ICONS.chevronDown),
+              ),
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ts-sort-btn',
+                  'data-ws-sort-direction-toggle': 'true',
+                  'data-ws-sort-direction': wsSortDirection,
+                  disabled: readOnly || wsSortBy === 'manual',
+                  title: wsSortDirectionTooltip,
+                  'aria-label': wsSortDirectionTooltip,
+                  onClick: handleToggleWorkspaceSortDirection,
+                },
+                IconSvg(React, 12, wsSortDirection === 'desc' ? ICONS.sortDesc : ICONS.sortAsc),
+              ),
+            ),
+            React.createElement(
+              'div',
+              { className: 'dsh-ts-toolbar-sub-right' },
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-ts-icon-btn',
+                  'data-ws-collapse-all-toggle': 'true',
+                  'data-all-collapsed': anyWorkspaceExpanded ? 'false' : 'true',
+                  disabled: sortedWorkspaces.length === 0,
+                  title: collapseAllTooltip,
+                  'aria-label': collapseAllLabel,
+                  onClick: handleToggleCollapseAllWorkspaces,
+                },
+                IconSvg(React, 13, anyWorkspaceExpanded ? ICONS.chevronsUp : ICONS.chevronsDown),
+              ),
+            ),
+          )
+        : null,
+
       // Read-only fallback notice
       readOnly
         ? React.createElement('div', { className: 'dsh-ts-readonly-banner' }, t(locale, 'header.readonlyHint'))
@@ -2956,6 +3411,41 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
               }),
             )
           : null,
+
+      // Mode A workspace sort popover
+      wsSortMenuOpen
+        ? React.createElement(
+            'div',
+            {
+              className: 'dsh-ts-popover',
+              'data-dsh-ts-popover': 'true',
+              'data-ws-sort-menu': 'true',
+              style: { top: '72px', left: '12px', minWidth: '176px' },
+            },
+            React.createElement('div', { className: 'dsh-ts-popover-title' }, t(locale, 'workspace.sortTitle')),
+            ...(
+              [
+                ['recent', 'workspace.sortRecent'],
+                ['name', 'workspace.sortName'],
+                ['created', 'workspace.sortCreated'],
+                ['manual', 'workspace.sortManual'],
+              ] as ReadonlyArray<readonly [WorkspaceSortBy, TaskSidebarLocaleKey]>
+            ).map(([optionId, labelKey]) =>
+              React.createElement(
+                'button',
+                {
+                  key: optionId,
+                  type: 'button',
+                  className: 'dsh-ts-popover-item',
+                  'data-ws-sort-option': optionId,
+                  onClick: () => handleSetWorkspaceSortBy(optionId),
+                },
+                React.createElement('span', null, t(locale, labelKey)),
+                React.createElement('span', null, wsSortBy === optionId ? '✓' : ''),
+              ),
+            ),
+          )
+        : null,
 
       // View options popover
       optionsMenuOpen
@@ -3173,6 +3663,9 @@ export function createTaskSidebarComponent(ctx: TaskSidebarClientContext) {
 
       // Kettu + T3 centered Cmd/Ctrl+K Command Search overlay (Portaled to document.body)
       commandSearchEl,
+
+      // Mode A Manage Additional Folders modal (Portaled to document.body)
+      additionalDirsModalEl,
     )
   }
 }
@@ -3197,7 +3690,8 @@ export function apply(ctx: TaskSidebarClientContext): void {
     registerLocales()
   }
 
-  const TaskSidebarBrowser = createTaskSidebarComponent(ctx)
+  const stateBus = createTaskSidebarClientBus()
+  const TaskSidebarBrowser = createTaskSidebarComponent(ctx, stateBus)
 
   ctx.slots.inject('sidebar.workspaces', () =>
     ctx.slots.register(
@@ -3209,7 +3703,7 @@ export function apply(ctx: TaskSidebarClientContext): void {
     ),
   )
 
-  const SidebarNavSettingsSection = createSidebarNavSettingsSection(ctx)
+  const SidebarNavSettingsSection = createSidebarNavSettingsSection(ctx, stateBus)
 
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
@@ -3232,6 +3726,91 @@ export function apply(ctx: TaskSidebarClientContext): void {
       SidebarNavSectionIcon,
     ),
   )
+
+  // Register Mode A workspace context menu actions (Pin/Unpin + Manage Additional Folders)
+  const mountWorkspaceContextMenus = (targetCtx: TaskSidebarClientContext): void => {
+    const cm =
+      safeGetService<ContextMenusServiceLike>(targetCtx, 'contextMenus')
+      ?? safeGetService<ContextMenusServiceLike>(ctx, 'contextMenus')
+    if (!cm || typeof cm.register !== 'function') return
+    const registerAll = () => {
+      const offPin = cm.register!({
+        id: 'dsh-sora.workspace.pin',
+        target: 'workspace',
+        order: 120,
+        resolve: (val) => {
+          const wsId = typeof val?.workspaceId === 'string' ? val.workspaceId : ''
+          if (!wsId || stateBus.isReadOnly()) return []
+          const loc = detectActiveLocale(ctx.locale)
+          const isPinned = (stateBus.getState().prefs.pinnedWorkspaceIds ?? []).includes(wsId)
+          return [
+            {
+              id: 'toggle-pin',
+              label: isPinned ? t(loc, 'action.unpinWorkspace') : t(loc, 'action.pinWorkspace'),
+              run: () => {
+                stateBus.toggleWorkspacePin(wsId)
+              },
+            },
+          ]
+        },
+      })
+      const offAdditionalDirs = cm.register!({
+        id: 'dsh-sora.workspace.additionalDirs',
+        target: 'workspace',
+        order: 150,
+        resolve: (val) => {
+          const wsId = typeof val?.workspaceId === 'string' ? val.workspaceId : ''
+          const wsPath = typeof val?.path === 'string' ? val.path : ''
+          const wsTitle =
+            typeof val?.displayTitle === 'string' && val.displayTitle.trim()
+              ? val.displayTitle.trim()
+              : typeof val?.title === 'string' && val.title.trim()
+                ? val.title.trim()
+                : wsId
+          if (!wsId) return []
+          const loc = detectActiveLocale(ctx.locale)
+          return [
+            {
+              id: 'manage-additional-dirs',
+              label: t(loc, 'additionalDirs.menuItem'),
+              run: () => {
+                stateBus.openAdditionalDirsModal({
+                  workspaceId: wsId,
+                  path: wsPath,
+                  title: wsTitle,
+                })
+              },
+            },
+          ]
+        },
+      })
+      return () => {
+        try {
+          offPin?.()
+        } catch {
+          // ignore
+        }
+        try {
+          offAdditionalDirs?.()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (typeof targetCtx.effect === 'function') {
+      targetCtx.effect(registerAll, 'dsh-sora-task-sidebar:workspace-context-menus')
+    } else {
+      registerAll()
+    }
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['contextMenus'], (cmCtx) => {
+      mountWorkspaceContextMenus(cmCtx)
+    })
+  } else {
+    mountWorkspaceContextMenus(ctx)
+  }
 
   // Topbar 4-panel button group (`conversation.session.header.utilities`)
   registerHeaderPanelButtons(ctx)

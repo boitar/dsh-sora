@@ -5635,7 +5635,11 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
     Patch `dsh-auto-approve/index.js` so:
       1. `resolved.sessionMemory` is locked to `false` (blocking legacy user profile
          overrides from resurrecting implicit memory);
-      2. At the original `memory.lookup` checkpoint (strictly after danger list and
+      2. `writeScopeViolation` and Auto classifier evidence include the session's
+         live `sandboxPolicy.resolve({ session }).additionalWritableRoots` (deduped
+         and filtered to valid strings) alongside static `trustedWriteRoots`, while
+         unauthorized external paths still fail deterministic write-scope checks;
+      3. At the original `memory.lookup` checkpoint (strictly after danger list and
          outside-workspace-write checks), records in-memory `markAutoPrecheckPassed(req, session)`
          and disables implicit `memoryKey` lookup/remember even for direct callers.
     """
@@ -5646,8 +5650,49 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
     js_patched = _apply_strict_marker_patch(
         index_js,
         marker=_M4_AUTO_APPROVE_MARKER,
-        required_snippets=("sessionMemory: false", "markAutoPrecheckPassed"),
+        required_snippets=(
+            "sessionMemory: false",
+            "markAutoPrecheckPassed",
+            "additionalWritableRoots",
+            "__dshSoraIsSafeAdditionalRoot",
+            "__dshSoraEffectiveTrustedWriteRoots",
+        ),
         replacements=[
+            (
+                "createApprovalHandler writeScopeViolation additionalWritableRoots",
+                "      const outsideWrite = writeScopeViolation(command, session.header?.cwd, req.toolName, toolArguments, trustedWriteRoots)",
+                "      const __dshSoraIsSafeAdditionalRoot = (raw) => {\n"
+                "        if (typeof raw !== 'string' || raw.length === 0 || raw.trim().length === 0) return false\n"
+                r"        if (/[\x00-\x1f\x7f]/.test(raw)) return false" "\n"
+                "        const s = raw.trim()\n"
+                r"        if (/^(?:\\\\|\/\/)/.test(s)) return false" "\n"
+                r"        const isWinAbs = /^[A-Za-z]:[\\/]/.test(s)" "\n"
+                "        const isPosixAbs = s.startsWith('/')\n"
+                "        if (!isWinAbs && !isPosixAbs) return false\n"
+                r"        const segs = s.split(/[\\/]+/)" "\n"
+                "        if (segs.some((seg) => seg === '..')) return false\n"
+                "        if (isWinAbs) {\n"
+                r"          const norm = path.win32.normalize(s).replace(/[\\/]+$/, '')" "\n"
+                "          return !/^[A-Za-z]:$/i.test(norm)\n"
+                "        }\n"
+                r"        const norm = path.posix.normalize(s).replace(/\/+$/, '')" "\n"
+                "        return norm.length > 0\n"
+                "      }\n"
+                "      const __dshSoraExtraRoots = (() => {\n"
+                "        try {\n"
+                "          return ctx.get?.('sandboxPolicy')?.resolve?.({ session })?.additionalWritableRoots\n"
+                "        } catch {\n"
+                "          return undefined\n"
+                "        }\n"
+                "      })()\n"
+                "      const __dshSoraSafeExtraRoots = Array.isArray(__dshSoraExtraRoots)\n"
+                "        ? __dshSoraExtraRoots.filter(__dshSoraIsSafeAdditionalRoot).map((r) => r.trim())\n"
+                "        : []\n"
+                "      const __dshSoraEffectiveTrustedWriteRoots = __dshSoraSafeExtraRoots.length > 0\n"
+                "        ? [...new Set([...trustedWriteRoots, ...__dshSoraSafeExtraRoots])]\n"
+                "        : trustedWriteRoots\n"
+                "      const outsideWrite = writeScopeViolation(command, session.header?.cwd, req.toolName, toolArguments, __dshSoraEffectiveTrustedWriteRoots)",
+            ),
             (
                 "createApprovalHandler memory checkpoint",
                 "      const memoryKey = config.sessionMemory && memory !== undefined && toolArguments !== undefined\n"
@@ -5658,6 +5703,15 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
                 "      const memoryKey = false && config.sessionMemory && memory !== undefined && toolArguments !== undefined\n"
                 "        ? commandMemoryKey(req.toolName, toolArguments)\n"
                 "        : undefined",
+            ),
+            (
+                "createApprovalHandler classify trustedWriteRoots",
+                "        workspacePath: session.header?.cwd ?? null,\n"
+                "        trustedWriteRoots,\n"
+                "        latestUserMessage: userMessage.text,",
+                "        workspacePath: session.header?.cwd ?? null,\n"
+                "        trustedWriteRoots: __dshSoraEffectiveTrustedWriteRoots,\n"
+                "        latestUserMessage: userMessage.text,",
             ),
             (
                 "apply resolved.sessionMemory lock",

@@ -6,7 +6,9 @@
 export const TASK_SIDEBAR_STATE_VERSION = 1 as const
 export const MAX_STATE_BODY_BYTES = 1024 * 1024 // 1 MiB
 export const MAX_PROJECT_FILTER_ITEMS = 200
+export const MAX_PINNED_WORKSPACES = 200
 export const MAX_TASK_SESSIONS = 50_000
+export const DEFAULT_WORKSPACE_DIR_BASENAME = 'default-workspace' as const
 export const UNGROUPED_PROJECT_KEY = '__none' as const
 export const SETTLED_INITIAL_VISIBLE = 10
 export const SETTLED_LOAD_MORE_STEP = 25
@@ -14,6 +16,7 @@ export const SETTLED_PAGE_SIZE = SETTLED_LOAD_MORE_STEP
 
 export type ViewMode = 'workspace' | 'status'
 export type SortDirection = 'desc' | 'asc'
+export type WorkspaceSortBy = 'recent' | 'name' | 'created' | 'manual'
 
 export type TaskSectionId =
   | 'archived'
@@ -39,6 +42,10 @@ export interface TaskSidebarPrefs {
   readonly autoNext: boolean
   readonly sortDirection: SortDirection
   readonly projectFilter: readonly string[]
+  readonly pinnedWorkspaceIds: readonly string[]
+  readonly pinDefaultWorkspaceTop: boolean
+  readonly workspaceSortBy: WorkspaceSortBy
+  readonly workspaceSortDirection: SortDirection
 }
 
 export interface TaskSessionMeta {
@@ -51,6 +58,7 @@ export interface TaskSidebarState {
   readonly revision: number
   readonly prefs: TaskSidebarPrefs
   readonly sessions: Readonly<Record<string, TaskSessionMeta>>
+  readonly defaultWorkspaceId?: string | null
 }
 
 export interface TaskSidebarPrefsPatch {
@@ -60,6 +68,31 @@ export interface TaskSidebarPrefsPatch {
   readonly autoNext?: boolean
   readonly sortDirection?: SortDirection
   readonly projectFilter?: readonly string[]
+  readonly pinnedWorkspaceIds?: readonly string[]
+  readonly pinDefaultWorkspaceTop?: boolean
+  readonly workspaceSortBy?: WorkspaceSortBy
+  readonly workspaceSortDirection?: SortDirection
+}
+
+export interface WorkspaceSortInput {
+  readonly workspaceId: string
+  readonly title: string
+  readonly path: string
+  readonly createdAt?: string
+  readonly updatedAt?: string
+  readonly isDefault?: boolean
+  readonly latestSessionActivityAt: number | null
+  readonly earliestSessionActivityAt: number | null
+  readonly manualIndex: number
+}
+
+export interface SortWorkspacesOptions {
+  readonly defaultWorkspaceId?: string | null
+  readonly pinDefaultWorkspaceTop: boolean
+  readonly pinnedWorkspaceIds: readonly string[]
+  readonly sortBy: WorkspaceSortBy
+  readonly sortDirection: SortDirection
+  readonly locale?: string
 }
 
 export interface TaskSessionMetaPatch {
@@ -104,6 +137,10 @@ export function createDefaultPrefs(defaultViewMode: ViewMode = 'status'): TaskSi
     autoNext: true,
     sortDirection: 'desc',
     projectFilter: [],
+    pinnedWorkspaceIds: [],
+    pinDefaultWorkspaceTop: true,
+    workspaceSortBy: 'recent',
+    workspaceSortDirection: 'desc',
   }
 }
 

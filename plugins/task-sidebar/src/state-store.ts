@@ -10,16 +10,19 @@ import { randomBytes } from 'node:crypto'
 import { chmod, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import {
+  MAX_PINNED_WORKSPACES,
   TASK_SIDEBAR_STATE_VERSION,
   applyStatePatch,
   createDefaultPrefs,
   createDefaultState,
   isValidIsoUtc,
+  isWorkspaceSortBy,
   type SortDirection,
   type TaskSessionMeta,
   type TaskSidebarPatchPayload,
   type TaskSidebarState,
   type ViewMode,
+  type WorkspaceSortBy,
 } from './core/rules.ts'
 
 export const STATE_FILENAME = 'task-sidebar-state.json'
@@ -103,6 +106,32 @@ function sanitizeLoadedState(
     }
   }
 
+  const pinnedWorkspaceIds: string[] = []
+  if (Array.isArray(rawPrefs.pinnedWorkspaceIds)) {
+    const seen = new Set<string>()
+    for (const item of rawPrefs.pinnedWorkspaceIds) {
+      if (typeof item === 'string' && item.trim().length > 0 && item.length <= 512 && !seen.has(item)) {
+        seen.add(item)
+        pinnedWorkspaceIds.push(item)
+        if (pinnedWorkspaceIds.length >= MAX_PINNED_WORKSPACES) break
+      }
+    }
+  }
+
+  const pinDefaultWorkspaceTop: boolean =
+    typeof rawPrefs.pinDefaultWorkspaceTop === 'boolean'
+      ? rawPrefs.pinDefaultWorkspaceTop
+      : defaults.pinDefaultWorkspaceTop
+
+  const workspaceSortBy: WorkspaceSortBy = isWorkspaceSortBy(rawPrefs.workspaceSortBy)
+    ? rawPrefs.workspaceSortBy
+    : defaults.workspaceSortBy
+
+  const workspaceSortDirection: SortDirection =
+    rawPrefs.workspaceSortDirection === 'asc' || rawPrefs.workspaceSortDirection === 'desc'
+      ? rawPrefs.workspaceSortDirection
+      : defaults.workspaceSortDirection
+
   const sessions: Record<string, TaskSessionMeta> = {}
   if (obj.sessions && typeof obj.sessions === 'object' && !Array.isArray(obj.sessions)) {
     let count = 0
@@ -135,6 +164,10 @@ function sanitizeLoadedState(
       autoNext: typeof rawPrefs.autoNext === 'boolean' ? rawPrefs.autoNext : defaults.autoNext,
       sortDirection,
       projectFilter,
+      pinnedWorkspaceIds,
+      pinDefaultWorkspaceTop,
+      workspaceSortBy,
+      workspaceSortDirection,
     },
     sessions,
   }

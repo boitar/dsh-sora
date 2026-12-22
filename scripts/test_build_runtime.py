@@ -2875,6 +2875,86 @@ async function run() {
                     res2 = patch_fn(pkg_dir)
                     self.assertFalse(any(res2.values()), f"real {label} second apply must be idempotent")
 
+    def test_auto_approve_additional_writable_roots_five_way_contracts_and_syntax(self) -> None:
+        import base64
+        import subprocess
+        import tarfile
+        import build_common as bc
+
+        node = bc.find_host_node24()
+        self.assertIsNotNone(node)
+        npm_cache = bc.DEFAULT_CACHE_DIR / "npm" / "_cacache"
+        if not (npm_cache / "index-v5").is_dir():
+            self.skipTest("Cached npm tarballs unavailable")
+
+        sri: str | None = None
+        for idx_file in (npm_cache / "index-v5").rglob("*"):
+            if not idx_file.is_file():
+                continue
+            try:
+                text = idx_file.read_text("utf-8", errors="ignore")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if "\t" not in line:
+                    continue
+                try:
+                    entry = json.loads(line.split("\t", 1)[1])
+                except Exception:
+                    continue
+                if "dsh-auto-approve-0.8.0.tgz" in entry.get("key", "") and str(entry.get("integrity", "")).startswith("sha512-"):
+                    sri = entry["integrity"]
+                    break
+            if sri:
+                break
+
+        self.assertIsNotNone(sri, "dsh-auto-approve-0.8.0.tgz missing from npm cache")
+        assert sri is not None
+        hx = base64.b64decode(sri.split("sha512-", 1)[1]).hex()
+        blob = npm_cache / "content-v2" / "sha512" / hx[:2] / hx[2:4] / hx[4:]
+
+        with tempfile.TemporaryDirectory(prefix="auto-approve-extra-roots-") as tmp:
+            root = Path(tmp)
+            with tarfile.open(blob, "r:gz") as tf:
+                tf.extractall(root, filter="data")
+            pkg_dir = root / "package"
+            target_js = pkg_dir / "index.js"
+
+            # 1. First apply -> True + node --check
+            r1 = bc.patch_auto_approve_session_memory_off(pkg_dir)
+            self.assertEqual(r1, {"indexJsPatched": True})
+            subprocess.run([str(node), "--check", str(target_js)], check=True)
+
+            # 2. Second apply -> False (idempotent)
+            r2 = bc.patch_auto_approve_session_memory_off(pkg_dir)
+            self.assertEqual(r2, {"indexJsPatched": False})
+
+            patched_raw = target_js.read_text(encoding="utf-8")
+            self.assertEqual(patched_raw.count(bc._M4_AUTO_APPROVE_MARKER), 1)
+            self.assertIn("additionalWritableRoots", patched_raw)
+            self.assertIn("__dshSoraIsSafeAdditionalRoot", patched_raw)
+            self.assertIn("__dshSoraEffectiveTrustedWriteRoots", patched_raw)
+            self.assertIn("markAutoPrecheckPassed", patched_raw)
+            self.assertIn("sessionMemory: false", patched_raw)
+
+            # 3. Duplicate marker -> raises RuntimeError
+            target_js.write_text(f"{bc._M4_AUTO_APPROVE_MARKER}\n{patched_raw}", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
+                bc.patch_auto_approve_session_memory_off(pkg_dir)
+
+            # 4. Partial patch missing __dshSoraIsSafeAdditionalRoot -> raises RuntimeError
+            target_js.write_text(
+                f"{bc._M4_AUTO_APPROVE_MARKER}\n// sessionMemory: false markAutoPrecheckPassed additionalWritableRoots __dshSoraEffectiveTrustedWriteRoots\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                bc.patch_auto_approve_session_memory_off(pkg_dir)
+
+            # 5. Missing anchor -> raises RuntimeError
+            target_js.write_text("// empty stub without anchor\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bc.patch_auto_approve_session_memory_off(pkg_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

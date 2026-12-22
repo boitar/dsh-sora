@@ -20,14 +20,30 @@ import {
 } from './conversation-search.ts'
 import {
   MAX_STATE_BODY_BYTES,
+  isDefaultWorkspacePath,
   validateStatePatch,
   type ViewMode,
 } from './core/rules.ts'
 import { TaskSidebarStateStore } from './state-store.ts'
+import {
+  ADDITIONAL_DIRS_PROMPT_CONTEXT_NAME,
+  ADDITIONAL_DIRS_PROMPT_CONTEXT_ORDER,
+  API_WORKSPACE_ADDITIONAL_DIRS_PATH,
+  WorkspaceAdditionalDirsRuntime,
+  WorkspaceAdditionalDirsStore,
+  createWorkspaceAdditionalDirsHandler,
+  type HostSandboxPolicyServiceLike,
+  type HostSessionGrantsServiceLike,
+  type HostSessionLike,
+  type HostSessionsServiceLike,
+  type HostSystemPromptServiceLike,
+  type HostWorkspaceRegistryLike,
+} from './workspace-additional-dirs.ts'
 
 export * from './conversation-search.ts'
 export * from './core/rules.ts'
 export * from './state-store.ts'
+export * from './workspace-additional-dirs.ts'
 
 export const name = 'dsh-sora-task-sidebar'
 export const API_STATE_PATH = '/api/dsh-sora/task-sidebar/state'
@@ -67,11 +83,18 @@ export interface WebServerLike {
 export interface TaskSidebarHostContext {
   readonly webServer?: WebServerLike
   readonly connection?: ConnectionServiceLike
+  readonly workspaceRegistry?: HostWorkspaceRegistryLike
+  readonly sessions?: HostSessionsServiceLike
+  readonly sandboxPolicy?: HostSandboxPolicyServiceLike
+  readonly sessionGrants?: HostSessionGrantsServiceLike
+  readonly systemPrompt?: HostSystemPromptServiceLike
+  readonly get?: (serviceName: string) => unknown
   readonly reflect?: {
     get?(serviceName: string): unknown
   }
   readonly inject?: (deps: readonly string[], callback: (child: TaskSidebarHostContext) => void) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
+  readonly on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void
 }
 
 function sendJson(
@@ -143,27 +166,80 @@ function resolveDshHome(config: TaskSidebarPluginConfig): string {
   return join(homedir(), '.dsh')
 }
 
+function resolveHostService<T>(
+  serviceName: string,
+  primaryCtx: TaskSidebarHostContext,
+  fallbackCtx?: TaskSidebarHostContext,
+): T | undefined {
+  const tryRead = (c: TaskSidebarHostContext | undefined): T | undefined => {
+    if (!c) return undefined
+    try {
+      if (typeof c.reflect?.get === 'function') {
+        const val = c.reflect.get(serviceName)
+        if (val !== undefined) return val as T
+      }
+    } catch {
+      // ignore Cordis reflect errors
+    }
+    try {
+      if (typeof c.get === 'function') {
+        const val = c.get(serviceName)
+        if (val !== undefined) return val as T
+      }
+    } catch {
+      // ignore Cordis get errors
+    }
+    if (!c.reflect && typeof c.get !== 'function') {
+      return (c as Record<string, unknown>)[serviceName] as T | undefined
+    }
+    return undefined
+  }
+  return tryRead(primaryCtx) ?? tryRead(fallbackCtx)
+}
+
 function resolveConnection(
   wsCtx: TaskSidebarHostContext,
   rootCtx: TaskSidebarHostContext,
 ): ConnectionServiceLike | undefined {
+  return resolveHostService<ConnectionServiceLike>('connection', wsCtx, rootCtx)
+}
+
+/**
+ * Resolve the authoritative default workspace ID from `@deepseek-ai/dsh-workspace`.
+ * Reads `defaultWorkspaceId` (or durable `state.defaultWorkspaceId`), verifying
+ * existence when `get()` is available, with safe fallback to `isDefault` or
+ * final path segment `default-workspace`.
+ */
+export function resolveDefaultWorkspaceId(
+  registry: HostWorkspaceRegistryLike | undefined,
+): string | null {
+  if (!registry || typeof registry !== 'object') return null
   try {
-    if (typeof wsCtx.reflect?.get === 'function') {
-      const fromChild = wsCtx.reflect.get('connection') as ConnectionServiceLike | undefined
-      if (fromChild) return fromChild
+    const directId =
+      typeof registry.defaultWorkspaceId === 'string' && registry.defaultWorkspaceId.trim().length > 0
+        ? registry.defaultWorkspaceId.trim()
+        : typeof registry.state?.defaultWorkspaceId === 'string' && registry.state.defaultWorkspaceId.trim().length > 0
+          ? registry.state.defaultWorkspaceId.trim()
+          : null
+    if (directId !== null) {
+      if (typeof registry.get === 'function') {
+        return registry.get(directId) ? directId : null
+      }
+      return directId
     }
-    if (typeof rootCtx.reflect?.get === 'function') {
-      const fromRoot = rootCtx.reflect.get('connection') as ConnectionServiceLike | undefined
-      if (fromRoot) return fromRoot
-    }
-    // Fallback for direct non-Cordis unit tests
-    if (!wsCtx.reflect && !rootCtx.reflect) {
-      return wsCtx.connection ?? rootCtx.connection
+    if (typeof registry.list === 'function') {
+      const list = registry.list()
+      if (Array.isArray(list)) {
+        const byFlag = list.find((ws) => ws && ws.isDefault === true && typeof ws.id === 'string' && ws.id.length > 0)
+        if (byFlag) return byFlag.id
+        const byPath = list.find((ws) => ws && typeof ws.id === 'string' && ws.id.length > 0 && isDefaultWorkspacePath(ws.path))
+        if (byPath) return byPath.id
+      }
     }
   } catch {
-    return undefined
+    return null
   }
-  return undefined
+  return null
 }
 
 /**
@@ -316,6 +392,7 @@ export async function readBoundedJsonBody(
 export interface TaskSidebarHandlerOptions {
   readonly maxBodyBytes?: number
   readonly bodyReadTimeoutMs?: number
+  readonly getDefaultWorkspaceId?: () => string | null
 }
 
 export function createTaskSidebarStateHandler(
@@ -325,6 +402,13 @@ export function createTaskSidebarStateHandler(
 ): HostHttpHandler {
   const maxBodyBytes = options.maxBodyBytes ?? MAX_STATE_BODY_BYTES
   const bodyReadTimeoutMs = options.bodyReadTimeoutMs ?? DEFAULT_BODY_READ_TIMEOUT_MS
+  const resolveDefaultId = (): string | null => {
+    try {
+      return options.getDefaultWorkspaceId ? options.getDefaultWorkspaceId() : null
+    } catch {
+      return null
+    }
+  }
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
       const denied = enforceTaskSidebarOwnerAdmission(getConnection(), req)
@@ -340,7 +424,10 @@ export function createTaskSidebarStateHandler(
           sendHeadOk(res)
           return
         }
-        sendJson(res, 200, state)
+        sendJson(res, 200, {
+          ...state,
+          defaultWorkspaceId: resolveDefaultId(),
+        })
         return
       }
 
@@ -361,14 +448,23 @@ export function createTaskSidebarStateHandler(
         }
         const outcome = await store.applyPatch(validated.patch)
         if (outcome.status === 'conflict') {
-          sendJson(res, 409, { error: 'Revision conflict', current: outcome.current })
+          sendJson(res, 409, {
+            error: 'Revision conflict',
+            current: {
+              ...outcome.current,
+              defaultWorkspaceId: resolveDefaultId(),
+            },
+          })
           return
         }
         if (outcome.status === 'invalid') {
           sendJson(res, 400, { error: outcome.error })
           return
         }
-        sendJson(res, 200, outcome.state)
+        sendJson(res, 200, {
+          ...outcome.state,
+          defaultWorkspaceId: resolveDefaultId(),
+        })
         return
       }
 
@@ -384,26 +480,96 @@ export function createTaskSidebarStateHandler(
 export function apply(
   ctx: TaskSidebarHostContext,
   config: TaskSidebarPluginConfig = {},
-): { readonly store: TaskSidebarStateStore } {
+): {
+  readonly store: TaskSidebarStateStore
+  readonly additionalDirsStore: WorkspaceAdditionalDirsStore
+  readonly additionalDirsRuntime: WorkspaceAdditionalDirsRuntime
+  readonly dispose: () => void
+} {
   const dshHome = resolveDshHome(config)
   const store = new TaskSidebarStateStore(dshHome, config.defaultViewMode ?? 'status')
+  const additionalDirsStore = new WorkspaceAdditionalDirsStore(dshHome)
+  const disposers: Array<() => void> = []
+  const addDisposer = (fn: (() => void) | void): void => {
+    if (typeof fn === 'function') disposers.push(fn)
+  }
+
+  let injectedSessions: HostSessionsServiceLike | undefined
+  let injectedWorkspaceRegistry: HostWorkspaceRegistryLike | undefined
+  let injectedSandboxPolicy: HostSandboxPolicyServiceLike | undefined
+
+  const getSessions = (): HostSessionsServiceLike | undefined =>
+    injectedSessions ?? resolveHostService<HostSessionsServiceLike>('sessions', ctx)
+  const getWorkspaceRegistry = (): HostWorkspaceRegistryLike | undefined =>
+    injectedWorkspaceRegistry ?? resolveHostService<HostWorkspaceRegistryLike>('workspaceRegistry', ctx)
+  const getSandboxPolicy = (): HostSandboxPolicyServiceLike | undefined =>
+    injectedSandboxPolicy ?? resolveHostService<HostSandboxPolicyServiceLike>('sandboxPolicy', ctx)
+  const getSessionGrants = (): HostSessionGrantsServiceLike | undefined =>
+    resolveHostService<HostSessionGrantsServiceLike>('sessionGrants', ctx)
+
+  const additionalDirsRuntime = new WorkspaceAdditionalDirsRuntime(additionalDirsStore, {
+    getSessions,
+    getWorkspaceRegistry,
+    getSandboxPolicy,
+    getSessionGrants,
+  })
+
+  if (typeof ctx.on === 'function') {
+    addDisposer(
+      ctx.on('session/created', (sessionArg) => {
+        additionalDirsRuntime.syncSession(sessionArg as HostSessionLike | undefined)
+      }),
+    )
+    addDisposer(
+      ctx.on('session/disposed', (sessionArg) => {
+        additionalDirsRuntime.disposeSession(sessionArg as HostSessionLike | undefined)
+      }),
+    )
+  }
+
+  const mountSystemPrompt = (spCtx: TaskSidebarHostContext): void => {
+    const systemPrompt = resolveHostService<HostSystemPromptServiceLike>('systemPrompt', spCtx, ctx)
+    if (!systemPrompt || typeof systemPrompt.context !== 'function') return
+    const registerPrompt = () =>
+      systemPrompt.context!({
+        name: ADDITIONAL_DIRS_PROMPT_CONTEXT_NAME,
+        order: ADDITIONAL_DIRS_PROMPT_CONTEXT_ORDER,
+        interpolate: false,
+        text: (assembleCtx) => additionalDirsRuntime.getPromptContextText(assembleCtx),
+      })
+    if (typeof spCtx.effect === 'function') {
+      spCtx.effect(registerPrompt, 'dsh-sora-task-sidebar:additional-dirs-prompt-context')
+    } else {
+      addDisposer(registerPrompt())
+    }
+  }
 
   const mountWebServer = (wsCtx: TaskSidebarHostContext): void => {
     const webServer =
-      (typeof wsCtx.reflect?.get === 'function'
-        ? (wsCtx.reflect.get('webServer') as WebServerLike | undefined)
-        : undefined) ?? wsCtx.webServer
+      resolveHostService<WebServerLike>('webServer', wsCtx, ctx) ?? wsCtx.webServer
     if (!webServer || typeof webServer.register !== 'function') return
 
     const handler = createTaskSidebarStateHandler(
       store,
       () => resolveConnection(wsCtx, ctx),
-      { bodyReadTimeoutMs: config.bodyReadTimeoutMs },
+      {
+        bodyReadTimeoutMs: config.bodyReadTimeoutMs,
+        getDefaultWorkspaceId: () => resolveDefaultWorkspaceId(getWorkspaceRegistry()),
+      },
     )
     const searchHandler = createConversationSearchHandler(
       dshHome,
       (req) => enforceTaskSidebarOwnerAdmission(resolveConnection(wsCtx, ctx), req),
     )
+    const additionalDirsHandler = createWorkspaceAdditionalDirsHandler({
+      store: additionalDirsStore,
+      runtime: additionalDirsRuntime,
+      checkOwnerAdmission: (req) => enforceTaskSidebarOwnerAdmission(resolveConnection(wsCtx, ctx), req),
+      readBoundedJsonBody,
+      getWorkspaceRegistry,
+      bodyReadTimeoutMs: config.bodyReadTimeoutMs,
+    })
+
     const registerStateRoute = () =>
       webServer.register({
         kind: 'exact',
@@ -416,13 +582,21 @@ export function apply(
         path: API_SEARCH_CONVERSATIONS_PATH,
         handler: searchHandler,
       })
+    const registerAdditionalDirsRoute = () =>
+      webServer.register({
+        kind: 'exact',
+        path: API_WORKSPACE_ADDITIONAL_DIRS_PATH,
+        handler: additionalDirsHandler,
+      })
 
     if (typeof wsCtx.effect === 'function') {
       wsCtx.effect(registerStateRoute, 'dsh-sora-task-sidebar:state-route')
       wsCtx.effect(registerSearchRoute, 'dsh-sora-task-sidebar:search-conversations-route')
+      wsCtx.effect(registerAdditionalDirsRoute, 'dsh-sora-task-sidebar:additional-dirs-route')
     } else {
-      registerStateRoute()
-      registerSearchRoute()
+      addDisposer(registerStateRoute())
+      addDisposer(registerSearchRoute())
+      addDisposer(registerAdditionalDirsRoute())
     }
   }
 
@@ -430,9 +604,56 @@ export function apply(
     ctx.inject(['webServer', 'connection'], (child) => {
       mountWebServer(child)
     })
+    ctx.inject(['sandboxPolicy'], (child) => {
+      injectedSandboxPolicy = resolveHostService<HostSandboxPolicyServiceLike>('sandboxPolicy', child, ctx)
+      additionalDirsRuntime.syncAllLiveSessions()
+      if (typeof child.effect === 'function') {
+        child.effect(() => () => {
+          injectedSandboxPolicy = undefined
+        }, 'dsh-sora-task-sidebar:sandbox-policy-binding')
+      }
+    })
+    ctx.inject(['sessions'], (child) => {
+      injectedSessions = resolveHostService<HostSessionsServiceLike>('sessions', child, ctx)
+      additionalDirsRuntime.syncAllLiveSessions()
+      if (typeof child.effect === 'function') {
+        child.effect(() => () => {
+          injectedSessions = undefined
+        }, 'dsh-sora-task-sidebar:sessions-binding')
+      }
+    })
+    ctx.inject(['workspaceRegistry'], (child) => {
+      injectedWorkspaceRegistry = resolveHostService<HostWorkspaceRegistryLike>('workspaceRegistry', child, ctx)
+      additionalDirsRuntime.syncAllLiveSessions()
+      if (typeof child.effect === 'function') {
+        child.effect(() => () => {
+          injectedWorkspaceRegistry = undefined
+        }, 'dsh-sora-task-sidebar:workspace-registry-binding')
+      }
+    })
+    ctx.inject(['systemPrompt'], (child) => {
+      mountSystemPrompt(child)
+    })
   } else {
     mountWebServer(ctx)
+    mountSystemPrompt(ctx)
+    additionalDirsRuntime.syncAllLiveSessions()
   }
 
-  return { store }
+  const dispose = (): void => {
+    additionalDirsRuntime.dispose()
+    for (const d of disposers.splice(0)) {
+      try {
+        d()
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => dispose, 'dsh-sora-task-sidebar:lifecycle')
+  }
+
+  return { store, additionalDirsStore, additionalDirsRuntime, dispose }
 }
