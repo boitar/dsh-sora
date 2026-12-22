@@ -18,8 +18,11 @@ import {
   type CorePalette,
   type DerivedPaletteTokens,
   type HandTunedPaletteOverrides,
+  type ReadingWidthPreference,
   type ThemeAppearance,
 } from './color-engine.ts'
+
+export const READING_WIDTH_OPTIONS: readonly ReadingWidthPreference[] = ['standard', 'wide', 'full'] as const
 
 export interface BuiltinThemeDefinition extends CorePalette {
   readonly id: string
@@ -872,6 +875,21 @@ html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"
   --dsh-chat-content-width: 760px !important;
   --dsh-composer-card-max-width: 760px !important;
   --dsh-composer-side-clearance: 28px;
+  --dsh-table-max-width: 1160px;
+}
+
+html[data-dsh-theme][data-reading-width="wide"] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) {
+  --dsh-chat-content-width: 1040px !important;
+  --dsh-composer-card-max-width: 1040px !important;
+  --dsh-composer-side-clearance: 28px;
+  --dsh-table-max-width: 1280px;
+}
+
+html[data-dsh-theme][data-reading-width="full"] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) {
+  --dsh-chat-content-width: 100% !important;
+  --dsh-composer-card-max-width: 100% !important;
+  --dsh-composer-side-clearance: 24px;
+  --dsh-table-max-width: 100cqw;
 }
 
 /* Neutralize ConversationWidthControls drag handles so inline width prefs cannot desync the 760px axis */
@@ -893,6 +911,73 @@ html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"
 html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-conversation-scroll]:not([class*="embeddedBody"]):not([class*="embeddedBody"] *) :not([data-step-process-body]):not([class*="embeddedBody"]):not([class*="embeddedBody"] *):has(> [data-chat-flow]:not([data-step-process-content])) {
   padding-left: var(--dsh-composer-side-clearance, 28px);
   padding-right: var(--dsh-composer-side-clearance, 28px);
+  container-type: inline-size;
+}
+
+/* Markdown tables: natural cell wrapping, readable min-widths, & centered breakout beyond 760px */
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] {
+  overflow-x: auto;
+  padding-bottom: 0;
+  overscroll-behavior-x: contain;
+}
+
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-chat-flow]:not([data-step-process-content]) [class*="markdown"]:not([class*="compact"]) > [class*="tableScroll"] {
+  --dsh-table-box-width: max(100%, min(var(--dsh-table-max-width, 1160px), 100cqw));
+  box-sizing: border-box;
+  width: var(--dsh-table-box-width);
+  max-width: none;
+  margin-left: calc((100% - var(--dsh-table-box-width)) / 2);
+  margin-right: calc((100% - var(--dsh-table-box-width)) / 2);
+  padding-left: 0;
+  padding-right: 0;
+  position: relative;
+}
+
+html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) [data-chat-flow]:not([data-step-process-content]) [class*="markdown"]:not([class*="compact"]) > [class*="tableScroll"] > table {
+  width: auto;
+  min-width: min(var(--dsh-chat-content-width, 760px), 100%);
+  max-width: none;
+  margin: 0 auto;
+}
+
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] th {
+  max-width: none;
+  min-width: 84px;
+  padding: 8px 12px;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: keep-all;
+  vertical-align: bottom;
+}
+
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] td {
+  max-width: none;
+  min-width: 80px;
+  padding: 8px 12px;
+  line-height: 1.55;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  vertical-align: top;
+}
+
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] th:first-child,
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] td:first-child {
+  min-width: 96px;
+  padding-left: 12px;
+}
+
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] th:last-child,
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] td:last-child {
+  padding-right: 12px;
+}
+
+html[data-dsh-theme] [data-chat-flow] [class*="markdown"]:not([class*="compact"]) [class*="tableScroll"] table code {
+  display: inline;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Calibrate Trajectory / overlay views where composerSeat is position:absolute */

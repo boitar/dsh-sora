@@ -97,6 +97,19 @@ export const OFFLINE_SKINS_MESSAGES = {
     'general.motion.description': '控制界面过渡与动效。在远程桌面或软件渲染环境下建议关闭以消除卡顿。',
     'general.motion.standard': '标准',
     'general.motion.off': '关闭',
+
+    'readingWidth.title': '对话阅读宽度',
+    'readingWidth.description': '标准模式下宽表格会自动向外展开，减少横向滚动',
+    'readingWidth.standard': '标准 (760px)',
+    'readingWidth.wide': '宽屏 (1040px)',
+    'readingWidth.full': '铺满',
+
+    'tableExpand.buttonTitle': '放大查看全表',
+    'tableExpand.modalTitle': '表格全屏查看',
+    'tableExpand.dimensions': '{rows} 行 × {cols} 列',
+    'tableExpand.copyTsv': '复制表格 (TSV)',
+    'tableExpand.copied': '已复制',
+    'tableExpand.close': '关闭',
   },
   en: {
     'panel.title': 'Appearance',
@@ -187,6 +200,19 @@ export const OFFLINE_SKINS_MESSAGES = {
     'general.motion.description': 'Control interface transitions and animations. Turn off in VDI or software-rendered environments to eliminate jank.',
     'general.motion.standard': 'Standard',
     'general.motion.off': 'Off',
+
+    'readingWidth.title': 'Conversation reading width',
+    'readingWidth.description': 'In Standard mode, wide tables automatically expand outward to reduce horizontal scrolling.',
+    'readingWidth.standard': 'Standard (760px)',
+    'readingWidth.wide': 'Wide (1040px)',
+    'readingWidth.full': 'Full',
+
+    'tableExpand.buttonTitle': 'Expand table',
+    'tableExpand.modalTitle': 'Expanded Table View',
+    'tableExpand.dimensions': '{rows} rows × {cols} cols',
+    'tableExpand.copyTsv': 'Copy table (TSV)',
+    'tableExpand.copied': 'Copied',
+    'tableExpand.close': 'Close',
   },
 } as const
 

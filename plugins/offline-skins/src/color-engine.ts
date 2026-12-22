@@ -10,6 +10,7 @@
 
 export type ThemeAppearance = 'light' | 'dark'
 export type MotionPreference = 'standard' | 'off'
+export type ReadingWidthPreference = 'standard' | 'wide' | 'full'
 
 export interface CorePalette {
   readonly appearance: ThemeAppearance

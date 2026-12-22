@@ -51,6 +51,7 @@ import {
   validatePaletteContrast,
   type CorePalette,
   type MotionPreference,
+  type ReadingWidthPreference,
 } from './color-engine.ts'
 import {
   scanLocalJsonThemes,
@@ -88,6 +89,7 @@ export interface PersistedAppearanceState {
   readonly customPalette: CorePalette | null
   readonly background: CustomBackgroundState | null
   readonly motion?: MotionPreference
+  readonly readingWidth?: ReadingWidthPreference
   readonly updatedAt: string
 }
 
@@ -561,11 +563,13 @@ export function validateAppearanceStateUpdate(
   const hasCustomPalette = obj.customPalette !== undefined
   const hasMotion = obj.motion !== undefined
   const hasBackground = obj.background !== undefined
+  const hasReadingWidth = obj.readingWidth !== undefined
 
-  // Support true partial incremental updates (e.g. `{ motion: "off" }` or `{ background: { ... } }`)
-  // without overwriting existing persisted `activeThemeId`, `customPalette`, or legacy background opacity.
+  // Support true partial incremental updates (e.g. `{ motion: "off" }`, `{ readingWidth: "wide" }`,
+  // or `{ background: { ... } }`) without overwriting existing persisted `activeThemeId`,
+  // `customPalette`, or legacy background opacity.
   const isPartialPatch =
-    !hasActiveThemeId && !hasCustomPalette && existing !== null && (hasMotion || hasBackground)
+    !hasActiveThemeId && !hasCustomPalette && existing !== null && (hasMotion || hasBackground || hasReadingWidth)
 
   let activeThemeId: string
   let customPalette: CorePalette | null
@@ -622,6 +626,14 @@ export function validateAppearanceStateUpdate(
     motion = obj.motion
   }
 
+  let readingWidth: ReadingWidthPreference = existing?.readingWidth ?? 'standard'
+  if (obj.readingWidth !== undefined && obj.readingWidth !== null) {
+    if (obj.readingWidth !== 'standard' && obj.readingWidth !== 'wide' && obj.readingWidth !== 'full') {
+      return { ok: false, error: 'readingWidth must be "standard", "wide", or "full"' }
+    }
+    readingWidth = obj.readingWidth
+  }
+
   // Always treat server-side background identity (`fileName`, `mimeType`, `revision`)
   // as authoritative and completely ignore any client-supplied metadata.
   // When `obj.background` is omitted, preserve `serverBackground` intact (including legacy opacity up to 0.45).
@@ -656,6 +668,7 @@ export function validateAppearanceStateUpdate(
       customPalette,
       background: nextBackground,
       motion,
+      readingWidth,
       updatedAt: new Date().toISOString(),
     },
   }
@@ -680,6 +693,7 @@ export class OfflineSkinsStateStore {
       customPalette: null,
       background: null,
       motion: 'standard',
+      readingWidth: 'standard',
       updatedAt: new Date(0).toISOString(),
     }
   }
@@ -911,6 +925,7 @@ export function apply(
                 ...prevSettings,
               },
               motion: existing.motion ?? 'standard',
+              readingWidth: existing.readingWidth ?? 'standard',
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
@@ -932,6 +947,7 @@ export function apply(
               customPalette: existing.customPalette,
               background: null,
               motion: existing.motion ?? 'standard',
+              readingWidth: existing.readingWidth ?? 'standard',
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
