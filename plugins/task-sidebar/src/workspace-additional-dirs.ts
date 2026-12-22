@@ -657,27 +657,38 @@ export class WorkspaceAdditionalDirsRuntime {
     }
     if (!Array.isArray(workspaces) || workspaces.length === 0) return null
 
-    // 1. Direct membership match via sessionIds
+    // 1. Direct membership match via sessionIds (must resolve uniquely; fail-closed on ambiguity)
     if (typeof session.id === 'string' && session.id.length > 0) {
+      const sessionMatches: HostWorkspaceRecordLike[] = []
       for (const ws of workspaces) {
         if (Array.isArray(ws.sessionIds) && ws.sessionIds.includes(session.id)) {
-          return ws.id
+          sessionMatches.push(ws)
         }
+      }
+      if (sessionMatches.length === 1) {
+        return sessionMatches[0]!.id
+      }
+      if (sessionMatches.length > 1) {
+        return null
       }
     }
 
-    // 2. Canonical / normalized cwd match against workspace primary root
+    // 2. Canonical / normalized cwd match against workspace primary root (must match exactly 1 workspace; fail-closed otherwise)
     const cwd = session.header?.cwd
     if (typeof cwd === 'string' && cwd.trim().length > 0) {
       const cwdKey = safeRealpathKeySync(cwd.trim())
       const cwdRawKey = normalizeDirComparisonKey(cwd.trim())
+      const cwdMatches: HostWorkspaceRecordLike[] = []
       for (const ws of workspaces) {
         if (typeof ws.path !== 'string' || !ws.path.trim()) continue
         const wsKey = safeRealpathKeySync(ws.path.trim())
         const wsRawKey = normalizeDirComparisonKey(ws.path.trim())
         if (cwdKey === wsKey || cwdRawKey === wsRawKey || cwdKey === wsRawKey || cwdRawKey === wsKey) {
-          return ws.id
+          cwdMatches.push(ws)
         }
+      }
+      if (cwdMatches.length === 1) {
+        return cwdMatches[0]!.id
       }
     }
 

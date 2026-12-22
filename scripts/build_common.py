@@ -5654,12 +5654,30 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
             "sessionMemory: false",
             "markAutoPrecheckPassed",
             "additionalWritableRoots",
+            "__dshSoraIsSafeAdditionalRoot",
             "__dshSoraEffectiveTrustedWriteRoots",
         ),
         replacements=[
             (
                 "createApprovalHandler writeScopeViolation additionalWritableRoots",
                 "      const outsideWrite = writeScopeViolation(command, session.header?.cwd, req.toolName, toolArguments, trustedWriteRoots)",
+                "      const __dshSoraIsSafeAdditionalRoot = (raw) => {\n"
+                "        if (typeof raw !== 'string' || raw.length === 0 || raw.trim().length === 0) return false\n"
+                r"        if (/[\x00-\x1f\x7f]/.test(raw)) return false" "\n"
+                "        const s = raw.trim()\n"
+                r"        if (/^(?:\\\\|\/\/)/.test(s)) return false" "\n"
+                r"        const isWinAbs = /^[A-Za-z]:[\\/]/.test(s)" "\n"
+                "        const isPosixAbs = s.startsWith('/')\n"
+                "        if (!isWinAbs && !isPosixAbs) return false\n"
+                r"        const segs = s.split(/[\\/]+/)" "\n"
+                "        if (segs.some((seg) => seg === '..')) return false\n"
+                "        if (isWinAbs) {\n"
+                r"          const norm = path.win32.normalize(s).replace(/[\\/]+$/, '')" "\n"
+                "          return !/^[A-Za-z]:$/i.test(norm)\n"
+                "        }\n"
+                r"        const norm = path.posix.normalize(s).replace(/\/+$/, '')" "\n"
+                "        return norm.length > 0\n"
+                "      }\n"
                 "      const __dshSoraExtraRoots = (() => {\n"
                 "        try {\n"
                 "          return ctx.get?.('sandboxPolicy')?.resolve?.({ session })?.additionalWritableRoots\n"
@@ -5667,8 +5685,11 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
                 "          return undefined\n"
                 "        }\n"
                 "      })()\n"
-                "      const __dshSoraEffectiveTrustedWriteRoots = Array.isArray(__dshSoraExtraRoots) && __dshSoraExtraRoots.length > 0\n"
-                "        ? [...new Set([...trustedWriteRoots, ...__dshSoraExtraRoots.filter((r) => typeof r === 'string' && r.length > 0 && !r.includes('\\0'))])]\n"
+                "      const __dshSoraSafeExtraRoots = Array.isArray(__dshSoraExtraRoots)\n"
+                "        ? __dshSoraExtraRoots.filter(__dshSoraIsSafeAdditionalRoot).map((r) => r.trim())\n"
+                "        : []\n"
+                "      const __dshSoraEffectiveTrustedWriteRoots = __dshSoraSafeExtraRoots.length > 0\n"
+                "        ? [...new Set([...trustedWriteRoots, ...__dshSoraSafeExtraRoots])]\n"
                 "        : trustedWriteRoots\n"
                 "      const outsideWrite = writeScopeViolation(command, session.header?.cwd, req.toolName, toolArguments, __dshSoraEffectiveTrustedWriteRoots)",
             ),

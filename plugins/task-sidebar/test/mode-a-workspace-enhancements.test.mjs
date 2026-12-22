@@ -33,6 +33,8 @@ import {
   MAX_ADDITIONAL_DIRS_PER_WORKSPACE,
   STATE_FILENAME,
   TaskSidebarStateStore,
+  WorkspaceAdditionalDirsRuntime,
+  WorkspaceAdditionalDirsStore,
   apply as applyHost,
   createDefaultPrefs,
   isDefaultWorkspace,
@@ -746,9 +748,9 @@ assert res["indexJsPatched"] is True
       const precheckCalls = []
       const recordedDecisions = []
 
-      const makeSession = (callId, targetPath) => ({
+      const makeSession = (callId, targetPath, cwdOverride = wsDir) => ({
         id: 'sess-auto-1',
-        header: { cwd: wsDir },
+        header: { cwd: cwdOverride },
         snapshotEvents: () => [
           { type: 'permission/preset', data: { preset: 'sandboxed-auto' } },
           {
@@ -866,8 +868,134 @@ assert res["indexJsPatched"] is True
         false,
         'write to removed additional dir MUST be blocked immediately',
       )
+
+      // 4. Malicious / unsafe additionalWritableRoots MUST be filtered out before writeScopeViolation!
+      const winWsDir = 'D:\\dsh-sora-win-ws\\main'
+      const unsafeRootsAndTargets = [
+        ['root-posix', '/', '/etc/dsh-sora-unsafe-root.txt', wsDir],
+        ['root-posix-dot', '/.', '/etc/dsh-sora-unsafe-root-dot.txt', wsDir],
+        ['root-win', 'C:\\', 'C:\\Windows\\System32\\dsh-sora-unsafe.txt', winWsDir],
+        ['root-win-slash', 'C:/', 'C:\\dsh-sora-unsafe-slash.txt', winWsDir],
+        ['root-win-bare', 'C:', 'C:\\dsh-sora-unsafe-bare.txt', winWsDir],
+        ['relative-sub', 'relative/dir', '/dsh-sora-other-root/relative/dir/out.txt', wsDir],
+        ['relative-parent', '../forbidden-outside', join(outsideDir, 'rel-escape.txt'), wsDir],
+        ['dotdot-posix', '/dsh-sora-test-root/ws-main/../forbidden-outside', join(outsideDir, 'dotdot.txt'), wsDir],
+        ['dotdot-win', 'C:\\repo\\..\\Windows', 'C:\\Windows\\dotdot.txt', winWsDir],
+        ['win-device-q', '\\\\?\\C:\\dsh-sora-device', 'C:\\dsh-sora-device\\evil.txt', winWsDir],
+        ['win-device-dot', '\\\\.\\C:\\dsh-sora-device', 'C:\\dsh-sora-device\\evil2.txt', winWsDir],
+        ['unc-backslash', '\\\\server\\share', '\\\\server\\share\\evil.txt', winWsDir],
+        ['unc-slash', '//server/share', '//server/share/evil.txt', wsDir],
+        ['nul-control', `${outsideDir}\0`, join(outsideDir, 'nul.txt'), wsDir],
+      ]
+      for (const [label, injectedRoot, targetPath, sessionCwd] of unsafeRootsAndTargets) {
+        activeExtraRoots = [injectedRoot]
+        const callId = `call-unsafe-${label}`
+        const reqUnsafe = {
+          callId,
+          toolName: 'write',
+          reason: `unsafe additionalWritableRoots injection (${label})`,
+          agent: { id: 'a1', session: makeSession(callId, targetPath, sessionCwd) },
+        }
+        let delegated = false
+        await handler(reqUnsafe, async () => {
+          delegated = true
+          return 'rejected'
+        })
+        assert.equal(delegated, true, `${label}: unsafe root must delegate to manual approval`)
+        assert.equal(
+          precheckCalls.some((c) => c.callId === callId),
+          false,
+          `${label}: injected unsafe root ${JSON.stringify(injectedRoot)} MUST NOT pass writeScopeViolation`,
+        )
+      }
+
+      // 5. Valid Windows additionalWritableRoot under a Windows session passes writeScopeViolation cleanly!
+      activeExtraRoots = ['D:\\dsh-sora-win-extra\\shared']
+      const reqWinOk = {
+        callId: 'call-win-valid',
+        toolName: 'write',
+        reason: 'write inside valid Windows additional folder',
+        agent: { id: 'a1', session: makeSession('call-win-valid', 'D:\\dsh-sora-win-extra\\shared\\ok.txt', winWsDir) },
+      }
+      await handler(reqWinOk, async () => 'allowed-once')
+      assert.equal(
+        precheckCalls.some((c) => c.callId === 'call-win-valid'),
+        true,
+        'valid Windows additionalWritableRoot must pass writeScopeViolation',
+      )
     } finally {
       await rm(tmp, { recursive: true, force: true })
     }
   },
 )
+
+// ============================================================================
+// 6. Fail-closed workspace resolution when multiple workspaces share one primary root
+// ============================================================================
+
+test('WorkspaceAdditionalDirsRuntime fails closed (returns null and mounts 0 dirs) when multiple workspaces share the same primary path', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-ambiguous-ws-test-'))
+  const dshHome = join(root, 'dsh-home')
+  const sharedPrimary = join(root, 'shared-primary')
+  const extraDirA = join(root, 'extra-a')
+  const extraDirB = join(root, 'extra-b')
+  await mkdir(dshHome, { recursive: true })
+  await mkdir(sharedPrimary, { recursive: true })
+  await mkdir(extraDirA, { recursive: true })
+  await mkdir(extraDirB, { recursive: true })
+  const canonShared = await realpath(sharedPrimary)
+
+  try {
+    const store = new WorkspaceAdditionalDirsStore(dshHome)
+    assert.equal((await store.addDir('ws-dup-1', extraDirA, canonShared)).ok, true)
+    assert.equal((await store.addDir('ws-dup-2', extraDirB, canonShared)).ok, true)
+
+    const registered = []
+    const workspaces = [
+      { id: 'ws-dup-1', path: canonShared, title: 'Shared One', sessionIds: [] },
+      { id: 'ws-dup-2', path: canonShared, title: 'Shared Two', sessionIds: [] },
+    ]
+    const runtime = new WorkspaceAdditionalDirsRuntime(store, {
+      getSessions: () => ({ list: () => [] }),
+      getWorkspaceRegistry: () => ({ list: () => workspaces, get: (id) => workspaces.find((w) => w.id === id) }),
+      getSandboxPolicy: () => ({
+        registerWritableRoot(session, dir) {
+          registered.push({ sessionId: session.id, dir })
+          return () => {}
+        },
+        resolve: () => ({ mode: 'workspace-write', workspaceRoot: canonShared }),
+      }),
+      getSessionGrants: () => undefined,
+    })
+
+    // Ambiguous session: no workspaceId, not listed in any ws.sessionIds, cwd shared by 2 workspaces
+    const ambiguousSession = { id: 'sess-ambiguous', header: { cwd: canonShared } }
+    assert.equal(runtime.resolveWorkspaceIdForSession(ambiguousSession), null)
+    assert.deepEqual(runtime.getAdditionalDirsForSession(ambiguousSession), [])
+    assert.equal(runtime.getPromptContextText({ agent: { session: ambiguousSession } }), '')
+
+    runtime.syncSession(ambiguousSession)
+    assert.equal(registered.length, 0, 'ambiguous cwd must mount 0 additional writable roots')
+    assert.equal(runtime.getTrackedRootCount(ambiguousSession.id), 0)
+
+    // Duplicate sessionId across 2 workspaces must also fail closed
+    workspaces[0].sessionIds.push('sess-dup-id')
+    workspaces[1].sessionIds.push('sess-dup-id')
+    const dupIdSession = { id: 'sess-dup-id', header: { cwd: canonShared } }
+    assert.equal(runtime.resolveWorkspaceIdForSession(dupIdSession), null)
+    runtime.syncSession(dupIdSession)
+    assert.equal(registered.length, 0, 'duplicate sessionId membership must fail closed and mount 0 roots')
+
+    // Unique membership in exactly 1 workspace still resolves cleanly!
+    workspaces[0].sessionIds.push('sess-unique-1')
+    const uniqueSession = { id: 'sess-unique-1', header: { cwd: canonShared } }
+    assert.equal(runtime.resolveWorkspaceIdForSession(uniqueSession), 'ws-dup-1')
+    runtime.syncSession(uniqueSession)
+    assert.equal(registered.length, 1)
+    assert.equal(registered[0].sessionId, 'sess-unique-1')
+
+    runtime.dispose()
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

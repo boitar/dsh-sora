@@ -2932,6 +2932,7 @@ async function run() {
             patched_raw = target_js.read_text(encoding="utf-8")
             self.assertEqual(patched_raw.count(bc._M4_AUTO_APPROVE_MARKER), 1)
             self.assertIn("additionalWritableRoots", patched_raw)
+            self.assertIn("__dshSoraIsSafeAdditionalRoot", patched_raw)
             self.assertIn("__dshSoraEffectiveTrustedWriteRoots", patched_raw)
             self.assertIn("markAutoPrecheckPassed", patched_raw)
             self.assertIn("sessionMemory: false", patched_raw)
@@ -2941,9 +2942,9 @@ async function run() {
             with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
                 bc.patch_auto_approve_session_memory_off(pkg_dir)
 
-            # 4. Partial patch missing additionalWritableRoots -> raises RuntimeError
+            # 4. Partial patch missing __dshSoraIsSafeAdditionalRoot -> raises RuntimeError
             target_js.write_text(
-                f"{bc._M4_AUTO_APPROVE_MARKER}\n// sessionMemory: false markAutoPrecheckPassed\n",
+                f"{bc._M4_AUTO_APPROVE_MARKER}\n// sessionMemory: false markAutoPrecheckPassed additionalWritableRoots __dshSoraEffectiveTrustedWriteRoots\n",
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
