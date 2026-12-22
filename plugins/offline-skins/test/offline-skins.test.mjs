@@ -24,6 +24,7 @@ import {
   OLED_FLOOR_TOKENS,
   OfflineSkinsStateStore,
   QUICK_ACCENT_PRESETS,
+  READING_WIDTH_OPTIONS,
   REMOVED_LEGACY_IMAGE_SKINS,
   STATE_FILENAME,
   apply as applyHost,
@@ -60,9 +61,13 @@ import {
   MOTION_SETTING_ORDER,
   MOTION_STORAGE_KEY,
   OFFLINE_SKINS_MESSAGES,
+  READING_WIDTH_EVENT_NAME,
+  READING_WIDTH_STORAGE_KEY,
   SETTINGS_SECTION_ID,
   SHELL_STYLE_ELEMENT_ID,
   STORAGE_KEY_V2,
+  TABLE_EXPAND_CSS,
+  TABLE_EXPAND_WIRED_ATTR,
   THEME_STYLE_ELEMENT_ID,
   UI_CSS,
   __resetOfflineSkinsSyncStateForTest,
@@ -71,21 +76,26 @@ import {
   applyCustomBackgroundToDocument,
   applyCustomPalette,
   applyMotionPreferenceToDocument,
+  applyReadingWidthToDocument,
   findMatchingBuiltinTheme,
   isActivePaletteResolved,
   normalizeContextMeterMode,
   normalizeMotionPreference,
+  normalizeReadingWidth,
   readActiveBrandName,
   readContextMeterMode,
   readMotionPreference,
+  readReadingWidthPreference,
   readStoredAppearance,
   resolveActiveCorePalette,
   resolveRenderablePaletteTokens,
   sameCorePalette,
   subscribeContextMeterMode,
   subscribeMotionPreference,
+  subscribeReadingWidthPreference,
   writeContextMeterMode,
   writeMotionPreference,
+  writeReadingWidthPreference,
 } from '../src/client/index.ts'
 
 function createMockDocument() {
@@ -2522,6 +2532,16 @@ describe('Interface motion (data-motion="off") preference, first-frame sync, hos
       const wcagRows = findNodes(tree2, (n) => Boolean(n.props?.['data-wcag-row']))
       assert.equal(wcagRows.length, 5)
 
+      // 3-tier reading width switch in Appearance page
+      const readingWidthRow = findNodes(tree2, (n) => n.props?.['data-reading-width-setting'] === 'true')[0]
+      assert.ok(readingWidthRow, 'Appearance page must render Conversation Reading Width 3-way selector')
+      const rwBtns = findNodes(readingWidthRow, (n) => Boolean(n.props?.['data-reading-width-option']))
+      assert.deepEqual(
+        rwBtns.map((b) => b.props['data-reading-width-option']),
+        ['standard', 'wide', 'full'],
+      )
+      assert.equal(rwBtns[0].props['aria-checked'], 'true')
+
       // Invalid hex shows red-border data-invalid="true", disables Save, and does not mutate draftPalette (I4)
       const bgHexInput = findNodes(tree2, (n) => n.props?.['data-hex-input'] === 'bg')[0]
       const bgPickerBefore = findNodes(tree2, (n) => n.props?.['data-color-picker'] === 'bg')[0].props.value
@@ -3058,5 +3078,193 @@ describe('Milestone 1 Codex review remediation regressions (B1-B3, I1-I9)', () =
         .bg,
       '#141a1e',
     )
+  })
+})
+
+describe('v0.2.6 readingWidth persistence, wide-table breakout CSS, and table-expand module contracts', () => {
+  it('persists readingWidth via Host GET/PUT/PATCH, rejects invalid values, and preserves legacy files without readingWidth', async () => {
+    assert.deepEqual(READING_WIDTH_OPTIONS, ['standard', 'wide', 'full'])
+
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-reading-width-'))
+    let server = null
+    try {
+      // Seed legacy v2 state file WITHOUT readingWidth field + legacy 0.45 bg opacity
+      await writeFile(
+        join(dir, STATE_FILENAME),
+        JSON.stringify({
+          version: 2,
+          activeThemeId: 'nord',
+          customPalette: null,
+          background: {
+            fileName: 'custom-bg-1122334455667788.png',
+            mimeType: 'image/png',
+            revision: '1122334455667788',
+            opacity: 0.45,
+            blurPx: 0,
+            surfaceOpacity: 0.88,
+          },
+          motion: 'off',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }),
+      )
+
+      const routes = new Map()
+      const { store } = applyHost(
+        {
+          webServer: {
+            register(route) {
+              routes.set(route.path, route.handler)
+              return () => {}
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        { dshHome: dir },
+      )
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const base = `http://127.0.0.1:${server.address().port}`
+
+      // Legacy file without readingWidth automatically falls back to 'standard'
+      const initial = await (await fetch(`${base}${API_STATE_PATH}`)).json()
+      assert.equal(initial.readingWidth, 'standard')
+      assert.equal(initial.activeThemeId, 'nord')
+      assert.equal(initial.motion, 'off')
+      assert.equal(initial.background?.opacity, 0.45)
+
+      // Reject invalid readingWidth values with 400
+      for (const bad of ['ultra', '760px', 1040, true, '']) {
+        const badRes = await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ readingWidth: bad }),
+        })
+        assert.equal(badRes.status, 400, `expected 400 for invalid readingWidth=${JSON.stringify(bad)}`)
+      }
+
+      // Partial incremental PUT `{ readingWidth: 'wide' }` preserves activeThemeId, motion, and legacy 0.45 bg opacity
+      const wideRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ readingWidth: 'wide' }),
+      })
+      assert.equal(wideRes.status, 200)
+      const afterWide = await wideRes.json()
+      assert.equal(afterWide.readingWidth, 'wide')
+      assert.equal(afterWide.activeThemeId, 'nord')
+      assert.equal(afterWide.motion, 'off')
+      assert.equal(afterWide.background?.opacity, 0.45)
+
+      // Subsequent theme PUT omitting readingWidth preserves persisted 'wide'
+      const themeRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ activeThemeId: 'light-default' }),
+      })
+      assert.equal(themeRes.status, 200)
+      const afterTheme = await themeRes.json()
+      assert.equal(afterTheme.activeThemeId, 'light-default')
+      assert.equal(afterTheme.readingWidth, 'wide')
+
+      // Partial PATCH to 'full' persists cleanly on disk
+      const fullRes = await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ readingWidth: 'full' }),
+      })
+      assert.equal(fullRes.status, 200)
+      assert.equal((await store.getState()).readingWidth, 'full')
+    } finally {
+      if (server) await new Promise((r) => server.close(r))
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('normalizes, persists, broadcasts, applies html[data-reading-width], and validates wide-table & modal CSS contracts', () => {
+    assert.equal(normalizeReadingWidth('standard'), 'standard')
+    assert.equal(normalizeReadingWidth('wide'), 'wide')
+    assert.equal(normalizeReadingWidth('full'), 'full')
+    assert.equal(normalizeReadingWidth('bogus'), 'standard')
+    assert.equal(normalizeReadingWidth(null), 'standard')
+
+    const map = new Map()
+    const storage = {
+      getItem: (k) => map.get(k) ?? null,
+      setItem: (k, v) => map.set(k, String(v)),
+    }
+    const listeners = new Map()
+    const fakeWin = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        for (const fn of listeners.get(ev.type) ?? []) fn(ev)
+        return true
+      },
+    }
+
+    assert.equal(readReadingWidthPreference(storage), 'standard')
+    const seen = []
+    const unsub = subscribeReadingWidthPreference((m) => seen.push(m), fakeWin, storage)
+    assert.equal(writeReadingWidthPreference('wide', storage, fakeWin), 'wide')
+    assert.equal(map.get(READING_WIDTH_STORAGE_KEY), 'wide')
+    assert.deepEqual(seen, ['wide'])
+
+    // Cross-tab storage event updates live
+    for (const fn of listeners.get('storage') ?? []) {
+      fn({ key: READING_WIDTH_STORAGE_KEY, newValue: 'full' })
+    }
+    assert.deepEqual(seen, ['wide', 'full'])
+    unsub()
+    assert.equal(listeners.get(READING_WIDTH_EVENT_NAME)?.size ?? 0, 0)
+    assert.equal(listeners.get('storage')?.size ?? 0, 0)
+
+    const doc = createMockDocument()
+    applyReadingWidthToDocument(doc, 'wide')
+    assert.equal(doc.documentElement.getAttribute('data-reading-width'), 'wide')
+    applyReadingWidthToDocument(doc, 'full')
+    assert.equal(doc.documentElement.getAttribute('data-reading-width'), 'full')
+    applyReadingWidthToDocument(doc, 'standard')
+    assert.equal(doc.documentElement.getAttribute('data-reading-width'), 'standard')
+
+    // MINIMAL_SHELL_CSS wide-table & 3-tier reading width contracts
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-table-max-width: 1160px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme][data-reading-width="wide"]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-chat-content-width: 1040px !important'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-table-max-width: 1280px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme][data-reading-width="full"]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-chat-content-width: 100% !important'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-composer-side-clearance: 24px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('overflow-wrap: anywhere'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('white-space: normal'))
+
+    // TABLE_EXPAND_CSS borderless trigger, sticky thead, modal dimensions, & motion=off zero-animation contracts
+    assert.equal(TABLE_EXPAND_WIRED_ATTR, 'data-dsh-table-expand-wired')
+    assert.match(TABLE_EXPAND_CSS, /\.dsh-te-btn\s*\{[^}]*appearance:\s*none;[^}]*border:\s*0;[^}]*background:\s*transparent;/s)
+    assert.ok(TABLE_EXPAND_CSS.includes('width: min(94vw, 1480px)'))
+    assert.ok(TABLE_EXPAND_CSS.includes('max-height: 88vh'))
+    assert.ok(TABLE_EXPAND_CSS.includes('position: sticky'))
+    assert.ok(TABLE_EXPAND_CSS.includes('html[data-motion="off"] .dsh-te-modal'))
+
+    // Bilingual copy verification
+    assert.equal(OFFLINE_SKINS_MESSAGES.zh['readingWidth.standard'], '标准 (760px)')
+    assert.equal(OFFLINE_SKINS_MESSAGES.zh['readingWidth.wide'], '宽屏 (1040px)')
+    assert.equal(OFFLINE_SKINS_MESSAGES.zh['readingWidth.full'], '铺满')
+    assert.equal(OFFLINE_SKINS_MESSAGES.zh['tableExpand.buttonTitle'], '放大查看全表')
+    assert.equal(OFFLINE_SKINS_MESSAGES.en['tableExpand.buttonTitle'], 'Expand table')
   })
 })

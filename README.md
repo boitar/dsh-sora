@@ -1,6 +1,12 @@
-# DSH Sora (`v0.2.5-rc`)
+# DSH Sora (`v0.2.6`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
+
+## Changes in v0.2.6
+
+- **Workspace Project Mode (Mode A) Enhancements (`@dsh-sora/dsh-task-sidebar`)**: Adds default recent-session sorting with multi-criteria sorting (`recent` / `name` / `created`), workspace pinning, one-click expand/collapse all, fail-closed additional workspace folders management with strict `additionalWritableRoots` runtime validation, and clean borderless context-menu triggers across Windows and macOS.
+- **Wide Markdown Table Reading & 3-Tier Reading Width (`@dsh-sora/dsh-offline-skins`)**: Enables natural cell wrapping and readable minimum column widths for Markdown tables, automatically breaks wide tables out past the `760px` reading axis (up to `min(1160px, 100%)` centered, smoothly shrinking with zero sidebar overlap), adds a borderless `⤢` Expand Table modal (sticky headers, sanitized read-only clone, one-click TSV copy, `Esc` focus restoration, `data-motion="off"` safe), and adds a persisted 3-tier **Conversation Reading Width** switcher (`Standard (760px)` / `Wide (1040px)` / `Full`) in **Settings › Appearance**.
+- **Release `v0.2.6` Metadata & Packaging Hygiene**: Upgrades all 6 built-in `@dsh-sora/*` plugins, `@dsh-sora/dsh-deployment-bundle` default version, bilingual About page copy, and macOS `Info.plist` (`0.2.6` / `CFBundleVersion = 20600`) while keeping upstream `dsh-v0.2.2-rc.5` and `Node 24.24.0` locks untouched.
 
 ## Changes in v0.2.5-rc
 

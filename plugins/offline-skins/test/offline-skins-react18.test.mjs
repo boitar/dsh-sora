@@ -404,6 +404,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           const baselineSiblingRenders = {
             FlagshipCards: memoRenderCounts.FlagshipCards,
             ClassicPresetsCollapsible: memoRenderCounts.ClassicPresetsCollapsible,
+            ReadingWidthCard: memoRenderCounts.ReadingWidthCard,
             BackgroundImageCard: memoRenderCounts.BackgroundImageCard,
             LocalThemesSection: memoRenderCounts.LocalThemesSection,
           }
@@ -419,6 +420,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             FlagshipCards: memoRenderCounts.FlagshipCards - baselineSiblingRenders.FlagshipCards,
             ClassicPresetsCollapsible:
               memoRenderCounts.ClassicPresetsCollapsible - baselineSiblingRenders.ClassicPresetsCollapsible,
+            ReadingWidthCard: memoRenderCounts.ReadingWidthCard - baselineSiblingRenders.ReadingWidthCard,
             BackgroundImageCard: memoRenderCounts.BackgroundImageCard - baselineSiblingRenders.BackgroundImageCard,
             LocalThemesSection: memoRenderCounts.LocalThemesSection - baselineSiblingRenders.LocalThemesSection,
           }
@@ -634,7 +636,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.equal(resA.focusPreserved, true, 'I5: color picker must never lose focus while dragging')
         assert.deepEqual(
           resA.siblingDelta,
-          { FlagshipCards: 0, ClassicPresetsCollapsible: 0, BackgroundImageCard: 0, LocalThemesSection: 0 },
+          { FlagshipCards: 0, ClassicPresetsCollapsible: 0, ReadingWidthCard: 0, BackgroundImageCard: 0, LocalThemesSection: 0 },
           'I5: 20 rapid color drags must trigger 0 sibling memo re-renders',
         )
         assert.equal(resA.unreadableSaveDisabled, true, 'B1: unreadable contrast must disable Save in real React UI')
@@ -3095,6 +3097,380 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         )
         assert.equal(resE4.finalHostThemeId, 'local-my')
         await ctxE4.close()
+      }
+
+      // ────────────────────────────────────────────────────────────────────────
+      // Part F (v0.2.6): Wide Markdown table breakout, 3-tier readingWidth UI +
+      // delayed GET race guard, and ⤢ Expand Table Modal in real Chromium (1440×900)
+      // ────────────────────────────────────────────────────────────────────────
+      {
+        const ctxF = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+        const pageF = await ctxF.newPage()
+        await pageF.goto(`${baseUrl}/harness.html`)
+        await pageF.addScriptTag({ content: reactCode })
+        await pageF.addScriptTag({ content: reactDomCode })
+        const wfCssText = await readFile(join(wfDist, 'assets', wfCssFile), 'utf8')
+        await pageF.addStyleTag({ content: wfCssText })
+
+        const resF = await pageF.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          let hostState = {
+            version: 2,
+            activeThemeId: 'dark-default',
+            customPalette: null,
+            background: null,
+            motion: 'standard',
+            readingWidth: 'standard',
+          }
+          let releaseDelayedGet = null
+          let delayedGetHeld = false
+          const rwPutBodies = []
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              if (!delayedGetHeld) {
+                delayedGetHeld = true
+                const stale = JSON.stringify(hostState)
+                await new Promise((resolve) => { releaseDelayedGet = resolve })
+                return new Response(stale, { status: 200, headers: { 'content-type': 'application/json' } })
+              }
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              rwPutBodies.push(body)
+              if (body.readingWidth !== undefined) hostState.readingWidth = body.readingWidth
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const cleanups = []
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+            effect(cb) {
+              const c = cb()
+              if (typeof c === 'function') cleanups.push(c)
+            },
+          })
+
+          // Build realistic 3-pane workbench DOM matching upstream ChatView + MarkdownText classes
+          const shell = document.createElement('div')
+          shell.id = 'v026-workbench'
+          shell.style.cssText = 'display:flex;width:100vw;height:620px;overflow:hidden;'
+          shell.innerHTML = `
+            <aside id="left-sidebar" style="width:240px;flex:none;background:#111;"></aside>
+            <main id="center-pane" style="flex:1 1 auto;min-width:0;display:flex;flex-direction:column;">
+              <div data-conversation-content="" data-conversation-region="chat" class="wSkVaW_body" style="flex:1;min-height:0;display:flex;flex-direction:column;">
+                <div data-conversation-scroll="" class="wSkVaW_scrollBody" style="flex:1;overflow-y:auto;">
+                  <div class="chat_scroll" style="overflow-x:clip;padding:16px 28px;container-type:inline-size;">
+                    <div class="chat_column" data-chat-flow="" style="position:relative;max-width:var(--dsh-chat-content-width);width:100%;margin:0 auto;display:flex;flex-direction:column;">
+                      <div class="hWmORq_body">
+                        <div class="_markdown_13jw0_5">
+                          <p id="prose-para">标准阅读轴段落用于对照宽度基准。</p>
+                          <div id="wrap-3col" class="_tableScroll_13jw0_199 _tableFill_13jw0_252">
+                            <table id="tbl-3col">
+                              <thead><tr><th>模块</th><th>文件路径</th><th>变更与验证说明</th></tr></thead>
+                              <tbody>
+                                <tr>
+                                  <td>宽表格</td>
+                                  <td><code>plugins/offline-skins/src/client/table-expand.ts</code></td>
+                                  <td>标准模式下宽表格突破 760px 阅读轴向外居中扩展至 min(1160px, 100%)，完整展示长字段说明并自然换行，绝不溢出中栏或遮挡侧栏，同时支持一键放大查看与复制 TSV。<a href="javascript:alert(1)">bad</a><a href="https://example.org/docs">docs</a><script>window.__XSS_RAN__=true;</script></td>
+                                </tr>
+                                <tr>
+                                  <td>阅读宽度</td>
+                                  <td><code>plugins/offline-skins/src/themes.ts</code></td>
+                                  <td>外观设置新增标准 (760px) / 宽屏 (1040px) / 铺满三档实时切换，兼容 10 套明暗主题与零动画模式。</td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </div>
+                          <div id="wrap-narrow" class="_tableScroll_13jw0_199 _tableFill_13jw0_252">
+                            <table id="tbl-narrow">
+                              <thead><tr><th>键</th><th>值</th></tr></thead>
+                              <tbody><tr><td>port</td><td>8080</td></tr></tbody>
+                            </table>
+                          </div>
+                          <div id="wrap-12col" class="_tableScroll_13jw0_199 md-table-wide" tabindex="0">
+                            <table id="tbl-12col">
+                              <thead><tr>${Array.from({ length: 12 }, (_, i) => `<th>列${i + 1}</th>`).join('')}</tr></thead>
+                              <tbody><tr>${Array.from({ length: 12 }, (_, i) => `<td>单元格内容_${i + 1}_较长文本字段</td>`).join('')}</tr></tbody>
+                            </table>
+                          </div>
+                        </div>
+                        <div class="_markdown_13jw0_5 _compact_13jw0_331">
+                          <div id="wrap-compact" class="_tableScroll_13jw0_199 _tableFill_13jw0_252">
+                            <table id="tbl-compact"><thead><tr><th>K</th><th>V</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </main>
+            <aside id="right-sidebar" style="width:0px;flex:none;background:#111;"></aside>
+          `
+          document.body.prepend(shell)
+          // Inject malicious onclick attribute on a td to verify sanitizer strips event handlers
+          document.querySelector('#tbl-3col tbody td').setAttribute('onclick', 'window.__ONCLICK_RAN__=true')
+
+          const waitFor = async (pred, label, timeoutMs = 2500) => {
+            const start = performance.now()
+            while (performance.now() - start < timeoutMs) {
+              if (pred()) return
+              await new Promise((r) => setTimeout(r, 15))
+            }
+            throw new Error(`Timed out waiting for: ${label}`)
+          }
+          const nextFrame = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+
+          // Wait for MutationObserver to wire conversation tables (and skip compact table)
+          await waitFor(
+            () =>
+              document.getElementById('wrap-3col')?.getAttribute('data-dsh-table-expand-wired') === 'true' &&
+              document.getElementById('wrap-12col')?.getAttribute('data-dsh-table-expand-wired') === 'true',
+            'Part F table-expand wired',
+          )
+          await nextFrame()
+
+          const measureLayout = () => {
+            const centerRect = document.getElementById('center-pane').getBoundingClientRect()
+            const leftRect = document.getElementById('left-sidebar').getBoundingClientRect()
+            const rightRect = document.getElementById('right-sidebar').getBoundingClientRect()
+            const proseRect = document.getElementById('prose-para').getBoundingClientRect()
+            const wrap3 = document.getElementById('wrap-3col')
+            const tbl3 = document.getElementById('tbl-3col')
+            const wrap3Rect = wrap3.getBoundingClientRect()
+            const tbl3Rect = tbl3.getBoundingClientRect()
+            const tblNarrowRect = document.getElementById('tbl-narrow').getBoundingClientRect()
+            const wrap12 = document.getElementById('wrap-12col')
+            const wrap12Rect = wrap12.getBoundingClientRect()
+            return {
+              readingWidthAttr: document.documentElement.getAttribute('data-reading-width'),
+              proseWidth: Math.round(proseRect.width),
+              tbl3Width: Math.round(tbl3Rect.width),
+              wrap3Width: Math.round(wrap3Rect.width),
+              wrap3ScrollOverflow: wrap3.scrollWidth - wrap3.clientWidth,
+              tbl3WithinCenter: tbl3Rect.left >= centerRect.left - 1 && tbl3Rect.right <= centerRect.right + 1,
+              tbl3OverlapsLeft: tbl3Rect.left < leftRect.right - 1,
+              tbl3OverlapsRight: rightRect.width > 0 && tbl3Rect.right > rightRect.left + 1,
+              tblNarrowWidth: Math.round(tblNarrowRect.width),
+              wrap12WithinCenter: wrap12Rect.left >= centerRect.left - 1 && wrap12Rect.right <= centerRect.right + 1,
+              wrap12HasInternalScroll: wrap12.scrollWidth > wrap12.clientWidth,
+              docOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            }
+          }
+
+          const stdMetrics = measureLayout()
+
+          // Simulate opening 360px right sidebar in standard mode -> wide table must shrink smoothly with zero overlap
+          document.getElementById('right-sidebar').style.width = '360px'
+          await nextFrame()
+          const rightOpenMetrics = measureLayout()
+          document.getElementById('right-sidebar').style.width = '0px'
+          await nextFrame()
+
+          // Test ⤢ button geometry, modal open, sanitizer, sticky thead, Copy TSV, motion=off, Esc close & focus restore
+          const expandBtn = document.querySelector('#wrap-3col [data-dsh-table-expand-btn="true"]')
+          const btnStyle = getComputedStyle(expandBtn)
+          const btnBorderless = btnStyle.borderTopWidth === '0px' && btnStyle.backgroundColor === 'rgba(0, 0, 0, 0)'
+          const compactWired = document.getElementById('wrap-compact').getAttribute('data-dsh-table-expand-wired')
+
+          let copiedTsv = ''
+          Object.defineProperty(navigator, 'clipboard', {
+            configurable: true,
+            value: {
+              async writeText(txt) {
+                copiedTsv = txt
+              },
+            },
+          })
+
+          expandBtn.focus()
+          expandBtn.click()
+          await waitFor(() => Boolean(document.querySelector('[data-dsh-table-modal="true"]')), 'Part F modal open')
+          const modal = document.querySelector('[data-dsh-table-modal="true"]')
+          const modalDims = modal.querySelector('[data-dsh-table-modal-dims="true"]')?.textContent ?? ''
+          const modalTh = modal.querySelector('thead th')
+          const modalTd = modal.querySelector('tbody td')
+          const modalHasScript = Boolean(modal.querySelector('script'))
+          const modalHasOnclick = Boolean(modal.querySelector('[onclick]'))
+          const modalBadLinkHref = modal.querySelector('a')?.getAttribute('href') ?? null
+          const modalGoodLink = Array.from(modal.querySelectorAll('a')).find((a) => a.getAttribute('href')?.startsWith('https://'))
+          const modalCheck = {
+            dims: modalDims,
+            width: Math.round(modal.getBoundingClientRect().width),
+            thPosition: getComputedStyle(modalTh).position,
+            thTop: getComputedStyle(modalTh).top,
+            tdUserSelect: getComputedStyle(modalTd).userSelect,
+            hasScript: modalHasScript,
+            hasOnclick: modalHasOnclick,
+            badLinkHref: modalBadLinkHref,
+            goodLinkHref: modalGoodLink?.getAttribute('href') ?? null,
+            goodLinkRel: modalGoodLink?.getAttribute('rel') ?? null,
+            xssRan: Boolean(window.__XSS_RAN__),
+          }
+
+          // Click Copy TSV
+          modal.querySelector('[data-dsh-table-copy-tsv="true"]').click()
+          await waitFor(
+            () => modal.querySelector('[data-dsh-table-copy-tsv="true"]')?.getAttribute('data-copied') === 'true',
+            'Part F TSV copied',
+          )
+
+          // Verify data-motion="off" forces 0s transitions / none animation on modal
+          document.documentElement.setAttribute('data-motion', 'off')
+          const modalMotionOff = {
+            anim: getComputedStyle(modal).animationName,
+            trans: getComputedStyle(modal).transitionDuration,
+          }
+          document.documentElement.removeAttribute('data-motion')
+
+          // Press Escape -> closes modal and restores focus to trigger button
+          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+          await waitFor(() => !document.querySelector('[data-dsh-table-modal="true"]'), 'Part F modal Esc close')
+          const focusRestoredAfterEsc = document.activeElement === expandBtn
+
+          // Open again and click backdrop -> closes cleanly
+          expandBtn.click()
+          await waitFor(() => Boolean(document.querySelector('[data-dsh-table-modal-backdrop="true"]')), 'Part F modal reopen')
+          const backdrop = document.querySelector('[data-dsh-table-modal-backdrop="true"]')
+          backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+          await waitFor(() => !document.querySelector('[data-dsh-table-modal="true"]'), 'Part F modal backdrop close')
+
+          // Mount AppearanceSettingsSection & test 3-way readingWidth switching + delayed startup GET race guard!
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          root.render(window.React.createElement(AppearanceSection))
+          await waitFor(
+            () => Boolean(document.querySelector('[data-reading-width-option="wide"]')) && typeof releaseDelayedGet === 'function',
+            'Part F Appearance readingWidth mounted',
+          )
+
+          // Switch to wide (while startup GET carrying 'standard' is still parked!)
+          document.querySelector('[data-reading-width-option="wide"]').click()
+          await waitFor(() => hostState.readingWidth === 'wide', 'Part F readingWidth wide persisted')
+          await nextFrame()
+          const wideMetrics = measureLayout()
+
+          // Switch to full
+          document.querySelector('[data-reading-width-option="full"]').click()
+          await waitFor(() => hostState.readingWidth === 'full', 'Part F readingWidth full persisted')
+          await nextFrame()
+          const fullMetrics = measureLayout()
+
+          // Release delayed stale startup GET (carrying readingWidth='standard') -> MUST NOT revert 'full'!
+          releaseDelayedGet()
+          await nextFrame()
+          await new Promise((r) => setTimeout(r, 40))
+          const attrAfterStaleGet = document.documentElement.getAttribute('data-reading-width')
+          const storedAfterStaleGet = localStorage.getItem('dsh-sora:reading-width:v1')
+
+          // Cleanly teardown observer & React root
+          root.unmount()
+          for (const c of cleanups) c()
+          const remainingWiredAfterDispose = document.querySelectorAll('[data-dsh-table-expand-wired="true"]').length
+          const remainingBarsAfterDispose = document.querySelectorAll('[data-dsh-table-expand-bar="true"]').length
+
+          return {
+            stdMetrics,
+            rightOpenMetrics,
+            btnBorderless,
+            compactWired,
+            modalCheck,
+            copiedTsv,
+            modalMotionOff,
+            focusRestoredAfterEsc,
+            wideMetrics,
+            fullMetrics,
+            rwPutBodies,
+            attrAfterStaleGet,
+            storedAfterStaleGet,
+            remainingWiredAfterDispose,
+            remainingBarsAfterDispose,
+          }
+        }, clientBundleCode)
+
+        // Standard mode assertions
+        assert.equal(resF.stdMetrics.readingWidthAttr, 'standard')
+        assert.equal(resF.stdMetrics.proseWidth, 760, 'Standard mode prose stays at 760px')
+        assert.ok(
+          resF.stdMetrics.tbl3Width > 900 && resF.stdMetrics.tbl3Width <= 1160,
+          `Standard mode 3-col long table should break out past 760px up to 1160px (got ${resF.stdMetrics.tbl3Width}px)`,
+        )
+        assert.equal(resF.stdMetrics.wrap3ScrollOverflow, 0, '3-col long table should render with 0 horizontal truncation')
+        assert.equal(resF.stdMetrics.tbl3WithinCenter, true, '3-col table must remain strictly within middle column')
+        assert.equal(resF.stdMetrics.tbl3OverlapsLeft, false, '3-col table must never overlap left sidebar')
+        assert.equal(resF.stdMetrics.tblNarrowWidth, 760, 'Narrow 2-col table stays aligned to 760px prose axis')
+        assert.equal(resF.stdMetrics.wrap12WithinCenter, true, '12-col table wrapper stays inside middle column')
+        assert.equal(resF.stdMetrics.wrap12HasInternalScroll, true, '12-col ultra-wide table keeps clean internal horizontal scroll')
+        assert.equal(resF.stdMetrics.docOverflowX, 0, 'Zero whole-page horizontal scrollbar')
+
+        // Right sidebar open (360px) shrinks smoothly with zero overlap
+        assert.equal(resF.rightOpenMetrics.tbl3WithinCenter, true, 'With rightbar open, table stays strictly inside middle column')
+        assert.equal(resF.rightOpenMetrics.tbl3OverlapsRight, false, 'With rightbar open, table must never overlap rightbar')
+        assert.ok(resF.rightOpenMetrics.tbl3Width < resF.stdMetrics.tbl3Width, 'Table shrinks smoothly when rightbar opens')
+
+        // Wide & Full modes
+        assert.equal(resF.wideMetrics.readingWidthAttr, 'wide')
+        assert.equal(resF.wideMetrics.proseWidth, 1040, 'Wide mode prose widens to 1040px')
+        assert.equal(resF.fullMetrics.readingWidthAttr, 'full')
+        assert.ok(resF.fullMetrics.proseWidth > 1080, `Full mode prose fills workspace width (got ${resF.fullMetrics.proseWidth}px)`)
+
+        // Delayed GET race guard
+        assert.deepEqual(resF.rwPutBodies, [{ readingWidth: 'wide' }, { readingWidth: 'full' }])
+        assert.equal(resF.attrAfterStaleGet, 'full', 'Delayed stale GET must not revert newer readingWidth="full"')
+        assert.equal(resF.storedAfterStaleGet, 'full')
+
+        // ⤢ button & modal contracts
+        assert.equal(resF.btnBorderless, true, '⤢ button must be borderless with transparent background')
+        assert.equal(resF.compactWired, null, 'Compact tables must not be wired with expand modal button')
+        assert.equal(resF.modalCheck.dims, '2 行 × 3 列')
+        assert.ok(resF.modalCheck.width > 900 && resF.modalCheck.width <= 1480)
+        assert.equal(resF.modalCheck.thPosition, 'sticky')
+        assert.equal(resF.modalCheck.thTop, '0px')
+        assert.equal(resF.modalCheck.tdUserSelect, 'text')
+        assert.equal(resF.modalCheck.hasScript, false, 'Modal sanitizer must strip <script>')
+        assert.equal(resF.modalCheck.hasOnclick, false, 'Modal sanitizer must strip onclick attributes')
+        assert.equal(resF.modalCheck.badLinkHref, null, 'Modal sanitizer must strip javascript: href')
+        assert.equal(resF.modalCheck.goodLinkHref, 'https://example.org/docs')
+        assert.equal(resF.modalCheck.goodLinkRel, 'noopener noreferrer')
+        assert.equal(resF.modalCheck.xssRan, false)
+        assert.ok(resF.copiedTsv.startsWith('模块\t文件路径\t变更与验证说明\n宽表格\tplugins/offline-skins/src/client/table-expand.ts\t'))
+        assert.equal(resF.modalMotionOff.anim, 'none')
+        assert.equal(resF.modalMotionOff.trans, '0s')
+        assert.equal(resF.focusRestoredAfterEsc, true, 'Escape must restore focus to trigger button')
+        assert.equal(resF.remainingWiredAfterDispose, 0, 'dispose() must clean up wired markers')
+        assert.equal(resF.remainingBarsAfterDispose, 0, 'dispose() must clean up injected expand buttons')
+
+        await ctxF.close()
       }
     } finally {
       if (browser) await browser.close()

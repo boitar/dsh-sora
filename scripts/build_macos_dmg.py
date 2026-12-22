@@ -47,12 +47,12 @@ def normalize_apple_bundle_versions(
     build_version: str | None = None,
 ) -> tuple[str, str, str]:
     """
-    Split a product release version (e.g. ``"0.2.5-rc"`` or ``"0.2.5"``) into:
-      1. ``release_version``: display/release version string (e.g. ``"0.2.5-rc"``)
-      2. ``short_version``: Apple-compliant numeric ``CFBundleShortVersionString`` (``"0.2.5"``)
+    Split a product release version (e.g. ``"0.2.6"`` or ``"0.2.6-rc"``) into:
+      1. ``release_version``: display/release version string (e.g. ``"0.2.6"``)
+      2. ``short_version``: Apple-compliant numeric ``CFBundleShortVersionString`` (``"0.2.6"``)
       3. ``bundle_version``: strictly numeric ``CFBundleVersion`` build number
-         (e.g. ``"20500"`` for ``0.2.5-rc``, ``"20501"`` for ``0.2.5-rc.1``,
-         ``"20599"`` for final ``0.2.5``) unless explicitly overridden.
+         (e.g. ``"20600"`` for final ``0.2.6``, ``"20501"`` for ``0.2.6-rc``,
+         ``"20503"`` for ``0.2.6-rc.2``) unless explicitly overridden.
     """
     release = version.strip()
     match = _SEMVER_RE.fullmatch(release)
@@ -68,12 +68,13 @@ def normalize_apple_bundle_versions(
             raise ValueError(f"CFBundleVersion must be 1-3 period-separated integers: {build_version!r}")
         return release, short_version, cleaned_build
 
+    base_build = major * 1_000_000 + minor * 10_000 + patch * 100
     if prerelease is None:
-        rc_offset = 99
+        numeric_build = str(base_build)
     else:
         rc_match = re.search(r"(\d+)$", prerelease)
         rc_offset = min(98, int(rc_match.group(1))) if rc_match else 0
-    numeric_build = str(major * 1_000_000 + minor * 10_000 + patch * 100 + rc_offset)
+        numeric_build = str(max(1, base_build - 99 + rc_offset))
     return release, short_version, numeric_build
 
 
@@ -82,7 +83,7 @@ def render_info_plist(
     app_name: str,
     app_id: str,
     executable_name: str,
-    version: str = "0.2.5-rc",
+    version: str = "0.2.6",
     build_version: str | None = None,
 ) -> bytes:
     release_version, short_version, bundle_version = normalize_apple_bundle_versions(
