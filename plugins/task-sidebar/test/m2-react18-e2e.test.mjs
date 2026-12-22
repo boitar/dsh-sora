@@ -37,14 +37,25 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises'
 import http from 'node:http'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { describe, it } from 'node:test'
 
 import { BUILTIN_THEMES, renderAllBuiltinThemesCss } from '../../offline-skins/src/index.ts'
+import {
+  API_STATE_PATH,
+  API_WORKSPACE_ADDITIONAL_DIRS_PATH,
+  TaskSidebarStateStore,
+  WorkspaceAdditionalDirsRuntime,
+  WorkspaceAdditionalDirsStore,
+  createTaskSidebarStateHandler,
+  createWorkspaceAdditionalDirsHandler,
+  readBoundedJsonBody,
+  resolveDefaultWorkspaceId,
+} from '../src/index.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = resolve(__dirname, '..', '..', '..')
@@ -2179,6 +2190,602 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
     } finally {
       if (browser) await browser.close()
       if (server) await new Promise((r) => server.close(r))
+      await rm(fixture.tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('verifies all 6 Mode A workspace enhancements + real contextMenu ellipsis zero-border computed styles end-to-end in Chromium', async () => {
+    const fixture = prepareRealUpstreamM2Fixture()
+    const tempRoot = await mkdtemp(join(tmpdir(), 'dsh-sora-mode-a-e2e-'))
+    const dshHome = join(tempRoot, 'dsh-home')
+    const wsDefaultDir = join(tempRoot, 'default-workspace')
+    const wsAlphaDir = join(tempRoot, 'alpha-proj')
+    const wsBetaDir = join(tempRoot, 'beta-proj')
+    const wsGammaDir = join(tempRoot, 'gamma-proj')
+    const extraPickedDir = join(tempRoot, 'extra-picked')
+    const extraManualDir = join(tempRoot, 'extra-manual')
+    for (const d of [dshHome, wsDefaultDir, wsAlphaDir, wsBetaDir, wsGammaDir, extraPickedDir, extraManualDir]) {
+      await mkdir(d, { recursive: true })
+    }
+    const canonDefault = await realpath(wsDefaultDir)
+    const canonAlpha = await realpath(wsAlphaDir)
+    const canonBeta = await realpath(wsBetaDir)
+    const canonGamma = await realpath(wsGammaDir)
+    const canonExtraPicked = await realpath(extraPickedDir)
+    const canonExtraManual = await realpath(extraManualDir)
+
+    const { chromium } = await import(pathToFileURL(PW_ENTRY).href)
+
+    const assetsDir = join(fixture.webFrontendDist, 'assets')
+    const assetFiles = await readdir(assetsDir)
+    const frontendEntry = assetFiles.find((f) => f.startsWith('index-') && f.endsWith('.js'))
+    const vendorCss = assetFiles.find((f) => f.startsWith('vendor-') && f.endsWith('.css'))
+    const frontendCss = assetFiles.find((f) => f.startsWith('index-') && f.endsWith('.css'))
+    assert.ok(frontendEntry && vendorCss && frontendCss, 'Expected dsh-web-frontend dist assets')
+
+    const staticFiles = new Map([
+      ['/bundles/renderer.js', await readFile(fixture.rendererClientJs, 'utf8')],
+      ['/bundles/context-menu.js', await readFile(fixture.contextMenuClientJs, 'utf8')],
+      ['/bundles/layout.js', await readFile(fixture.layoutClientJs, 'utf8')],
+      ['/bundles/sidebar.js', await readFile(fixture.sidebarClientJs, 'utf8')],
+      ['/bundles/task-sidebar.js', await readFile(fixture.taskSidebarBundle, 'utf8')],
+    ])
+    for (const f of assetFiles) {
+      if (f.endsWith('.js') || f.endsWith('.css')) {
+        staticFiles.set('/assets/' + f, await readFile(join(assetsDir, f), 'utf8'))
+      }
+    }
+
+    const ownerConn = { admit: () => ({ peer: { principal: { kind: 'owner' } } }) }
+    const registryWorkspaces = [
+      { id: 'ws-alpha', path: canonAlpha, title: 'Alpha', sessionIds: ['s-a1'] },
+      { id: 'ws-gamma', path: canonGamma, title: 'Gamma', sessionIds: [] },
+      { id: 'ws-default', path: canonDefault, title: 'Default Workspace', sessionIds: ['s-d1'] },
+      { id: 'ws-beta', path: canonBeta, title: 'Beta', sessionIds: ['s-b1'] },
+    ]
+    const hostRegistry = {
+      state: { defaultWorkspaceId: 'ws-default' },
+      get: (id) => registryWorkspaces.find((w) => w.id === id),
+      list: () => registryWorkspaces,
+    }
+    const stateStore = new TaskSidebarStateStore(dshHome, 'workspace')
+    const additionalDirsStore = new WorkspaceAdditionalDirsStore(dshHome)
+    const additionalDirsRuntime = new WorkspaceAdditionalDirsRuntime(additionalDirsStore, {
+      getSessions: () => ({ list: () => [] }),
+      getWorkspaceRegistry: () => hostRegistry,
+      getSandboxPolicy: () => undefined,
+      getSessionGrants: () => undefined,
+    })
+
+    const stateHandler = createTaskSidebarStateHandler(stateStore, () => ownerConn, {
+      getDefaultWorkspaceId: () => resolveDefaultWorkspaceId(hostRegistry),
+    })
+    const additionalDirsHandler = createWorkspaceAdditionalDirsHandler({
+      store: additionalDirsStore,
+      runtime: additionalDirsRuntime,
+      checkOwnerAdmission: () => null,
+      readBoundedJsonBody,
+      getWorkspaceRegistry: () => hostRegistry,
+    })
+
+    const bridgeCsrf = 'mode-a-e2e-csrf-token'
+    let bridgePickCalls = 0
+
+    let server
+    let browser
+    try {
+      server = http.createServer(async (req, res) => {
+        const url = new URL(req.url || '/', 'http://127.0.0.1')
+        if (url.pathname === '/') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+          res.end(`<!doctype html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <link rel="stylesheet" href="/assets/${vendorCss}" />
+  <link rel="stylesheet" href="/assets/${frontendCss}" />
+  <style>html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }</style>
+  <script>
+    window.__DSH_BOOT__ = { plugins: [] };
+    window.__DSH_STATIC_PROMISE__ = new Promise((resolve) => {
+      window.__resolveStaticModules = resolve;
+    });
+    window.__DSH_LOADED_MODULES__ = {};
+    window.__dshRequire = function(id) {
+      if (window.__DSH_STATIC__ && Object.prototype.hasOwnProperty.call(window.__DSH_STATIC__, id)) {
+        return window.__DSH_STATIC__[id];
+      }
+      if (Object.prototype.hasOwnProperty.call(window.__DSH_LOADED_MODULES__, id)) {
+        return window.__DSH_LOADED_MODULES__[id];
+      }
+      throw new Error('Unexpected module require: ' + id);
+    };
+    window.__ModuleLoader__ = {
+      create(opts) {
+        window.__DSH_STATIC__ = opts.staticModules;
+        window.__resolveStaticModules(opts.staticModules);
+        return {
+          manifest: { plugins: [] },
+          prefetch: () => Promise.resolve(),
+          entries: { start: () => Promise.resolve() },
+          importError: () => undefined,
+        };
+      },
+      load(mod) {
+        const exp = mod.factory(window.__dshRequire);
+        window.__DSH_LOADED_MODULES__[mod.id] = exp;
+      },
+    };
+  </script>
+  <script type="module" src="/assets/${frontendEntry}"></script>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>`)
+          return
+        }
+        if (staticFiles.has(url.pathname)) {
+          const isCss = url.pathname.endsWith('.css')
+          res.writeHead(200, {
+            'content-type': isCss ? 'text/css; charset=utf-8' : 'application/javascript; charset=utf-8',
+          })
+          res.end(staticFiles.get(url.pathname))
+          return
+        }
+        if (url.pathname === API_STATE_PATH) {
+          await stateHandler(req, res)
+          return
+        }
+        if (url.pathname === API_WORKSPACE_ADDITIONAL_DIRS_PATH) {
+          await additionalDirsHandler(req, res)
+          return
+        }
+        if (url.pathname === '/__dsh_sora/api/bridge-config') {
+          if (req.headers['x-dsh-sora-bridge'] !== '1') {
+            res.writeHead(403, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false }))
+            return
+          }
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            ok: true,
+            csrfToken: bridgeCsrf,
+            capabilities: { pickDirectory: true, pickFile: false },
+          }))
+          return
+        }
+        if (url.pathname === '/__dsh_sora/api/pick-directory') {
+          if (
+            req.headers['x-dsh-sora-bridge'] !== '1'
+            || req.headers['x-dsh-sora-csrf'] !== bridgeCsrf
+          ) {
+            res.writeHead(403, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'Missing bridge CSRF' }))
+            return
+          }
+          bridgePickCalls += 1
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true, canceled: false, path: extraPickedDir }))
+          return
+        }
+        res.writeHead(404)
+        res.end('not found')
+      })
+
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const { port } = server.address()
+      const baseUrl = `http://127.0.0.1:${port}`
+
+      browser = await chromium.launch({ headless: true })
+      const context = await browser.newContext({ viewport: { width: 1280, height: 840 } })
+      const page = await context.newPage()
+      page.setDefaultTimeout(10_000)
+      const pageErrors = []
+      page.on('pageerror', (err) => pageErrors.push(err.message))
+
+      await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
+      await page.waitForFunction(() => Boolean(window.__DSH_STATIC__))
+
+      for (const u of [
+        '/bundles/renderer.js',
+        '/bundles/context-menu.js',
+        '/bundles/layout.js',
+        '/bundles/sidebar.js',
+        '/bundles/task-sidebar.js',
+      ]) {
+        await page.addScriptTag({ url: `${baseUrl}${u}` })
+      }
+
+      const now = Date.now()
+      await page.evaluate(async ({ paths, nowTs }) => {
+        const req = window.__dshRequire
+        const React = req('react')
+        const { Context } = req('@deepseek-ai/cordis')
+        const { createSnapshotStore } = req('@deepseek-ai/dsh-client-store')
+
+        const M = window.__DSH_LOADED_MODULES__
+        const ctx = new Context()
+        const dicts = new Map()
+        const localeListeners = new Set()
+        let localeRev = 0
+        const localeService = {
+          getSnapshot: () => ({ active: 'zh', locale: 'zh', revision: localeRev }),
+          current: () => 'zh',
+          locale: 'zh',
+          subscribe(fn) {
+            localeListeners.add(fn)
+            return () => localeListeners.delete(fn)
+          },
+          register(ns, langOrDicts, maybeDict) {
+            if (!dicts.has(ns)) dicts.set(ns, { zh: {}, en: {} })
+            const bucket = dicts.get(ns)
+            if (typeof langOrDicts === 'string' && maybeDict) {
+              Object.assign(bucket[langOrDicts] ?? (bucket[langOrDicts] = {}), maybeDict)
+            } else if (langOrDicts && typeof langOrDicts === 'object') {
+              for (const [lang, entries] of Object.entries(langOrDicts)) {
+                Object.assign(bucket[lang] ?? (bucket[lang] = {}), entries)
+              }
+            }
+            localeRev += 1
+            localeListeners.forEach((f) => f())
+            return () => {}
+          },
+          bind(ns) {
+            return (key, params) => {
+              const bucket = dicts.get(ns)
+              let text = bucket?.zh?.[key] ?? bucket?.en?.[key] ?? key
+              if (params && typeof text === 'string') {
+                for (const [k, v] of Object.entries(params)) {
+                  text = text.replaceAll(`{${k}}`, String(v)).replaceAll(`{{${k}}}`, String(v))
+                }
+              }
+              return text
+            }
+          },
+        }
+        ctx.reflect.provide('locale', localeService)
+        ctx.reflect.provide('theme', {
+          getTheme: () => ({
+            preference: 'light',
+            active: { id: 'light', colorScheme: 'light', tokens: {} },
+            fontSizes: { ui: 13, content: 14, code: 13, terminal: 13 },
+            fontFamilies: { ui: '', content: '', code: '', terminal: '' },
+          }),
+        })
+        ctx.reflect.provide('shortcuts', {
+          register: () => () => {},
+          bind: () => () => {},
+          closeWindow: () => Promise.resolve(),
+          catalog: createSnapshotStore([]),
+        })
+        ctx.reflect.provide('resources', { pin: () => () => {} })
+        ctx.reflect.provide('pluginNavigation', { openList: () => {}, create: () => {} })
+        ctx.reflect.provide('remoteAccess', {
+          source: () => createSnapshotStore(true),
+        })
+
+        // Manual array order intentionally differs from recent, name, and created orders!
+        const sessionsListStore = createSnapshotStore({
+          ids: ['s-a1', 's-d1', 's-b1'],
+          byId: {
+            's-a1': { id: 's-a1', title: 'Alpha Task', updatedAt: nowTs - 60_000, retainedBy: { mainView: 1 } },
+            's-d1': { id: 's-d1', title: 'Default Task', updatedAt: nowTs - 30_000, retainedBy: {} },
+            's-b1': { id: 's-b1', title: 'Beta Latest Task', updatedAt: nowTs - 5_000, retainedBy: {} },
+          },
+          phase: 'ready',
+          projectionsBySession: {},
+        })
+        const statusStore = createSnapshotStore(new Map())
+        const workspacesStore = createSnapshotStore({
+          items: [
+            {
+              workspaceId: 'ws-alpha',
+              path: paths.alpha,
+              title: 'Alpha',
+              sessionIds: ['s-a1'],
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-01T00:00:00.000Z',
+            },
+            {
+              workspaceId: 'ws-gamma',
+              path: paths.gamma,
+              title: 'Gamma',
+              sessionIds: [],
+              createdAt: '2026-03-01T00:00:00.000Z',
+              updatedAt: '2026-03-01T00:00:00.000Z',
+            },
+            {
+              workspaceId: 'ws-default',
+              path: paths.def,
+              title: 'Default Workspace',
+              sessionIds: ['s-d1'],
+              createdAt: '2025-12-01T00:00:00.000Z',
+              updatedAt: '2025-12-01T00:00:00.000Z',
+            },
+            {
+              workspaceId: 'ws-beta',
+              path: paths.beta,
+              title: 'Beta',
+              sessionIds: ['s-b1'],
+              createdAt: '2026-02-01T00:00:00.000Z',
+              updatedAt: '2026-02-01T00:00:00.000Z',
+            },
+          ],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+          phase: 'ready',
+        })
+        const allowStore = createSnapshotStore(true)
+        ctx.reflect.provide('sessions', { store: sessionsListStore, list: sessionsListStore })
+        ctx.reflect.provide('uiWorkspace', {
+          startSession: () => {},
+          openSession: () => {},
+        })
+        ctx.reflect.provide('remote', { $on: () => () => {} })
+
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-renderer'])
+        await new Promise((r) => setTimeout(r, 20))
+        const slots = ctx.get('slots') ?? ctx.slots
+        slots.installLocale(localeService)
+        const sessionBinding = createSnapshotStore({
+          key: 's-a1',
+          ctx: { effect: (fn) => (typeof fn === 'function' ? (fn() || (() => {})) : () => {}) },
+          ready: true,
+          props: { sessionId: 's-a1' },
+          hooks: {
+            session: createSnapshotStore({ id: 's-a1', blank: false, messageCount: 2 }),
+            conversation: createSnapshotStore({ phase: 'active', turnCount: 2 }),
+          },
+          keyedHooks: {},
+        })
+        const uiSessionAdapter = {
+          current: sessionBinding,
+          bindingSource: () => sessionBinding,
+          renderArea: (_binding, props) => props.children,
+        }
+        ctx.reflect.provide('uiSession', { adapter: uiSessionAdapter })
+        slots.provideRoot({
+          hooks: {
+            sessions: sessionsListStore,
+            sessionStatus: statusStore,
+            workspaces: workspacesStore,
+          },
+          keyedHooks: {
+            remoteAccess: () => allowStore,
+          },
+        })
+        slots.installScope('session', uiSessionAdapter)
+
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-context-menu'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-layout'])
+        ctx.plugin(M['@deepseek-ai/dsh-client-ui-sidebar'])
+        await new Promise((r) => setTimeout(r, 40))
+
+        // Register a session context menu item so session rows render real ContextMenuButton too
+        ctx.get('contextMenus').register({
+          id: 'test.session.inspect',
+          target: 'session',
+          order: 10,
+          resolve: () => [{ id: 'inspect', label: '查看详情', run: () => {} }],
+        })
+
+        ctx.plugin(M['@dsh-sora/dsh-task-sidebar'])
+        await new Promise((r) => setTimeout(r, 60))
+
+        // Render SidebarNavSettingsSection directly in the default `conversation` main panel via real settings.section slot
+        slots.inject('main', () =>
+          slots.register(
+            {
+              name: 'main',
+              key: 'conversation',
+              children: {
+                'settings.section': { kind: 'list', scope: 'root' },
+              },
+            },
+            ({ renderSlot }) =>
+              React.createElement(
+                'div',
+                { style: { padding: '20px', overflowY: 'auto', height: '100%' } },
+                renderSlot('settings.section'),
+              ),
+          ),
+        )
+
+        await new Promise((r) => setTimeout(r, 60))
+        ctx.get('uiRenderer').mount(document.getElementById('root'))
+      }, {
+        paths: { def: canonDefault, alpha: canonAlpha, beta: canonBeta, gamma: canonGamma },
+        nowTs: now,
+      })
+
+      try {
+        await page.waitForSelector('[data-task-sidebar="true"][data-view-mode="workspace"]')
+      } catch (err) {
+        const diag = await page.evaluate(() => ({
+          html: document.getElementById('root')?.innerHTML?.slice(0, 1000) ?? '',
+          modeAttr: document.querySelector('[data-task-sidebar="true"]')?.getAttribute('data-view-mode') ?? null,
+        }))
+        throw new Error(`${err.message} | pageErrors=${JSON.stringify(pageErrors)} | diag=${JSON.stringify(diag)}`)
+      }
+      await page.waitForSelector('[data-ws-id="ws-default"]')
+      await page.waitForSelector('[data-pin-default-workspace-top-toggle="true"]')
+
+      const readWorkspaceOrder = () =>
+        page.evaluate(() =>
+          Array.from(document.querySelectorAll('.dsh-ts-ws-header')).map((el) => el.getAttribute('data-ws-id')),
+        )
+
+      // 1. Default sorting (item 5) + default workspace pinned at top (item 3):
+      //    Default first, then Beta (5s ago) > Alpha (60s ago) > Gamma (no sessions, Mar 1 fallback)
+      assert.deepEqual(
+        await readWorkspaceOrder(),
+        ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'],
+        'Default Mode A order must place default workspace at top and sort remaining by recent session activity desc',
+      )
+
+      // 2. Item 6: Real Chromium computed styles for BOTH session row & workspace row `⋯` buttons
+      const ellipsisStyles = await page.evaluate(() => {
+        const readBtn = (selector) => {
+          const btn = document.querySelector(selector)
+          if (!btn) return null
+          const cs = getComputedStyle(btn)
+          return {
+            hasActionClass: btn.classList.contains('dsh-ts-row-action-btn'),
+            borderTopWidth: cs.borderTopWidth,
+            borderRightWidth: cs.borderRightWidth,
+            borderBottomWidth: cs.borderBottomWidth,
+            borderLeftWidth: cs.borderLeftWidth,
+            backgroundColor: cs.backgroundColor,
+          }
+        }
+        return {
+          sessionBtn: readBtn('.dsh-ts-row-actions-overlay button[data-context-menu-trigger]'),
+          workspaceBtn: readBtn('.dsh-ts-ws-actions button[data-context-menu-trigger]'),
+        }
+      })
+      assert.ok(ellipsisStyles.sessionBtn, 'Session row must render real ContextMenuButton')
+      assert.ok(ellipsisStyles.workspaceBtn, 'Workspace row must render real ContextMenuButton')
+      for (const [label, info] of Object.entries(ellipsisStyles)) {
+        assert.equal(info.hasActionClass, true, `${label} must carry class dsh-ts-row-action-btn`)
+        assert.equal(info.borderTopWidth, '0px', `${label} borderTopWidth must be 0px`)
+        assert.equal(info.borderRightWidth, '0px', `${label} borderRightWidth must be 0px`)
+        assert.equal(info.borderBottomWidth, '0px', `${label} borderBottomWidth must be 0px`)
+        assert.equal(info.borderLeftWidth, '0px', `${label} borderLeftWidth must be 0px`)
+        assert.equal(info.backgroundColor, 'rgba(0, 0, 0, 0)', `${label} resting background must be transparent`)
+      }
+
+      // 3. Item 1: Pin `ws-gamma` via hover button -> jumps directly below Default, ahead of Beta & Alpha
+      await page.hover('[data-ws-id="ws-gamma"]')
+      await page.click('[data-ws-pin-toggle="ws-gamma"]')
+      await page.waitForSelector('[data-ws-pinned-indicator="ws-gamma"]')
+      assert.deepEqual(
+        await readWorkspaceOrder(),
+        ['ws-default', 'ws-gamma', 'ws-beta', 'ws-alpha'],
+        'Pinned workspace must stay below default workspace and above unpinned workspaces',
+      )
+
+      // Unpin `ws-gamma` via real `⋯` context menu (`取消置顶`)
+      await page.hover('[data-ws-id="ws-gamma"]')
+      await page.click('[data-ws-id="ws-gamma"] .dsh-ts-ws-actions button[data-context-menu-trigger]')
+      const unpinItem = page.locator('[role="menuitem"]', { hasText: '取消置顶' })
+      await unpinItem.waitFor({ state: 'visible' })
+      await unpinItem.click()
+      await page.waitForFunction(() => !document.querySelector('[data-ws-pinned-indicator="ws-gamma"]'))
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
+
+      // 4. Item 3: Toggle `pinDefaultWorkspaceTop` OFF in Settings -> Default drops into natural recent order!
+      await page.click('[data-pin-default-workspace-top-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-pin-default-workspace-top-toggle="true"]')?.getAttribute('aria-checked') === 'false',
+      )
+      assert.deepEqual(
+        await readWorkspaceOrder(),
+        ['ws-beta', 'ws-default', 'ws-alpha', 'ws-gamma'],
+        'Turning off pinDefaultWorkspaceTop must sort default workspace naturally by recent activity',
+      )
+      // Toggle back ON -> Default returns to very top!
+      await page.click('[data-pin-default-workspace-top-toggle="true"]')
+      await page.waitForFunction(() =>
+        document.querySelector('[data-pin-default-workspace-top-toggle="true"]')?.getAttribute('aria-checked') === 'true',
+      )
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
+
+      // 5. Item 5: Sort by Name (defaults to asc) + direction flip + Created desc/asc + back to Recent
+      await page.click('[data-ws-sort-trigger="true"]')
+      await page.click('[data-ws-sort-option="name"]')
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-alpha', 'ws-beta', 'ws-gamma'])
+      await page.click('[data-ws-sort-direction-toggle="true"]')
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-gamma', 'ws-beta', 'ws-alpha'])
+
+      await page.click('[data-ws-sort-trigger="true"]')
+      await page.click('[data-ws-sort-option="created"]')
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-gamma', 'ws-beta', 'ws-alpha'])
+      await page.click('[data-ws-sort-direction-toggle="true"]')
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-alpha', 'ws-beta', 'ws-gamma'])
+
+      await page.click('[data-ws-sort-trigger="true"]')
+      await page.click('[data-ws-sort-option="recent"]')
+      assert.deepEqual(await readWorkspaceOrder(), ['ws-default', 'ws-beta', 'ws-alpha', 'ws-gamma'])
+
+      // 6. Item 2: One-click Collapse All -> single project toggle -> Collapse All -> Expand All
+      await page.click('[data-ws-collapse-all-toggle="true"]')
+      const allCollapsed = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.dsh-ts-ws-header')).every(
+          (el) => el.getAttribute('aria-expanded') === 'false',
+        ),
+      )
+      assert.equal(allCollapsed, true, 'Collapse All must collapse every workspace')
+
+      // Expand just ws-beta independently
+      await page.click('[data-ws-id="ws-beta"]')
+      const singleExpanded = await page.evaluate(() => ({
+        beta: document.querySelector('[data-ws-id="ws-beta"]')?.getAttribute('aria-expanded'),
+        alpha: document.querySelector('[data-ws-id="ws-alpha"]')?.getAttribute('aria-expanded'),
+      }))
+      assert.deepEqual(singleExpanded, { beta: 'true', alpha: 'false' })
+
+      // Collapse All again (since 1 is expanded), then Expand All!
+      await page.click('[data-ws-collapse-all-toggle="true"]')
+      await page.click('[data-ws-collapse-all-toggle="true"]')
+      const allExpanded = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.dsh-ts-ws-header')).every(
+          (el) => el.getAttribute('aria-expanded') === 'true',
+        ),
+      )
+      assert.equal(allExpanded, true, 'Expand All must expand every workspace')
+
+      // 7. Item 4: Open Manage Additional Folders via real `⋯` menu, pick via Go CSRF bridge,
+      //    add manually, remove, Esc close, and reopen via `+N` badge!
+      await page.hover('[data-ws-id="ws-beta"]')
+      await page.click('[data-ws-id="ws-beta"] .dsh-ts-ws-actions button[data-context-menu-trigger]')
+      const manageDirsItem = page.locator('[role="menuitem"]', { hasText: '管理附加文件夹…' })
+      await manageDirsItem.waitFor({ state: 'visible' })
+      await manageDirsItem.click()
+
+      await page.waitForSelector('[data-additional-dirs-modal="true"][data-workspace-id="ws-beta"]')
+      assert.ok(await page.locator('[data-additional-dirs-primary="true"]').textContent())
+
+      // Click native folder picker button -> calls bridge-config + pick-directory with CSRF -> adds canonExtraPicked
+      await page.click('[data-additional-dir-pick="true"]')
+      await page.waitForSelector(`[data-additional-dir-item="${canonExtraPicked}"]`)
+      assert.equal(bridgePickCalls, 1, 'Choose folder must invoke POST /__dsh_sora/api/pick-directory with CSRF')
+      assert.equal(
+        await page.locator('[data-ws-extra-badge="ws-beta"]').textContent(),
+        '+1',
+        'Workspace header must show +1 badge after adding first folder',
+      )
+
+      // Add second directory via manual absolute path input
+      await page.fill('[data-additional-dir-input="true"]', extraManualDir)
+      await page.click('[data-additional-dir-add="true"]')
+      await page.waitForSelector(`[data-additional-dir-item="${canonExtraManual}"]`)
+      assert.equal(await page.locator('[data-ws-extra-badge="ws-beta"]').textContent(), '+2')
+
+      // Remove first directory -> badge updates to +1
+      await page.click(`[data-additional-dir-remove="${canonExtraPicked}"]`)
+      await page.waitForFunction(
+        (p) => !document.querySelector(`[data-additional-dir-item="${CSS.escape(p)}"]`),
+        canonExtraPicked,
+      )
+      assert.equal(await page.locator('[data-ws-extra-badge="ws-beta"]').textContent(), '+1')
+
+      // Press Esc -> closes modal cleanly
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => !document.querySelector('[data-additional-dirs-modal="true"]'))
+
+      // Click +1 badge -> reopens modal directly!
+      await page.click('[data-ws-extra-badge="ws-beta"]')
+      await page.waitForSelector('[data-additional-dirs-modal="true"][data-workspace-id="ws-beta"]')
+      await page.keyboard.press('Escape')
+      await page.waitForFunction(() => !document.querySelector('[data-additional-dirs-modal="true"]'))
+
+      assert.deepEqual(pageErrors, [], `zero runtime page errors expected, got: ${pageErrors.join('; ')}`)
+    } finally {
+      additionalDirsRuntime.dispose()
+      if (browser) await browser.close()
+      if (server) await new Promise((r) => server.close(r))
+      await rm(tempRoot, { recursive: true, force: true })
       await rm(fixture.tmpDir, { recursive: true, force: true })
     }
   })

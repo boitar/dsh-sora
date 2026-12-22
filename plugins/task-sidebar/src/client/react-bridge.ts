@@ -93,6 +93,7 @@ export interface WorkspaceViewLike {
   readonly sessionIds: readonly string[]
   readonly createdAt?: string
   readonly updatedAt?: string
+  readonly isDefault?: boolean
 }
 
 export interface WorkspaceSnapshotLike {
@@ -185,16 +186,36 @@ export interface LocaleServiceLike {
   getSnapshot?: () => { readonly active?: string; readonly locale?: string } | string
 }
 
+export interface ContextMenuItemDescriptorLike {
+  readonly id: string
+  readonly label: string
+  readonly icon?: { readonly key: string }
+  readonly danger?: boolean
+  readonly separatorBefore?: boolean
+  readonly run: () => void | Promise<void>
+}
+
+export interface ContextMenusServiceLike {
+  register?(spec: {
+    readonly id: string
+    readonly target: string
+    readonly order?: number
+    readonly resolve: (targetValue: Record<string, unknown>) => readonly ContextMenuItemDescriptorLike[]
+  }): () => void
+}
+
 export interface TaskSidebarClientContext {
   readonly slots: SlotRegistryLike
   readonly locale?: LocaleServiceLike
   readonly reflect?: { get?(name: string): unknown }
   readonly get?: (name: string) => unknown
+  readonly inject?: (deps: readonly string[], callback: (child: TaskSidebarClientContext) => void) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
   readonly sessions?: SessionsServiceLike
   readonly workspaces?: WorkspacesServiceLike
   readonly uiWorkspace?: UiWorkspaceServiceLike
   readonly remote?: RemoteServiceLike
+  readonly contextMenus?: ContextMenusServiceLike
 }
 
 export interface SlotPropsLike {
@@ -309,6 +330,13 @@ export const ICONS = {
   reopen: ['M4.25 5.5H2.5V3.75', 'M2.75 5.25A5.5 5.5 0 1 1 3 10.5'],
   chevronDown: ['M4.25 6.25 8 10l3.75-3.75'],
   chevronRight: ['M6.25 4.25 10 8l-3.75 3.75'],
+  chevronsUp: ['M4.25 7.5 8 3.75l3.75 3.75', 'M4.25 12 8 8.25 11.75 12'],
+  chevronsDown: ['M4.25 4 8 7.75 11.75 4', 'M4.25 8.5 8 12.25 11.75 8.5'],
+  folderPlus: [
+    'M2.25 4.25A1.25 1.25 0 0 1 3.5 3h2.6l1.2 1.5H12.5A1.25 1.25 0 0 1 13.75 5.75v6A1.25 1.25 0 0 1 12.5 13h-9A1.25 1.25 0 0 1 2.25 11.75v-7.5Z',
+    'M8 7v3.5',
+    'M6.25 8.75h3.5',
+  ],
   filter: ['M2.5 3.5h11L9.25 8.25v4l-2.5 1v-5L2.5 3.5Z'],
   close: ['M4 4l8 8', 'M12 4l-8 8'],
   pencil: ['M10.75 2.75 13.25 5.25 5.75 12.75 2.75 13.25 3.25 10.25 10.75 2.75Z'],

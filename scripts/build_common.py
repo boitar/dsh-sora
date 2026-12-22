@@ -5635,7 +5635,11 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
     Patch `dsh-auto-approve/index.js` so:
       1. `resolved.sessionMemory` is locked to `false` (blocking legacy user profile
          overrides from resurrecting implicit memory);
-      2. At the original `memory.lookup` checkpoint (strictly after danger list and
+      2. `writeScopeViolation` and Auto classifier evidence include the session's
+         live `sandboxPolicy.resolve({ session }).additionalWritableRoots` (deduped
+         and filtered to valid strings) alongside static `trustedWriteRoots`, while
+         unauthorized external paths still fail deterministic write-scope checks;
+      3. At the original `memory.lookup` checkpoint (strictly after danger list and
          outside-workspace-write checks), records in-memory `markAutoPrecheckPassed(req, session)`
          and disables implicit `memoryKey` lookup/remember even for direct callers.
     """
@@ -5646,8 +5650,28 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
     js_patched = _apply_strict_marker_patch(
         index_js,
         marker=_M4_AUTO_APPROVE_MARKER,
-        required_snippets=("sessionMemory: false", "markAutoPrecheckPassed"),
+        required_snippets=(
+            "sessionMemory: false",
+            "markAutoPrecheckPassed",
+            "additionalWritableRoots",
+            "__dshSoraEffectiveTrustedWriteRoots",
+        ),
         replacements=[
+            (
+                "createApprovalHandler writeScopeViolation additionalWritableRoots",
+                "      const outsideWrite = writeScopeViolation(command, session.header?.cwd, req.toolName, toolArguments, trustedWriteRoots)",
+                "      const __dshSoraExtraRoots = (() => {\n"
+                "        try {\n"
+                "          return ctx.get?.('sandboxPolicy')?.resolve?.({ session })?.additionalWritableRoots\n"
+                "        } catch {\n"
+                "          return undefined\n"
+                "        }\n"
+                "      })()\n"
+                "      const __dshSoraEffectiveTrustedWriteRoots = Array.isArray(__dshSoraExtraRoots) && __dshSoraExtraRoots.length > 0\n"
+                "        ? [...new Set([...trustedWriteRoots, ...__dshSoraExtraRoots.filter((r) => typeof r === 'string' && r.length > 0 && !r.includes('\\0'))])]\n"
+                "        : trustedWriteRoots\n"
+                "      const outsideWrite = writeScopeViolation(command, session.header?.cwd, req.toolName, toolArguments, __dshSoraEffectiveTrustedWriteRoots)",
+            ),
             (
                 "createApprovalHandler memory checkpoint",
                 "      const memoryKey = config.sessionMemory && memory !== undefined && toolArguments !== undefined\n"
@@ -5658,6 +5682,15 @@ def patch_auto_approve_session_memory_off(pkg_dir: Path) -> dict[str, bool]:
                 "      const memoryKey = false && config.sessionMemory && memory !== undefined && toolArguments !== undefined\n"
                 "        ? commandMemoryKey(req.toolName, toolArguments)\n"
                 "        : undefined",
+            ),
+            (
+                "createApprovalHandler classify trustedWriteRoots",
+                "        workspacePath: session.header?.cwd ?? null,\n"
+                "        trustedWriteRoots,\n"
+                "        latestUserMessage: userMessage.text,",
+                "        workspacePath: session.header?.cwd ?? null,\n"
+                "        trustedWriteRoots: __dshSoraEffectiveTrustedWriteRoots,\n"
+                "        latestUserMessage: userMessage.text,",
             ),
             (
                 "apply resolved.sessionMemory lock",

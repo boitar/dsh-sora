@@ -12,6 +12,7 @@
  */
 
 import { resolveLocale, t, type SupportedLocale } from './locales.ts'
+import type { TaskSidebarClientBus } from './sidebar-state-bus.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
@@ -19,6 +20,7 @@ export const SIDEBAR_NAV_SETTINGS_SECTION_ID = 'dsh-sora-sidebar-nav'
 export const SIDEBAR_NAV_SETTINGS_ORDER = 105
 export const SIDEBAR_NAV_SETTINGS_STYLE_ID = 'dsh-sora-sidebar-nav-settings-styles'
 export const MAX_PINNED_PANELS = 4
+const TASK_SIDEBAR_STATE_API_URL = './api/dsh-sora/task-sidebar/state'
 
 export interface SidebarPanelEntry {
   readonly id: string
@@ -523,7 +525,10 @@ function ChevronIcon(React: ReactLike, direction: 'up' | 'down'): unknown {
   )
 }
 
-export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLike) {
+export function createSidebarNavSettingsSection(
+  ctx: SidebarNavSettingsContextLike,
+  stateBus?: TaskSidebarClientBus,
+) {
   return function SidebarNavSettingsSection(props?: SidebarNavSettingsProps): unknown {
     const React = getReact()
     const h = React.createElement
@@ -538,6 +543,13 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
     const [panels, setPanels] = React.useState<readonly SidebarPanelEntry[]>(() =>
       service ? service.getPanels() : [],
     )
+    const [pinDefaultWorkspaceTop, setPinDefaultWorkspaceTop] = React.useState<boolean>(() =>
+      stateBus ? stateBus.getState().prefs.pinDefaultWorkspaceTop !== false : true,
+    )
+    const [sidebarStateReadOnly, setSidebarStateReadOnly] = React.useState<boolean>(() =>
+      stateBus ? stateBus.isReadOnly() : false,
+    )
+    const [standaloneRevision, setStandaloneRevision] = React.useState<number | null>(null)
 
     React.useEffect(() => {
       ensureSidebarNavSettingsStyles()
@@ -562,6 +574,48 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
         if (typeof offPanels === 'function') offPanels()
       }
     }, [service])
+
+    React.useEffect(() => {
+      if (stateBus) {
+        const syncFromBus = () => {
+          setPinDefaultWorkspaceTop(stateBus.getState().prefs.pinDefaultWorkspaceTop !== false)
+          setSidebarStateReadOnly(stateBus.isReadOnly())
+        }
+        syncFromBus()
+        return stateBus.subscribe(syncFromBus)
+      }
+      if (typeof fetch !== 'function') return undefined
+      let cancelled = false
+      ;(async () => {
+        try {
+          const resp = await fetch(TASK_SIDEBAR_STATE_API_URL, {
+            method: 'GET',
+            credentials: 'same-origin',
+            headers: { accept: 'application/json' },
+          })
+          if (!resp.ok) {
+            if (!cancelled) setSidebarStateReadOnly(true)
+            return
+          }
+          const data = (await resp.json().catch(() => null)) as {
+            readonly revision?: number
+            readonly prefs?: { readonly pinDefaultWorkspaceTop?: boolean }
+          } | null
+          if (!cancelled && data && typeof data === 'object') {
+            if (typeof data.revision === 'number') setStandaloneRevision(data.revision)
+            if (typeof data.prefs?.pinDefaultWorkspaceTop === 'boolean') {
+              setPinDefaultWorkspaceTop(data.prefs.pinDefaultWorkspaceTop)
+            }
+            setSidebarStateReadOnly(false)
+          }
+        } catch {
+          if (!cancelled) setSidebarStateReadOnly(true)
+        }
+      })()
+      return () => {
+        cancelled = true
+      }
+    }, [])
 
     const orderedPanels = React.useMemo(
       () => sortSidebarPanels(panels, prefs.order),
@@ -600,6 +654,66 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
     const handleToggleCollapse = (): void => {
       if (!service) return
       service.setNavCollapsed(!prefs.navCollapsed)
+    }
+
+    const handleTogglePinDefaultWorkspaceTop = (): void => {
+      if (sidebarStateReadOnly) return
+      const next = !pinDefaultWorkspaceTop
+      setPinDefaultWorkspaceTop(next)
+      if (stateBus?.commitPatch({ prefs: { pinDefaultWorkspaceTop: next } })) {
+        return
+      }
+      if (typeof fetch !== 'function') return
+      void (async () => {
+        try {
+          let rev = standaloneRevision
+          if (rev === null) {
+            const getResp = await fetch(TASK_SIDEBAR_STATE_API_URL, {
+              method: 'GET',
+              credentials: 'same-origin',
+              headers: { accept: 'application/json' },
+            })
+            if (!getResp.ok) return
+            const cur = (await getResp.json().catch(() => null)) as { readonly revision?: number } | null
+            if (typeof cur?.revision !== 'number') return
+            rev = cur.revision
+          }
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            const patchResp = await fetch(TASK_SIDEBAR_STATE_API_URL, {
+              method: 'PATCH',
+              credentials: 'same-origin',
+              headers: { 'content-type': 'application/json', accept: 'application/json' },
+              body: JSON.stringify({
+                baseRevision: rev,
+                prefs: { pinDefaultWorkspaceTop: next },
+              }),
+            })
+            if (patchResp.ok) {
+              const updated = (await patchResp.json().catch(() => null)) as {
+                readonly revision?: number
+                readonly prefs?: { readonly pinDefaultWorkspaceTop?: boolean }
+              } | null
+              if (typeof updated?.revision === 'number') setStandaloneRevision(updated.revision)
+              if (typeof updated?.prefs?.pinDefaultWorkspaceTop === 'boolean') {
+                setPinDefaultWorkspaceTop(updated.prefs.pinDefaultWorkspaceTop)
+              }
+              return
+            }
+            if (patchResp.status === 409) {
+              const conflict = (await patchResp.json().catch(() => null)) as {
+                readonly current?: { readonly revision?: number }
+              } | null
+              if (typeof conflict?.current?.revision === 'number') {
+                rev = conflict.current.revision
+                continue
+              }
+            }
+            break
+          }
+        } catch {
+          // ignore transient network failure
+        }
+      })()
     }
 
     const handleReset = (): void => {
@@ -671,6 +785,42 @@ export function createSidebarNavSettingsSection(ctx: SidebarNavSettingsContextLi
               'data-nav-collapse-toggle': 'true',
               disabled: !service,
               onClick: handleToggleCollapse,
+            }),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { className: 'dsh-ts-navset__card' },
+        h(
+          'div',
+          { className: 'dsh-ts-navset__top-row' },
+          h(
+            'div',
+            { className: 'dsh-ts-navset__top-info' },
+            h(
+              'div',
+              { className: 'dsh-ts-navset__top-label' },
+              t(locale, 'navSettings.pinDefaultWorkspaceTopLabel'),
+            ),
+            h(
+              'div',
+              { className: 'dsh-ts-navset__top-desc' },
+              t(locale, 'navSettings.pinDefaultWorkspaceTopDesc'),
+            ),
+          ),
+          h(
+            'div',
+            { className: 'dsh-ts-navset__top-actions' },
+            h('button', {
+              type: 'button',
+              role: 'switch',
+              className: 'dsh-ts-navset__switch',
+              'aria-checked': pinDefaultWorkspaceTop ? 'true' : 'false',
+              'aria-label': t(locale, 'navSettings.pinDefaultWorkspaceTopLabel'),
+              'data-pin-default-workspace-top-toggle': 'true',
+              disabled: sidebarStateReadOnly,
+              onClick: handleTogglePinDefaultWorkspaceTop,
             }),
           ),
         ),

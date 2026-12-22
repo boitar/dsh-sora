@@ -310,7 +310,9 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
                 assert.equal(arguments.length, 1, 'webServer.register must be called with a single route object')
                 assert.equal(route.kind, 'exact')
                 assert.ok(
-                  route.path === API_STATE_PATH || route.path === '/api/dsh-sora/search/conversations',
+                  route.path === API_STATE_PATH
+                    || route.path === '/api/dsh-sora/search/conversations'
+                    || route.path === '/api/dsh-sora/workspace-additional-dirs',
                   `unexpected route path: ${route.path}`,
                 )
                 assert.equal(typeof route.handler, 'function')
@@ -332,6 +334,7 @@ test('Host API enforces single-arg Node HTTP contract, fail-closed admission, 40
     let registeredRoute = registeredRoutes.get(API_STATE_PATH)
     assert.ok(registeredRoute, 'state route must be registered')
     assert.ok(registeredRoutes.has('/api/dsh-sora/search/conversations'), 'conversation search route must be registered')
+    assert.ok(registeredRoutes.has('/api/dsh-sora/workspace-additional-dirs'), 'workspace additional dirs route must be registered')
 
     server = http.createServer((req, res) => {
       const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
