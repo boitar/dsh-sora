@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-brand",
-  "version": "0.2.6",
+  "version": "0.2.7",
   "description": "Zero-telemetry customizable brand artwork, sidebar/hero mark, favicon, and bilingual About settings page for DSH Sora.",
   "license": "MIT",
   "type": "module",

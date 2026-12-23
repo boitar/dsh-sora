@@ -1,6 +1,12 @@
-# DSH Sora (`v0.2.6`)
+# DSH Sora (`v0.2.7`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
+
+## Changes in v0.2.7
+
+- **Turbo Mode Safe Parallel Engine (`@dsh-sora/dsh-turbo-mode` & `internal/turbo`)**: Introduces a built-in pure-Go stdio turbo helper (`--internal-turbo-helper`) and `@dsh-sora/dsh-turbo-mode` plugin providing bounded DAG batching, LRU caching, structured web digest, and strict permission-gated parallel workspace operations, configurable via **Settings › Turbo Mode** (disabled by default, concurrency 4, cache 16 MB).
+- **Invisible Edge Drag-to-Resize Reading Width Rails (`@dsh-sora/dsh-offline-skins`)**: Adds Kettu-style invisible edge drag resize rails flanking the conversation reading column that stay hidden at rest (`opacity: 0`), reveal a `1px` guide line and capsule handle on hover, symmetrically resize both the message column and bottom composer with a live pixel readout badge, double-click to reset to `760px`, and sync bidirectionally with the 3-tier presets in **Settings › Appearance**.
+- **Release `v0.2.7` Metadata & Packaging Hygiene**: Upgrades all 7 built-in `@dsh-sora/*` plugins, `@dsh-sora/dsh-deployment-bundle` default version, bilingual About page copy, and macOS `Info.plist` (`0.2.7` / `CFBundleVersion = 20700`) while keeping upstream `dsh-v0.2.2-rc.5`, `Node 24.24.0`, and `dsh-auto-approve 0.8.0` locks untouched.
 
 ## Changes in v0.2.6
 

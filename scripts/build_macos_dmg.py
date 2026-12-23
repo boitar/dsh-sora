@@ -47,12 +47,12 @@ def normalize_apple_bundle_versions(
     build_version: str | None = None,
 ) -> tuple[str, str, str]:
     """
-    Split a product release version (e.g. ``"0.2.6"`` or ``"0.2.6-rc"``) into:
-      1. ``release_version``: display/release version string (e.g. ``"0.2.6"``)
-      2. ``short_version``: Apple-compliant numeric ``CFBundleShortVersionString`` (``"0.2.6"``)
+    Split a product release version (e.g. ``"0.2.7"`` or ``"0.2.7-rc"``) into:
+      1. ``release_version``: display/release version string (e.g. ``"0.2.7"``)
+      2. ``short_version``: Apple-compliant numeric ``CFBundleShortVersionString`` (``"0.2.7"``)
       3. ``bundle_version``: strictly numeric ``CFBundleVersion`` build number
-         (e.g. ``"20600"`` for final ``0.2.6``, ``"20501"`` for ``0.2.6-rc``,
-         ``"20503"`` for ``0.2.6-rc.2``) unless explicitly overridden.
+         (e.g. ``"20700"`` for final ``0.2.7``, ``"20601"`` for ``0.2.7-rc``,
+         ``"20603"`` for ``0.2.7-rc.2``) unless explicitly overridden.
     """
     release = version.strip()
     match = _SEMVER_RE.fullmatch(release)
@@ -83,7 +83,7 @@ def render_info_plist(
     app_name: str,
     app_id: str,
     executable_name: str,
-    version: str = "0.2.6",
+    version: str = "0.2.7",
     build_version: str | None = None,
 ) -> bytes:
     release_version, short_version, bundle_version = normalize_apple_bundle_versions(

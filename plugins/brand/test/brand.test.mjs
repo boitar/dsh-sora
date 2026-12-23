@@ -60,8 +60,8 @@ describe('@dsh-sora/dsh-brand', () => {
     const globalRow = table.find((r) => r.kind === 'global' && r.name === '__DSH_SORA_BRAND__')
     assert.ok(globalRow)
     assert.equal(globalRow.value.name, 'Custom Brand')
-    assert.equal(globalRow.value.version, 'v0.2.6')
-    assert.equal(BRAND_RELEASE_VERSION, 'v0.2.6')
+    assert.equal(globalRow.value.version, 'v0.2.7')
+    assert.equal(BRAND_RELEASE_VERSION, 'v0.2.7')
     assert.equal(globalRow.value.defaultLocale, 'zh')
     assert.equal('feedback' in globalRow.value, false)
     assert.ok(globalRow.value.svgDataUri.startsWith('data:image/svg+xml'))
@@ -119,8 +119,8 @@ describe('@dsh-sora/dsh-brand', () => {
   it('client plugin mounts geometric SidebarBrandMark for sidebar/hero while restoring card-based About page (56px Hero, meta grid, highlights)', () => {
     assert.deepEqual(inject, ['slots', 'locale'])
     assert.deepEqual(Object.keys(BRAND_ABOUT_MESSAGES.zh).sort(), Object.keys(BRAND_ABOUT_MESSAGES.en).sort())
-    assert.equal(t('zh', 'about.versionValue'), 'v0.2.6')
-    assert.equal(t('en', 'about.versionValue'), 'v0.2.6')
+    assert.equal(t('zh', 'about.versionValue'), 'v0.2.7')
+    assert.equal(t('en', 'about.versionValue'), 'v0.2.7')
     assert.equal(t('zh', 'about.feedbackLabel'), '问题反馈')
     assert.equal(t('en', 'about.feedbackLabel'), 'Feedback')
     assert.equal(t('zh', 'about.copyFeedbackPrefix'), '问题反馈')
@@ -210,7 +210,7 @@ describe('@dsh-sora/dsh-brand', () => {
       assert.equal(metaEl.children.length, 5)
       assert.equal(metaEl.children[0].props['data-copy-version'], 'true')
 
-      // Independent v0.2.6 highlights card
+      // Independent v0.2.7 highlights card
       const highlightsEl = aboutTree.children.find((c) => c?.props?.['data-about-highlights'] === 'true')
       assert.ok(highlightsEl, 'About page must render .dsh-sora-about__card highlights section')
       assert.equal(highlightsEl.props.className, 'dsh-sora-about__card')
@@ -268,21 +268,21 @@ describe('@dsh-sora/dsh-brand', () => {
 
     // Verify exact copy formatting with & without feedback (uses "问题反馈", never "反馈码")
     assert.equal(
-      formatAboutCopyText('Example Workspace', 'v0.2.6', 'FB-9001', 'zh'),
-      'Example Workspace v0.2.6 · 问题反馈 FB-9001',
+      formatAboutCopyText('Example Workspace', 'v0.2.7', 'FB-9001', 'zh'),
+      'Example Workspace v0.2.7 · 问题反馈 FB-9001',
     )
     assert.equal(
-      formatAboutCopyText('Example Workspace', 'v0.2.6', 'FB-9001', 'en'),
-      'Example Workspace v0.2.6 · Feedback FB-9001',
+      formatAboutCopyText('Example Workspace', 'v0.2.7', 'FB-9001', 'en'),
+      'Example Workspace v0.2.7 · Feedback FB-9001',
     )
     assert.equal(
-      formatAboutCopyText('Example Workspace', 'v0.2.6', '', 'zh'),
-      'Example Workspace v0.2.6',
+      formatAboutCopyText('Example Workspace', 'v0.2.7', '', 'zh'),
+      'Example Workspace v0.2.7',
     )
 
     // Verify copyTextWithFallback primary navigator.clipboard path & execCommand fallback
     const copiedPrimary = []
-    const okPrimary = await copyTextWithFallback('Example Workspace v0.2.6 · 问题反馈 FB-9001', {
+    const okPrimary = await copyTextWithFallback('Example Workspace v0.2.7 · 问题反馈 FB-9001', {
       clipboard: {
         async writeText(txt) {
           copiedPrimary.push(txt)
@@ -291,7 +291,7 @@ describe('@dsh-sora/dsh-brand', () => {
       document: null,
     })
     assert.equal(okPrimary, true)
-    assert.deepEqual(copiedPrimary, ['Example Workspace v0.2.6 · 问题反馈 FB-9001'])
+    assert.deepEqual(copiedPrimary, ['Example Workspace v0.2.7 · 问题反馈 FB-9001'])
 
     let createdTextarea = null
     let removed = false
@@ -425,7 +425,7 @@ describe('@dsh-sora/dsh-brand', () => {
     try {
       globalThis.__DSH_SORA_BRAND__ = {
         name: 'Example Workspace',
-        version: 'v0.2.6',
+        version: 'v0.2.7',
         feedback: '  support@example.org  ',
       }
       assert.equal(readBrandRuntime().feedback, 'support@example.org')
@@ -447,12 +447,12 @@ describe('@dsh-sora/dsh-brand', () => {
       assert.ok(JSON.stringify(feedbackCard).includes('问题反馈'))
       assert.equal(JSON.stringify(feedbackCard).includes('反馈码'), false)
       assert.ok(copyBtn)
-      assert.equal(copyBtn.props['data-copy-text'], 'Example Workspace v0.2.6 · 问题反馈 support@example.org')
+      assert.equal(copyBtn.props['data-copy-text'], 'Example Workspace v0.2.7 · 问题反馈 support@example.org')
 
       // Click one-click copy button and confirm state flips to "已复制"
       copyBtn.props.onClick()
       await new Promise((r) => setTimeout(r, 10))
-      assert.deepEqual(copiedByClick, ['Example Workspace v0.2.6 · 问题反馈 support@example.org'])
+      assert.deepEqual(copiedByClick, ['Example Workspace v0.2.7 · 问题反馈 support@example.org'])
       stateIdx = 0
       const zhTreeCopied = zhAbout.component()
       const copiedBtn = findNode(zhTreeCopied, (n) => n.props?.['data-about-copy'] === 'true')
@@ -460,14 +460,14 @@ describe('@dsh-sora/dsh-brand', () => {
       assert.equal(copiedBtn.children[0], '已复制')
 
       // When feedback is empty/blank, feedback card is hidden and copy text omits feedback prefix
-      globalThis.__DSH_SORA_BRAND__ = { name: 'Example Workspace', version: 'v0.2.6', feedback: '   ' }
+      globalThis.__DSH_SORA_BRAND__ = { name: 'Example Workspace', version: 'v0.2.7', feedback: '   ' }
       assert.equal(readBrandRuntime().feedback, '')
       stateSlots.length = 0
       stateIdx = 0
       const noFeedbackTree = zhAbout.component()
       assert.equal(findNode(noFeedbackTree, (n) => n.props?.['data-about-feedback'] === 'true'), null)
       const noFbCopyBtn = findNode(noFeedbackTree, (n) => n.props?.['data-about-copy'] === 'true')
-      assert.equal(noFbCopyBtn.props['data-copy-text'], 'Example Workspace v0.2.6')
+      assert.equal(noFbCopyBtn.props['data-copy-text'], 'Example Workspace v0.2.7')
     } finally {
       delete globalThis.__DSH_TEST_REACT__
       if (prevBrand === undefined) delete globalThis.__DSH_SORA_BRAND__
