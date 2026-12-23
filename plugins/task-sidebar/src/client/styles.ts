@@ -470,13 +470,15 @@ export const TASK_SIDEBAR_CSS = `
   padding: 4px 6px 4px 8px;
   border-radius: 7px;
   cursor: pointer;
+  --dsh-ts-row-bg: var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1, #f4f4f5));
   color: var(--dsw-alias-label-primary, #18181b);
   transition: background-color 100ms ease, opacity 140ms ease;
 }
 
 .dsh-ts-row:hover,
 .dsh-ts-row[data-menu-open="true"] {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.09));
+  --dsh-ts-row-bg: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover-solid, #eae9e5));
+  background: var(--dsh-ts-row-bg);
 }
 
 .dsh-ts-row:focus-visible {
@@ -484,8 +486,11 @@ export const TASK_SIDEBAR_CSS = `
   outline-offset: -1.5px;
 }
 
-.dsh-ts-row[aria-selected="true"] {
-  background: var(--dsw-specific-sidebar-nav-item-active, rgba(128, 128, 128, 0.14));
+.dsh-ts-row[aria-selected="true"],
+.dsh-ts-row[aria-selected="true"]:hover,
+.dsh-ts-row[aria-selected="true"][data-menu-open="true"] {
+  --dsh-ts-row-bg: var(--dsh-active, var(--dsw-specific-sidebar-nav-item-active, #e2e1dc));
+  background: var(--dsh-ts-row-bg);
 }
 
 /* Quiet-recede visual attention model */
@@ -696,12 +701,12 @@ export const TASK_SIDEBAR_CSS = `
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  padding-left: 10px;
+  padding-left: 14px;
   border-radius: 6px;
   background: linear-gradient(
     90deg,
     transparent 0%,
-    var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1, #f4f4f5)) 22%
+    var(--dsh-ts-row-bg) 24%
   );
   opacity: 0;
   pointer-events: none;
@@ -804,29 +809,57 @@ export const TASK_SIDEBAR_CSS = `
 }
 
 .dsh-ts-ws-header {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 5px;
-  min-height: 28px;
-  padding: 3px 6px;
+  height: 30px;
+  min-height: 30px;
+  padding: 0 6px;
   border-radius: 7px;
   cursor: pointer;
+  --dsh-ts-ws-bg: var(--dsw-specific-sidebar-fill, var(--dsw-alias-bg-layer-1, #f4f4f5));
   color: var(--dsw-alias-label-secondary, #52525b);
   font-size: 12px;
   font-weight: 500;
+  transition: background-color 100ms ease, color 100ms ease;
 }
 
-.dsh-ts-ws-header:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.08));
+.dsh-ts-ws-header:hover,
+.dsh-ts-ws-header[data-menu-open="true"],
+.dsh-ts-ws-header:focus-within {
+  --dsh-ts-ws-bg: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover-solid, #eae9e5));
+  background: var(--dsh-ts-ws-bg);
   color: var(--dsw-alias-label-primary, #18181b);
+}
+
+.dsh-ts-ws-header > .dsh-ts-count {
+  flex-shrink: 0;
+  transition: opacity 90ms ease;
+}
+
+.dsh-ts-ws-header:hover > .dsh-ts-count,
+.dsh-ts-ws-header[data-menu-open="true"] > .dsh-ts-count,
+.dsh-ts-ws-header:focus-within > .dsh-ts-count,
+.dsh-ts-ws-header:has(button:focus-visible) > .dsh-ts-count {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .dsh-ts-ws-header[data-drag-over="true"] {
   box-shadow: inset 0 2px 0 var(--dsw-alias-state-business-primary, #2b5ce6);
 }
 
-.dsh-ts-ws-name {
+.dsh-ts-ws-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dsh-ts-ws-name {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -865,15 +898,41 @@ export const TASK_SIDEBAR_CSS = `
 }
 
 .dsh-ts-ws-actions {
-  display: none;
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
   align-items: center;
   gap: 1px;
+  height: 24px;
+  padding-left: 16px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--dsh-ts-ws-bg) 24%
+  );
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 90ms ease;
+}
+
+.dsh-ts-ws-actions > button,
+.dsh-ts-ws-actions .dsh-ts-row-action-btn,
+.dsh-ts-ws-actions button[data-context-menu-trigger] {
+  width: 22px;
+  height: 22px;
+  max-height: 24px;
+  flex-shrink: 0;
 }
 
 .dsh-ts-ws-header:hover .dsh-ts-ws-actions,
 .dsh-ts-ws-header[data-menu-open="true"] .dsh-ts-ws-actions,
+.dsh-ts-ws-header:focus-within .dsh-ts-ws-actions,
 .dsh-ts-ws-header:has(button:focus-visible) .dsh-ts-ws-actions {
-  display: inline-flex;
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .dsh-ts-ws-children {
@@ -1988,6 +2047,9 @@ html[data-motion="off"] .dsh-ad-dialog * {
   .dsh-ts-row,
   .dsh-ts-row-slot-default,
   .dsh-ts-row-actions-overlay,
+  .dsh-ts-ws-header,
+  .dsh-ts-ws-header > .dsh-ts-count,
+  .dsh-ts-ws-actions,
   .dsh-cmd-scope-pill,
   .dsh-cmd-item,
   .dsh-cmd-clear-btn,

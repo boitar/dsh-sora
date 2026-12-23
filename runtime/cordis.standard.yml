@@ -88,7 +88,7 @@
         timeoutMs: 20000
         maxMessages: 10
         maxChars: 8000
-        maxSuggestions: 3
+        maxSuggestions: 1
         maxToolNotes: 6
 
 # Add 4th `Sandboxed Auto` permission preset for `dsh-auto-approve`.

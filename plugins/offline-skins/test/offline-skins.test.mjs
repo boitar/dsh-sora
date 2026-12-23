@@ -87,6 +87,7 @@ import {
   applyReadingWidthToDocument,
   computeReadingWidthRailGeometry,
   findMatchingBuiltinTheme,
+  formatReadingWidthDragBadge,
   normalizeReadingWidthPx,
   readReadingWidthPxPreference,
   readReadingWidthState,
@@ -3556,6 +3557,19 @@ describe('v0.2.6 readingWidth persistence, wide-table breakout CSS, and table-ex
     assert.ok(READING_WIDTH_RAIL_CSS.includes('width: 4px;'))
     assert.ok(READING_WIDTH_RAIL_CSS.includes('height: 36px;'))
     assert.ok(READING_WIDTH_RAIL_CSS.includes('html[data-motion="off"] .dsh-rwr-rail'))
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('will-change: transform;'))
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('contain: layout style paint;'))
+    assert.ok(
+      !READING_WIDTH_RAIL_CSS.includes('html[data-reading-width-dragging="true"] *'),
+      'Drag CSS must never use a root universal (*) selector that triggers full-tree style invalidation',
+    )
+    assert.equal(formatReadingWidthDragBadge('zh', { isFull: false, displayPx: 920, snappedPreset: null }), '920px')
+    assert.equal(formatReadingWidthDragBadge('zh', { isFull: false, displayPx: 760, snappedPreset: 'standard' }), '标准 760px')
+    assert.equal(formatReadingWidthDragBadge('zh', { isFull: false, displayPx: 1040, snappedPreset: 'wide' }), '宽屏 1040px')
+    assert.equal(formatReadingWidthDragBadge('zh', { isFull: true, displayPx: null, snappedPreset: 'full' }), '铺满')
+    assert.equal(formatReadingWidthDragBadge('en', { isFull: false, displayPx: 760, snappedPreset: 'standard' }), 'Standard 760px')
+    assert.equal(formatReadingWidthDragBadge('en', { isFull: false, displayPx: 1040, snappedPreset: 'wide' }), 'Wide 1040px')
+    assert.equal(formatReadingWidthDragBadge('en', { isFull: true, displayPx: null, snappedPreset: 'full' }), 'Full')
     assert.equal(OFFLINE_SKINS_MESSAGES.zh['readingWidth.resetDefault'], '复位默认')
     assert.equal(OFFLINE_SKINS_MESSAGES.en['readingWidth.resetDefault'], 'Reset default')
   })

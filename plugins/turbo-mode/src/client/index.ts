@@ -425,6 +425,15 @@ export function createTurboModeSyncHub(
 }
 
 export const COMPOSER_TOGGLE_CSS = `
+.dsh-tm-composer-wrap{
+  position:relative;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  flex:0 0 auto;
+  margin:0;
+  padding:0;
+}
 .dsh-tm-composer-btn{
   appearance:none;
   -webkit-appearance:none;
@@ -513,8 +522,103 @@ body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="degraded"]:hover
 body[data-ds-dark-theme] .dsh-tm-offline-dot{
   box-shadow:0 0 0 1.5px var(--dsw-specific-input-major,var(--dsw-alias-bg-base,#18181b));
 }
-html[data-motion="off"] .dsh-tm-composer-btn{
+.dsh-tm-tooltip{
+  position:absolute;
+  bottom:calc(100% + 8px);
+  right:-12px;
+  z-index:1200;
+  width:max-content;
+  max-width:min(264px,calc(100vw - 24px));
+  box-sizing:border-box;
+  padding:8px 10px;
+  border-radius:9px;
+  border:1px solid rgba(255,255,255,.12);
+  background:var(--dsw-alias-tooltip-bg,#1c1b19);
+  color:var(--dsw-alias-tooltip-label,#f4f4f5);
+  box-shadow:0 8px 22px rgba(0,0,0,.28),0 1px 3px rgba(0,0,0,.18);
+  text-align:left;
+  white-space:normal;
+  pointer-events:none;
+  opacity:0;
+  visibility:hidden;
+  transform:translate3d(0,4px,0);
+  transition:opacity 120ms ease 0ms,transform 120ms ease 0ms,visibility 0ms linear 120ms;
+}
+.dsh-tm-tooltip::after{
+  content:"";
+  position:absolute;
+  right:22px;
+  bottom:-4px;
+  width:8px;
+  height:8px;
+  background:var(--dsw-alias-tooltip-bg,#1c1b19);
+  border-right:1px solid rgba(255,255,255,.12);
+  border-bottom:1px solid rgba(255,255,255,.12);
+  transform:rotate(45deg);
+  pointer-events:none;
+}
+.dsh-tm-composer-wrap:hover .dsh-tm-tooltip,
+.dsh-tm-composer-btn:focus-visible + .dsh-tm-tooltip{
+  opacity:1;
+  visibility:visible;
+  transform:translate3d(0,0,0);
+  transition:opacity 120ms ease 80ms,transform 120ms ease 80ms,visibility 0ms linear 0ms;
+}
+.dsh-tm-tooltip-head{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  margin-bottom:4px;
+}
+.dsh-tm-tooltip-title{
+  font-size:12px;
+  font-weight:600;
+  line-height:16px;
+  color:var(--dsw-alias-tooltip-label,#f4f4f5);
+  white-space:nowrap;
+}
+.dsh-tm-tooltip-pill{
+  display:inline-flex;
+  align-items:center;
+  padding:1px 6px;
+  border-radius:999px;
+  font-size:10.5px;
+  font-weight:600;
+  line-height:14px;
+  white-space:nowrap;
+  background:rgba(255,255,255,.14);
+  color:#e4e4e7;
+}
+.dsh-tm-tooltip[data-turbo-tooltip-state="on"] .dsh-tm-tooltip-pill{
+  background:rgba(245,158,11,.24);
+  color:#fbbf24;
+}
+.dsh-tm-tooltip[data-turbo-tooltip-state="degraded"] .dsh-tm-tooltip-pill{
+  background:rgba(217,119,6,.26);
+  color:#fdba74;
+}
+.dsh-tm-tooltip-desc{
+  display:block;
+  font-size:11.5px;
+  line-height:16px;
+  color:rgba(244,244,245,.86);
+}
+.dsh-tm-tooltip-hint{
+  display:block;
+  margin-top:5px;
+  padding-top:4px;
+  border-top:1px solid rgba(255,255,255,.10);
+  font-size:11px;
+  line-height:15px;
+  color:rgba(244,244,245,.66);
+}
+html[data-motion="off"] .dsh-tm-composer-btn,
+html[data-motion="off"] .dsh-tm-tooltip{
   transition:none!important;
+}
+html[data-motion="off"] .dsh-tm-tooltip{
+  transform:translate3d(0,0,0)!important;
 }
 `
 
@@ -807,6 +911,91 @@ export function formatComposerToggleTooltip(
   return tpl.replace('{n}', String(params.maxParallel))
 }
 
+export interface ComposerToggleTooltipModel {
+  readonly title: string
+  readonly statusPill: string
+  readonly description: string
+  readonly hint: string
+  readonly summary: string
+}
+
+export function formatComposerToggleTooltipModel(
+  locale: SupportedLocale,
+  params: {
+    readonly status: ConfigFormSnapshotLike<TurboModeSettingsValues>['status']
+    readonly writable: boolean
+    readonly enabled: boolean
+    readonly maxParallel: number
+    readonly helperOnline: boolean | null
+    readonly inFlight: boolean
+  },
+): ComposerToggleTooltipModel {
+  const title = t(locale, 'composer.label')
+  const description = t(locale, 'composer.tooltip.desc')
+  const summary = formatComposerToggleTooltip(locale, params)
+
+  if (params.inFlight) {
+    return {
+      title,
+      statusPill: t(locale, 'composer.tooltip.pill.saving'),
+      description,
+      hint: t(locale, 'composer.tooltip.hint.saving'),
+      summary,
+    }
+  }
+  if (params.status === 'unavailable') {
+    return {
+      title,
+      statusPill: t(locale, 'composer.tooltip.pill.unavailable'),
+      description,
+      hint: t(locale, 'composer.tooltip.hint.unavailable'),
+      summary,
+    }
+  }
+  if (params.status === 'ready' && !params.writable) {
+    return {
+      title,
+      statusPill: t(locale, 'composer.tooltip.pill.readonly'),
+      description,
+      hint: t(locale, 'composer.tooltip.hint.readonly'),
+      summary,
+    }
+  }
+  if (!params.enabled) {
+    return {
+      title,
+      statusPill: t(locale, 'composer.tooltip.pill.off'),
+      description,
+      hint:
+        params.helperOnline === false
+          ? t(locale, 'composer.tooltip.hint.offOffline')
+          : t(locale, 'composer.tooltip.hint.off'),
+      summary,
+    }
+  }
+  if (params.helperOnline === false) {
+    return {
+      title,
+      statusPill: t(locale, 'composer.tooltip.pill.offline'),
+      description,
+      hint: t(locale, 'composer.tooltip.hint.onOffline'),
+      summary,
+    }
+  }
+  return {
+    title,
+    statusPill: t(locale, 'composer.tooltip.pill.on').replace('{n}', String(params.maxParallel)),
+    description,
+    hint:
+      params.helperOnline === true
+        ? t(locale, 'composer.tooltip.hint.onOnline')
+        : t(locale, 'composer.tooltip.hint.onChecking'),
+    summary,
+  }
+}
+
+let composerTooltipIdSeq = 0
+
 export function createTurboModeComposerToggle(
   ctx: TurboModeClientContext,
   hub: TurboModeSyncHub,
@@ -815,6 +1004,7 @@ export function createTurboModeComposerToggle(
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
     const [syncSnap, setSyncSnap] = React.useState<TurboSyncStateSnapshot>(() => hub.getState())
+    const [tooltipId] = React.useState<string>(() => `dsh-tm-composer-tooltip-${++composerTooltipIdSeq}`)
 
     React.useEffect(() => {
       ensureComposerStylesInjected()
@@ -841,7 +1031,7 @@ export function createTurboModeComposerToggle(
         ? 'degraded'
         : 'on'
 
-    const tooltip = formatComposerToggleTooltip(locale, {
+    const tooltipModel = formatComposerToggleTooltipModel(locale, {
       status: formSnap.status,
       writable: formSnap.writable,
       enabled,
@@ -856,28 +1046,57 @@ export function createTurboModeComposerToggle(
     }, [disabled])
 
     return React.createElement(
-      'button',
+      'span',
       {
-        type: 'button',
-        className: 'dsh-tm-composer-btn',
-        'data-turbo-toggle': 'composer',
-        'data-turbo-state': visualState,
-        'data-turbo-helper-online': helperOnline === null ? 'unknown' : String(helperOnline),
-        'data-turbo-inflight': syncSnap.toggleInFlight ? 'true' : 'false',
-        'aria-pressed': enabled,
-        'aria-label': tooltip,
-        title: tooltip,
-        disabled,
-        onClick,
+        className: 'dsh-tm-composer-wrap',
+        'data-turbo-wrap': 'composer',
       },
-      React.createElement(TurboComposerBoltIcon, { filled: enabled, size: 15 }),
-      helperOffline
-        ? React.createElement('span', {
-            className: 'dsh-tm-offline-dot',
-            'data-turbo-offline-dot': 'true',
-            'aria-hidden': 'true',
-          })
-        : null,
+      React.createElement(
+        'button',
+        {
+          type: 'button',
+          className: 'dsh-tm-composer-btn',
+          'data-turbo-toggle': 'composer',
+          'data-turbo-state': visualState,
+          'data-turbo-helper-online': helperOnline === null ? 'unknown' : String(helperOnline),
+          'data-turbo-inflight': syncSnap.toggleInFlight ? 'true' : 'false',
+          'aria-pressed': enabled,
+          'aria-label': tooltipModel.summary,
+          'aria-describedby': tooltipId,
+          disabled,
+          onClick,
+        },
+        React.createElement(TurboComposerBoltIcon, { filled: enabled, size: 15 }),
+        helperOffline
+          ? React.createElement('span', {
+              className: 'dsh-tm-offline-dot',
+              'data-turbo-offline-dot': 'true',
+              'aria-hidden': 'true',
+            })
+          : null,
+      ),
+      React.createElement(
+        'span',
+        {
+          id: tooltipId,
+          role: 'tooltip',
+          className: 'dsh-tm-tooltip',
+          'data-turbo-tooltip': 'composer',
+          'data-turbo-tooltip-state': visualState,
+        },
+        React.createElement(
+          'span',
+          { className: 'dsh-tm-tooltip-head' },
+          React.createElement('span', { className: 'dsh-tm-tooltip-title' }, tooltipModel.title),
+          React.createElement(
+            'span',
+            { className: 'dsh-tm-tooltip-pill', 'data-turbo-tooltip-pill': 'true' },
+            tooltipModel.statusPill,
+          ),
+        ),
+        React.createElement('span', { className: 'dsh-tm-tooltip-desc' }, tooltipModel.description),
+        React.createElement('span', { className: 'dsh-tm-tooltip-hint' }, tooltipModel.hint),
+      ),
     )
   }
 }

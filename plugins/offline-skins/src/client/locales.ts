@@ -107,6 +107,8 @@ export const OFFLINE_SKINS_MESSAGES = {
     'readingWidth.sliderLabel': '自定义阅读宽度',
     'readingWidth.resetDefault': '复位默认',
     'readingWidth.railTitle': '拖拽调整阅读宽度（双击复位）',
+    'readingWidth.railStandard': '标准 760px',
+    'readingWidth.railWide': '宽屏 1040px',
     'readingWidth.railFull': '铺满',
 
     'tableExpand.buttonTitle': '放大查看全表',
@@ -215,6 +217,8 @@ export const OFFLINE_SKINS_MESSAGES = {
     'readingWidth.sliderLabel': 'Custom reading width',
     'readingWidth.resetDefault': 'Reset default',
     'readingWidth.railTitle': 'Drag to resize reading width (double-click to reset)',
+    'readingWidth.railStandard': 'Standard 760px',
+    'readingWidth.railWide': 'Wide 1040px',
     'readingWidth.railFull': 'Full',
 
     'tableExpand.buttonTitle': 'Expand table',

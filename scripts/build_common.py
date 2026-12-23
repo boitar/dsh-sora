@@ -6068,3 +6068,128 @@ def patch_better_sidebar_bottom_toggle(pkg_dir: Path) -> dict[str, bool]:
         "clientJsPatched": client_patched,
         "clientRegistryJsPatched": registry_patched,
     }
+
+
+_COMPOSER_PREDICTIONS_SINGLE_MARKER = "/* dsh-sora:composer-predictions-single-v1 */"
+
+_CP_INDEX_DEFAULTS_ANCHOR = "  maxSuggestions: 3,"
+_CP_INDEX_DEFAULTS_REPLACEMENT = "  maxSuggestions: 1,"
+_CP_INDEX_RESOLVE_ANCHOR = "    maxSuggestions: option('maxSuggestions', 1, 5),"
+_CP_INDEX_RESOLVE_REPLACEMENT = (
+    f"    {_COMPOSER_PREDICTIONS_SINGLE_MARKER}\n"
+    "    maxSuggestions: 1,"
+)
+_CP_INDEX_REQUIRED_SNIPPETS = (
+    "maxSuggestions: 1,",
+)
+
+_CP_CLIENT_SETTLE_ANCHOR = """          const settle = (items) => {
+            if (controller.signal.aborted) return
+            setGhost((previous) => {
+              if (previous.mode !== mode) return previous
+              if (items.length === 0) return NO_GHOST
+              return { mode, items, index: 0, stream: '', active: false }
+            })
+          }"""
+_CP_CLIENT_SETTLE_REPLACEMENT = f"""          const settle = (items) => {{
+            {_COMPOSER_PREDICTIONS_SINGLE_MARKER}
+            if (controller.signal.aborted) return
+            const single = Array.isArray(items) ? items.slice(0, 1) : []
+            setGhost((previous) => {{
+              if (previous.mode !== mode) return previous
+              if (single.length === 0) return NO_GHOST
+              return {{ mode, items: single, index: 0, stream: '', active: false }}
+            }})
+          }}"""
+_CP_CLIENT_READY_EN_ANCHOR = (
+    "ready: 'Suggestion: {text}. Press Tab to accept. Alt+Down or Alt+Up changes candidates. Escape dismisses.',"
+)
+_CP_CLIENT_READY_EN_REPLACEMENT = (
+    "ready: 'Suggestion: {text}. Press Tab to accept. Escape dismisses.',"
+)
+_CP_CLIENT_READY_ZH_ANCHOR = (
+    "ready: '建议：{text}。按 Tab 采纳，Alt+↓ 或 Alt+↑ 切换，Escape 关闭。',"
+)
+_CP_CLIENT_READY_ZH_REPLACEMENT = (
+    "ready: '建议：{text}。按 Tab 采纳，Escape 关闭。',"
+)
+_CP_CLIENT_REQUIRED_SNIPPETS = (
+    "const single = Array.isArray(items) ? items.slice(0, 1) : []",
+    "ready: 'Suggestion: {text}. Press Tab to accept. Escape dismisses.',",
+    "ready: '建议：{text}。按 Tab 采纳，Escape 关闭。',",
+)
+
+
+def patch_composer_predictions_single_suggestion(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Patch `dsh-composer-predictions` (`index.js`, `client.js`, and locale metadata)
+    so input prediction strictly generates and renders a single candidate:
+      1. Host (`index.js`): default and clamp `maxSuggestions` to `1` even if an
+         external overlay sets `maxSuggestions: 3`, saving ~2/3 prediction tokens
+         and cutting auxiliary LLM latency.
+      2. Client (`client.js`): cap settled candidates to `items.slice(0, 1)` so
+         the multi-candidate `1/3` counter badge next to `Tab` never renders,
+         leaving clean single-line prediction with `Tab` to accept and `Esc` to dismiss.
+      3. Locale copy (`client.js`, `locale/zh.json`, `locale/en.json`): remove
+         multi-candidate switching copy.
+
+    Idempotent with strict `count == 1` marker & required_snippets integrity checks.
+    """
+    index_js = pkg_dir / "index.js"
+    client_js = pkg_dir / "client.js"
+    if not index_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-composer-predictions host bundle missing: {index_js}"
+        )
+    if not client_js.is_file():
+        raise FileNotFoundError(
+            f"Expected dsh-composer-predictions client bundle missing: {client_js}"
+        )
+
+    index_patched = _apply_strict_marker_patch(
+        index_js,
+        marker=_COMPOSER_PREDICTIONS_SINGLE_MARKER,
+        required_snippets=_CP_INDEX_REQUIRED_SNIPPETS,
+        replacements=[
+            ("DEFAULTS.maxSuggestions = 1", _CP_INDEX_DEFAULTS_ANCHOR, _CP_INDEX_DEFAULTS_REPLACEMENT),
+            ("resolveOptions maxSuggestions clamp to 1", _CP_INDEX_RESOLVE_ANCHOR, _CP_INDEX_RESOLVE_REPLACEMENT),
+        ],
+    )
+
+    client_patched = _apply_strict_marker_patch(
+        client_js,
+        marker=_COMPOSER_PREDICTIONS_SINGLE_MARKER,
+        required_snippets=_CP_CLIENT_REQUIRED_SNIPPETS,
+        replacements=[
+            ("settle single candidate clamp", _CP_CLIENT_SETTLE_ANCHOR, _CP_CLIENT_SETTLE_REPLACEMENT),
+            ("en ready copy single candidate", _CP_CLIENT_READY_EN_ANCHOR, _CP_CLIENT_READY_EN_REPLACEMENT),
+            ("zh ready copy single candidate", _CP_CLIENT_READY_ZH_ANCHOR, _CP_CLIENT_READY_ZH_REPLACEMENT),
+        ],
+    )
+
+    locale_patched = False
+    locale_replacements = (
+        (
+            pkg_dir / "locale" / "zh.json",
+            "按 Tab 采纳，Alt+↓ 切换候选。",
+            "按 Tab 采纳。",
+        ),
+        (
+            pkg_dir / "locale" / "en.json",
+            "press Tab to accept and Alt+Down to cycle candidates.",
+            "press Tab to accept.",
+        ),
+    )
+    for locale_path, old_copy, new_copy in locale_replacements:
+        if not locale_path.is_file():
+            continue
+        raw = locale_path.read_text(encoding="utf-8")
+        if old_copy in raw:
+            locale_path.write_text(raw.replace(old_copy, new_copy, 1), encoding="utf-8")
+            locale_patched = True
+
+    return {
+        "indexJsPatched": index_patched,
+        "clientJsPatched": client_patched,
+        "localePatched": locale_patched,
+    }

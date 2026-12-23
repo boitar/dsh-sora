@@ -2947,32 +2947,36 @@ export function createTaskSidebarComponent(
                     IconSvg(React, 11, ICONS.pin),
                   )
                 : IconSvg(React, 13, ICONS.folder),
-              React.createElement('span', { className: 'dsh-ts-ws-name', title: ws.path }, ws.title),
-              extraDirs.length > 0
-                ? React.createElement(
-                    'button',
-                    {
-                      type: 'button',
-                      className: 'dsh-ts-ws-extra-badge',
-                      'data-ws-extra-badge': ws.workspaceId,
-                      'data-ws-extra-count': String(extraDirs.length),
-                      title: `${t(locale, 'additionalDirs.badgeTitle')}:\n${extraDirs.join('\n')}`,
-                      'aria-label': t(locale, 'additionalDirs.badgeAria', {
-                        title: ws.title,
-                        count: extraDirs.length,
-                      }),
-                      onClick: (e: MouseEvent) => {
-                        e.stopPropagation()
-                        openAdditionalDirsModal({
-                          workspaceId: ws.workspaceId,
-                          path: ws.path,
+              React.createElement(
+                'span',
+                { className: 'dsh-ts-ws-title-group' },
+                React.createElement('span', { className: 'dsh-ts-ws-name', title: ws.path }, ws.title),
+                extraDirs.length > 0
+                  ? React.createElement(
+                      'button',
+                      {
+                        type: 'button',
+                        className: 'dsh-ts-ws-extra-badge',
+                        'data-ws-extra-badge': ws.workspaceId,
+                        'data-ws-extra-count': String(extraDirs.length),
+                        title: `${t(locale, 'additionalDirs.badgeTitle')}:\n${extraDirs.join('\n')}`,
+                        'aria-label': t(locale, 'additionalDirs.badgeAria', {
                           title: ws.title,
-                        })
+                          count: extraDirs.length,
+                        }),
+                        onClick: (e: MouseEvent) => {
+                          e.stopPropagation()
+                          openAdditionalDirsModal({
+                            workspaceId: ws.workspaceId,
+                            path: ws.path,
+                            title: ws.title,
+                          })
+                        },
                       },
-                    },
-                    `+${extraDirs.length}`,
-                  )
-                : null,
+                      `+${extraDirs.length}`,
+                    )
+                  : null,
+              ),
               React.createElement('span', { className: 'dsh-ts-count' }, String(rows.length)),
               React.createElement(
                 'div',

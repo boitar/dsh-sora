@@ -56,6 +56,7 @@ from build_common import (
     patch_api_remotes_session_grants,
     patch_auto_approve_session_memory_off,
     patch_better_sidebar_bottom_toggle,
+    patch_composer_predictions_single_suggestion,
     patch_brand_document_title,
     patch_client_ui_approval_session_grants,
     patch_context_meter_display_mode,
@@ -1645,6 +1646,21 @@ def build_runtime(
         bs_registry_dirs = [p for p in better_sidebar_dirs if (p / "lib" / "client-registry.js").is_file()]
         if bs_registry_dirs:
             verify_patched_js_dirs(host_node, bs_registry_dirs, ("lib/client-registry.js",))
+
+    # 6f. Patch `dsh-composer-predictions` to strictly single-suggestion mode (no 1/3 carousel).
+    # Safely skipped on `minimal` presets that omit community plugins.
+    composer_pred_dirs = [
+        p
+        for p in dsh_nm.rglob("dsh-composer-predictions")
+        if (p / "index.js").is_file() and (p / "client.js").is_file()
+    ]
+    composer_pred_patch_results: list[dict[str, bool]] = []
+    if any(p["name"] == "dsh-composer-predictions" for p in community_plugins) and not composer_pred_dirs:
+        raise RuntimeError("Installed standard runtime is missing dsh-composer-predictions/index.js")
+    for cp_dir in composer_pred_dirs:
+        composer_pred_patch_results.append(patch_composer_predictions_single_suggestion(cp_dir))
+    if composer_pred_dirs:
+        verify_patched_js_dirs(host_node, composer_pred_dirs, ("index.js", "client.js"))
     if artifact_dirs:
         verify_patched_js_dirs(host_node, artifact_dirs, ("lib/index.js", "lib/text.js", "lib/client.js"))
         primary_art = artifact_dirs[0]

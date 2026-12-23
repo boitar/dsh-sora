@@ -3656,33 +3656,61 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           () => getComputedStyle(document.querySelector('[data-dsh-reading-rail="right"]')).opacity === '1',
         )
 
-        // Real drag right rail by +80px -> symmetrical +160px expansion (760px -> 920px) for BOTH prose & composer
+        // Real drag right rail by +80px -> GPU dual preview rails glide symmetrically (0 mid-drag prose reflow, 0 mid-drag commit),
+        // then atomic commit on pointerup applies 920px to BOTH prose & composer!
+        const beforeDragSnapshot = await pageG.evaluate(() => ({
+          putCount: window.__PART_G__.putBodies.length,
+          storedPx: localStorage.getItem('dsh-sora:reading-width-px:v1'),
+        }))
         await pageG.mouse.down()
         await pageG.mouse.move(idleCheck.rightCenterX + 80, idleCheck.rightCenterY, { steps: 6 })
         await pageG.waitForFunction(
-          () => document.documentElement.style.getPropertyValue('--dsh-reading-axis-px') === '920px',
+          () => document.querySelector('[data-dsh-reading-rail-badge="right"]')?.textContent === '920px',
         )
 
         const duringDrag = await pageG.evaluate(() => {
+          const convBody = document.getElementById('g-conv-body')
           const rightRail = document.querySelector('[data-dsh-reading-rail="right"]')
+          const leftRail = document.querySelector('[data-dsh-reading-rail="left"]')
           const badge = rightRail.querySelector('[data-dsh-reading-rail-badge="right"]')
+          const rr = rightRail.getBoundingClientRect()
+          const lr = leftRail.getBoundingClientRect()
           return {
-            draggingAttr: document.documentElement.getAttribute('data-reading-width-dragging'),
+            htmlDraggingAttr: document.documentElement.getAttribute('data-reading-width-dragging'),
+            containerDraggingAttr: convBody.getAttribute('data-reading-width-dragging'),
             badgeText: badge.textContent,
             badgeOpacity: getComputedStyle(badge).opacity,
-            proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
-            composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
-            tbl3Width: Math.round(document.getElementById('g-tbl-3col').getBoundingClientRect().width),
+            leftRailOpacity: getComputedStyle(leftRail).opacity,
+            rightRailOpacity: getComputedStyle(rightRail).opacity,
+            rightRailTransform: rightRail.style.transform,
+            leftRailTransform: leftRail.style.transform,
+            rightCenterX: rr.left + rr.width / 2,
+            leftCenterX: lr.left + lr.width / 2,
+            proseWidthDuringDrag: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+            composerWidthDuringDrag: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+            putCountDuringDrag: window.__PART_G__.putBodies.length,
+            storedPxDuringDrag: localStorage.getItem('dsh-sora:reading-width-px:v1'),
           }
         })
-        assert.equal(duringDrag.draggingAttr, 'true')
+        assert.equal(duringDrag.htmlDraggingAttr, 'true')
+        assert.equal(duringDrag.containerDraggingAttr, 'true')
         assert.equal(duringDrag.badgeText, '920px')
-        assert.equal(duringDrag.proseWidth, 920, 'Prose column must widen symmetrically by +160px (760 -> 920)')
-        assert.equal(duringDrag.composerWidth, 920, 'Bottom composer card must stay dead-aligned with prose at 920px')
+        assert.equal(duringDrag.leftRailOpacity, '1', 'Both symmetric preview guide rails must illuminate during drag')
+        assert.equal(duringDrag.rightRailOpacity, '1')
+        assert.ok(duringDrag.rightRailTransform.startsWith('translate3d('), 'Right rail must move via GPU translate3d')
+        assert.ok(duringDrag.leftRailTransform.startsWith('translate3d('), 'Left rail must move via GPU translate3d')
         assert.ok(
-          duringDrag.tbl3Width > 920 && duringDrag.tbl3Width <= 1160,
-          `Wide table must still break out past 920px up to min(1160px, 100cqw) (got ${duringDrag.tbl3Width}px)`,
+          Math.abs((duringDrag.rightCenterX - idleCheck.rightCenterX) - 80) <= 2,
+          'Right GPU guide rail must track pointer +80px',
         )
+        assert.ok(
+          Math.abs((idleCheck.leftCenterX - duringDrag.leftCenterX) - 80) <= 2,
+          'Left GPU guide rail must mirror -80px symmetrically',
+        )
+        assert.equal(duringDrag.proseWidthDuringDrag, 760, 'Zero prose reflow allowed during GPU drag preview')
+        assert.equal(duringDrag.composerWidthDuringDrag, 760, 'Zero composer reflow allowed during GPU drag preview')
+        assert.equal(duringDrag.putCountDuringDrag, beforeDragSnapshot.putCount, 'Zero HTTP PUT calls allowed during drag')
+        assert.equal(duringDrag.storedPxDuringDrag, beforeDragSnapshot.storedPx, 'Zero localStorage writes allowed during drag')
 
         await pageG.mouse.up()
         await pageG.waitForFunction(
@@ -3692,6 +3720,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         )
 
         const afterDrag = await pageG.evaluate(() => {
+          const convBody = document.getElementById('g-conv-body')
           const rightRail = document.querySelector('[data-dsh-reading-rail="right"]')
           const badge = rightRail.querySelector('[data-dsh-reading-rail-badge="right"]')
           const customBadge = document.querySelector('[data-reading-width-custom-badge="true"]')
@@ -3699,6 +3728,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
           const activePresets = Array.from(document.querySelectorAll('[data-reading-width-option][data-active="true"]')).length
           return {
             draggingAttr: document.documentElement.getAttribute('data-reading-width-dragging'),
+            containerDraggingAttr: convBody.getAttribute('data-reading-width-dragging'),
             badgeOpacity: getComputedStyle(badge).opacity,
             customBadgeText: customBadge?.textContent ?? null,
             sliderVal: slider?.value ?? null,
@@ -3706,14 +3736,54 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             putBodies: [...window.__PART_G__.putBodies],
             storedPx: localStorage.getItem('dsh-sora:reading-width-px:v1'),
             rightRailLeftAfter920: Math.round(rightRail.getBoundingClientRect().left),
+            proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+            composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+            tbl3Width: Math.round(document.getElementById('g-tbl-3col').getBoundingClientRect().width),
           }
         })
         assert.equal(afterDrag.draggingAttr, null)
+        assert.equal(afterDrag.containerDraggingAttr, null)
+        assert.equal(afterDrag.proseWidth, 920, 'Atomic pointerup commit must widen prose to 920px')
+        assert.equal(afterDrag.composerWidth, 920, 'Bottom composer card must stay dead-aligned with prose at 920px')
+        assert.ok(
+          afterDrag.tbl3Width > 920 && afterDrag.tbl3Width <= 1160,
+          `Wide table must still break out past 920px up to min(1160px, 100cqw) (got ${afterDrag.tbl3Width}px)`,
+        )
         assert.equal(afterDrag.customBadgeText, '自定义 920px', 'Appearance Settings must live-sync custom width badge')
         assert.equal(afterDrag.sliderVal, '920')
         assert.equal(afterDrag.activePresets, 0, 'No preset radio should stay active while in custom px width')
         assert.equal(afterDrag.storedPx, '920')
         assert.deepEqual(afterDrag.putBodies.at(-1), { readingWidth: 'standard', readingWidthPx: 920 })
+
+        // Escape cancels drag cleanly: zero commit, zero prose width change, dragging attrs cleared, rails snap back
+        const escStart = await pageG.evaluate(() => {
+          const r = document.querySelector('[data-dsh-reading-rail="right"]').getBoundingClientRect()
+          return {
+            x: r.left + r.width / 2,
+            y: r.top + r.height / 2,
+            putCount: window.__PART_G__.putBodies.length,
+          }
+        })
+        await pageG.mouse.move(escStart.x, escStart.y)
+        await pageG.mouse.down()
+        await pageG.mouse.move(escStart.x + 60, escStart.y, { steps: 4 })
+        await pageG.waitForFunction(
+          () => document.querySelector('[data-dsh-reading-rail-badge="right"]')?.textContent === '宽屏 1040px',
+        )
+        await pageG.keyboard.press('Escape')
+        await pageG.mouse.up()
+        const afterEsc = await pageG.evaluate(() => ({
+          htmlDragging: document.documentElement.getAttribute('data-reading-width-dragging'),
+          containerDragging: document.getElementById('g-conv-body').getAttribute('data-reading-width-dragging'),
+          proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+          putCount: window.__PART_G__.putBodies.length,
+          railLeft: Math.round(document.querySelector('[data-dsh-reading-rail="right"]').getBoundingClientRect().left),
+        }))
+        assert.equal(afterEsc.htmlDragging, null)
+        assert.equal(afterEsc.containerDragging, null)
+        assert.equal(afterEsc.proseWidth, 920, 'Esc cancel must preserve previous 920px width')
+        assert.equal(afterEsc.putCount, escStart.putCount, 'Esc cancel must send zero PUT requests')
+        assert.equal(afterEsc.railLeft, afterDrag.rightRailLeftAfter920, 'Esc cancel must snap rail back to 920px')
 
         // Bidirectional sync: click 宽屏 (1040px) in Appearance Settings -> clears custom px & repositions rail!
         await pageG.click('[data-reading-width-option="wide"]')
@@ -3847,6 +3917,180 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.equal(afterDispose.styleEl, false)
 
         await ctxG.close()
+
+        // ── Part H: Heavy-load (60 rich messages + code blocks + wide tables) drag perf gate (1x <= 8ms p95, 6x <= 16ms p95)
+        const ctxH = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 })
+        const pageH = await ctxH.newPage()
+        const cdpH = await ctxH.newCDPSession(pageH)
+        await cdpH.send('Performance.enable')
+        pageH.on('pageerror', (err) => pageErrors.push(`pageH: ${err.message}`))
+
+        await pageH.goto(`${baseUrl}/harness.html`)
+        await pageH.addScriptTag({ content: reactCode })
+        await pageH.addStyleTag({ content: wfCssText })
+        await pageH.evaluate((bundleCode) => {
+          localStorage.clear()
+          window.__PART_H__ = { commits: 0, stateEvents: 0, storageWrites: 0 }
+          const origSetItem = Storage.prototype.setItem
+          Storage.prototype.setItem = function (...args) {
+            window.__PART_H__.storageWrites += 1
+            return origSetItem.apply(this, args)
+          }
+          window.addEventListener('dsh-sora:reading-width-state', () => {
+            window.__PART_H__.stateEvents += 1
+          })
+          let mod = null
+          window.__ModuleLoader__ = {
+            load(def) {
+              mod = def.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleCode)(window)
+          mod.applyBuiltinTheme(document, 'dark-default')
+          mod.applyReadingWidthToDocument(document, 'standard', null)
+
+          const msgParts = []
+          for (let i = 0; i < 60; i++) {
+            if (i % 2 === 0) {
+              msgParts.push(
+                `<div data-chat-flow-kind="user"><div data-message-bubble="true" style="padding:10px 14px;max-width:70%;margin-left:auto;">用户提问 #${i + 1}：分析拖拽调宽在重负载富文本与宽表格下的布局性能。</div></div>`,
+              )
+            } else {
+              const codeLines = Array.from(
+                { length: 14 },
+                (_, l) => `<span class="line">const step_${i}_${l} = measureFrame(${l * 16});</span>`,
+              ).join('\n')
+              const tableRows = Array.from(
+                { length: 5 },
+                (_, r) => `<tr><td>Phase ${i}-${r}</td><td><code>layout/paint</code></td><td>Long rich markdown table cell text</td><td>${r + 1}ms</td><td>${(r + 1) * 4}ms</td></tr>`,
+              ).join('')
+              msgParts.push(`
+                <div data-chat-flow-kind="assistant">
+                  <div class="markdown_body">
+                    <p>助手回复 #${i + 1}：包含段落、<code>inline-code</code>、多行代码块与宽表格的真实对话负载。</p>
+                    <div class="md-code-block" data-line-numbers="true"><div data-code-block-banner="true">ts</div><pre class="shiki css-variables"><code>${codeLines}</code></pre></div>
+                    <div class="markdown_tableScroll md-table-wide"><table><thead><tr><th>阶段</th><th>管线</th><th>说明</th><th>1x</th><th>6x</th></tr></thead><tbody>${tableRows}</tbody></table></div>
+                  </div>
+                </div>`)
+            }
+          }
+
+          const shell = document.createElement('div')
+          shell.style.cssText = 'display:flex;width:1440px;height:840px;'
+          shell.innerHTML = `
+            <aside style="width:240px;flex:none;background:var(--dsh-side);"></aside>
+            <main data-phase="active" style="flex:1;min-width:0;display:flex;flex-direction:column;">
+              <div id="h-conv-body" data-conversation-content="true" data-conversation-region="chat" style="position:relative;flex:1;min-height:0;display:flex;flex-direction:column;">
+                <div data-conversation-scroll="true" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;">
+                  <div style="padding:16px 28px;container-type:inline-size;">
+                    <div id="h-prose" data-chat-flow="true" style="width:100%;max-width:var(--dsh-chat-content-width,760px);margin:0 auto;display:flex;flex-direction:column;gap:12px;">
+                      ${msgParts.join('')}
+                    </div>
+                  </div>
+                  <div data-composer-seat="true" data-conversation-region="composer" style="position:sticky;bottom:0;margin-top:auto;padding:8px 28px;display:flex;justify-content:center;background:var(--dsh-bg);">
+                    <div id="h-composer" data-composer-card="true" style="width:100%;max-width:var(--dsh-composer-card-max-width,760px);height:72px;"></div>
+                  </div>
+                </div>
+              </div>
+            </main>`
+          document.body.prepend(shell)
+
+          window.__PART_H__.ctrl = mod.mountReadingWidthRailObserver(document, {
+            getLocale: () => 'zh',
+            getState: () => mod.readReadingWidthState(),
+            subscribeState: (cb) => mod.subscribeReadingWidthState(cb),
+            onCommit: (next) => {
+              window.__PART_H__.commits += 1
+              mod.writeReadingWidthState(next)
+              mod.applyReadingWidthToDocument(document, next.readingWidth, next.readingWidthPx)
+            },
+          })
+        }, clientBundleCode)
+
+        const measureDragPerf = async (throttleRate) => {
+          await cdpH.send('Emulation.setCPUThrottlingRate', { rate: throttleRate })
+          await pageH.waitForTimeout(50)
+          return await pageH.evaluate(async () => {
+            // Reset to standard 760px
+            document.documentElement.setAttribute('data-reading-width', 'standard')
+            document.documentElement.removeAttribute('data-reading-width-custom')
+            document.documentElement.style.removeProperty('--dsh-reading-axis-px')
+            window.dispatchEvent(new CustomEvent('dsh-sora:reading-width-state', {
+              detail: { readingWidth: 'standard', readingWidthPx: null },
+            }))
+            await new Promise((r) => requestAnimationFrame(r))
+            window.__PART_H__.commits = 0
+            window.__PART_H__.stateEvents = 0
+            window.__PART_H__.storageWrites = 0
+
+            const rail = document.querySelector('[data-dsh-reading-rail="right"]')
+            const rect = rail.getBoundingClientRect()
+            const sx = rect.left + rect.width / 2
+            const sy = rect.top + rect.height / 2
+            const busyCosts = []
+            let midCommits = 0
+            let midEvents = 0
+            let midWrites = 0
+
+            rail.dispatchEvent(new PointerEvent('pointerdown', {
+              bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: sx, clientY: sy,
+            }))
+            for (let i = 1; i <= 42; i++) {
+              const offset = i <= 21 ? i * 6 : (42 - i) * 6
+              const cx = sx + offset
+              await new Promise((r) => requestAnimationFrame(r))
+              window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: cx - 1, clientY: sy }))
+              window.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: 1, clientX: cx, clientY: sy }))
+              const ms = await new Promise((resolve) => {
+                requestAnimationFrame(() => {
+                  const t0 = performance.now()
+                  const ch = new MessageChannel()
+                  ch.port1.onmessage = () => resolve(performance.now() - t0)
+                  ch.port2.postMessage(null)
+                })
+              })
+              busyCosts.push(ms)
+              if (i === 21) {
+                midCommits = window.__PART_H__.commits
+                midEvents = window.__PART_H__.stateEvents
+                midWrites = window.__PART_H__.storageWrites
+              }
+            }
+            window.dispatchEvent(new PointerEvent('pointerup', {
+              bubbles: true, pointerId: 1, clientX: sx + 80, clientY: sy,
+            }))
+            await new Promise((r) => requestAnimationFrame(r))
+            busyCosts.sort((a, b) => a - b)
+            const p95 = busyCosts[Math.min(busyCosts.length - 1, Math.ceil(0.95 * busyCosts.length) - 1)]
+            return {
+              p95,
+              midCommits,
+              midEvents,
+              midWrites,
+              finalCommits: window.__PART_H__.commits,
+              finalProseWidth: Math.round(document.getElementById('h-prose').getBoundingClientRect().width),
+            }
+          })
+        }
+
+        const perf1x = await measureDragPerf(1)
+        assert.equal(perf1x.midCommits, 0, '1x drag must emit 0 commits mid-drag')
+        assert.equal(perf1x.midEvents, 0, '1x drag must emit 0 reading-width state events mid-drag')
+        assert.equal(perf1x.midWrites, 0, '1x drag must perform 0 localStorage writes mid-drag')
+        assert.equal(perf1x.finalCommits, 1, '1x drag must commit exactly once on pointerup')
+        assert.equal(perf1x.finalProseWidth, 920)
+        assert.ok(perf1x.p95 <= 8, `1x CPU 60-msg drag p95 must be <= 8ms (got ${perf1x.p95.toFixed(2)}ms)`)
+
+        const perf6x = await measureDragPerf(6)
+        assert.equal(perf6x.midCommits, 0, '6x drag must emit 0 commits mid-drag')
+        assert.equal(perf6x.midEvents, 0, '6x drag must emit 0 reading-width state events mid-drag')
+        assert.equal(perf6x.midWrites, 0, '6x drag must perform 0 localStorage writes mid-drag')
+        assert.equal(perf6x.finalCommits, 1, '6x drag must commit exactly once on pointerup')
+        assert.equal(perf6x.finalProseWidth, 920)
+        assert.ok(perf6x.p95 <= 16, `6x CPU VDI 60-msg drag p95 must be <= 16ms (got ${perf6x.p95.toFixed(2)}ms)`)
+
+        await pageH.evaluate(() => window.__PART_H__.ctrl?.dispose())
+        await ctxH.close()
       }
     } finally {
       if (browser) await browser.close()

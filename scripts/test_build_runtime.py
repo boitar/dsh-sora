@@ -2956,6 +2956,98 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 bc.patch_auto_approve_session_memory_off(pkg_dir)
 
+    def test_composer_predictions_single_suggestion_five_way_contracts_and_syntax(self) -> None:
+        import base64
+        import subprocess
+        import tarfile
+        import build_common as bc
+
+        node = bc.find_host_node24()
+        self.assertIsNotNone(node)
+
+        # Verify open-source cordis.standard.yml sets maxSuggestions: 1
+        cordis_std = (Path(__file__).resolve().parent.parent / "runtime" / "cordis.standard.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("maxSuggestions: 1", cordis_std)
+        self.assertNotIn("maxSuggestions: 3", cordis_std)
+
+        # Real cached upstream tarball 5-way contract
+        npm_cache = bc.DEFAULT_CACHE_DIR / "npm" / "_cacache"
+        if not (npm_cache / "index-v5").is_dir():
+            self.skipTest("Cached npm tarballs unavailable")
+
+        sri: str | None = None
+        for idx_file in (npm_cache / "index-v5").rglob("*"):
+            if not idx_file.is_file():
+                continue
+            try:
+                text = idx_file.read_text("utf-8", errors="ignore")
+            except OSError:
+                continue
+            for line in text.splitlines():
+                if "\t" not in line:
+                    continue
+                try:
+                    entry = json.loads(line.split("\t", 1)[1])
+                except Exception:
+                    continue
+                if entry.get("integrity", "").startswith("sha512-") and "dsh-composer-predictions-" in entry.get("key", ""):
+                    sri = entry["integrity"]
+                    break
+            if sri:
+                break
+
+        if not sri:
+            self.skipTest("Cached dsh-composer-predictions tarball unavailable")
+
+        hx = base64.b64decode(sri.split("sha512-", 1)[1]).hex()
+        blob = npm_cache / "content-v2" / "sha512" / hx[:2] / hx[2:4] / hx[4:]
+        with tempfile.TemporaryDirectory(prefix="dsh-sora-cp-single-") as td:
+            root = Path(td)
+            with tarfile.open(blob, "r:gz") as tf:
+                tf.extractall(root, filter="data")
+            pkg_dir = root / "package"
+
+            # 1. First apply -> True + node --check
+            r1 = bc.patch_composer_predictions_single_suggestion(pkg_dir)
+            self.assertEqual(r1, {"indexJsPatched": True, "clientJsPatched": True, "localePatched": True})
+            subprocess.run([str(node), "--check", str(pkg_dir / "index.js")], check=True)
+            subprocess.run([str(node), "--check", str(pkg_dir / "client.js")], check=True)
+
+            # 2. Second apply -> idempotent False
+            r2 = bc.patch_composer_predictions_single_suggestion(pkg_dir)
+            self.assertEqual(r2, {"indexJsPatched": False, "clientJsPatched": False, "localePatched": False})
+
+            index_src = (pkg_dir / "index.js").read_text(encoding="utf-8")
+            client_src = (pkg_dir / "client.js").read_text(encoding="utf-8")
+            zh_locale = (pkg_dir / "locale" / "zh.json").read_text(encoding="utf-8")
+            self.assertEqual(index_src.count(bc._COMPOSER_PREDICTIONS_SINGLE_MARKER), 1)
+            self.assertEqual(client_src.count(bc._COMPOSER_PREDICTIONS_SINGLE_MARKER), 1)
+            self.assertNotIn("maxSuggestions: 3", index_src)
+            self.assertIn("items.slice(0, 1)", client_src)
+            self.assertNotIn("Alt+↓ 或 Alt+↑ 切换", client_src)
+            self.assertNotIn("切换候选", zh_locale)
+
+            # 3. Duplicate marker -> raises RuntimeError
+            (pkg_dir / "index.js").write_text(
+                f"{bc._COMPOSER_PREDICTIONS_SINGLE_MARKER}\n{index_src}", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
+                bc.patch_composer_predictions_single_suggestion(pkg_dir)
+
+            # 4. Partial patch -> raises RuntimeError
+            (pkg_dir / "index.js").write_text(
+                f"{bc._COMPOSER_PREDICTIONS_SINGLE_MARKER}\n// broken\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(RuntimeError, "Corrupted partial patch"):
+                bc.patch_composer_predictions_single_suggestion(pkg_dir)
+
+            # 5. Missing anchor -> raises RuntimeError
+            (pkg_dir / "index.js").write_text("// empty stub\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bc.patch_composer_predictions_single_suggestion(pkg_dir)
+
 
 if __name__ == "__main__":
     unittest.main()

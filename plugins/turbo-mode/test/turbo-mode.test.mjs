@@ -3068,44 +3068,69 @@ test('Composer quick-toggle lightning button: 3 states, in-flight anti-double-cl
   }
 
   try {
-    // Verify CSS contains explicit native button reset (anti-WebView2 1px black border)
+    // Verify CSS contains explicit native button reset (anti-WebView2 1px black border) and instant custom tooltip
     assert.ok(COMPOSER_TOGGLE_CSS.includes('appearance:none'))
     assert.ok(COMPOSER_TOGGLE_CSS.includes('-webkit-appearance:none'))
     assert.ok(COMPOSER_TOGGLE_CSS.includes('border:1px solid transparent'))
     assert.ok(COMPOSER_TOGGLE_CSS.includes('box-shadow:none'))
+    assert.ok(COMPOSER_TOGGLE_CSS.includes('.dsh-tm-tooltip{'))
+    assert.ok(COMPOSER_TOGGLE_CSS.includes('pointer-events:none'))
 
-    // 1. Initial mount: OFF state, aria-pressed=false, subscribed to form
+    const unwrapToggle = (tree) => {
+      assert.equal(tree.type, 'span')
+      assert.equal(tree.props['data-turbo-wrap'], 'composer')
+      const [btn, tooltip] = tree.children
+      return { btn, tooltip }
+    }
+    const collectText = (node) => {
+      if (node == null || typeof node === 'boolean') return ''
+      if (typeof node === 'string' || typeof node === 'number') return String(node)
+      if (Array.isArray(node)) return node.map(collectText).join('')
+      return (node.children ?? []).map(collectText).join('')
+    }
+
+    // 1. Initial mount: OFF state, aria-pressed=false, NO native title, custom role=tooltip present
     let toggleTree = renderToggle()
     renderSettings()
     await new Promise((r) => setImmediate(r))
     toggleTree = renderToggle()
+    let { btn, tooltip } = unwrapToggle(toggleTree)
 
-    assert.equal(toggleTree.type, 'button')
-    assert.equal(toggleTree.props.type, 'button')
-    assert.equal(toggleTree.props['aria-pressed'], false)
-    assert.equal(toggleTree.props['data-turbo-state'], 'off')
-    assert.equal(toggleTree.props.title, '狂暴模式（已关闭）· 点击开启多命令并发加速')
+    assert.equal(btn.type, 'button')
+    assert.equal(btn.props.type, 'button')
+    assert.equal(btn.props['aria-pressed'], false)
+    assert.equal(btn.props['data-turbo-state'], 'off')
+    assert.equal(btn.props.title, undefined, 'must not set native title to avoid slow/duplicate OS tooltip')
+    assert.equal(btn.props['aria-label'], '狂暴模式（已关闭）· 点击开启多命令并发加速')
+    assert.equal(tooltip.props.role, 'tooltip')
+    assert.equal(btn.props['aria-describedby'], tooltip.props.id)
+    assert.ok(collectText(tooltip).includes('狂暴模式'))
+    assert.ok(collectText(tooltip).includes('已关闭'))
+    assert.ok(collectText(tooltip).includes('并行执行只读查询与命令，加快多文件分析速度'))
+    assert.ok(collectText(tooltip).includes('点击开启'))
     assert.equal(subscribers.size, 1, 'shared hub should hold a single ref-counted form subscription')
 
     // 2. Click composer button -> anti-double-click lock blocks second click while in-flight
-    toggleTree.props.onClick()
-    toggleTree.props.onClick()
+    btn.props.onClick()
+    btn.props.onClick()
     assert.equal(setCalls.length, 1, 'in-flight lock must ignore rapid double click')
     assert.deepEqual(setCalls[0], ['enabled', true])
 
     // While in-flight, button is disabled and marks data-turbo-inflight="true"
-    const inFlightTree = renderToggle()
-    assert.equal(inFlightTree.props.disabled, true)
-    assert.equal(inFlightTree.props['data-turbo-inflight'], 'true')
+    const { btn: inFlightBtn } = unwrapToggle(renderToggle())
+    assert.equal(inFlightBtn.props.disabled, true)
+    assert.equal(inFlightBtn.props['data-turbo-inflight'], 'true')
 
     // Resolve toggle -> both composer toggle & settings section sync to enabled=true
     pendingResolve(true)
     await new Promise((r) => setImmediate(r))
     await new Promise((r) => setImmediate(r))
-    toggleTree = renderToggle()
-    assert.equal(toggleTree.props['aria-pressed'], true)
-    assert.equal(toggleTree.props['data-turbo-state'], 'on')
-    assert.equal(toggleTree.props.title, '狂暴模式（已开启 · 4 并发 · Go 引擎在线）· 点击关闭')
+    ;({ btn, tooltip } = unwrapToggle(renderToggle()))
+    assert.equal(btn.props['aria-pressed'], true)
+    assert.equal(btn.props['data-turbo-state'], 'on')
+    assert.equal(btn.props['aria-label'], '狂暴模式（已开启 · 4 并发 · Go 引擎在线）· 点击关闭')
+    assert.ok(collectText(tooltip).includes('已开启 · 4 并发'))
+    assert.ok(collectText(tooltip).includes('点击关闭 · Go 引擎在线'))
     assert.ok(dispatchedEvents.some((e) => e.type === TURBO_STATE_EVENT && e.detail.enabled === true))
 
     // 3. Settings changes maxParallel to 8 -> composer tooltip updates live without reload
@@ -3113,17 +3138,20 @@ test('Composer quick-toggle lightning button: 3 states, in-flight anti-double-cl
     pendingResolve(true)
     await pMax
     await new Promise((r) => setImmediate(r))
-    toggleTree = renderToggle()
-    assert.equal(toggleTree.props.title, '狂暴模式（已开启 · 8 并发 · Go 引擎在线）· 点击关闭')
+    ;({ btn, tooltip } = unwrapToggle(renderToggle()))
+    assert.equal(btn.props['aria-label'], '狂暴模式（已开启 · 8 并发 · Go 引擎在线）· 点击关闭')
+    assert.ok(collectText(tooltip).includes('已开启 · 8 并发'))
 
     // 4. Helper offline -> degraded state + offline dot + clear offline tooltip
     helperOnline = false
     await hub.refreshStatus()
-    toggleTree = renderToggle()
-    assert.equal(toggleTree.props['data-turbo-state'], 'degraded')
-    assert.equal(toggleTree.props.title, '狂暴模式（已开启 · Go 引擎离线）· 点击关闭')
+    ;({ btn, tooltip } = unwrapToggle(renderToggle()))
+    assert.equal(btn.props['data-turbo-state'], 'degraded')
+    assert.equal(btn.props['aria-label'], '狂暴模式（已开启 · Go 引擎离线）· 点击关闭')
+    assert.ok(collectText(tooltip).includes('引擎离线'))
+    assert.ok(collectText(tooltip).includes('Go 引擎离线'))
     assert.ok(
-      toggleTree.children.some((c) => c && typeof c === 'object' && c.props?.['data-turbo-offline-dot'] === 'true'),
+      btn.children.some((c) => c && typeof c === 'object' && c.props?.['data-turbo-offline-dot'] === 'true'),
       'offline helper must render subtle offline indicator dot',
     )
 

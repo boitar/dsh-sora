@@ -131,7 +131,7 @@ describe('Turbo Mode Composer Quick-Toggle React 18 Playwright E2E', { skip: !HA
   ${vendorCss ? `<link rel="stylesheet" href="/assets/${vendorCss}" />` : ''}
   <link rel="stylesheet" href="/assets/${mainCss}" />
   <style>
-    body { margin: 0; padding: 24px; font-family: system-ui, sans-serif; }
+    body { margin: 0; padding: 140px 24px 24px; font-family: system-ui, sans-serif; }
     .e2e-composer-card {
       display: flex;
       align-items: center;
@@ -410,11 +410,13 @@ boot().catch((err) => {
         return btn && btn.getAttribute('data-turbo-helper-online') === 'true'
       })
 
-      // 1. Verify geometry, left-of-model-selector placement, and zero 1px native black border
+      // 1. Verify geometry, left-of-model-selector placement, zero 1px native black border, and no native title
       const geo = await page.evaluate(() => {
         const btn = document.querySelector('[data-turbo-toggle="composer"]')
+        const tip = document.querySelector('[data-turbo-tooltip="composer"]')
         const modelBtn = document.getElementById('model-btn')
         const cs = getComputedStyle(btn)
+        const ts = getComputedStyle(tip)
         const bRect = btn.getBoundingClientRect()
         const mRect = modelBtn.getBoundingClientRect()
         return {
@@ -424,6 +426,12 @@ boot().catch((err) => {
           ariaPressed: btn.getAttribute('aria-pressed'),
           state: btn.getAttribute('data-turbo-state'),
           title: btn.getAttribute('title'),
+          ariaLabel: btn.getAttribute('aria-label'),
+          ariaDescribedBy: btn.getAttribute('aria-describedby'),
+          tipId: tip.id,
+          tipRole: tip.getAttribute('role'),
+          tipOpacityRest: ts.opacity,
+          tipPointerEvents: ts.pointerEvents,
           appearance: cs.appearance,
           borderTopColor: cs.borderTopColor,
           boxShadow: cs.boxShadow,
@@ -436,11 +444,50 @@ boot().catch((err) => {
       assert.equal(geo.leftOfModel, true, 'lightning button must sit immediately left of model selector')
       assert.equal(geo.ariaPressed, 'false')
       assert.equal(geo.state, 'off')
-      assert.equal(geo.title, '狂暴模式（已关闭）· 点击开启多命令并发加速')
+      assert.equal(geo.title, null, 'must remove native title attribute to avoid slow/duplicate OS tooltip')
+      assert.equal(geo.ariaLabel, '狂暴模式（已关闭）· 点击开启多命令并发加速')
+      assert.equal(geo.tipRole, 'tooltip')
+      assert.equal(geo.ariaDescribedBy, geo.tipId)
+      assert.equal(geo.tipOpacityRest, '0', 'custom tooltip must stay hidden at rest')
+      assert.equal(geo.tipPointerEvents, 'none')
       assert.equal(geo.appearance, 'none')
       assert.equal(geo.borderTopColor, 'rgba(0, 0, 0, 0)', 'OFF state must have transparent border, never 1px black')
       assert.equal(geo.boxShadow, 'none')
       assert.equal(geo.datasetPlatform, undefined)
+
+      // 1b. Hover lightning button -> custom tooltip immediately visible above button, zero viewport clipping, human-readable text
+      await page.hover('[data-turbo-toggle="composer"]')
+      await page.waitForFunction(() => {
+        const tip = document.querySelector('[data-turbo-tooltip="composer"]')
+        return tip && Number.parseFloat(getComputedStyle(tip).opacity) >= 0.99
+      })
+      const hoverTip = await page.evaluate(() => {
+        const btn = document.querySelector('[data-turbo-toggle="composer"]')
+        const tip = document.querySelector('[data-turbo-tooltip="composer"]')
+        const br = btn.getBoundingClientRect()
+        const tr = tip.getBoundingClientRect()
+        return {
+          text: tip.textContent,
+          opacity: getComputedStyle(tip).opacity,
+          visibility: getComputedStyle(tip).visibility,
+          aboveButton: tr.bottom <= br.top,
+          inViewport: tr.left >= 0 && tr.top >= 0 && tr.right <= window.innerWidth && tr.bottom <= window.innerHeight,
+        }
+      })
+      assert.equal(hoverTip.visibility, 'visible')
+      assert.equal(hoverTip.aboveButton, true, 'custom tooltip must float above the lightning button')
+      assert.equal(hoverTip.inViewport, true, 'custom tooltip must stay 100% inside viewport with zero clipping')
+      assert.ok(hoverTip.text.includes('狂暴模式'))
+      assert.ok(hoverTip.text.includes('已关闭'))
+      assert.ok(hoverTip.text.includes('并行执行只读查询与命令，加快多文件分析速度'))
+      assert.ok(hoverTip.text.includes('点击开启'))
+
+      // Move pointer away -> custom tooltip hides cleanly
+      await page.mouse.move(10, 10)
+      await page.waitForFunction(() => {
+        const tip = document.querySelector('[data-turbo-tooltip="composer"]')
+        return tip && getComputedStyle(tip).opacity === '0'
+      })
 
       // 2. Rapid multi-click while form.set is delayed -> only 1 call submitted
       await page.evaluate(() => window.__setFormDelay(220))
@@ -465,15 +512,19 @@ boot().catch((err) => {
       })
       const onLight = await page.evaluate(() => {
         const btn = document.querySelector('[data-turbo-toggle="composer"]')
+        const tip = document.querySelector('[data-turbo-tooltip="composer"]')
         const cs = getComputedStyle(btn)
         return {
           state: btn.getAttribute('data-turbo-state'),
-          title: btn.getAttribute('title'),
+          ariaLabel: btn.getAttribute('aria-label'),
+          tipText: tip.textContent,
           color: cs.color,
         }
       })
       assert.equal(onLight.state, 'on')
-      assert.equal(onLight.title, '狂暴模式（已开启 · 4 并发 · Go 引擎在线）· 点击关闭')
+      assert.equal(onLight.ariaLabel, '狂暴模式（已开启 · 4 并发 · Go 引擎在线）· 点击关闭')
+      assert.ok(onLight.tipText.includes('已开启 · 4 并发'))
+      assert.ok(onLight.tipText.includes('点击关闭 · Go 引擎在线'))
       assert.equal(onLight.color, 'rgb(217, 119, 6)') // #d97706
 
       await page.evaluate(() => document.body.setAttribute('data-ds-dark-theme', ''))
@@ -491,8 +542,8 @@ boot().catch((err) => {
       await page.evaluate(() => window.__setFormDelay(0))
       await page.locator('#settings-mount button', { hasText: '8 并发（高吞吐）' }).click()
       await page.waitForFunction(() => {
-        const btn = document.querySelector('[data-turbo-toggle="composer"]')
-        return btn && btn.getAttribute('title')?.includes('8 并发')
+        const tip = document.querySelector('[data-turbo-tooltip="composer"]')
+        return tip && tip.textContent?.includes('8 并发')
       })
 
       // 4. Helper offline -> degraded visual state + subtle offline dot + explicit offline tooltip
@@ -503,10 +554,13 @@ boot().catch((err) => {
         return btn && btn.getAttribute('data-turbo-state') === 'degraded'
       })
       const degradedCheck = await page.evaluate(() => ({
-        title: document.querySelector('[data-turbo-toggle="composer"]').getAttribute('title'),
+        ariaLabel: document.querySelector('[data-turbo-toggle="composer"]').getAttribute('aria-label'),
+        tipText: document.querySelector('[data-turbo-tooltip="composer"]').textContent,
         hasDot: Boolean(document.querySelector('[data-turbo-offline-dot="true"]')),
       }))
-      assert.equal(degradedCheck.title, '狂暴模式（已开启 · Go 引擎离线）· 点击关闭')
+      assert.equal(degradedCheck.ariaLabel, '狂暴模式（已开启 · Go 引擎离线）· 点击关闭')
+      assert.ok(degradedCheck.tipText.includes('引擎离线'))
+      assert.ok(degradedCheck.tipText.includes('Go 引擎离线'))
       assert.equal(degradedCheck.hasDot, true)
 
       // 5. Settings turns Turbo Mode OFF -> composer toggle returns to OFF live!
@@ -517,12 +571,14 @@ boot().catch((err) => {
         return btn && btn.getAttribute('aria-pressed') === 'false' && btn.getAttribute('data-turbo-state') === 'off'
       })
 
-      // 6. html[data-motion="off"] disables transitions
+      // 6. html[data-motion="off"] disables transitions on both button & custom tooltip
       await page.evaluate(() => document.documentElement.setAttribute('data-motion', 'off'))
-      const transitionDur = await page.evaluate(() =>
-        getComputedStyle(document.querySelector('[data-turbo-toggle="composer"]')).transitionDuration,
-      )
-      assert.equal(transitionDur, '0s')
+      const transitionCheck = await page.evaluate(() => ({
+        btnDur: getComputedStyle(document.querySelector('[data-turbo-toggle="composer"]')).transitionDuration,
+        tipDur: getComputedStyle(document.querySelector('[data-turbo-tooltip="composer"]')).transitionDuration,
+      }))
+      assert.equal(transitionCheck.btnDur, '0s')
+      assert.equal(transitionCheck.tipDur, '0s')
 
       // 7. Unmount cleans up all subscribers & injected style tag
       await page.evaluate(() => window.__unmountAll())

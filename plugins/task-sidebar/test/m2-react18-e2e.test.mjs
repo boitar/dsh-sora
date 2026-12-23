@@ -2845,7 +2845,86 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       )
       assert.equal(allExpanded, true, 'Expand All must expand every workspace')
 
-      // 7. Item 4: Open Manage Additional Folders via real `⋯` menu, pick via Go CSRF bridge,
+      // 7. Mode A workspace header zero-jitter hover & selected session row overlay bg match
+      await page.mouse.move(1, 1)
+      await page.waitForTimeout(80)
+      const beforeWsHover = await page.evaluate(() => {
+        const header = document.querySelector('[data-ws-id="ws-beta"]')
+        const nameEl = header.querySelector('.dsh-ts-ws-name')
+        const countEl = header.querySelector('.dsh-ts-count')
+        const actionsEl = header.querySelector('.dsh-ts-ws-actions')
+        const firstChildRow = header.parentElement.querySelector('.dsh-ts-ws-children .dsh-ts-row')
+        return {
+          headerHeight: header.getBoundingClientRect().height,
+          nameLeft: nameEl.getBoundingClientRect().left,
+          firstChildTop: firstChildRow.getBoundingClientRect().top,
+          countOpacity: getComputedStyle(countEl).opacity,
+          actionsOpacity: getComputedStyle(actionsEl).opacity,
+          actionsPosition: getComputedStyle(actionsEl).position,
+        }
+      })
+      assert.equal(beforeWsHover.actionsPosition, 'absolute', 'Workspace actions must be absolute overlay, never flex flow')
+      assert.equal(beforeWsHover.countOpacity, '1')
+      assert.equal(beforeWsHover.actionsOpacity, '0')
+
+      await page.hover('[data-ws-id="ws-beta"]')
+      await page.waitForFunction(() => {
+        const actionsEl = document.querySelector('[data-ws-id="ws-beta"] .dsh-ts-ws-actions')
+        const countEl = document.querySelector('[data-ws-id="ws-beta"] > .dsh-ts-count')
+        return (
+          actionsEl &&
+          countEl &&
+          Number.parseFloat(getComputedStyle(actionsEl).opacity) >= 0.99 &&
+          getComputedStyle(countEl).opacity === '0'
+        )
+      })
+      const afterWsHover = await page.evaluate(() => {
+        const header = document.querySelector('[data-ws-id="ws-beta"]')
+        const nameEl = header.querySelector('.dsh-ts-ws-name')
+        const countEl = header.querySelector('.dsh-ts-count')
+        const actionsEl = header.querySelector('.dsh-ts-ws-actions')
+        const firstChildRow = header.parentElement.querySelector('.dsh-ts-ws-children .dsh-ts-row')
+        return {
+          headerHeight: header.getBoundingClientRect().height,
+          nameLeft: nameEl.getBoundingClientRect().left,
+          firstChildTop: firstChildRow.getBoundingClientRect().top,
+          countOpacity: getComputedStyle(countEl).opacity,
+          actionsOpacity: getComputedStyle(actionsEl).opacity,
+        }
+      })
+      assert.equal(
+        afterWsHover.headerHeight - beforeWsHover.headerHeight,
+        0,
+        'Workspace header height must not jump by even 1px on hover',
+      )
+      assert.equal(
+        afterWsHover.firstChildTop - beforeWsHover.firstChildTop,
+        0,
+        'First session row top coordinate must not shift on workspace header hover',
+      )
+      assert.equal(
+        afterWsHover.nameLeft - beforeWsHover.nameLeft,
+        0,
+        'Workspace name left coordinate must not shift on hover',
+      )
+      assert.equal(afterWsHover.countOpacity, '0', 'Workspace count badge must fade out in place on hover')
+
+      // Verify selected session row overlay background matches selected row background (no white patch)
+      const selectedRowCheck = await page.evaluate(() => {
+        const firstRow = document.querySelector('.dsh-ts-ws-children .dsh-ts-row')
+        firstRow.setAttribute('aria-selected', 'true')
+        const rowBg = getComputedStyle(firstRow).backgroundColor
+        const overlayBgImage = getComputedStyle(firstRow.querySelector('.dsh-ts-row-actions-overlay')).backgroundImage
+        const rowVar = getComputedStyle(firstRow).getPropertyValue('--dsh-ts-row-bg').trim()
+        return { rowBg, overlayBgImage, rowVar }
+      })
+      assert.ok(selectedRowCheck.rowVar.length > 0, 'Selected row must publish --dsh-ts-row-bg')
+      assert.ok(
+        selectedRowCheck.overlayBgImage.includes(selectedRowCheck.rowBg),
+        `Selected row overlay gradient (${selectedRowCheck.overlayBgImage}) must match selected row bg (${selectedRowCheck.rowBg})`,
+      )
+
+      // 8. Item 4: Open Manage Additional Folders via real `⋯` menu, pick via Go CSRF bridge,
       //    add manually, remove, Esc close, and reopen via `+N` badge!
       await page.hover('[data-ws-id="ws-beta"]')
       await page.click('[data-ws-id="ws-beta"] .dsh-ts-ws-actions button[data-context-menu-trigger]')

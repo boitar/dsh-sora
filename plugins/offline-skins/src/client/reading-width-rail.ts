@@ -2,6 +2,7 @@
  * Invisible dual-edge conversation reading-width resize rails (Kettu style) for
  * `@dsh-sora/dsh-offline-skins`.
  *
+ * High-performance GPU-composited drag architecture (Mac 120Hz + Windows VDI 60fps):
  * - Attaches two invisible 16px `col-resize` hit-zones (`left` / `right`) inside
  *   the primary conversation body (`[data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"])`),
  *   strictly spanning from below the conversation header to the bottom of the
@@ -9,12 +10,20 @@
  * - Completely invisible at rest (`opacity: 0`); smoothly reveals a 1px vertical
  *   guide hairline + centered 4px × 36px rounded pill handle on hover/drag
  *   (zero transition under `html[data-motion="off"]`).
- * - Supports 60fps symmetrical drag (`startWidth + (side === 'right' ? 2 : -2) * deltaX`)
- *   updating `--dsh-reading-axis-px`, live pixel badge while dragging, gentle
- *   ±8px snap to 760px / 1040px presets, full-width snap near container max,
- *   double-click reset to standard (760px), wheel scroll passthrough, and
- *   automatic hiding via `ResizeObserver` when side clearance is < 44px or when
- *   a modal/settings dialog/overlay/hero/settling phase is active.
+ * - During drag:
+ *   - Caches container width & start column width once on `pointerdown` (0 DOM
+ *     geometry reads during `pointermove`).
+ *   - Pauses `ResizeObserver` / `MutationObserver` and disables transitions &
+ *     scrollport pointer hit-testing via `[data-reading-width-dragging="true"]`.
+ *   - Glides BOTH symmetric preview guide rails strictly on the GPU compositor
+ *     (`transform: translate3d(Xpx, 0, 0)`) coalesced via `requestAnimationFrame`
+ *     with 0 mid-drag prose/table reflows, 0 `<html>` CSS variable writes,
+ *     0 `localStorage` writes, and 0 React state sync events.
+ *   - Shows live pixel/preset badge (`920px`, `标准 760px`, `宽屏 1040px`, `铺满`)
+ *     with ±8px snap feedback; supports `Escape` to cancel cleanly and
+ *     double-click to reset to 760px standard.
+ * - On `pointerup`: atomically applies the final width to the document, persists
+ *   once, and syncs live with Settings › Appearance.
  *
  * @module @dsh-sora/dsh-offline-skins/client/reading-width-rail
  */
@@ -23,7 +32,6 @@ import {
   READING_WIDTH_MAX_PX,
   READING_WIDTH_MIN_PX,
   READING_WIDTH_PRESET_PX,
-  applyLiveReadingWidthAxisPx,
   applyReadingWidthToDocument,
   normalizeReadingWidthPx,
   type ReadingWidthDocumentLike,
@@ -48,7 +56,7 @@ const WHEEL_DELTA_PAGE = 2
 const FALLBACK_WHEEL_LINE_PX = 16
 
 export const READING_WIDTH_RAIL_CSS = `
-/* dsh-sora-reading-width-rail.css — Kettu-style invisible edge resize rails */
+/* dsh-sora-reading-width-rail.css — Kettu-style GPU-composited edge resize rails */
 html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   position: relative;
 }
@@ -57,6 +65,7 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: ${READING_WIDTH_RAIL_HIT_WIDTH_PX}px;
   z-index: 10;
   cursor: col-resize;
@@ -67,6 +76,8 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   user-select: none;
   outline: none;
   box-sizing: border-box;
+  contain: layout style;
+  will-change: transform;
 }
 
 .dsh-rwr-rail:hover,
@@ -79,6 +90,7 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   opacity: 0 !important;
   visibility: hidden !important;
   pointer-events: none !important;
+  transition: none !important;
 }
 
 .dsh-rwr-line {
@@ -90,12 +102,17 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   transform: translateX(-50%);
   background: var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.34)));
   pointer-events: none;
+  contain: layout style paint;
   transition: background-color 150ms ease;
 }
 
 .dsh-rwr-rail[data-dragging="true"] .dsh-rwr-line {
   background: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
-  opacity: 0.65;
+  opacity: 0.72;
+}
+
+.dsh-rwr-rail[data-snapped="true"] .dsh-rwr-line {
+  opacity: 0.95;
 }
 
 .dsh-rwr-pill {
@@ -109,6 +126,7 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   background: var(--dsh-fg-3, var(--dsw-alias-scrollbar-bg-l1, rgba(128, 128, 128, 0.55)));
   box-shadow: 0 0 0 1px var(--dsh-bg, var(--dsw-alias-bg-base, transparent));
   pointer-events: none;
+  contain: layout style paint;
   transition: background-color 150ms ease, transform 150ms ease;
 }
 
@@ -120,8 +138,8 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
 .dsh-rwr-badge {
   position: absolute;
   top: 50%;
-  transform: translateY(-50%);
-  padding: 2px 7px;
+  transform: translate3d(0, -50%, 0);
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28)));
   background: var(--dsh-raised, var(--dsw-alias-bg-base, #1c1b19));
@@ -134,7 +152,14 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
   opacity: 0;
   pointer-events: none;
+  contain: layout style paint;
+  will-change: transform;
   transition: opacity 120ms ease;
+}
+
+.dsh-rwr-rail[data-snapped="true"] .dsh-rwr-badge {
+  border-color: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
+  color: var(--dsh-accent-text, var(--dsh-accent, #2f5bd8));
 }
 
 .dsh-rwr-rail[data-dsh-reading-rail="right"] .dsh-rwr-badge {
@@ -149,11 +174,38 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   opacity: 1;
 }
 
+/* Drag-active mode: zero universal (*) selector, suppress transitions & scrollport hover churn */
 html[data-reading-width-dragging="true"],
-html[data-reading-width-dragging="true"] * {
+html[data-reading-width-dragging="true"] body {
   -webkit-user-select: none !important;
   user-select: none !important;
   cursor: col-resize !important;
+}
+
+[data-reading-width-dragging="true"] > [data-conversation-scroll] {
+  pointer-events: none !important;
+}
+
+[data-reading-width-dragging="true"] .dsh-rwr-rail {
+  opacity: 1;
+  transition: none !important;
+  will-change: transform;
+}
+
+[data-reading-width-dragging="true"] .dsh-rwr-line {
+  background: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
+  opacity: 0.72;
+  transition: none !important;
+}
+
+[data-reading-width-dragging="true"] .dsh-rwr-pill {
+  background: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
+  transform: translate(-50%, -50%) scaleY(1.06);
+  transition: none !important;
+}
+
+[data-reading-width-dragging="true"] .dsh-rwr-badge {
+  transition: none !important;
 }
 
 html[data-motion="off"] .dsh-rwr-rail,
@@ -219,6 +271,22 @@ export function resolveDraggedReadingWidth(
     displayPx: clamped,
     snappedPreset: null,
   }
+}
+
+export function formatReadingWidthDragBadge(
+  locale: SupportedLocale,
+  resolved: ReadingWidthDragResolution,
+): string {
+  if (resolved.isFull || resolved.snappedPreset === 'full') {
+    return t(locale, 'readingWidth.railFull')
+  }
+  if (resolved.snappedPreset === 'standard') {
+    return t(locale, 'readingWidth.railStandard')
+  }
+  if (resolved.snappedPreset === 'wide') {
+    return t(locale, 'readingWidth.railWide')
+  }
+  return `${resolved.displayPx ?? READING_WIDTH_PRESET_PX.standard}px`
 }
 
 export interface ReadingWidthRailGeometry {
@@ -363,6 +431,7 @@ export function mountReadingWidthRailObserver(
 
   let disposed = false
   let currentState: ReadingWidthState = options.getState()
+  let activeDragCount = 0
   let scanRaf: number | null = null
   let scanTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -372,14 +441,24 @@ export function mountReadingWidthRailObserver(
     readonly rightRail: HTMLDivElement
     readonly leftBadge: HTMLSpanElement
     readonly rightBadge: HTMLSpanElement
+    readonly leftBadgeText: Text | null
+    readonly rightBadgeText: Text | null
     readonly resizeObserver: ResizeObserver | null
     dragging: boolean
     dragSide: 'left' | 'right' | null
     dragPointerId: number | null
+    dragContainerWidth: number
+    dragLocale: SupportedLocale
     startX: number
     latestX: number
     startWidth: number
     hasMoved: boolean
+    dragMovedAttrSet: boolean
+    lastHidden: boolean | null
+    lastLeftX: number | null
+    lastRightX: number | null
+    lastBadgeText: string
+    lastSnapped: boolean
     liveDrag: ReadingWidthDragResolution | null
     dragRaf: number | null
     windowCleanup: (() => void) | null
@@ -390,7 +469,7 @@ export function mountReadingWidthRailObserver(
   const bindings = new Map<HTMLElement, ContainerBinding>()
 
   const updateAllLayouts = (): void => {
-    if (disposed) return
+    if (disposed || activeDragCount > 0) return
     for (const [container, binding] of [...bindings.entries()]) {
       if (!container.isConnected) {
         binding.cleanup()
@@ -401,7 +480,9 @@ export function mountReadingWidthRailObserver(
     }
   }
 
-  const createRailElement = (side: 'left' | 'right'): { rail: HTMLDivElement; badge: HTMLSpanElement } => {
+  const createRailElement = (
+    side: 'left' | 'right',
+  ): { rail: HTMLDivElement; badge: HTMLSpanElement; badgeText: Text | null } => {
     const rail = doc.createElement('div')
     rail.className = 'dsh-rwr-rail'
     rail.setAttribute('data-dsh-reading-rail', side)
@@ -423,11 +504,15 @@ export function mountReadingWidthRailObserver(
     badge.className = 'dsh-rwr-badge'
     badge.setAttribute('data-dsh-reading-rail-badge', side)
     badge.setAttribute('aria-hidden', 'true')
+    const badgeText = typeof doc.createTextNode === 'function' ? doc.createTextNode('') : null
+    if (badgeText) {
+      badge.appendChild(badgeText)
+    }
 
     rail.appendChild(line)
     rail.appendChild(pill)
     rail.appendChild(badge)
-    return { rail, badge }
+    return { rail, badge, badgeText }
   }
 
   const wireContainer = (container: HTMLElement): void => {
@@ -435,8 +520,8 @@ export function mountReadingWidthRailObserver(
     if (container.getAttribute(READING_WIDTH_RAIL_WIRED_ATTR) === 'true') return
 
     container.setAttribute(READING_WIDTH_RAIL_WIRED_ATTR, 'true')
-    const { rail: leftRail, badge: leftBadge } = createRailElement('left')
-    const { rail: rightRail, badge: rightBadge } = createRailElement('right')
+    const { rail: leftRail, badge: leftBadge, badgeText: leftBadgeText } = createRailElement('left')
+    const { rail: rightRail, badge: rightBadge, badgeText: rightBadgeText } = createRailElement('right')
 
     const binding: ContainerBinding = {
       container,
@@ -444,14 +529,24 @@ export function mountReadingWidthRailObserver(
       rightRail,
       leftBadge,
       rightBadge,
+      leftBadgeText,
+      rightBadgeText,
       resizeObserver: null,
       dragging: false,
       dragSide: null,
       dragPointerId: null,
+      dragContainerWidth: 0,
+      dragLocale: 'zh',
       startX: 0,
       latestX: 0,
       startWidth: READING_WIDTH_PRESET_PX.standard,
       hasMoved: false,
+      dragMovedAttrSet: false,
+      lastHidden: null,
+      lastLeftX: null,
+      lastRightX: null,
+      lastBadgeText: '',
+      lastSnapped: false,
       liveDrag: null,
       dragRaf: null,
       windowCleanup: null,
@@ -469,59 +564,101 @@ export function mountReadingWidthRailObserver(
       }
     }
 
+    const applyRailPositions = (geom: ReadingWidthRailGeometry): void => {
+      if (geom.hidden) {
+        if (binding.lastHidden !== true) {
+          leftRail.setAttribute('data-hidden', 'true')
+          rightRail.setAttribute('data-hidden', 'true')
+          binding.lastHidden = true
+        }
+        return
+      }
+      if (binding.lastHidden !== false) {
+        leftRail.removeAttribute('data-hidden')
+        rightRail.removeAttribute('data-hidden')
+        binding.lastHidden = false
+      }
+      if (binding.lastLeftX !== geom.leftRailX) {
+        leftRail.style.transform = `translate3d(${geom.leftRailX}px, 0, 0)`
+        binding.lastLeftX = geom.leftRailX
+      }
+      if (binding.lastRightX !== geom.rightRailX) {
+        rightRail.style.transform = `translate3d(${geom.rightRailX}px, 0, 0)`
+        binding.lastRightX = geom.rightRailX
+      }
+    }
+
     const updateLayout = (): void => {
+      if (binding.dragging) return
       const containerWidth = getContainerWidth()
-      const blocked = !binding.dragging && (isBlockingModalOpen(doc) || isContainerBlockedByPhaseOrOverlay(container))
+      const blocked = isBlockingModalOpen(doc) || isContainerBlockedByPhaseOrOverlay(container)
       const geom = computeReadingWidthRailGeometry({
         containerWidth,
         state: currentState,
-        dragging: binding.dragging,
-        liveDrag: binding.liveDrag,
+        dragging: false,
+        liveDrag: null,
         blockedByContext: blocked,
       })
-
-      if (geom.hidden) {
-        leftRail.setAttribute('data-hidden', 'true')
-        rightRail.setAttribute('data-hidden', 'true')
-        return
-      }
-      leftRail.removeAttribute('data-hidden')
-      rightRail.removeAttribute('data-hidden')
-      leftRail.style.left = `${geom.leftRailX}px`
-      rightRail.style.left = `${geom.rightRailX}px`
+      applyRailPositions(geom)
     }
     binding.updateLayout = updateLayout
 
+    const setBadgeText = (side: 'left' | 'right', text: string): void => {
+      if (binding.lastBadgeText === text) return
+      binding.lastBadgeText = text
+      const textNode = side === 'right' ? rightBadgeText : leftBadgeText
+      if (textNode) {
+        textNode.nodeValue = text
+      } else {
+        const badge = side === 'right' ? rightBadge : leftBadge
+        badge.textContent = text
+      }
+    }
+
+    // Pure GPU preview frame: zero DOM reads, zero <html> CSS var writes,
+    // zero prose/table reflow, zero localStorage/React sync during drag.
     const applyDragFrame = (): void => {
       if (!binding.dragging || !binding.dragSide) return
-      const containerWidth = getContainerWidth()
       const deltaX = binding.latestX - binding.startX
       const rawWidth = binding.startWidth + (binding.dragSide === 'right' ? 2 : -2) * deltaX
-      const resolved = resolveDraggedReadingWidth(rawWidth, containerWidth)
+      const resolved = resolveDraggedReadingWidth(rawWidth, binding.dragContainerWidth)
       binding.liveDrag = resolved
 
-      const activeRail = binding.dragSide === 'right' ? rightRail : leftRail
-      const activeBadge = binding.dragSide === 'right' ? rightBadge : leftBadge
+      const geom = computeReadingWidthRailGeometry({
+        containerWidth: binding.dragContainerWidth,
+        state: currentState,
+        dragging: true,
+        liveDrag: resolved,
+        blockedByContext: false,
+      })
+      applyRailPositions(geom)
 
+      const activeRail = binding.dragSide === 'right' ? rightRail : leftRail
       if (binding.hasMoved) {
-        activeRail.setAttribute('data-drag-moved', 'true')
-        if (resolved.isFull) {
-          doc.documentElement.setAttribute('data-reading-width', 'full')
-          applyLiveReadingWidthAxisPx(doc as unknown as ReadingWidthDocumentLike, null)
-          activeBadge.textContent = t(getLocale(), 'readingWidth.railFull')
-        } else {
-          const px = resolved.displayPx ?? READING_WIDTH_PRESET_PX.standard
-          applyLiveReadingWidthAxisPx(doc as unknown as ReadingWidthDocumentLike, px)
-          activeBadge.textContent = `${px}px`
+        if (!binding.dragMovedAttrSet) {
+          activeRail.setAttribute('data-drag-moved', 'true')
+          binding.dragMovedAttrSet = true
         }
+        const snapped = resolved.snappedPreset !== null
+        if (binding.lastSnapped !== snapped) {
+          binding.lastSnapped = snapped
+          if (snapped) {
+            leftRail.setAttribute('data-snapped', 'true')
+            rightRail.setAttribute('data-snapped', 'true')
+          } else {
+            leftRail.removeAttribute('data-snapped')
+            rightRail.removeAttribute('data-snapped')
+          }
+        }
+        setBadgeText(binding.dragSide, formatReadingWidthDragBadge(binding.dragLocale, resolved))
       }
-      updateLayout()
     }
 
     const finishDrag = (commit: boolean): void => {
       if (!binding.dragging) return
       const wasMoved = binding.hasMoved
-      const activeRail = binding.dragSide === 'right' ? rightRail : leftRail
+      const dragSide = binding.dragSide
+      const activeRail = dragSide === 'right' ? rightRail : leftRail
       const pointerId = binding.dragPointerId
 
       if (binding.dragRaf !== null && typeof cancelAnimationFrame === 'function') {
@@ -529,25 +666,38 @@ export function mountReadingWidthRailObserver(
         binding.dragRaf = null
       }
 
-      if (commit && wasMoved) {
-        applyDragFrame()
+      let finalResolved: ReadingWidthDragResolution | null = binding.liveDrag
+      if (commit && wasMoved && dragSide) {
+        const deltaX = binding.latestX - binding.startX
+        const rawWidth = binding.startWidth + (dragSide === 'right' ? 2 : -2) * deltaX
+        finalResolved = resolveDraggedReadingWidth(rawWidth, binding.dragContainerWidth)
       }
-      const finalResolved = binding.liveDrag
 
       binding.dragging = false
+      activeDragCount = Math.max(0, activeDragCount - 1)
       binding.dragSide = null
       binding.dragPointerId = null
       binding.hasMoved = false
+      binding.dragMovedAttrSet = false
       binding.liveDrag = null
+      binding.lastSnapped = false
+      binding.lastBadgeText = ''
 
       if (binding.windowCleanup) {
         binding.windowCleanup()
         binding.windowCleanup = null
       }
 
-      activeRail.removeAttribute('data-dragging')
-      activeRail.removeAttribute('data-drag-moved')
-      doc.documentElement.removeAttribute('data-reading-width-dragging')
+      leftRail.removeAttribute('data-dragging')
+      rightRail.removeAttribute('data-dragging')
+      leftRail.removeAttribute('data-drag-moved')
+      rightRail.removeAttribute('data-drag-moved')
+      leftRail.removeAttribute('data-snapped')
+      rightRail.removeAttribute('data-snapped')
+      container.removeAttribute('data-reading-width-dragging')
+      if (activeDragCount === 0) {
+        doc.documentElement.removeAttribute('data-reading-width-dragging')
+      }
 
       if (pointerId !== null) {
         try {
@@ -581,13 +731,6 @@ export function mountReadingWidthRailObserver(
           nextState.readingWidthPx,
         )
         options.onCommit(nextState)
-      } else {
-        // Restore committed DOM state on press-only or cancel
-        applyReadingWidthToDocument(
-          doc as unknown as ReadingWidthDocumentLike,
-          currentState.readingWidth,
-          currentState.readingWidthPx,
-        )
       }
       updateLayout()
     }
@@ -599,9 +742,16 @@ export function mountReadingWidthRailObserver(
         ev.preventDefault()
         ev.stopPropagation()
 
-        const tip = t(getLocale(), 'readingWidth.railTitle')
-        rail.title = tip
-        rail.setAttribute('aria-label', tip)
+        const locale = getLocale()
+        const tip = t(locale, 'readingWidth.railTitle')
+        if (rail.title !== tip) {
+          rail.title = tip
+          rail.setAttribute('aria-label', tip)
+        }
+
+        // Single upfront geometry read; 0 DOM reads during entire pointermove stream.
+        const containerWidth = getContainerWidth()
+        if (containerWidth <= 0) return
 
         try {
           rail.setPointerCapture?.(ev.pointerId)
@@ -610,22 +760,30 @@ export function mountReadingWidthRailObserver(
         }
 
         binding.dragging = true
+        activeDragCount += 1
         binding.dragSide = side
         binding.dragPointerId = ev.pointerId
+        binding.dragContainerWidth = containerWidth
+        binding.dragLocale = locale
         binding.startX = ev.clientX
         binding.latestX = ev.clientX
-        binding.startWidth = resolveStartWidth(getContainerWidth(), currentState)
+        binding.startWidth = resolveStartWidth(containerWidth, currentState)
         binding.hasMoved = false
+        binding.dragMovedAttrSet = false
+        binding.lastSnapped = false
+        binding.lastBadgeText = ''
         binding.liveDrag = null
 
-        rail.setAttribute('data-dragging', 'true')
+        leftRail.setAttribute('data-dragging', 'true')
+        rightRail.setAttribute('data-dragging', 'true')
+        container.setAttribute('data-reading-width-dragging', 'true')
         doc.documentElement.setAttribute('data-reading-width-dragging', 'true')
 
         const onWindowMove = (moveEv: PointerEvent): void => {
           if (!binding.dragging) return
           if (binding.dragPointerId !== null && moveEv.pointerId !== binding.dragPointerId) return
           binding.latestX = moveEv.clientX
-          if (Math.abs(binding.latestX - binding.startX) >= 2) {
+          if (!binding.hasMoved && Math.abs(binding.latestX - binding.startX) >= 2) {
             binding.hasMoved = true
           }
           if (typeof requestAnimationFrame === 'function') {
@@ -644,7 +802,7 @@ export function mountReadingWidthRailObserver(
           if (!binding.dragging) return
           if (binding.dragPointerId !== null && upEv.pointerId !== binding.dragPointerId) return
           binding.latestX = upEv.clientX
-          if (Math.abs(binding.latestX - binding.startX) >= 2) {
+          if (!binding.hasMoved && Math.abs(binding.latestX - binding.startX) >= 2) {
             binding.hasMoved = true
           }
           finishDrag(true)
@@ -656,14 +814,24 @@ export function mountReadingWidthRailObserver(
           finishDrag(false)
         }
 
+        const onWindowKeyDown = (keyEv: KeyboardEvent): void => {
+          if (!binding.dragging) return
+          if (keyEv.key !== 'Escape') return
+          keyEv.preventDefault()
+          keyEv.stopPropagation()
+          finishDrag(false)
+        }
+
         if (win) {
           win.addEventListener('pointermove', onWindowMove)
           win.addEventListener('pointerup', onWindowUp)
           win.addEventListener('pointercancel', onWindowCancel)
+          win.addEventListener('keydown', onWindowKeyDown, true)
           binding.windowCleanup = () => {
             win.removeEventListener('pointermove', onWindowMove)
             win.removeEventListener('pointerup', onWindowUp)
             win.removeEventListener('pointercancel', onWindowCancel)
+            win.removeEventListener('keydown', onWindowKeyDown, true)
           }
         }
       }
@@ -713,6 +881,7 @@ export function mountReadingWidthRailObserver(
     let ro: ResizeObserver | null = null
     if (typeof ResizeObserver === 'function') {
       ro = new ResizeObserver(() => {
+        if (binding.dragging || disposed) return
         updateLayout()
       })
       ro.observe(container)
@@ -746,6 +915,7 @@ export function mountReadingWidthRailObserver(
       }
       try {
         container.removeAttribute(READING_WIDTH_RAIL_WIRED_ATTR)
+        container.removeAttribute('data-reading-width-dragging')
       } catch {
         // ignore
       }
@@ -756,7 +926,7 @@ export function mountReadingWidthRailObserver(
   }
 
   const scanNow = (): void => {
-    if (disposed || !doc.body || typeof doc.body.querySelectorAll !== 'function') return
+    if (disposed || activeDragCount > 0 || !doc.body || typeof doc.body.querySelectorAll !== 'function') return
     const containers = doc.body.querySelectorAll<HTMLElement>(CHAT_CONTAINER_SELECTOR)
     const activeSet = new Set(containers)
     for (const [el, binding] of [...bindings.entries()]) {
@@ -772,7 +942,7 @@ export function mountReadingWidthRailObserver(
   }
 
   const scheduleScan = (): void => {
-    if (disposed) return
+    if (disposed || activeDragCount > 0) return
     if (typeof requestAnimationFrame === 'function') {
       if (scanRaf !== null) return
       scanRaf = requestAnimationFrame(() => {
@@ -791,7 +961,7 @@ export function mountReadingWidthRailObserver(
   let mutationObserver: MutationObserver | null = null
   if (typeof MutationObserver === 'function' && doc.body) {
     mutationObserver = new MutationObserver((records) => {
-      if (disposed) return
+      if (disposed || activeDragCount > 0) return
       for (const rec of records) {
         if (rec.type === 'attributes') {
           scheduleScan()
@@ -815,6 +985,7 @@ export function mountReadingWidthRailObserver(
   }
 
   const onWindowResize = (): void => {
+    if (activeDragCount > 0) return
     updateAllLayouts()
   }
   if (win && typeof win.addEventListener === 'function') {
@@ -856,6 +1027,7 @@ export function mountReadingWidthRailObserver(
       binding.cleanup()
     }
     bindings.clear()
+    activeDragCount = 0
     try {
       doc.documentElement?.removeAttribute?.('data-reading-width-dragging')
     } catch {
