@@ -19,6 +19,7 @@ import (
 	"github.com/boitar/dsh-sora/internal/proxy"
 	"github.com/boitar/dsh-sora/internal/rootfs"
 	"github.com/boitar/dsh-sora/internal/singleinstance"
+	"github.com/boitar/dsh-sora/internal/turbo"
 	"github.com/boitar/dsh-sora/internal/webview"
 	"github.com/egoist/mygo"
 )
@@ -222,6 +223,12 @@ func main() {
 	if len(os.Args) >= 2 && os.Args[1] == "--internal-rootfs-helper" {
 		os.Exit(rootfs.RunHelper(os.Args[2:], os.Stdin, os.Stdout))
 	}
+	if len(os.Args) >= 2 && os.Args[1] == "--internal-turbo-helper" {
+		os.Exit(turbo.RunHelper(os.Args[2:], os.Stdin, os.Stdout))
+	}
+	if len(os.Args) >= 2 && os.Args[1] == turbo.ExecTrampolineFlag {
+		os.Exit(turbo.RunExecTrampoline(os.Args[2:]))
+	}
 
 	log.SetPrefix("[dsh-sora] ")
 	log.SetFlags(log.LstdFlags)
@@ -270,6 +277,13 @@ func main() {
 	}
 
 	startBackend := func(ctx context.Context, dshHome string) (*harness.Process, error) {
+		// Unconditionally enforce strict fail-closed Go turbo helper mode in production (R2-B04).
+		extraEnv := []string{"DSH_SORA_REQUIRE_TURBO_HELPER=1"}
+		if exePath, exeErr := os.Executable(); exeErr == nil {
+			if strings.TrimSpace(exePath) != "" {
+				extraEnv = append(extraEnv, "DSH_SORA_TURBO_HELPER="+exePath)
+			}
+		}
 		return harness.Start(ctx, harness.Options{
 			DSHHome:       dshHome,
 			RuntimeDir:    cfg.RuntimeDir,
@@ -278,6 +292,7 @@ func main() {
 			PatchFile:     cfg.PatchFile,
 			PreferredPort: cfg.Port,
 			StartTimeout:  35 * time.Second,
+			ExtraEnv:      extraEnv,
 			LogLine: func(stream, line string) {
 				log.Printf("[dsh:%s] %s", stream, line)
 			},

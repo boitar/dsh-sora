@@ -551,6 +551,7 @@ async function run() {
                 "plugins/offline-skins",
                 "plugins/prompt-stash",
                 "plugins/session-grants",
+                "plugins/turbo-mode",
             ):
                 out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
                 pkg = json.loads((out / "package.json").read_text(encoding="utf-8"))

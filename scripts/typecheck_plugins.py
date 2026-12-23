@@ -31,6 +31,7 @@ DEFAULT_PLUGINS = (
     "task-sidebar",
     "prompt-stash",
     "session-grants",
+    "turbo-mode",
 )
 
 

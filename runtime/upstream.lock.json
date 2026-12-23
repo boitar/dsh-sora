@@ -77,6 +77,11 @@
           "name": "@dsh-sora/dsh-session-grants",
           "path": "plugins/session-grants",
           "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-turbo-mode",
+          "path": "plugins/turbo-mode",
+          "license": "MIT"
         }
       ],
       "communityPlugins": []
@@ -115,6 +120,11 @@
         {
           "name": "@dsh-sora/dsh-session-grants",
           "path": "plugins/session-grants",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-turbo-mode",
+          "path": "plugins/turbo-mode",
           "license": "MIT"
         }
       ],

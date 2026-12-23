@@ -54,3 +54,8 @@
     - id: dsh-sora-prompt-stash
       name: '@dsh-sora/dsh-prompt-stash'
       config: {}
+    - id: dsh-sora-turbo-mode
+      name: '@dsh-sora/dsh-turbo-mode'
+      config:
+        enabled: false
+        maxParallel: 4
