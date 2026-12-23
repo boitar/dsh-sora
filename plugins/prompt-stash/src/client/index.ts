@@ -32,6 +32,16 @@ import {
   type PromptStashLocaleKey,
   type SupportedLocale,
 } from './locales.ts'
+import {
+  COMPOSER_RIGHT_SLOT,
+  COMPOSER_STASH_BTN_ID,
+  COMPOSER_STASH_BTN_ORDER,
+  COMPOSER_STASH_CSS,
+  COMPOSER_STASH_STYLE_ID,
+  computeQuickAnchorPos,
+  createPromptStashComposerButton,
+  ensureComposerStashStyles,
+} from './composer-button.ts'
 
 export {
   PROMPT_STASH_MESSAGES,
@@ -40,6 +50,16 @@ export {
   type PromptStashLocaleKey,
   type SupportedLocale,
 } from './locales.ts'
+export {
+  COMPOSER_RIGHT_SLOT,
+  COMPOSER_STASH_BTN_ID,
+  COMPOSER_STASH_BTN_ORDER,
+  COMPOSER_STASH_CSS,
+  COMPOSER_STASH_STYLE_ID,
+  computeQuickAnchorPos,
+  createPromptStashComposerButton,
+  ensureComposerStashStyles,
+} from './composer-button.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
@@ -2248,6 +2268,36 @@ export function apply(ctx: PromptStashClientContext): void {
         label: () => t(detectActiveLocale(ctx.locale), 'drawer.title'),
       },
       OverlayBridge,
+    ),
+  )
+
+  // 1b. Composer quick-stash button on `conversation.input.right` (left of unified model capsule)
+  const removeComposerBtnStyles = ensureComposerStashStyles()
+  runEffect(() => () => removeComposerBtnStyles(), 'dsh-sora-prompt-stash:composer-btn-styles')
+  const ComposerButton = createPromptStashComposerButton(
+    ctx,
+    bridge,
+    () => sidebarRightRef ?? safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight'),
+    (sid) => resolveComposerServices(ctx, sid),
+    {
+      apiItemsUrl: API_ITEMS_URL,
+      tabKind: PROMPT_STASH_TAB_KIND,
+      restoreModeStorageKey: RESTORE_MODE_STORAGE_KEY,
+      canRestoreInPhase,
+      hasLiveDraftContent,
+      stashComposer,
+      restoreTransactionally: restorePromptStashItemTransactionally,
+    },
+  )
+  slots.inject(COMPOSER_RIGHT_SLOT, () =>
+    slots.register(
+      {
+        name: COMPOSER_RIGHT_SLOT,
+        id: COMPOSER_STASH_BTN_ID,
+        order: COMPOSER_STASH_BTN_ORDER,
+        label: () => t(detectActiveLocale(ctx.locale), 'drawer.tabTitle'),
+      },
+      ComposerButton,
     ),
   )
 

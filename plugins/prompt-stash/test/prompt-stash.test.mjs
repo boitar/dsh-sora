@@ -28,6 +28,9 @@ import {
   resolveBlobResponsePolicy,
 } from '../src/index.ts'
 import {
+  COMPOSER_RIGHT_SLOT,
+  COMPOSER_STASH_BTN_ID,
+  COMPOSER_STASH_BTN_ORDER,
   PROMPT_STASH_TAB_ID,
   PROMPT_STASH_TAB_KIND,
   RIGHTBAR_TAB_SLOT,
@@ -35,6 +38,7 @@ import {
   SLOT_NAME,
   apply as applyClient,
   canRestoreInPhase,
+  computeQuickAnchorPos,
   createPromptStashBridge,
   hasLiveDraftContent,
   matchPromptStashShortcut,
@@ -463,15 +467,35 @@ describe('@dsh-sora/dsh-prompt-stash', () => {
 
     applyClient(fakeCtx)
 
-    assert.deepEqual(registeredSlots, [SLOT_NAME, RIGHTBAR_TAB_SLOT, RIGHTBAR_TAB_TITLE_SLOT])
+    assert.deepEqual(registeredSlots, [
+      SLOT_NAME,
+      COMPOSER_RIGHT_SLOT,
+      RIGHTBAR_TAB_SLOT,
+      RIGHTBAR_TAB_TITLE_SLOT,
+    ])
     assert.deepEqual(registeredLocales.sort(), ['promptStash:en', 'promptStash:zh'])
     assert.equal(registeredTabDefs.length, 1)
     assert.equal(registeredTabDefs[0].id, PROMPT_STASH_TAB_ID)
     assert.equal(registeredTabDefs[0].kind, PROMPT_STASH_TAB_KIND)
     assert.equal(registeredTabDefs[0].priority, 'extension')
-    assert.equal(registeredSpecs[1].spec.key, PROMPT_STASH_TAB_ID)
-    assert.equal(registeredSpecs[2].spec.key, PROMPT_STASH_TAB_ID)
+    const composerBtnSpec = registeredSpecs.find((r) => r.spec.name === COMPOSER_RIGHT_SLOT)?.spec
+    assert.equal(composerBtnSpec?.id, COMPOSER_STASH_BTN_ID)
+    assert.equal(composerBtnSpec?.order, COMPOSER_STASH_BTN_ORDER)
+    const tabBodySpec = registeredSpecs.find((r) => r.spec.name === RIGHTBAR_TAB_SLOT)?.spec
+    const tabTitleSpec = registeredSpecs.find((r) => r.spec.name === RIGHTBAR_TAB_TITLE_SLOT)?.spec
+    assert.equal(tabBodySpec?.key, PROMPT_STASH_TAB_ID)
+    assert.equal(tabTitleSpec?.key, PROMPT_STASH_TAB_ID)
     assert.equal(typeof globalThis.__DSH_SORA_PROMPT_STASH__?.getCount, 'function')
+
+    // Quick-popover & hover card anchor clamping stays inside viewport
+    const clampedPos = computeQuickAnchorPos(
+      { top: 820, left: 1400, right: 1428, bottom: 848, width: 28, height: 28 },
+      316,
+      1440,
+      900,
+    )
+    assert.ok(clampedPos.left >= 12 && clampedPos.left + 316 <= 1440 - 12)
+    assert.ok(clampedPos.bottom >= 12)
 
     // Cleanup global count service on dispose
     for (const clean of effectCleanups) clean()
