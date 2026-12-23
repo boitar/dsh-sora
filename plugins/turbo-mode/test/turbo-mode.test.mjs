@@ -39,9 +39,18 @@ import {
   validateFetchTargetUrl,
 } from '../src/index.ts'
 import {
+  COMPOSER_RIGHT_SLOT,
+  COMPOSER_TOGGLE_CSS,
+  COMPOSER_TOGGLE_SLOT_ID,
+  COMPOSER_TOGGLE_SLOT_ORDER,
   SETTINGS_SECTION_ID,
   SETTINGS_SECTION_ORDER,
+  TURBO_STATE_EVENT,
   apply as applyClient,
+  createTurboModeComposerToggle,
+  createTurboModeSettingsSection,
+  createTurboModeSyncHub,
+  formatComposerToggleTooltip,
 } from '../src/client/index.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -1536,12 +1545,16 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
   }
 
   applyClient(mockCtx)
-  assert.equal(registeredSlots.length, 2)
+  assert.equal(registeredSlots.length, 3)
   const sectionEntry = registeredSlots.find((s) => s.spec.name === 'settings.section')
   const iconEntry = registeredSlots.find((s) => s.spec.name === 'settings.section.icon')
+  const composerEntry = registeredSlots.find((s) => s.spec.name === COMPOSER_RIGHT_SLOT)
   assert.equal(sectionEntry.spec.id, SETTINGS_SECTION_ID)
   assert.equal(sectionEntry.spec.order, SETTINGS_SECTION_ORDER)
   assert.equal(iconEntry.spec.id, SETTINGS_SECTION_ID)
+  assert.ok(composerEntry, 'must register composer right quick-toggle slot')
+  assert.equal(composerEntry.spec.id, COMPOSER_TOGGLE_SLOT_ID)
+  assert.equal(composerEntry.spec.order, COMPOSER_TOGGLE_SLOT_ORDER)
 
   // Stateful React test harness that runs real useEffect hooks & cleanups!
   const prevReact = globalThis.__DSH_TEST_REACT__
@@ -2913,5 +2926,231 @@ test('R2-I11 & R2-I12: Explicit missing outline targets fail job & block after o
     assert.ok(serializedBytes <= 512, `expected serialized JSON <= 512B, got ${serializedBytes}B`)
   } finally {
     await rm(ws, { recursive: true, force: true })
+  }
+})
+
+
+test('Composer quick-toggle lightning button: 3 states, in-flight anti-double-click lock, two-way sync with settings, and zero listener leak', async () => {
+  const prevReact = globalThis.__DSH_TEST_REACT__
+  const prevFetch = globalThis.fetch
+  const prevWindow = globalThis.window
+
+  let snap = {
+    status: 'ready',
+    writable: true,
+    value: { enabled: false, maxParallel: 4, cacheMaxMb: 16, maxOutputBytes: 12288 },
+  }
+  const subscribers = new Set()
+  const setCalls = []
+  let pendingResolve = null
+  let helperOnline = true
+  const dispatchedEvents = []
+  const winListeners = new Map()
+
+  globalThis.window = {
+    dispatchEvent(ev) {
+      dispatchedEvents.push(ev)
+      for (const fn of winListeners.get(ev.type) ?? []) fn(ev)
+      return true
+    },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set())
+      winListeners.get(type).add(fn)
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn)
+    },
+  }
+
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        ok: true,
+        helper: { configured: true, online: helperOnline, version: '2.1.0', platform: 'darwin', arch: 'arm64', numCpu: 8, latencyMs: 1 },
+      }
+    },
+  })
+
+  const form = {
+    getSnapshot: () => snap,
+    subscribe(fn) {
+      subscribers.add(fn)
+      return () => subscribers.delete(fn)
+    },
+    set(field, value) {
+      setCalls.push([field, value])
+      return new Promise((resolvePromise) => {
+        pendingResolve = (accepted) => {
+          if (accepted) {
+            snap = { ...snap, value: { ...snap.value, [field]: value } }
+            for (const fn of subscribers) fn()
+          }
+          resolvePromise(accepted)
+        }
+      })
+    },
+  }
+
+  const createHookHarness = () => {
+    const stateCells = []
+    const effectCleanups = []
+    let hookCursor = 0
+    let mounted = false
+    return {
+      beginRender() {
+        hookCursor = 0
+      },
+      useState(init) {
+        const idx = hookCursor++
+        if (!(idx in stateCells)) {
+          stateCells[idx] = typeof init === 'function' ? init() : init
+        }
+        return [stateCells[idx], (next) => {
+          stateCells[idx] = typeof next === 'function' ? next(stateCells[idx]) : next
+        }]
+      },
+      useEffect(effect) {
+        if (!mounted) {
+          const cleanup = effect()
+          if (typeof cleanup === 'function') effectCleanups.push(cleanup)
+        }
+      },
+      finishRender() {
+        mounted = true
+      },
+      useCallback(fn) {
+        return fn
+      },
+      unmount() {
+        for (const fn of effectCleanups) fn()
+        effectCleanups.length = 0
+      },
+    }
+  }
+
+  let activeHarness = null
+  globalThis.__DSH_TEST_REACT__ = {
+    createElement(type, props, ...children) {
+      return { type, props: props ?? {}, children }
+    },
+    useState: (init) => activeHarness.useState(init),
+    useEffect: (effect) => activeHarness.useEffect(effect),
+    useCallback: (fn) => activeHarness.useCallback(fn),
+  }
+
+  const mockCtx = {
+    locale: { getSnapshot: () => ({ active: 'zh' }) },
+    configForms: { get: () => form },
+    slots: { inject: (_n, f) => f(), register: () => () => {} },
+  }
+
+  const hub = createTurboModeSyncHub(form)
+  const ComposerToggle = createTurboModeComposerToggle(mockCtx, hub)
+  const SettingsSection = createTurboModeSettingsSection(mockCtx, form, hub)
+  const toggleHarness = createHookHarness()
+  const settingsHarness = createHookHarness()
+
+  const renderToggle = () => {
+    activeHarness = toggleHarness
+    toggleHarness.beginRender()
+    const tree = ComposerToggle()
+    toggleHarness.finishRender()
+    return tree
+  }
+  const renderSettings = () => {
+    activeHarness = settingsHarness
+    settingsHarness.beginRender()
+    const tree = SettingsSection()
+    settingsHarness.finishRender()
+    return tree
+  }
+
+  try {
+    // Verify CSS contains explicit native button reset (anti-WebView2 1px black border)
+    assert.ok(COMPOSER_TOGGLE_CSS.includes('appearance:none'))
+    assert.ok(COMPOSER_TOGGLE_CSS.includes('-webkit-appearance:none'))
+    assert.ok(COMPOSER_TOGGLE_CSS.includes('border:1px solid transparent'))
+    assert.ok(COMPOSER_TOGGLE_CSS.includes('box-shadow:none'))
+
+    // 1. Initial mount: OFF state, aria-pressed=false, subscribed to form
+    let toggleTree = renderToggle()
+    renderSettings()
+    await new Promise((r) => setImmediate(r))
+    toggleTree = renderToggle()
+
+    assert.equal(toggleTree.type, 'button')
+    assert.equal(toggleTree.props.type, 'button')
+    assert.equal(toggleTree.props['aria-pressed'], false)
+    assert.equal(toggleTree.props['data-turbo-state'], 'off')
+    assert.equal(toggleTree.props.title, '狂暴模式（已关闭）· 点击开启多命令并发加速')
+    assert.equal(subscribers.size, 1, 'shared hub should hold a single ref-counted form subscription')
+
+    // 2. Click composer button -> anti-double-click lock blocks second click while in-flight
+    toggleTree.props.onClick()
+    toggleTree.props.onClick()
+    assert.equal(setCalls.length, 1, 'in-flight lock must ignore rapid double click')
+    assert.deepEqual(setCalls[0], ['enabled', true])
+
+    // While in-flight, button is disabled and marks data-turbo-inflight="true"
+    const inFlightTree = renderToggle()
+    assert.equal(inFlightTree.props.disabled, true)
+    assert.equal(inFlightTree.props['data-turbo-inflight'], 'true')
+
+    // Resolve toggle -> both composer toggle & settings section sync to enabled=true
+    pendingResolve(true)
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    toggleTree = renderToggle()
+    assert.equal(toggleTree.props['aria-pressed'], true)
+    assert.equal(toggleTree.props['data-turbo-state'], 'on')
+    assert.equal(toggleTree.props.title, '狂暴模式（已开启 · 4 并发 · Go 引擎在线）· 点击关闭')
+    assert.ok(dispatchedEvents.some((e) => e.type === TURBO_STATE_EVENT && e.detail.enabled === true))
+
+    // 3. Settings changes maxParallel to 8 -> composer tooltip updates live without reload
+    const pMax = hub.setField('maxParallel', 8)
+    pendingResolve(true)
+    await pMax
+    await new Promise((r) => setImmediate(r))
+    toggleTree = renderToggle()
+    assert.equal(toggleTree.props.title, '狂暴模式（已开启 · 8 并发 · Go 引擎在线）· 点击关闭')
+
+    // 4. Helper offline -> degraded state + offline dot + clear offline tooltip
+    helperOnline = false
+    await hub.refreshStatus()
+    toggleTree = renderToggle()
+    assert.equal(toggleTree.props['data-turbo-state'], 'degraded')
+    assert.equal(toggleTree.props.title, '狂暴模式（已开启 · Go 引擎离线）· 点击关闭')
+    assert.ok(
+      toggleTree.children.some((c) => c && typeof c === 'object' && c.props?.['data-turbo-offline-dot'] === 'true'),
+      'offline helper must render subtle offline indicator dot',
+    )
+
+    // 5. Bilingual tooltip formatting check (en)
+    assert.equal(
+      formatComposerToggleTooltip('en', {
+        status: 'ready',
+        writable: true,
+        enabled: true,
+        maxParallel: 8,
+        helperOnline: true,
+        inFlight: false,
+      }),
+      'Turbo Mode (On · 8 workers · Go Engine Online) · Click to disable',
+    )
+
+    // 6. Unmount all components -> zero form or window listener leaks
+    toggleHarness.unmount()
+    settingsHarness.unmount()
+    assert.equal(subscribers.size, 0, 'form subscription must be released when all views unmount')
+    assert.equal(winListeners.get(TURBO_STATE_EVENT)?.size ?? 0, 0, 'window event listener must be released')
+    hub.dispose()
+  } finally {
+    globalThis.fetch = prevFetch
+    if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+    else globalThis.__DSH_TEST_REACT__ = prevReact
+    if (prevWindow === undefined) delete globalThis.window
+    else globalThis.window = prevWindow
   }
 })

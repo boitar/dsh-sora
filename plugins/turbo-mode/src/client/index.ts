@@ -1,12 +1,19 @@
 /**
- * Native Settings section client plugin for `@dsh-sora/dsh-turbo-mode`.
+ * Native client plugin for `@dsh-sora/dsh-turbo-mode`.
+ *
+ * Mounts:
+ * - Native Settings section (`settings.section`, `id: 'dsh-sora-turbo-mode'`, `order: 230`)
+ *   and its icon (`settings.section.icon`).
+ * - Composer right-toolbar quick-toggle lightning button (`conversation.input.right`,
+ *   `id: 'dsh-sora-turbo-mode-toggle'`, `order: 100`), positioned immediately to the left
+ *   of the model selector on both Hero (new chat) and active conversation composers.
  *
  * Strict isolation guarantees:
- * - Uses ONLY `ctx.configForms.get('dsh-sora-turbo-mode')`,
- *   `ctx.slots.inject('settings.section', ...)` (`id: 'dsh-sora-turbo-mode'`, `order: 230`),
- *   `ctx.slots.inject('settings.section.icon', ...)`, and pure `React.createElement`.
- * - ZERO global DOM manipulation, ZERO `MutationObserver`, ZERO injected `<style>` tags,
- *   and ZERO modifications to other plugins' styles.
+ * - Scoped CSS (`.dsh-tm-composer-btn*` / `.dsh-tm-offline-dot`) only; ZERO global DOM
+ *   mutations, ZERO `MutationObserver`, and ZERO modifications to other plugins' styles.
+ * - Real-time two-way sync between the composer toggle and Settings › Turbo Mode via
+ *   `ctx.configForms.get('dsh-sora-turbo-mode')` + lightweight shared sync hub &
+ *   `dsh-sora:turbo-mode-state` event with request-generation & in-flight lock guards.
  *
  * @module @dsh-sora/dsh-turbo-mode/client
  */
@@ -29,7 +36,12 @@ export const LOCALE_NAMESPACE = 'dshSoraTurboMode'
 export const CONFIG_NAMESPACE = 'dsh-sora-turbo-mode'
 export const SETTINGS_SECTION_ID = 'dsh-sora-turbo-mode'
 export const SETTINGS_SECTION_ORDER = 230
+export const COMPOSER_RIGHT_SLOT = 'conversation.input.right'
+export const COMPOSER_TOGGLE_SLOT_ID = 'dsh-sora-turbo-mode-toggle'
+export const COMPOSER_TOGGLE_SLOT_ORDER = 100
+export const TURBO_STATE_EVENT = 'dsh-sora:turbo-mode-state'
 export const API_STATUS_URL = './api/dsh-sora/turbo-mode/status'
+export const COMPOSER_STYLE_TAG_ID = '@dsh-sora/dsh-turbo-mode/composer-toggle'
 
 export interface TurboModeSettingsValues {
   readonly enabled?: boolean
@@ -110,8 +122,12 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   return resolveLocale(typeof navigator !== 'undefined' ? navigator.language : 'zh-CN')
 }
 
-interface HelperStatusResponse {
+export interface HelperStatusResponse {
   readonly ok?: boolean
+  readonly config?: {
+    readonly enabled?: boolean
+    readonly maxParallel?: number
+  }
   readonly helper?: {
     readonly configured?: boolean
     readonly online?: boolean
@@ -130,6 +146,395 @@ interface HelperStatusResponse {
       readonly hits?: number
       readonly misses?: number
     } | null
+  }
+}
+
+export interface TurboHelperState {
+  readonly loading: boolean
+  readonly checked: boolean
+  readonly data: HelperStatusResponse['helper'] | null
+  readonly error: string | null
+}
+
+export interface TurboSyncStateSnapshot {
+  readonly form: ConfigFormSnapshotLike<TurboModeSettingsValues>
+  readonly helper: TurboHelperState
+  readonly toggleInFlight: boolean
+  readonly generation: number
+}
+
+export interface TurboModeStateEventDetail {
+  readonly sourceId: string
+  readonly generation: number
+  readonly enabled: boolean
+  readonly maxParallel: number
+  readonly helperOnline: boolean | null
+}
+
+export interface TurboModeSyncHub {
+  getState(): TurboSyncStateSnapshot
+  subscribe(listener: () => void): () => void
+  ensureStatusLoaded(): void
+  refreshStatus(): Promise<void>
+  setField(field: keyof TurboModeSettingsValues, nextValue: unknown): Promise<boolean>
+  toggleEnabled(): Promise<boolean>
+  dispose(): void
+}
+
+let hubCounter = 0
+
+export function createTurboModeSyncHub(
+  form: ConfigFormLike<TurboModeSettingsValues>,
+): TurboModeSyncHub {
+  const sourceId = `turbo-hub-${++hubCounter}`
+  const listeners = new Set<() => void>()
+  let disposed = false
+  let fetchGen = 0
+  let stateGen = 0
+  let toggleInFlight = false
+  let formSnap: ConfigFormSnapshotLike<TurboModeSettingsValues> = form.getSnapshot()
+  let helperState: TurboHelperState = {
+    loading: false,
+    checked: false,
+    data: null,
+    error: null,
+  }
+
+  const getValues = () => ({
+    enabled: Boolean(formSnap.value?.enabled ?? false),
+    maxParallel: typeof formSnap.value?.maxParallel === 'number' ? formSnap.value.maxParallel : 4,
+  })
+
+  const notifyLocal = (): void => {
+    if (disposed) return
+    for (const fn of [...listeners]) {
+      try {
+        fn()
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
+
+  const dispatchStateEvent = (): void => {
+    if (disposed || typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+    const { enabled, maxParallel } = getValues()
+    const helperOnline =
+      typeof helperState.data?.online === 'boolean' ? helperState.data.online : null
+    const detail: TurboModeStateEventDetail = {
+      sourceId,
+      generation: stateGen,
+      enabled,
+      maxParallel,
+      helperOnline,
+    }
+    try {
+      if (typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent<TurboModeStateEventDetail>(TURBO_STATE_EVENT, { detail }))
+      }
+    } catch {
+      // ignore in restricted environments
+    }
+  }
+
+  let unsubForm: (() => void) | null = null
+  let windowListening = false
+
+  const syncFromForm = (broadcast: boolean): void => {
+    if (disposed) return
+    formSnap = form.getSnapshot()
+    stateGen += 1
+    notifyLocal()
+    if (broadcast) dispatchStateEvent()
+  }
+
+  const onWindowStateEvent = (ev: Event): void => {
+    if (disposed) return
+    const detail = (ev as CustomEvent<TurboModeStateEventDetail | undefined>).detail
+    if (detail && detail.sourceId === sourceId) return
+    syncFromForm(false)
+  }
+
+  const attachExternalListeners = (): void => {
+    if (disposed) return
+    if (!unsubForm) {
+      formSnap = form.getSnapshot()
+      unsubForm = form.subscribe(() => {
+        syncFromForm(true)
+      })
+    }
+    if (!windowListening && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener(TURBO_STATE_EVENT, onWindowStateEvent)
+      windowListening = true
+    }
+  }
+
+  const detachExternalListeners = (): void => {
+    if (unsubForm) {
+      const fn = unsubForm
+      unsubForm = null
+      try {
+        fn()
+      } catch {
+        // ignore cleanup error
+      }
+    }
+    if (windowListening && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener(TURBO_STATE_EVENT, onWindowStateEvent)
+      windowListening = false
+    }
+  }
+
+  const refreshStatus = async (): Promise<void> => {
+    if (disposed) return
+    const reqGen = ++fetchGen
+    if (typeof fetch !== 'function') {
+      helperState = { loading: false, checked: true, data: null, error: null }
+      stateGen += 1
+      notifyLocal()
+      return
+    }
+    helperState = { ...helperState, loading: true, error: null }
+    stateGen += 1
+    notifyLocal()
+
+    try {
+      const resp = await fetch(API_STATUS_URL, { credentials: 'same-origin' })
+      if (disposed || reqGen !== fetchGen) return
+      if (!resp.ok) {
+        helperState = {
+          loading: false,
+          checked: true,
+          data: { ...(helperState.data ?? {}), online: false },
+          error: `HTTP ${resp.status}`,
+        }
+        stateGen += 1
+        notifyLocal()
+        dispatchStateEvent()
+        return
+      }
+      const body = (await resp.json()) as HelperStatusResponse
+      if (disposed || reqGen !== fetchGen) return
+      helperState = {
+        loading: false,
+        checked: true,
+        data: body.helper ?? null,
+        error: null,
+      }
+      stateGen += 1
+      notifyLocal()
+      dispatchStateEvent()
+    } catch (err) {
+      if (disposed || reqGen !== fetchGen) return
+      helperState = {
+        loading: false,
+        checked: true,
+        data: { ...(helperState.data ?? {}), online: false },
+        error: err instanceof Error ? err.message : String(err),
+      }
+      stateGen += 1
+      notifyLocal()
+      dispatchStateEvent()
+    }
+  }
+
+  const ensureStatusLoaded = (): void => {
+    if (disposed || helperState.checked || helperState.loading) return
+    void refreshStatus()
+  }
+
+  const setField = async (
+    field: keyof TurboModeSettingsValues,
+    nextValue: unknown,
+  ): Promise<boolean> => {
+    if (disposed) return false
+    const current = form.getSnapshot()
+    if (current.status !== 'ready' || !current.writable) return false
+    const isEnabledField = field === 'enabled'
+    if (isEnabledField) {
+      if (toggleInFlight) return false
+      toggleInFlight = true
+      stateGen += 1
+      notifyLocal()
+    }
+    try {
+      const accepted = await form.set(field, nextValue)
+      if (disposed) return accepted
+      formSnap = form.getSnapshot()
+      if (isEnabledField) toggleInFlight = false
+      stateGen += 1
+      notifyLocal()
+      dispatchStateEvent()
+      if (accepted) {
+        void refreshStatus()
+      }
+      return accepted
+    } catch (err) {
+      if (!disposed) {
+        formSnap = form.getSnapshot()
+        if (isEnabledField) toggleInFlight = false
+        stateGen += 1
+        notifyLocal()
+        dispatchStateEvent()
+      }
+      throw err
+    }
+  }
+
+  const toggleEnabled = async (): Promise<boolean> => {
+    if (disposed || toggleInFlight) return false
+    const current = form.getSnapshot()
+    if (current.status !== 'ready' || !current.writable) return false
+    const nextEnabled = !Boolean(current.value?.enabled ?? false)
+    try {
+      return await setField('enabled', nextEnabled)
+    } catch {
+      return false
+    }
+  }
+
+  return {
+    getState: () => ({
+      form: unsubForm ? formSnap : form.getSnapshot(),
+      helper: helperState,
+      toggleInFlight,
+      generation: stateGen,
+    }),
+    subscribe: (listener) => {
+      if (disposed) return () => {}
+      const wasEmpty = listeners.size === 0
+      listeners.add(listener)
+      if (wasEmpty) attachExternalListeners()
+      return () => {
+        listeners.delete(listener)
+        if (listeners.size === 0) detachExternalListeners()
+      }
+    },
+    ensureStatusLoaded,
+    refreshStatus,
+    setField,
+    toggleEnabled,
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      fetchGen += 1
+      listeners.clear()
+      detachExternalListeners()
+    },
+  }
+}
+
+export const COMPOSER_TOGGLE_CSS = `
+.dsh-tm-composer-btn{
+  appearance:none;
+  -webkit-appearance:none;
+  box-sizing:border-box;
+  position:relative;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  width:28px;
+  height:28px;
+  min-width:28px;
+  padding:0;
+  margin:0;
+  flex:0 0 auto;
+  border-radius:var(--dsw-radius-sm,8px);
+  border:1px solid transparent;
+  background:transparent;
+  box-shadow:none;
+  outline:none;
+  color:var(--dsw-alias-label-secondary,#71717a);
+  cursor:pointer;
+  transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease,box-shadow 140ms ease;
+}
+.dsh-tm-composer-btn[data-turbo-state="off"]:hover:not(:disabled){
+  background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));
+  color:var(--dsw-alias-label-primary,#18181b);
+}
+.dsh-tm-composer-btn[data-turbo-state="on"]{
+  color:#d97706;
+  background:rgba(245,158,11,.12);
+  border-color:rgba(245,158,11,.28);
+}
+.dsh-tm-composer-btn[data-turbo-state="on"]:hover:not(:disabled){
+  background:rgba(245,158,11,.18);
+  border-color:rgba(245,158,11,.40);
+}
+body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="on"]{
+  color:#f59e0b;
+  background:rgba(245,158,11,.16);
+  border-color:rgba(245,158,11,.34);
+}
+body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="on"]:hover:not(:disabled){
+  background:rgba(245,158,11,.24);
+  border-color:rgba(245,158,11,.46);
+}
+.dsh-tm-composer-btn[data-turbo-state="degraded"]{
+  color:#b45309;
+  background:rgba(180,83,9,.10);
+  border-color:rgba(180,83,9,.26);
+}
+.dsh-tm-composer-btn[data-turbo-state="degraded"]:hover:not(:disabled){
+  background:rgba(180,83,9,.16);
+  border-color:rgba(180,83,9,.38);
+}
+body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="degraded"]{
+  color:#d97706;
+  background:rgba(217,119,6,.14);
+  border-color:rgba(217,119,6,.30);
+}
+body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="degraded"]:hover:not(:disabled){
+  background:rgba(217,119,6,.22);
+  border-color:rgba(217,119,6,.42);
+}
+.dsh-tm-composer-btn:focus-visible{
+  outline:none;
+  box-shadow:0 0 0 2px rgba(245,158,11,.42);
+}
+.dsh-tm-composer-btn:disabled{
+  opacity:.55;
+  cursor:default;
+}
+.dsh-tm-offline-dot{
+  position:absolute;
+  right:3px;
+  bottom:3px;
+  width:5px;
+  height:5px;
+  border-radius:999px;
+  background:#9ca3af;
+  box-shadow:0 0 0 1.5px var(--dsw-specific-input-major,var(--dsw-alias-bg-base,#ffffff));
+  pointer-events:none;
+}
+.dsh-tm-composer-btn[data-turbo-state="degraded"] .dsh-tm-offline-dot{
+  background:#d97706;
+}
+body[data-ds-dark-theme] .dsh-tm-offline-dot{
+  box-shadow:0 0 0 1.5px var(--dsw-specific-input-major,var(--dsw-alias-bg-base,#18181b));
+}
+html[data-motion="off"] .dsh-tm-composer-btn{
+  transition:none!important;
+}
+`
+
+export function ensureComposerStylesInjected(): () => void {
+  if (typeof document === 'undefined' || !document.head) return () => {}
+  const existing = document.querySelector(
+    `style[data-plugin-css=${JSON.stringify(COMPOSER_STYLE_TAG_ID)}]`,
+  )
+  if (existing !== null) return () => {}
+  const tag = document.createElement('style')
+  tag.dataset.plugin = '@dsh-sora/dsh-turbo-mode'
+  tag.dataset.pluginCss = COMPOSER_STYLE_TAG_ID
+  tag.textContent = COMPOSER_TOGGLE_CSS
+  document.head.appendChild(tag)
+  return () => {
+    try {
+      if (tag.parentNode) tag.parentNode.removeChild(tag)
+    } catch {
+      // ignore cleanup error
+    }
   }
 }
 
@@ -345,86 +750,201 @@ function TurboSectionIcon(props: { readonly size?: number; readonly active?: boo
   )
 }
 
+function TurboComposerBoltIcon(props: {
+  readonly filled: boolean
+  readonly size?: number
+}): unknown {
+  const React = getReact()
+  const size = typeof props?.size === 'number' ? props.size : 15
+  return React.createElement(
+    'svg',
+    {
+      width: size,
+      height: size,
+      viewBox: '0 0 16 16',
+      fill: 'none',
+      stroke: 'currentColor',
+      strokeWidth: 1.45,
+      strokeLinecap: 'round',
+      strokeLinejoin: 'round',
+      'aria-hidden': 'true',
+      style: { display: 'block', pointerEvents: 'none', flexShrink: 0 },
+    },
+    React.createElement('path', {
+      d: 'M9.2 1.75L3.4 8.95h4.25l-.85 5.3 5.8-7.2H8.35l.85-5.3Z',
+      fill: props.filled ? 'currentColor' : 'none',
+      fillOpacity: props.filled ? 0.24 : 0,
+    }),
+  )
+}
+
+export function formatComposerToggleTooltip(
+  locale: SupportedLocale,
+  params: {
+    readonly status: ConfigFormSnapshotLike<TurboModeSettingsValues>['status']
+    readonly writable: boolean
+    readonly enabled: boolean
+    readonly maxParallel: number
+    readonly helperOnline: boolean | null
+    readonly inFlight: boolean
+  },
+): string {
+  if (params.inFlight) return t(locale, 'composer.tooltip.saving')
+  if (params.status === 'unavailable') return t(locale, 'composer.tooltip.unavailable')
+  if (params.status === 'ready' && !params.writable) return t(locale, 'composer.tooltip.readonly')
+  if (!params.enabled) {
+    return params.helperOnline === false
+      ? t(locale, 'composer.tooltip.offOffline')
+      : t(locale, 'composer.tooltip.off')
+  }
+  if (params.helperOnline === false) {
+    return t(locale, 'composer.tooltip.onOffline')
+  }
+  const tpl =
+    params.helperOnline === true
+      ? t(locale, 'composer.tooltip.onOnline')
+      : t(locale, 'composer.tooltip.onChecking')
+  return tpl.replace('{n}', String(params.maxParallel))
+}
+
+export function createTurboModeComposerToggle(
+  ctx: TurboModeClientContext,
+  hub: TurboModeSyncHub,
+): () => unknown {
+  return function TurboModeComposerToggle(): unknown {
+    const React = getReact()
+    const locale = detectActiveLocale(ctx.locale)
+    const [syncSnap, setSyncSnap] = React.useState<TurboSyncStateSnapshot>(() => hub.getState())
+
+    React.useEffect(() => {
+      ensureComposerStylesInjected()
+      const sync = (): void => {
+        setSyncSnap(hub.getState())
+      }
+      const unsub = hub.subscribe(sync)
+      sync()
+      hub.ensureStatusLoaded()
+      return unsub
+    }, [])
+
+    const formSnap = syncSnap.form
+    const enabled = Boolean(formSnap.value?.enabled ?? false)
+    const maxParallel =
+      typeof formSnap.value?.maxParallel === 'number' ? formSnap.value.maxParallel : 4
+    const helperOnline =
+      typeof syncSnap.helper.data?.online === 'boolean' ? syncSnap.helper.data.online : null
+    const helperOffline = helperOnline === false
+    const disabled = formSnap.status !== 'ready' || !formSnap.writable || syncSnap.toggleInFlight
+    const visualState: 'off' | 'on' | 'degraded' = !enabled
+      ? 'off'
+      : helperOffline
+        ? 'degraded'
+        : 'on'
+
+    const tooltip = formatComposerToggleTooltip(locale, {
+      status: formSnap.status,
+      writable: formSnap.writable,
+      enabled,
+      maxParallel,
+      helperOnline,
+      inFlight: syncSnap.toggleInFlight,
+    })
+
+    const onClick = React.useCallback(() => {
+      if (disabled) return
+      void hub.toggleEnabled()
+    }, [disabled])
+
+    return React.createElement(
+      'button',
+      {
+        type: 'button',
+        className: 'dsh-tm-composer-btn',
+        'data-turbo-toggle': 'composer',
+        'data-turbo-state': visualState,
+        'data-turbo-helper-online': helperOnline === null ? 'unknown' : String(helperOnline),
+        'data-turbo-inflight': syncSnap.toggleInFlight ? 'true' : 'false',
+        'aria-pressed': enabled,
+        'aria-label': tooltip,
+        title: tooltip,
+        disabled,
+        onClick,
+      },
+      React.createElement(TurboComposerBoltIcon, { filled: enabled, size: 15 }),
+      helperOffline
+        ? React.createElement('span', {
+            className: 'dsh-tm-offline-dot',
+            'data-turbo-offline-dot': 'true',
+            'aria-hidden': 'true',
+          })
+        : null,
+    )
+  }
+}
+
 export function createTurboModeSettingsSection(
   ctx: TurboModeClientContext,
   form: ConfigFormLike<TurboModeSettingsValues>,
+  sharedHub?: TurboModeSyncHub,
 ): () => unknown {
+  const ownHub = sharedHub ? null : createTurboModeSyncHub(form)
+  const hub = sharedHub ?? ownHub!
+
   return function TurboModeSettingsSection(): unknown {
     const React = getReact()
     const locale = detectActiveLocale(ctx.locale)
     const tr = (k: TurboModeLocaleKey): string => t(locale, k)
 
-    const [snap, setSnap] = React.useState<ConfigFormSnapshotLike<TurboModeSettingsValues>>(() => form.getSnapshot())
+    const [syncSnap, setSyncSnap] = React.useState<TurboSyncStateSnapshot>(() => hub.getState())
     const [saveNote, setSaveNote] = React.useState<string>('')
-    const [cidrDraft, setCidrDraft] = React.useState<string>(() => form.getSnapshot().value?.webAllowedCidrs ?? '')
-    const [helperState, setHelperState] = React.useState<{
-      readonly loading: boolean
-      readonly data: HelperStatusResponse['helper'] | null
-      readonly error: string | null
-    }>({ loading: true, data: null, error: null })
+    const [cidrDraft, setCidrDraft] = React.useState<string>(
+      () => hub.getState().form.value?.webAllowedCidrs ?? '',
+    )
 
     React.useEffect(() => {
       const sync = (): void => {
-        const next = form.getSnapshot()
-        setSnap(next)
-        if (typeof next.value?.webAllowedCidrs === 'string') {
-          setCidrDraft(next.value.webAllowedCidrs)
+        const next = hub.getState()
+        setSyncSnap(next)
+        if (typeof next.form.value?.webAllowedCidrs === 'string') {
+          setCidrDraft(next.form.value.webAllowedCidrs)
         }
       }
-      const unsub = form.subscribe(sync)
+      const unsub = hub.subscribe(sync)
       sync()
       return unsub
     }, [])
 
     const refreshStatus = React.useCallback(() => {
-      if (typeof fetch !== 'function') {
-        setHelperState({ loading: false, data: null, error: null })
-        return
-      }
-      setHelperState((prev) => ({ ...prev, loading: true, error: null }))
-      void (async () => {
-        try {
-          const resp = await fetch(API_STATUS_URL, { credentials: 'same-origin' })
-          if (!resp.ok) {
-            setHelperState({ loading: false, data: null, error: `HTTP ${resp.status}` })
-            return
-          }
-          const body = (await resp.json()) as HelperStatusResponse
-          setHelperState({ loading: false, data: body.helper ?? null, error: null })
-        } catch (err) {
-          setHelperState({
-            loading: false,
-            data: null,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        }
-      })()
+      void hub.refreshStatus()
     }, [])
 
     React.useEffect(() => {
       refreshStatus()
     }, [refreshStatus])
 
+    const snap = syncSnap.form
+    const helperState = syncSnap.helper
     const disabled = snap.status !== 'ready' || !snap.writable
     const values: Required<TurboModeSettingsValues> = {
       enabled: Boolean(snap.value?.enabled ?? false),
       maxParallel: typeof snap.value?.maxParallel === 'number' ? snap.value.maxParallel : 4,
       cacheMaxMb: typeof snap.value?.cacheMaxMb === 'number' ? snap.value.cacheMaxMb : 16,
-      maxOutputBytes: typeof snap.value?.maxOutputBytes === 'number' ? snap.value.maxOutputBytes : 12288,
+      maxOutputBytes:
+        typeof snap.value?.maxOutputBytes === 'number' ? snap.value.maxOutputBytes : 12288,
       allowDirectExec: Boolean(snap.value?.allowDirectExec ?? false),
       allowWebDigest: Boolean(snap.value?.allowWebDigest ?? false),
-      webAllowedCidrs: typeof snap.value?.webAllowedCidrs === 'string' ? snap.value.webAllowedCidrs : '',
+      webAllowedCidrs:
+        typeof snap.value?.webAllowedCidrs === 'string' ? snap.value.webAllowedCidrs : '',
       guardReadonlyShell: Boolean(snap.value?.guardReadonlyShell ?? false),
     }
 
     const updateField = (field: keyof TurboModeSettingsValues, nextValue: unknown): void => {
       if (disabled) return
       setSaveNote(tr('form.saving'))
-      void form
-        .set(field, nextValue)
+      void hub
+        .setField(field, nextValue)
         .then((accepted) => {
           setSaveNote(accepted ? tr('form.saved') : tr('form.saveError'))
-          if (accepted) refreshStatus()
         })
         .catch(() => {
           setSaveNote(tr('form.saveError'))
@@ -677,7 +1197,11 @@ export function createTurboModeSettingsSection(
             React.createElement(
               'div',
               { style: { marginTop: '8px' } },
-              React.createElement('div', { style: { fontSize: '12px', fontWeight: 550 } }, tr('field.webAllowedCidrs.title')),
+              React.createElement(
+                'div',
+                { style: { fontSize: '12px', fontWeight: 550 } },
+                tr('field.webAllowedCidrs.title'),
+              ),
               React.createElement('div', { style: STYLES.rowDesc }, tr('field.webAllowedCidrs.desc')),
               React.createElement(
                 'div',
@@ -715,7 +1239,11 @@ export function createTurboModeSettingsSection(
           React.createElement(
             'div',
             { style: STYLES.rowText },
-            React.createElement('div', { style: STYLES.rowTitle }, tr('field.guardReadonlyShell.title')),
+            React.createElement(
+              'div',
+              { style: STYLES.rowTitle },
+              tr('field.guardReadonlyShell.title'),
+            ),
             React.createElement('div', { style: STYLES.rowDesc }, tr('field.guardReadonlyShell.desc')),
           ),
           renderToggle('guardReadonlyShell', values.guardReadonlyShell),
@@ -739,14 +1267,25 @@ export function apply(ctx: TurboModeClientContext): void {
     }
   }
 
+  const form = ctx.configForms.get<TurboModeSettingsValues>(CONFIG_NAMESPACE)
+  const hub = createTurboModeSyncHub(form)
+  const removeStyles = ensureComposerStylesInjected()
+
   if (typeof ctx.effect === 'function') {
     ctx.effect(registerLocales, 'dsh-sora-turbo-mode:locales')
+    ctx.effect(
+      () => () => {
+        hub.dispose()
+        removeStyles()
+      },
+      'dsh-sora-turbo-mode:sync-hub',
+    )
   } else {
     registerLocales()
   }
 
-  const form = ctx.configForms.get<TurboModeSettingsValues>(CONFIG_NAMESPACE)
-  const TurboSection = createTurboModeSettingsSection(ctx, form)
+  const TurboSection = createTurboModeSettingsSection(ctx, form, hub)
+  const TurboComposerToggle = createTurboModeComposerToggle(ctx, hub)
 
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
@@ -767,6 +1306,18 @@ export function apply(ctx: TurboModeClientContext): void {
         id: SETTINGS_SECTION_ID,
       },
       TurboSectionIcon,
+    ),
+  )
+
+  ctx.slots.inject(COMPOSER_RIGHT_SLOT, () =>
+    ctx.slots.register(
+      {
+        name: COMPOSER_RIGHT_SLOT,
+        id: COMPOSER_TOGGLE_SLOT_ID,
+        order: COMPOSER_TOGGLE_SLOT_ORDER,
+        label: () => t(detectActiveLocale(ctx.locale), 'composer.label'),
+      },
+      TurboComposerToggle,
     ),
   )
 }
