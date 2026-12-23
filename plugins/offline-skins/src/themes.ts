@@ -892,6 +892,13 @@ html[data-dsh-theme][data-reading-width="full"] [data-conversation-content][data
   --dsh-table-max-width: 100cqw;
 }
 
+html[data-dsh-theme][data-reading-width-custom="true"] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) {
+  --dsh-chat-content-width: var(--dsh-reading-axis-px, 760px) !important;
+  --dsh-composer-card-max-width: var(--dsh-reading-axis-px, 760px) !important;
+  --dsh-composer-side-clearance: 28px;
+  --dsh-table-max-width: max(1160px, var(--dsh-reading-axis-px, 760px));
+}
+
 /* Neutralize ConversationWidthControls drag handles so inline width prefs cannot desync the 760px axis */
 html[data-dsh-theme] [data-conversation-content][data-conversation-region="chat"]:not([class*="embeddedBody"]) > [data-width-handle] {
   pointer-events: none;

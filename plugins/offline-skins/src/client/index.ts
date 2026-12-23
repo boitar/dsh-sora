@@ -72,13 +72,21 @@ import {
   type MotionDocumentLike,
 } from './motion-pref.ts'
 import {
+  READING_WIDTH_MAX_PX,
+  READING_WIDTH_MIN_PX,
+  applyLiveReadingWidthAxisPx,
   applyReadingWidthToDocument,
   normalizeReadingWidth,
+  normalizeReadingWidthPx,
   readReadingWidthPreference,
-  subscribeReadingWidthPreference,
-  writeReadingWidthPreference,
+  readReadingWidthPxPreference,
+  readReadingWidthState,
+  subscribeReadingWidthState,
+  writeReadingWidthState,
   type ReadingWidthDocumentLike,
+  type ReadingWidthState,
 } from './reading-width-pref.ts'
+import { mountReadingWidthRailObserver } from './reading-width-rail.ts'
 import { mountTableExpandObserver } from './table-expand.ts'
 import {
   API_BACKGROUND_CURRENT_URL,
@@ -98,6 +106,7 @@ export * from '../themes.ts'
 export * from './context-meter-pref.ts'
 export * from './motion-pref.ts'
 export * from './reading-width-pref.ts'
+export * from './reading-width-rail.ts'
 export * from './table-expand.ts'
 export * from './theme-color.ts'
 
@@ -273,6 +282,7 @@ export interface StoredClientAppearance {
   readonly background?: ClientCustomBackground | null
   readonly motion?: MotionPreference
   readonly readingWidth?: ReadingWidthPreference
+  readonly readingWidthPx?: number | null
   readonly migrationNotice?: {
     readonly fromId: string
     readonly toId: string
@@ -375,10 +385,12 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
       customPalette: null,
       motion: 'standard',
       readingWidth: 'standard',
+      readingWidthPx: null,
     }
   }
   const storedMotion = readMotionPreference(storage, STORAGE_KEY_V2)
   const storedReadingWidth = readReadingWidthPreference(storage, STORAGE_KEY_V2)
+  const storedReadingWidthPx = readReadingWidthPxPreference(storage, STORAGE_KEY_V2)
   // 1. Check v2 storage first
   try {
     const rawV2 = storage.getItem(STORAGE_KEY_V2)
@@ -399,6 +411,10 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         parsed.readingWidth === 'full'
           ? parsed.readingWidth
           : storedReadingWidth
+      const readingWidthPx =
+        parsed.readingWidthPx !== undefined
+          ? normalizeReadingWidthPx(parsed.readingWidthPx)
+          : storedReadingWidthPx
       if (id === CUSTOM_THEME_ID && customPalette) {
         return {
           version: 2,
@@ -408,6 +424,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
           background,
           motion,
           readingWidth,
+          readingWidthPx,
         }
       }
       if (id.startsWith('local-')) {
@@ -419,6 +436,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
           background,
           motion,
           readingWidth,
+          readingWidthPx,
         }
       }
       const migrated = resolveMigratedThemeId(id)
@@ -433,6 +451,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         background,
         motion,
         readingWidth,
+        readingWidthPx,
         ...(notice ? { migrationNotice: notice } : {}),
       }
     }
@@ -454,6 +473,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
         customPalette: null,
         motion: storedMotion,
         readingWidth: storedReadingWidth,
+        readingWidthPx: storedReadingWidthPx,
         migrationNotice:
           parsed.kind === 'skin' || migrated.migratedFromRemovedSkin
             ? { fromId: parsed.id ?? 'legacy-skin', toId: migrated.themeId }
@@ -472,6 +492,7 @@ export function readStoredAppearance(storage: StorageLike | null = getLocalStora
     customPalette: null,
     motion: storedMotion,
     readingWidth: storedReadingWidth,
+    readingWidthPx: storedReadingWidthPx,
   }
 }
 
@@ -485,6 +506,10 @@ export function writeStoredAppearance(
     const readingWidth = normalizeReadingWidth(
       state.readingWidth ?? readReadingWidthPreference(storage),
     )
+    const readingWidthPx =
+      state.readingWidthPx !== undefined
+        ? normalizeReadingWidthPx(state.readingWidthPx)
+        : readReadingWidthPxPreference(storage)
     const localPaletteSnapshot = parseLocalPaletteSnapshot(state.localPaletteSnapshot)
     storage.setItem(
       STORAGE_KEY_V2,
@@ -496,6 +521,7 @@ export function writeStoredAppearance(
         background: state.background ?? null,
         motion,
         readingWidth,
+        readingWidthPx,
         ...(state.migrationNotice ? { migrationNotice: state.migrationNotice } : {}),
       }),
     )
@@ -522,6 +548,7 @@ function patchStoredMotionIfPresent(
 
 function patchStoredReadingWidthIfPresent(
   mode: ReadingWidthPreference,
+  px: number | null,
   storage: StorageLike | null = getLocalStorage(),
 ): void {
   if (!storage) return
@@ -530,10 +557,115 @@ function patchStoredReadingWidthIfPresent(
     if (!rawV2) return
     const parsed = JSON.parse(rawV2) as Record<string, unknown>
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
-    storage.setItem(STORAGE_KEY_V2, JSON.stringify({ ...parsed, readingWidth: mode }))
+    storage.setItem(
+      STORAGE_KEY_V2,
+      JSON.stringify({ ...parsed, readingWidth: mode, readingWidthPx: normalizeReadingWidthPx(px) }),
+    )
   } catch {
     // Ignore storage errors
   }
+}
+
+function commitReadingWidthState(next: ReadingWidthState): ReadingWidthState {
+  sharedReadingWidthMutationGen += 1
+  const reqSeq = ++sharedReadingWidthRequestSeq
+  const capturedThemeGen = sharedThemeMutationGen
+  const themeInFlightAtStart = sharedThemeInFlight > 0
+  const capturedBgGen = sharedBgMutationGen
+  const bgInFlightAtStart = sharedBgInFlight > 0
+  const capturedMotionGen = sharedMotionMutationGen
+  const motionInFlightAtStart = sharedMotionInFlight > 0
+  const committed = writeReadingWidthState(next)
+  if (typeof document !== 'undefined') {
+    applyReadingWidthToDocument(
+      document as unknown as ReadingWidthDocumentLike,
+      committed.readingWidth,
+      committed.readingWidthPx,
+    )
+  }
+  patchStoredReadingWidthIfPresent(committed.readingWidth, committed.readingWidthPx)
+
+  if (typeof fetch !== 'function') {
+    sharedReadingWidthOfflinePending = true
+    return committed
+  }
+
+  sharedReadingWidthInFlight += 1
+  sharedReadingWidthSyncQueue = sharedReadingWidthSyncQueue
+    .then(async () => {
+      try {
+        const invoked = invokeFetchSafely(API_STATE_URL, {
+          method: 'PUT',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            readingWidth: committed.readingWidth,
+            readingWidthPx: committed.readingWidthPx,
+          }),
+        })
+        if (!invoked.ok) {
+          // Synchronous fetch invocation error: do NOT permanently latch sharedReadingWidthOfflinePending.
+          return
+        }
+        const resp = await invoked.promise
+        if (!resp.ok) {
+          if (reqSeq === sharedReadingWidthRequestSeq) sharedReadingWidthOfflinePending = true
+          return
+        }
+        const confirmed = (await resp.json()) as {
+          activeThemeId?: string
+          customPalette?: CorePalette | null
+          background?: unknown
+          motion?: unknown
+          readingWidth?: unknown
+          readingWidthPx?: unknown
+        }
+        if (reqSeq !== sharedReadingWidthRequestSeq) return
+        sharedReadingWidthOfflinePending = false
+        const canMergeTheme =
+          !themeInFlightAtStart &&
+          capturedThemeGen === sharedThemeMutationGen &&
+          sharedThemeInFlight === 0 &&
+          !sharedThemeOfflinePending
+        const canMergeBg =
+          !bgInFlightAtStart &&
+          capturedBgGen === sharedBgMutationGen &&
+          sharedBgInFlight === 0 &&
+          !sharedBgOfflinePending
+        const canMergeMotion =
+          !motionInFlightAtStart &&
+          capturedMotionGen === sharedMotionMutationGen &&
+          sharedMotionInFlight === 0 &&
+          !sharedMotionOfflinePending
+        if (canMergeTheme && confirmed && typeof confirmed.activeThemeId === 'string') {
+          const prev = readStoredAppearance()
+          const merged: StoredClientAppearance = {
+            version: 2,
+            activeThemeId: confirmed.activeThemeId,
+            customPalette: confirmed.customPalette ?? null,
+            localPaletteSnapshot: prev.localPaletteSnapshot ?? null,
+            background: canMergeBg ? parseClientBackground(confirmed.background) : (prev.background ?? null),
+            motion: canMergeMotion
+              ? confirmed.motion === 'off' || confirmed.motion === 'standard'
+                ? confirmed.motion
+                : (prev.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2))
+              : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
+            readingWidth: committed.readingWidth,
+            readingWidthPx: committed.readingWidthPx,
+            migrationNotice: prev.migrationNotice ?? null,
+          }
+          writeStoredAppearance(merged)
+        }
+      } catch {
+        if (reqSeq === sharedReadingWidthRequestSeq) sharedReadingWidthOfflinePending = true
+      } finally {
+        sharedReadingWidthMutationGen += 1
+        sharedReadingWidthInFlight = Math.max(0, sharedReadingWidthInFlight - 1)
+      }
+    })
+    .catch(() => {})
+
+  return committed
 }
 
 function applyStoredToDocument(
@@ -564,7 +696,11 @@ function applyStoredToDocument(
     applyMotionPreferenceToDocument(doc as unknown as MotionDocumentLike, state.motion)
   }
   if (options?.syncReadingWidth !== false && state.readingWidth) {
-    applyReadingWidthToDocument(doc as unknown as ReadingWidthDocumentLike, state.readingWidth)
+    applyReadingWidthToDocument(
+      doc as unknown as ReadingWidthDocumentLike,
+      state.readingWidth,
+      state.readingWidthPx ?? null,
+    )
   }
 }
 
@@ -944,14 +1080,19 @@ export const UI_CSS = `
 }
 .dsh-os-width-card {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--dsh-line, rgba(128,128,128,0.22));
   background: var(--dsw-alias-bg-layer-1, transparent);
+}
+.dsh-os-width-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 .dsh-os-width-text {
   display: flex;
@@ -969,6 +1110,34 @@ export const UI_CSS = `
   font-size: 12px;
   line-height: 1.45;
   color: var(--dsw-alias-label-secondary, #71717a);
+}
+.dsh-os-width-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsh-line, rgba(128,128,128,0.16));
+}
+.dsh-os-width-custom-pill {
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--dsh-accent-soft, rgba(47,91,216,0.12));
+  color: var(--dsh-accent-text, var(--dsh-accent, #2f5bd8));
+  white-space: nowrap;
+}
+.dsh-os-width-slider {
+  flex: 1 1 140px;
+  min-width: 110px;
+  accent-color: var(--dsh-accent, #2f5bd8);
+  cursor: pointer;
+}
+.dsh-os-width-reset {
+  padding: 4px 10px;
+  font-size: 12px;
 }
 .dsh-os-bg-card {
   border-radius: 10px;
@@ -1491,7 +1660,10 @@ interface QuickAccentBarProps {
 interface ReadingWidthCardProps {
   readonly locale: SupportedLocale
   readonly readingWidth: ReadingWidthPreference
+  readonly readingWidthPx: number | null
   readonly onSelectReadingWidth: (mode: ReadingWidthPreference) => void
+  readonly onChangeReadingWidthPx: (px: number) => void
+  readonly onResetReadingWidth: () => void
 }
 
 interface BackgroundImageCardProps {
@@ -1835,7 +2007,15 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
   ]
 
   const ReadingWidthCard = memoizeComponent(React, function ReadingWidthCard(props: ReadingWidthCardProps): unknown {
-    const { locale, readingWidth, onSelectReadingWidth } = props
+    const {
+      locale,
+      readingWidth,
+      readingWidthPx,
+      onSelectReadingWidth,
+      onChangeReadingWidthPx,
+      onResetReadingWidth,
+    } = props
+    const isCustom = readingWidthPx !== null
     return React.createElement(
       'div',
       {
@@ -1844,34 +2024,78 @@ function buildSectionSubcomponents(React: ReactLike): SectionSubcomponents {
       },
       React.createElement(
         'div',
-        { className: 'dsh-os-width-text' },
-        React.createElement('div', { className: 'dsh-os-width-title' }, t(locale, 'readingWidth.title')),
-        React.createElement('div', { className: 'dsh-os-width-desc' }, t(locale, 'readingWidth.description')),
+        { className: 'dsh-os-width-top' },
+        React.createElement(
+          'div',
+          { className: 'dsh-os-width-text' },
+          React.createElement('div', { className: 'dsh-os-width-title' }, t(locale, 'readingWidth.title')),
+          React.createElement('div', { className: 'dsh-os-width-desc' }, t(locale, 'readingWidth.description')),
+        ),
+        React.createElement(
+          'div',
+          {
+            className: 'dsh-os-seg',
+            role: 'radiogroup',
+            'aria-label': t(locale, 'readingWidth.title'),
+          },
+          ...READING_WIDTH_CHOICES.map(([optMode, labelKey]) => {
+            const active = !isCustom && readingWidth === optMode
+            return React.createElement(
+              'button',
+              {
+                key: optMode,
+                type: 'button',
+                role: 'radio',
+                'aria-checked': active ? 'true' : 'false',
+                'data-active': active ? 'true' : undefined,
+                'data-reading-width-option': optMode,
+                onClick: () => onSelectReadingWidth(optMode),
+              },
+              t(locale, labelKey),
+            )
+          }),
+        ),
       ),
-      React.createElement(
-        'div',
-        {
-          className: 'dsh-os-seg',
-          role: 'radiogroup',
-          'aria-label': t(locale, 'readingWidth.title'),
-        },
-        ...READING_WIDTH_CHOICES.map(([optMode, labelKey]) => {
-          const active = readingWidth === optMode
-          return React.createElement(
-            'button',
-            {
-              key: optMode,
-              type: 'button',
-              role: 'radio',
-              'aria-checked': active ? 'true' : 'false',
-              'data-active': active ? 'true' : undefined,
-              'data-reading-width-option': optMode,
-              onClick: () => onSelectReadingWidth(optMode),
-            },
-            t(locale, labelKey),
+      isCustom
+        ? React.createElement(
+            'div',
+            { className: 'dsh-os-width-custom-row', 'data-reading-width-custom-row': 'true' },
+            React.createElement(
+              'span',
+              { className: 'dsh-os-width-custom-pill', 'data-reading-width-custom-badge': 'true' },
+              t(locale, 'readingWidth.customLabel', { px: readingWidthPx }),
+            ),
+            React.createElement('input', {
+              type: 'range',
+              className: 'dsh-os-width-slider',
+              min: READING_WIDTH_MIN_PX,
+              max: READING_WIDTH_MAX_PX,
+              step: 10,
+              value: readingWidthPx,
+              'aria-label': t(locale, 'readingWidth.sliderLabel'),
+              'data-reading-width-slider': 'true',
+              onChange: (ev: { target: { value: string } }) => {
+                const parsed = normalizeReadingWidthPx(Number(ev.target.value))
+                if (parsed !== null) {
+                  if (typeof document !== 'undefined') {
+                    applyLiveReadingWidthAxisPx(document as unknown as ReadingWidthDocumentLike, parsed)
+                  }
+                  onChangeReadingWidthPx(parsed)
+                }
+              },
+            }),
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-os-btn dsh-os-width-reset',
+                'data-reading-width-reset': 'true',
+                onClick: onResetReadingWidth,
+              },
+              t(locale, 'readingWidth.resetDefault'),
+            ),
           )
-        }),
-      ),
+        : null,
     )
   })
 
@@ -2683,6 +2907,9 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     const [readingWidth, setReadingWidth] = React.useState<ReadingWidthPreference>(() =>
       readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
     )
+    const [readingWidthPx, setReadingWidthPx] = React.useState<number | null>(() =>
+      readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
+    )
 
     const baselinePalette = React.useMemo(
       () => resolveActiveCorePalette(savedState, localThemes),
@@ -2801,10 +3028,15 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     }, [])
 
     React.useEffect(() => {
-      return subscribeReadingWidthPreference((next) => {
-        setReadingWidth(next)
+      return subscribeReadingWidthState((next) => {
+        setReadingWidth(next.readingWidth)
+        setReadingWidthPx(next.readingWidthPx)
         if (typeof document !== 'undefined') {
-          applyReadingWidthToDocument(document as unknown as ReadingWidthDocumentLike, next)
+          applyReadingWidthToDocument(
+            document as unknown as ReadingWidthDocumentLike,
+            next.readingWidth,
+            next.readingWidthPx,
+          )
         }
       })
     }, [])
@@ -2857,6 +3089,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 localPaletteSnapshot: snap,
                 motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
                 readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+                readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
               }
               setSavedState(updated)
               savedStateRef.current = updated
@@ -2891,6 +3124,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background?: unknown
             motion?: unknown
             readingWidth?: unknown
+            readingWidthPx?: unknown
           }
           if (cancelled || !hostState || typeof hostState.activeThemeId !== 'string') return
 
@@ -2954,6 +3188,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
           }
 
           const liveReadingWidth = readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2)
+          const liveReadingWidthPx = readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2)
           const nextReadingWidth: ReadingWidthPreference = canMergeReadingWidth
             ? hostState.readingWidth === 'standard' ||
               hostState.readingWidth === 'wide' ||
@@ -2961,12 +3196,22 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               ? hostState.readingWidth
               : (savedStateRef.current.readingWidth ?? liveReadingWidth)
             : liveReadingWidth
+          const nextReadingWidthPx: number | null = canMergeReadingWidth
+            ? hostState.readingWidthPx !== undefined
+              ? normalizeReadingWidthPx(hostState.readingWidthPx)
+              : (savedStateRef.current.readingWidthPx ?? null)
+            : liveReadingWidthPx
 
           if (canMergeReadingWidth) {
-            writeReadingWidthPreference(nextReadingWidth)
+            writeReadingWidthState({ readingWidth: nextReadingWidth, readingWidthPx: nextReadingWidthPx })
             setReadingWidth(nextReadingWidth)
+            setReadingWidthPx(nextReadingWidthPx)
             if (typeof document !== 'undefined') {
-              applyReadingWidthToDocument(document as unknown as ReadingWidthDocumentLike, nextReadingWidth)
+              applyReadingWidthToDocument(
+                document as unknown as ReadingWidthDocumentLike,
+                nextReadingWidth,
+                nextReadingWidthPx,
+              )
             }
           }
 
@@ -2990,6 +3235,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: resolvedBg,
             motion: nextMotion,
             readingWidth: nextReadingWidth,
+            readingWidthPx: nextReadingWidthPx,
             migrationNotice: savedStateRef.current.migrationNotice ?? null,
           }
 
@@ -3408,6 +3654,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: savedStateRef.current.background ?? null,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+            readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
             migrationNotice: null,
           },
           { expectedDraftEditGen, includeCustomPaletteInPayload: false },
@@ -3462,6 +3709,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               background: savedStateRef.current.background ?? null,
               motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
               readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+              readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
               migrationNotice: null,
             },
             { expectedDraftEditGen, includeCustomPaletteInPayload: false },
@@ -3481,6 +3729,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: savedStateRef.current.background ?? null,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+            readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
             migrationNotice: null,
           },
           { expectedDraftEditGen, includeCustomPaletteInPayload: true },
@@ -3514,6 +3763,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
               background: savedStateRef.current.background ?? null,
               motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
               readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+              readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
               migrationNotice: null,
             },
             {
@@ -3543,6 +3793,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
                 background: savedStateRef.current.background ?? null,
                 motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
                 readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+                readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
                 migrationNotice: null,
               },
               {
@@ -3564,6 +3815,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: savedStateRef.current.background ?? null,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+            readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
             migrationNotice: null,
           },
           {
@@ -3614,6 +3866,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         background: targetBg,
         motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
         readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+        readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
       if (typeof fetch !== 'function') {
         setSavedState(next)
@@ -3761,6 +4014,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: nextBg,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+            readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
           }
           savedStateRef.current = merged
           bgDraftRef.current = nextBg
@@ -3804,6 +4058,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         background: null,
         motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
         readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+        readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
       setSavedState(cleared)
       savedStateRef.current = cleared
@@ -3827,6 +4082,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
             background: prevBg,
             motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
             readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+            readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
           }
           savedStateRef.current = restored
           bgDraftRef.current = prevBg
@@ -3889,6 +4145,7 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         background: null,
         motion: readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
         readingWidth: readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
+        readingWidthPx: readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2),
       }
       setSavedState(cleared)
       savedStateRef.current = cleared
@@ -3901,95 +4158,33 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
     }, [cancelPendingBgPreview])
 
     const selectReadingWidth = React.useCallback((nextMode: ReadingWidthPreference) => {
-      sharedReadingWidthMutationGen += 1
-      const reqSeq = ++sharedReadingWidthRequestSeq
-      const capturedThemeGen = sharedThemeMutationGen
-      const themeInFlightAtStart = sharedThemeInFlight > 0
-      const capturedBgGen = sharedBgMutationGen
-      const bgInFlightAtStart = sharedBgInFlight > 0
-      const capturedMotionGen = sharedMotionMutationGen
-      const motionInFlightAtStart = sharedMotionInFlight > 0
-      const committed = writeReadingWidthPreference(nextMode)
-      setReadingWidth(committed)
-      if (typeof document !== 'undefined') {
-        applyReadingWidthToDocument(document as unknown as ReadingWidthDocumentLike, committed)
-      }
-      patchStoredReadingWidthIfPresent(committed)
+      const committed = commitReadingWidthState({
+        readingWidth: nextMode,
+        readingWidthPx: null,
+      })
+      setReadingWidth(committed.readingWidth)
+      setReadingWidthPx(committed.readingWidthPx)
+    }, [])
 
-      if (typeof fetch !== 'function') {
-        sharedReadingWidthOfflinePending = true
-        return
-      }
+    const changeReadingWidthPx = React.useCallback((nextPx: number) => {
+      const normalizedPx = normalizeReadingWidthPx(nextPx)
+      if (normalizedPx === null) return
+      const currentMode = readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2)
+      const committed = commitReadingWidthState({
+        readingWidth: currentMode === 'full' ? 'standard' : currentMode,
+        readingWidthPx: normalizedPx,
+      })
+      setReadingWidth(committed.readingWidth)
+      setReadingWidthPx(committed.readingWidthPx)
+    }, [])
 
-      sharedReadingWidthInFlight += 1
-      sharedReadingWidthSyncQueue = sharedReadingWidthSyncQueue
-        .then(async () => {
-          try {
-            const invoked = invokeFetchSafely(API_STATE_URL, {
-              method: 'PUT',
-              credentials: 'same-origin',
-              headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ readingWidth: committed }),
-            })
-            if (!invoked.ok) {
-              // Synchronous fetch invocation error: do NOT permanently latch sharedReadingWidthOfflinePending.
-              return
-            }
-            const resp = await invoked.promise
-            if (!resp.ok) {
-              if (reqSeq === sharedReadingWidthRequestSeq) sharedReadingWidthOfflinePending = true
-              return
-            }
-            const confirmed = (await resp.json()) as {
-              activeThemeId?: string
-              customPalette?: CorePalette | null
-              background?: unknown
-              motion?: unknown
-              readingWidth?: unknown
-            }
-            if (reqSeq !== sharedReadingWidthRequestSeq) return
-            sharedReadingWidthOfflinePending = false
-            const canMergeTheme =
-              !themeInFlightAtStart &&
-              capturedThemeGen === sharedThemeMutationGen &&
-              sharedThemeInFlight === 0 &&
-              !sharedThemeOfflinePending
-            const canMergeBg =
-              !bgInFlightAtStart &&
-              capturedBgGen === sharedBgMutationGen &&
-              sharedBgInFlight === 0 &&
-              !sharedBgOfflinePending
-            const canMergeMotion =
-              !motionInFlightAtStart &&
-              capturedMotionGen === sharedMotionMutationGen &&
-              sharedMotionInFlight === 0 &&
-              !sharedMotionOfflinePending
-            if (canMergeTheme && confirmed && typeof confirmed.activeThemeId === 'string') {
-              const prev = readStoredAppearance()
-              const merged: StoredClientAppearance = {
-                version: 2,
-                activeThemeId: confirmed.activeThemeId,
-                customPalette: confirmed.customPalette ?? null,
-                localPaletteSnapshot: prev.localPaletteSnapshot ?? null,
-                background: canMergeBg ? parseClientBackground(confirmed.background) : (prev.background ?? null),
-                motion: canMergeMotion
-                  ? confirmed.motion === 'off' || confirmed.motion === 'standard'
-                    ? confirmed.motion
-                    : (prev.motion ?? readMotionPreference(getLocalStorage(), STORAGE_KEY_V2))
-                  : readMotionPreference(getLocalStorage(), STORAGE_KEY_V2),
-                readingWidth: committed,
-                migrationNotice: prev.migrationNotice ?? null,
-              }
-              writeStoredAppearance(merged)
-            }
-          } catch {
-            if (reqSeq === sharedReadingWidthRequestSeq) sharedReadingWidthOfflinePending = true
-          } finally {
-            sharedReadingWidthMutationGen += 1
-            sharedReadingWidthInFlight = Math.max(0, sharedReadingWidthInFlight - 1)
-          }
-        })
-        .catch(() => {})
+    const resetReadingWidth = React.useCallback(() => {
+      const committed = commitReadingWidthState({
+        readingWidth: 'standard',
+        readingWidthPx: null,
+      })
+      setReadingWidth(committed.readingWidth)
+      setReadingWidthPx(committed.readingWidthPx)
     }, [])
 
     const handleResetDefault = React.useCallback(() => {
@@ -4200,11 +4395,14 @@ function createAppearanceSettingsSection(ctx: OfflineSkinsClientContext) {
         onResetDefault: handleResetDefault,
       }),
 
-      // Conversation reading width 3-tier selector (memoized)
+      // Conversation reading width 3-tier selector + custom drag sync (memoized)
       React.createElement(subs.ReadingWidthCard, {
         locale,
         readingWidth,
+        readingWidthPx,
         onSelectReadingWidth: selectReadingWidth,
+        onChangeReadingWidthPx: changeReadingWidthPx,
+        onResetReadingWidth: resetReadingWidth,
       }),
 
       // Compact offline Custom Background Image card (memoized)
@@ -4482,12 +4680,21 @@ export function apply(ctx: OfflineSkinsClientContext): void {
     const initialReadingWidth = normalizeReadingWidth(
       initial.readingWidth ?? readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2),
     )
+    const initialReadingWidthPx =
+      initial.readingWidthPx !== undefined
+        ? normalizeReadingWidthPx(initial.readingWidthPx)
+        : readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2)
     applyMotionPreferenceToDocument(document as unknown as MotionDocumentLike, initialMotion)
-    applyReadingWidthToDocument(document as unknown as ReadingWidthDocumentLike, initialReadingWidth)
+    applyReadingWidthToDocument(
+      document as unknown as ReadingWidthDocumentLike,
+      initialReadingWidth,
+      initialReadingWidthPx,
+    )
     applyStoredToDocument(document as unknown as DocumentLike, {
       ...initial,
       motion: initialMotion,
       readingWidth: initialReadingWidth,
+      readingWidthPx: initialReadingWidthPx,
     })
   }
 
@@ -4514,6 +4721,7 @@ export function apply(ctx: OfflineSkinsClientContext): void {
           background?: unknown
           motion?: unknown
           readingWidth?: unknown
+          readingWidthPx?: unknown
         }
         if (hostState && typeof hostState.activeThemeId === 'string') {
           let nextBg = parseClientBackground(hostState.background)
@@ -4566,6 +4774,7 @@ export function apply(ctx: OfflineSkinsClientContext): void {
           }
 
           const liveReadingWidth = readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2)
+          const liveReadingWidthPx = readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2)
           const nextReadingWidth: ReadingWidthPreference = canMergeReadingWidth
             ? hostState.readingWidth === 'standard' ||
               hostState.readingWidth === 'wide' ||
@@ -4573,15 +4782,24 @@ export function apply(ctx: OfflineSkinsClientContext): void {
               ? hostState.readingWidth
               : normalizeReadingWidth(prev.readingWidth)
             : liveReadingWidth
+          const nextReadingWidthPx: number | null = canMergeReadingWidth
+            ? hostState.readingWidthPx !== undefined
+              ? normalizeReadingWidthPx(hostState.readingWidthPx)
+              : (prev.readingWidthPx ?? null)
+            : liveReadingWidthPx
 
           if (canMergeReadingWidth) {
-            writeReadingWidthPreference(nextReadingWidth)
-            applyReadingWidthToDocument(document as unknown as ReadingWidthDocumentLike, nextReadingWidth)
+            writeReadingWidthState({ readingWidth: nextReadingWidth, readingWidthPx: nextReadingWidthPx })
+            applyReadingWidthToDocument(
+              document as unknown as ReadingWidthDocumentLike,
+              nextReadingWidth,
+              nextReadingWidthPx,
+            )
           }
 
           if (!canMergeTheme && !canMergeBg) {
             if (canMergeMotion) patchStoredMotionIfPresent(nextMotion)
-            if (canMergeReadingWidth) patchStoredReadingWidthIfPresent(nextReadingWidth)
+            if (canMergeReadingWidth) patchStoredReadingWidthIfPresent(nextReadingWidth, nextReadingWidthPx)
             return
           }
 
@@ -4593,6 +4811,7 @@ export function apply(ctx: OfflineSkinsClientContext): void {
             background: canMergeBg ? nextBg : (prev.background ?? null),
             motion: nextMotion,
             readingWidth: nextReadingWidth,
+            readingWidthPx: nextReadingWidthPx,
             migrationNotice: prev.migrationNotice ?? null,
           }
           writeStoredAppearance(next)
@@ -4640,12 +4859,16 @@ export function apply(ctx: OfflineSkinsClientContext): void {
             const liveReadingWidthNow = stillCanMergeReadingWidth
               ? nextReadingWidth
               : readReadingWidthPreference(getLocalStorage(), STORAGE_KEY_V2)
+            const liveReadingWidthPxNow = stillCanMergeReadingWidth
+              ? nextReadingWidthPx
+              : readReadingWidthPxPreference(getLocalStorage(), STORAGE_KEY_V2)
             const withSnap: StoredClientAppearance = {
               ...latestStored,
               localPaletteSnapshot: localSnap,
               background: stillCanMergeBg ? nextBg : (latestStored.background ?? null),
               motion: liveMotionNow,
               readingWidth: liveReadingWidthNow,
+              readingWidthPx: liveReadingWidthPxNow,
             }
             writeStoredAppearance(withSnap)
             applyStoredToDocument(document as unknown as DocumentLike, withSnap, loadedLocals, {
@@ -4663,6 +4886,27 @@ export function apply(ctx: OfflineSkinsClientContext): void {
         // Keep localStorage state
       }
     })()
+  }
+
+  const mountReadingWidthRail = () => {
+    if (typeof document === 'undefined') return undefined
+    const controller = mountReadingWidthRailObserver(document, {
+      getLocale: () => detectActiveLocale(ctx.locale),
+      getState: () => readReadingWidthState(getLocalStorage(), STORAGE_KEY_V2),
+      subscribeState: (listener) => subscribeReadingWidthState(listener),
+      onCommit: (next) => {
+        commitReadingWidthState(next)
+      },
+    })
+    return () => {
+      controller.dispose()
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(mountReadingWidthRail, 'dsh-sora-offline-skins:reading-width-rail')
+  } else {
+    mountReadingWidthRail()
   }
 
   const mountTableExpand = () => {

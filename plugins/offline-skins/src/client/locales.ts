@@ -99,10 +99,15 @@ export const OFFLINE_SKINS_MESSAGES = {
     'general.motion.off': '关闭',
 
     'readingWidth.title': '对话阅读宽度',
-    'readingWidth.description': '标准模式下宽表格会自动向外展开，减少横向滚动',
+    'readingWidth.description': '标准模式下宽表格会自动向外展开；也可直接拖拽对话左右边缘调宽，双击复位',
     'readingWidth.standard': '标准 (760px)',
     'readingWidth.wide': '宽屏 (1040px)',
     'readingWidth.full': '铺满',
+    'readingWidth.customLabel': '自定义 {px}px',
+    'readingWidth.sliderLabel': '自定义阅读宽度',
+    'readingWidth.resetDefault': '复位默认',
+    'readingWidth.railTitle': '拖拽调整阅读宽度（双击复位）',
+    'readingWidth.railFull': '铺满',
 
     'tableExpand.buttonTitle': '放大查看全表',
     'tableExpand.modalTitle': '表格全屏查看',
@@ -202,10 +207,15 @@ export const OFFLINE_SKINS_MESSAGES = {
     'general.motion.off': 'Off',
 
     'readingWidth.title': 'Conversation reading width',
-    'readingWidth.description': 'In Standard mode, wide tables automatically expand outward to reduce horizontal scrolling.',
+    'readingWidth.description': 'In Standard mode, wide tables expand outward; drag the conversation edges to resize, double-click to reset.',
     'readingWidth.standard': 'Standard (760px)',
     'readingWidth.wide': 'Wide (1040px)',
     'readingWidth.full': 'Full',
+    'readingWidth.customLabel': 'Custom {px}px',
+    'readingWidth.sliderLabel': 'Custom reading width',
+    'readingWidth.resetDefault': 'Reset default',
+    'readingWidth.railTitle': 'Drag to resize reading width (double-click to reset)',
+    'readingWidth.railFull': 'Full',
 
     'tableExpand.buttonTitle': 'Expand table',
     'tableExpand.modalTitle': 'Expanded Table View',
