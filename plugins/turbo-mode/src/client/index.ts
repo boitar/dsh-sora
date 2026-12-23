@@ -4,16 +4,10 @@
  * Mounts:
  * - Native Settings section (`settings.section`, `id: 'dsh-sora-turbo-mode'`, `order: 230`)
  *   and its icon (`settings.section.icon`).
- * - Composer right-toolbar quick-toggle lightning button (`conversation.input.right`,
- *   `id: 'dsh-sora-turbo-mode-toggle'`, `order: 100`), positioned immediately to the left
- *   of the model selector on both Hero (new chat) and active conversation composers.
- *
- * Strict isolation guarantees:
- * - Scoped CSS (`.dsh-tm-composer-btn*` / `.dsh-tm-offline-dot`) only; ZERO global DOM
- *   mutations, ZERO `MutationObserver`, and ZERO modifications to other plugins' styles.
- * - Real-time two-way sync between the composer toggle and Settings › Turbo Mode via
- *   `ctx.configForms.get('dsh-sora-turbo-mode')` + lightweight shared sync hub &
- *   `dsh-sora:turbo-mode-state` event with request-generation & in-flight lock guards.
+ * - Unified Model · Precision Ruler Reasoning Effort · Turbo Mode Popover ("Plan A+")
+ *   on `conversation.input.model` (`priority: -10`), sharing `ctx.modelDirectories` and
+ *   `createTurboModeSyncHub` for real-time bidirectional sync with Settings › Turbo Mode,
+ *   while leaving `conversation.input.right` exclusively for Prompt Stash.
  *
  * @module @dsh-sora/dsh-turbo-mode/client
  */
@@ -25,9 +19,52 @@ import {
   type SupportedLocale,
   type TurboModeLocaleKey,
 } from './locales.ts'
+import {
+  ensureModelPopoverStylesInjected,
+  registerUnifiedModelPopover,
+} from './model-popover.ts'
 
 export { TURBO_MODE_MESSAGES, resolveLocale, t } from './locales.ts'
 export type { SupportedLocale, TurboModeLocaleKey } from './locales.ts'
+export {
+  MODEL_GUIDE_DISMISS_EVENT,
+  MODEL_GUIDE_STORAGE_KEY,
+  MODEL_POPOVER_CSS,
+  MODEL_POPOVER_STYLE_TAG_ID,
+  MODEL_SLOT_NAME,
+  MODEL_SLOT_PRIORITY,
+  buildEffortChoices,
+  computeFloatingAnchorPos,
+  computeRulerDragPosition,
+  createUnifiedModelPopover,
+  ensureModelPopoverStylesInjected,
+  formatEffortLabel,
+  markGuideDismissed,
+  openModelsSettings,
+  orderModelProviders,
+  readGuideDismissed,
+  registerUnifiedModelPopover,
+} from './model-popover.ts'
+export type {
+  EffortChoiceItem,
+  FloatingAnchorPosition,
+  FloatingAnchorRect,
+  ModelCatalogBadgeLike,
+  ModelCatalogFailureLike,
+  ModelCatalogModelLike,
+  ModelDirectoriesServiceLike,
+  ModelDirectoryLike,
+  ModelDirectoryStateLike,
+  ModelDirectoryStoreLike,
+  ModelProviderGroupLike,
+  ModelReasoningEffortLike,
+  ModelReasoningLike,
+  ModelSelectResultLike,
+  ModelSelectionLike,
+  SessionsServiceLike,
+  UnifiedModelInjectedProps,
+  UnifiedModelSlotProps,
+} from './model-popover.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
@@ -1488,14 +1525,14 @@ export function apply(ctx: TurboModeClientContext): void {
 
   const form = ctx.configForms.get<TurboModeSettingsValues>(CONFIG_NAMESPACE)
   const hub = createTurboModeSyncHub(form)
-  const removeStyles = ensureComposerStylesInjected()
+  const removeModelStyles = ensureModelPopoverStylesInjected()
 
   if (typeof ctx.effect === 'function') {
     ctx.effect(registerLocales, 'dsh-sora-turbo-mode:locales')
     ctx.effect(
       () => () => {
         hub.dispose()
-        removeStyles()
+        removeModelStyles()
       },
       'dsh-sora-turbo-mode:sync-hub',
     )
@@ -1504,7 +1541,6 @@ export function apply(ctx: TurboModeClientContext): void {
   }
 
   const TurboSection = createTurboModeSettingsSection(ctx, form, hub)
-  const TurboComposerToggle = createTurboModeComposerToggle(ctx, hub)
 
   ctx.slots.inject('settings.section', () =>
     ctx.slots.register(
@@ -1528,15 +1564,8 @@ export function apply(ctx: TurboModeClientContext): void {
     ),
   )
 
-  ctx.slots.inject(COMPOSER_RIGHT_SLOT, () =>
-    ctx.slots.register(
-      {
-        name: COMPOSER_RIGHT_SLOT,
-        id: COMPOSER_TOGGLE_SLOT_ID,
-        order: COMPOSER_TOGGLE_SLOT_ORDER,
-        label: () => t(detectActiveLocale(ctx.locale), 'composer.label'),
-      },
-      TurboComposerToggle,
-    ),
-  )
+  const disposeModelSeat = registerUnifiedModelPopover(ctx, hub)
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => disposeModelSeat, 'dsh-sora-turbo-mode:unified-model-popover')
+  }
 }

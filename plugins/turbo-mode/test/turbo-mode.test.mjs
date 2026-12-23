@@ -43,14 +43,21 @@ import {
   COMPOSER_TOGGLE_CSS,
   COMPOSER_TOGGLE_SLOT_ID,
   COMPOSER_TOGGLE_SLOT_ORDER,
+  MODEL_SLOT_NAME,
+  MODEL_SLOT_PRIORITY,
   SETTINGS_SECTION_ID,
   SETTINGS_SECTION_ORDER,
   TURBO_STATE_EVENT,
   apply as applyClient,
+  buildEffortChoices,
+  computeFloatingAnchorPos,
+  computeRulerDragPosition,
   createTurboModeComposerToggle,
   createTurboModeSettingsSection,
   createTurboModeSyncHub,
   formatComposerToggleTooltip,
+  formatEffortLabel,
+  orderModelProviders,
 } from '../src/client/index.ts'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -1522,6 +1529,33 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
     },
   }
 
+  const mockModelDirs = {
+    directoryFor: () => ({
+      store: {
+        getSnapshot: () => ({
+          current: null,
+          routable: null,
+          groups: [],
+          failures: [],
+          status: 'ready',
+          pending: null,
+          error: null,
+        }),
+        subscribe: () => () => {},
+      },
+      load: async () => ({
+        current: null,
+        routable: null,
+        groups: [],
+        failures: [],
+        status: 'ready',
+        pending: null,
+        error: null,
+      }),
+      select: async () => ({ ok: true }),
+    }),
+  }
+
   const mockCtx = {
     locale: {
       register: () => () => {},
@@ -1533,6 +1567,7 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
         return form
       },
     },
+    modelDirectories: mockModelDirs,
     slots: {
       inject(_name, factory) {
         return factory()
@@ -1548,13 +1583,68 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
   assert.equal(registeredSlots.length, 3)
   const sectionEntry = registeredSlots.find((s) => s.spec.name === 'settings.section')
   const iconEntry = registeredSlots.find((s) => s.spec.name === 'settings.section.icon')
-  const composerEntry = registeredSlots.find((s) => s.spec.name === COMPOSER_RIGHT_SLOT)
+  const modelEntry = registeredSlots.find((s) => s.spec.name === MODEL_SLOT_NAME)
+  const legacyRightEntry = registeredSlots.find((s) => s.spec.name === COMPOSER_RIGHT_SLOT)
   assert.equal(sectionEntry.spec.id, SETTINGS_SECTION_ID)
   assert.equal(sectionEntry.spec.order, SETTINGS_SECTION_ORDER)
   assert.equal(iconEntry.spec.id, SETTINGS_SECTION_ID)
-  assert.ok(composerEntry, 'must register composer right quick-toggle slot')
-  assert.equal(composerEntry.spec.id, COMPOSER_TOGGLE_SLOT_ID)
-  assert.equal(composerEntry.spec.order, COMPOSER_TOGGLE_SLOT_ORDER)
+  assert.equal(legacyRightEntry, undefined, 'conversation.input.right must be freed for prompt-stash')
+  assert.ok(modelEntry, 'must register unified model popover on conversation.input.model')
+  assert.equal(modelEntry.spec.priority, MODEL_SLOT_PRIORITY)
+
+  // Pure helper contracts for Plan A+ unified model popover & precision ruler
+  assert.equal(formatEffortLabel('zh', 'xhigh', 'Extra High'), '极高')
+  assert.equal(formatEffortLabel('zh', 'low', 'Low'), '低')
+  assert.equal(formatEffortLabel('zh', undefined), '自动')
+  assert.equal(formatEffortLabel('en', 'medium', 'Medium'), 'Med')
+  assert.equal(formatEffortLabel('zh', 'custom-tier', 'Custom Tier'), 'Custom Tier')
+
+  const fourChoices = buildEffortChoices('zh', {
+    defaultEffort: 'medium',
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'medium', name: 'Medium' },
+      { id: 'high', name: 'High' },
+      { id: 'xhigh', name: 'Extra High' },
+    ],
+  })
+  assert.deepEqual(
+    fourChoices.map((c) => c.label),
+    ['低', '中', '高', '极高'],
+  )
+  const withAutoChoices = buildEffortChoices('zh', {
+    efforts: [
+      { id: 'low', name: 'Low' },
+      { id: 'high', name: 'High' },
+    ],
+  })
+  assert.deepEqual(
+    withAutoChoices.map((c) => c.label),
+    ['自动', '低', '高'],
+  )
+  assert.deepEqual(buildEffortChoices('zh', undefined), [])
+
+  const dragStart = computeRulerDragPosition(100, 100, 300, 4)
+  assert.equal(dragStart.index, 0)
+  const dragEnd = computeRulerDragPosition(400, 100, 300, 4)
+  assert.equal(dragEnd.index, 3)
+  assert.equal(dragEnd.progress, 3)
+  const dragMid = computeRulerDragPosition(280, 100, 300, 4)
+  assert.equal(dragMid.index, 2)
+
+  const anchor = computeFloatingAnchorPos(
+    { top: 820, left: 1320, right: 1430, bottom: 848, width: 110, height: 28 },
+    328,
+    1440,
+    900,
+    10,
+  )
+  assert.ok(anchor.left >= 12 && anchor.left + 328 <= 1440 - 12)
+  assert.ok(anchor.bottom >= 12)
+  assert.deepEqual(
+    orderModelProviders([{ id: 'custom' }, { id: 'deepseek-official' }, { id: 'deepseek-account' }]).map((g) => g.id),
+    ['deepseek-account', 'deepseek-official', 'custom'],
+  )
 
   // Stateful React test harness that runs real useEffect hooks & cleanups!
   const prevReact = globalThis.__DSH_TEST_REACT__
