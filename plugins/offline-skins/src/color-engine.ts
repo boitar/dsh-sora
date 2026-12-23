@@ -12,6 +12,27 @@ export type ThemeAppearance = 'light' | 'dark'
 export type MotionPreference = 'standard' | 'off'
 export type ReadingWidthPreference = 'standard' | 'wide' | 'full'
 
+export const READING_WIDTH_MIN_PX = 640
+export const READING_WIDTH_MAX_PX = 1600
+export const READING_WIDTH_PRESET_PX = {
+  standard: 760,
+  wide: 1040,
+} as const
+
+/**
+ * Normalize an optional dragged conversation reading width in CSS pixels.
+ * Valid positive finite numbers are rounded to an integer and clamped strictly
+ * into `[640, 1600]`. Non-numbers, `NaN`, `Infinity`, non-positive numbers,
+ * `null`, and `undefined` safely fall back to `null`.
+ */
+export function normalizeReadingWidthPx(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) {
+    return null
+  }
+  const rounded = Math.round(raw)
+  return Math.min(READING_WIDTH_MAX_PX, Math.max(READING_WIDTH_MIN_PX, rounded))
+}
+
 export interface CorePalette {
   readonly appearance: ThemeAppearance
   readonly bg: string

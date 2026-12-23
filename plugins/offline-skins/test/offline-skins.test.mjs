@@ -61,7 +61,15 @@ import {
   MOTION_SETTING_ORDER,
   MOTION_STORAGE_KEY,
   OFFLINE_SKINS_MESSAGES,
+  READING_WIDTH_AXIS_CSS_VAR,
   READING_WIDTH_EVENT_NAME,
+  READING_WIDTH_MAX_PX,
+  READING_WIDTH_MIN_PX,
+  READING_WIDTH_PX_STORAGE_KEY,
+  READING_WIDTH_RAIL_CSS,
+  READING_WIDTH_RAIL_STYLE_ID,
+  READING_WIDTH_RAIL_WIRED_ATTR,
+  READING_WIDTH_STATE_EVENT_NAME,
   READING_WIDTH_STORAGE_KEY,
   SETTINGS_SECTION_ID,
   SHELL_STYLE_ELEMENT_ID,
@@ -77,7 +85,14 @@ import {
   applyCustomPalette,
   applyMotionPreferenceToDocument,
   applyReadingWidthToDocument,
+  computeReadingWidthRailGeometry,
   findMatchingBuiltinTheme,
+  normalizeReadingWidthPx,
+  readReadingWidthPxPreference,
+  readReadingWidthState,
+  resolveDraggedReadingWidth,
+  subscribeReadingWidthState,
+  writeReadingWidthState,
   isActivePaletteResolved,
   normalizeContextMeterMode,
   normalizeMotionPreference,
@@ -3266,5 +3281,282 @@ describe('v0.2.6 readingWidth persistence, wide-table breakout CSS, and table-ex
     assert.equal(OFFLINE_SKINS_MESSAGES.zh['readingWidth.full'], '铺满')
     assert.equal(OFFLINE_SKINS_MESSAGES.zh['tableExpand.buttonTitle'], '放大查看全表')
     assert.equal(OFFLINE_SKINS_MESSAGES.en['tableExpand.buttonTitle'], 'Expand table')
+  })
+
+  it('validates readingWidthPx clamping (640..1600), invalid fallback to null, partial PUT isolation, and legacy JSON compatibility', async () => {
+    assert.equal(READING_WIDTH_MIN_PX, 640)
+    assert.equal(READING_WIDTH_MAX_PX, 1600)
+    assert.equal(normalizeReadingWidthPx(920), 920)
+    assert.equal(normalizeReadingWidthPx(919.6), 920)
+    assert.equal(normalizeReadingWidthPx(400), 640)
+    assert.equal(normalizeReadingWidthPx(2400), 1600)
+    assert.equal(normalizeReadingWidthPx(null), null)
+    assert.equal(normalizeReadingWidthPx(undefined), null)
+    assert.equal(normalizeReadingWidthPx(Number.NaN), null)
+    assert.equal(normalizeReadingWidthPx(Number.POSITIVE_INFINITY), null)
+    assert.equal(normalizeReadingWidthPx(0), null)
+    assert.equal(normalizeReadingWidthPx(-120), null)
+    assert.equal(normalizeReadingWidthPx('920px'), null)
+    assert.equal(normalizeReadingWidthPx(true), null)
+
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-offline-reading-width-px-'))
+    let server = null
+    try {
+      // Seed legacy v2 state file WITHOUT readingWidthPx field
+      await writeFile(
+        join(dir, STATE_FILENAME),
+        JSON.stringify({
+          version: 2,
+          activeThemeId: 'nord',
+          customPalette: null,
+          background: null,
+          motion: 'off',
+          readingWidth: 'wide',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }),
+      )
+
+      const routes = new Map()
+      const { store } = applyHost(
+        {
+          webServer: {
+            register(route) {
+              routes.set(route.path, route.handler)
+              return () => {}
+            },
+          },
+          connection: { admit: () => ({ peer: { principal: { kind: 'owner' } } }) },
+        },
+        { dshHome: dir },
+      )
+
+      server = http.createServer((req, res) => {
+        const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+        const handler = routes.get(pathname)
+        if (handler) {
+          void handler(req, res)
+          return
+        }
+        res.writeHead(404)
+        res.end()
+      })
+      await new Promise((r) => server.listen(0, '127.0.0.1', r))
+      const base = `http://127.0.0.1:${server.address().port}`
+
+      // Legacy file without readingWidthPx defaults readingWidthPx to null while preserving readingWidth='wide'
+      const initial = await (await fetch(`${base}${API_STATE_PATH}`)).json()
+      assert.equal(initial.readingWidth, 'wide')
+      assert.equal(initial.readingWidthPx, null)
+
+      // Partial PUT `{ readingWidthPx: 920.4 }` saves 920 and preserves readingWidth='wide', activeThemeId='nord', motion='off'
+      const put920 = await (
+        await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ readingWidthPx: 920.4 }),
+        })
+      ).json()
+      assert.equal(put920.readingWidthPx, 920)
+      assert.equal(put920.readingWidth, 'wide')
+      assert.equal(put920.activeThemeId, 'nord')
+      assert.equal(put920.motion, 'off')
+
+      // Clamping low & high bounds
+      const putLow = await (
+        await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ readingWidthPx: 320 }),
+        })
+      ).json()
+      assert.equal(putLow.readingWidthPx, 640)
+
+      const putHigh = await (
+        await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ readingWidthPx: 2500 }),
+        })
+      ).json()
+      assert.equal(putHigh.readingWidthPx, 1600)
+
+      // Partial PUT `{ readingWidth: 'standard' }` omitting readingWidthPx preserves readingWidthPx=1600 (mutual non-overwrite)
+      const putPresetOnly = await (
+        await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ readingWidth: 'standard' }),
+        })
+      ).json()
+      assert.equal(putPresetOnly.readingWidth, 'standard')
+      assert.equal(putPresetOnly.readingWidthPx, 1600)
+
+      // Theme & motion PUTs preserve both readingWidth and readingWidthPx
+      const putTheme = await (
+        await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ activeThemeId: 'light-default' }),
+        })
+      ).json()
+      assert.equal(putTheme.activeThemeId, 'light-default')
+      assert.equal(putTheme.readingWidth, 'standard')
+      assert.equal(putTheme.readingWidthPx, 1600)
+
+      // Invalid readingWidthPx values safely fall back to null
+      for (const invalidPx of ['920px', true, 0, -50, {}]) {
+        const res = await fetch(`${base}${API_STATE_PATH}`, {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ readingWidthPx: invalidPx }),
+        })
+        assert.equal(res.status, 200)
+        const json = await res.json()
+        assert.equal(json.readingWidthPx, null, `expected fallback null for readingWidthPx=${JSON.stringify(invalidPx)}`)
+      }
+
+      // Combined preset + explicit null clears readingWidthPx on disk
+      await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ readingWidth: 'standard', readingWidthPx: 980 }),
+      })
+      assert.equal((await store.getState()).readingWidthPx, 980)
+
+      await fetch(`${base}${API_STATE_PATH}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ readingWidth: 'wide', readingWidthPx: null }),
+      })
+      const finalState = await store.getState()
+      assert.equal(finalState.readingWidth, 'wide')
+      assert.equal(finalState.readingWidthPx, null)
+    } finally {
+      if (server) await new Promise((r) => server.close(r))
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('syncs readingWidthPx state/events/CSS custom var and computes rail geometry & drag snapping accurately', () => {
+    const map = new Map()
+    const storage = {
+      getItem: (k) => map.get(k) ?? null,
+      setItem: (k, v) => map.set(k, String(v)),
+    }
+    const listeners = new Map()
+    const fakeWin = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set())
+        listeners.get(type).add(fn)
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn)
+      },
+      dispatchEvent(ev) {
+        for (const fn of listeners.get(ev.type) ?? []) fn(ev)
+        return true
+      },
+    }
+
+    assert.deepEqual(readReadingWidthState(storage), { readingWidth: 'standard', readingWidthPx: null })
+    const seen = []
+    const unsub = subscribeReadingWidthState((st) => seen.push(st), fakeWin, storage)
+
+    const written = writeReadingWidthState({ readingWidth: 'standard', readingWidthPx: 920 }, storage, fakeWin)
+    assert.deepEqual(written, { readingWidth: 'standard', readingWidthPx: 920 })
+    assert.equal(map.get(READING_WIDTH_PX_STORAGE_KEY), '920')
+    assert.equal(readReadingWidthPxPreference(storage), 920)
+    assert.deepEqual(seen, [{ readingWidth: 'standard', readingWidthPx: 920 }])
+
+    // Cross-tab storage event for readingWidthPx updates cleanly
+    for (const fn of listeners.get('storage') ?? []) {
+      fn({ key: READING_WIDTH_PX_STORAGE_KEY, newValue: '1120' })
+    }
+    assert.deepEqual(seen.at(-1), { readingWidth: 'standard', readingWidthPx: 1120 })
+
+    // Clearing back to preset emits readingWidthPx: null
+    writeReadingWidthState({ readingWidth: 'wide', readingWidthPx: null }, storage, fakeWin)
+    assert.equal(map.get(READING_WIDTH_PX_STORAGE_KEY), '')
+    assert.equal(readReadingWidthPxPreference(storage), null)
+    assert.deepEqual(seen.at(-1), { readingWidth: 'wide', readingWidthPx: null })
+
+    unsub()
+    assert.equal(listeners.get(READING_WIDTH_STATE_EVENT_NAME)?.size ?? 0, 0)
+
+    // Document application sets/removes --dsh-reading-axis-px and data-reading-width-custom
+    const styleProps = new Map()
+    const doc = createMockDocument()
+    doc.documentElement.style = {
+      setProperty: (k, v) => styleProps.set(k, v),
+      removeProperty: (k) => {
+        styleProps.delete(k)
+        return ''
+      },
+    }
+    applyReadingWidthToDocument(doc, 'standard', 920)
+    assert.equal(doc.documentElement.getAttribute('data-reading-width'), 'standard')
+    assert.equal(doc.documentElement.getAttribute('data-reading-width-custom'), 'true')
+    assert.equal(styleProps.get(READING_WIDTH_AXIS_CSS_VAR), '920px')
+
+    applyReadingWidthToDocument(doc, 'wide', null)
+    assert.equal(doc.documentElement.getAttribute('data-reading-width'), 'wide')
+    assert.equal(doc.documentElement.getAttribute('data-reading-width-custom'), null)
+    assert.equal(styleProps.has(READING_WIDTH_AXIS_CSS_VAR), false)
+
+    // Drag resolution: normal custom, ±8px snap to 760/1040, clamping, and full-width snap
+    assert.deepEqual(resolveDraggedReadingWidth(920, 1200), { isFull: false, displayPx: 920, snappedPreset: null })
+    assert.deepEqual(resolveDraggedReadingWidth(766, 1200), { isFull: false, displayPx: 760, snappedPreset: 'standard' })
+    assert.deepEqual(resolveDraggedReadingWidth(1035, 1200), { isFull: false, displayPx: 1040, snappedPreset: 'wide' })
+    assert.deepEqual(resolveDraggedReadingWidth(500, 1200), { isFull: false, displayPx: 640, snappedPreset: null })
+    assert.deepEqual(resolveDraggedReadingWidth(1140, 1200), { isFull: true, displayPx: null, snappedPreset: 'full' })
+    assert.deepEqual(resolveDraggedReadingWidth(1640, 2000), { isFull: true, displayPx: null, snappedPreset: 'full' })
+    assert.deepEqual(resolveDraggedReadingWidth(1600, 2000), { isFull: false, displayPx: 1600, snappedPreset: null })
+
+    // Geometry: visible with ample margin, hidden when sideMargin < 44px or in full mode or blocked
+    const wideGeom = computeReadingWidthRailGeometry({
+      containerWidth: 1200,
+      state: { readingWidth: 'standard', readingWidthPx: null },
+      dragging: false,
+    })
+    assert.equal(wideGeom.hidden, false)
+    assert.equal(wideGeom.sideMargin, 220)
+    assert.ok(wideGeom.rightRailX > 980 && wideGeom.rightRailX + 16 <= 1200 - 20)
+    assert.ok(wideGeom.leftRailX >= 12 && wideGeom.leftRailX + 16 < 220)
+
+    const narrowGeom = computeReadingWidthRailGeometry({
+      containerWidth: 820,
+      state: { readingWidth: 'standard', readingWidthPx: null },
+      dragging: false,
+    })
+    assert.equal(narrowGeom.hidden, true, 'Must auto-hide rails when side margin < 44px per side')
+
+    const fullGeom = computeReadingWidthRailGeometry({
+      containerWidth: 1200,
+      state: { readingWidth: 'full', readingWidthPx: null },
+      dragging: false,
+    })
+    assert.equal(fullGeom.hidden, true, 'Full mode leaves < 44px side clearance so rails stay hidden')
+
+    const modalBlockedGeom = computeReadingWidthRailGeometry({
+      containerWidth: 1200,
+      state: { readingWidth: 'standard', readingWidthPx: null },
+      dragging: false,
+      blockedByContext: true,
+    })
+    assert.equal(modalBlockedGeom.hidden, true)
+
+    // CSS contracts for custom axis + Kettu rail
+    assert.ok(MINIMAL_SHELL_CSS.includes('html[data-dsh-theme][data-reading-width-custom="true"]'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-reading-axis-px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('max(1160px, var(--dsh-reading-axis-px, 760px))'))
+    assert.equal(READING_WIDTH_RAIL_STYLE_ID, 'dsh-sora-reading-width-rail-css')
+    assert.equal(READING_WIDTH_RAIL_WIRED_ATTR, 'data-dsh-reading-rail-wired')
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('opacity: 0;'))
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('cursor: col-resize;'))
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('width: 4px;'))
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('height: 36px;'))
+    assert.ok(READING_WIDTH_RAIL_CSS.includes('html[data-motion="off"] .dsh-rwr-rail'))
+    assert.equal(OFFLINE_SKINS_MESSAGES.zh['readingWidth.resetDefault'], '复位默认')
+    assert.equal(OFFLINE_SKINS_MESSAGES.en['readingWidth.resetDefault'], 'Reset default')
   })
 })

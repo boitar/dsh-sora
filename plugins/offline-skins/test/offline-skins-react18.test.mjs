@@ -3129,6 +3129,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
             background: null,
             motion: 'standard',
             readingWidth: 'standard',
+            readingWidthPx: null,
           }
           let releaseDelayedGet = null
           let delayedGetHeld = false
@@ -3158,6 +3159,7 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
               const body = JSON.parse(String(init.body))
               rwPutBodies.push(body)
               if (body.readingWidth !== undefined) hostState.readingWidth = body.readingWidth
+              if (body.readingWidthPx !== undefined) hostState.readingWidthPx = body.readingWidthPx
               return new Response(JSON.stringify(hostState), {
                 status: 200,
                 headers: { 'content-type': 'application/json' },
@@ -3445,7 +3447,10 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.ok(resF.fullMetrics.proseWidth > 1080, `Full mode prose fills workspace width (got ${resF.fullMetrics.proseWidth}px)`)
 
         // Delayed GET race guard
-        assert.deepEqual(resF.rwPutBodies, [{ readingWidth: 'wide' }, { readingWidth: 'full' }])
+        assert.deepEqual(resF.rwPutBodies, [
+          { readingWidth: 'wide', readingWidthPx: null },
+          { readingWidth: 'full', readingWidthPx: null },
+        ])
         assert.equal(resF.attrAfterStaleGet, 'full', 'Delayed stale GET must not revert newer readingWidth="full"')
         assert.equal(resF.storedAfterStaleGet, 'full')
 
@@ -3471,6 +3476,377 @@ describe('Real React 18 + Chromium + upstream v0.2.2-rc.5 E2E regressions (I10)'
         assert.equal(resF.remainingBarsAfterDispose, 0, 'dispose() must clean up injected expand buttons')
 
         await ctxF.close()
+      }
+
+      // ────────────────────────────────────────────────────────────────────────
+      // Part G: Kettu-style invisible edge reading-width drag rails + bidirectional
+      // Appearance Settings sync in real Chromium (1440×900)
+      // ────────────────────────────────────────────────────────────────────────
+      {
+        const ctxG = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+        const pageG = await ctxG.newPage()
+        await pageG.goto(`${baseUrl}/harness.html`)
+        await pageG.addScriptTag({ content: reactCode })
+        await pageG.addScriptTag({ content: reactDomCode })
+        const wfCssText = await readFile(join(wfDist, 'assets', wfCssFile), 'utf8')
+        await pageG.addStyleTag({ content: wfCssText })
+
+        await pageG.evaluate(async (bundleSrc) => {
+          localStorage.clear()
+          let loadedModule = null
+          window.__ModuleLoader__ = {
+            load(reg) {
+              loadedModule = reg.factory((spec) => (spec === 'react' ? window.React : {}))
+            },
+          }
+          new Function('window', bundleSrc)(window)
+
+          const hostState = {
+            version: 2,
+            activeThemeId: 'dark-default',
+            customPalette: null,
+            background: null,
+            motion: 'standard',
+            readingWidth: 'standard',
+            readingWidthPx: null,
+          }
+          const putBodies = []
+          window.__PART_G__ = { hostState, putBodies, cleanups: [], root: null }
+
+          window.fetch = async (url, init) => {
+            const u = String(url)
+            const method = (init?.method ?? 'GET').toUpperCase()
+            if (u.endsWith('/catalog')) {
+              return new Response(JSON.stringify({ localThemes: [], skippedFiles: [], truncated: false }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'GET') {
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            if (u.endsWith('/state') && method === 'PUT') {
+              const body = JSON.parse(String(init.body))
+              putBodies.push(body)
+              if (body.readingWidth !== undefined) hostState.readingWidth = body.readingWidth
+              if (body.readingWidthPx !== undefined) hostState.readingWidthPx = body.readingWidthPx
+              return new Response(JSON.stringify(hostState), {
+                status: 200,
+                headers: { 'content-type': 'application/json' },
+              })
+            }
+            return new Response('{}', { status: 404 })
+          }
+
+          const registered = []
+          loadedModule.apply({
+            slots: {
+              inject(_n, fn) { fn() },
+              register(spec, comp) { registered.push({ spec, comp }) },
+            },
+            locale: { getSnapshot: () => ({ active: 'zh' }), register() {} },
+            effect(cb) {
+              const c = cb()
+              if (typeof c === 'function') window.__PART_G__.cleanups.push(c)
+            },
+          })
+
+          // Build realistic 3-pane workbench with header, prose + wide table, and sticky composer card
+          const shell = document.createElement('div')
+          shell.id = 'partg-workbench'
+          shell.style.cssText = 'display:flex;width:100vw;height:520px;overflow:hidden;'
+          shell.innerHTML = `
+            <aside id="g-left-sidebar" style="width:240px;flex:none;background:#111;"></aside>
+            <main id="g-center-pane" style="flex:1 1 auto;min-width:0;display:flex;flex-direction:column;">
+              <header id="g-header" data-window-drag="" style="height:48px;flex:none;border-bottom:1px solid #333;"></header>
+              <div id="g-conv-body" data-conversation-content="" data-conversation-region="chat" data-content-phase="active" class="wSkVaW_body" style="position:relative;flex:1;min-height:0;display:flex;flex-direction:column;">
+                <div data-conversation-scroll="" class="wSkVaW_scrollBody" style="flex:1;overflow-y:auto;display:flex;flex-direction:column;">
+                  <div class="chat_scroll" style="overflow-x:clip;padding:16px 28px;container-type:inline-size;flex:1 0 auto;">
+                    <div id="g-chat-flow" class="chat_column" data-chat-flow="" style="position:relative;max-width:var(--dsh-chat-content-width);width:100%;margin:0 auto;display:flex;flex-direction:column;">
+                      <div class="_markdown_13jw0_5">
+                        <p id="g-prose">用于实测边缘拖拽对称调宽与设置页双向同步的正文阅读列。</p>
+                        <div id="g-wrap-3col" class="_tableScroll_13jw0_199 _tableFill_13jw0_252">
+                          <table id="g-tbl-3col">
+                            <thead><tr><th>模块</th><th>文件路径</th><th>宽表格跟随说明</th></tr></thead>
+                            <tbody>
+                              <tr>
+                                <td>拖拽调宽</td>
+                                <td><code>plugins/offline-skins/src/client/reading-width-rail.ts</code></td>
+                                <td>当阅读列宽小于 1160px 时宽表格继续自动向外扩展至 min(1160px, 100cqw)，拖得更宽时自然跟随铺开且绝不溢出中栏。</td>
+                              </tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div data-composer-seat="" style="position:sticky;bottom:0;padding:0 var(--dsh-composer-side-clearance, 28px) 8px;display:flex;justify-content:center;">
+                    <div id="g-composer-card" data-composer-card="" style="box-sizing:border-box;width:100%;max-width:var(--dsh-composer-card-max-width);height:64px;border-radius:14px;background:#222;"></div>
+                  </div>
+                </div>
+              </div>
+            </main>
+            <aside id="g-right-sidebar" style="width:0px;flex:none;background:#111;"></aside>
+          `
+          document.body.prepend(shell)
+
+          // Mount AppearanceSettingsSection in #app below the conversation shell for live bidirectional sync verification
+          const AppearanceSection = registered.find((r) => r.spec.id === 'dsh-sora-offline-skins').comp
+          const root = window.ReactDOM.createRoot(document.getElementById('app'))
+          window.__PART_G__.root = root
+          root.render(window.React.createElement(AppearanceSection))
+        }, clientBundleCode)
+
+        // Wait for rails and AppearanceSettingsSection to mount
+        await pageG.waitForFunction(
+          () =>
+            Boolean(document.querySelector('[data-dsh-reading-rail="right"]')) &&
+            Boolean(document.querySelector('[data-dsh-reading-rail="left"]')) &&
+            Boolean(document.querySelector('[data-reading-width-option="wide"]')),
+        )
+
+        const idleCheck = await pageG.evaluate(() => {
+          const headerRect = document.getElementById('g-header').getBoundingClientRect()
+          const bodyRect = document.getElementById('g-conv-body').getBoundingClientRect()
+          const rightRail = document.querySelector('[data-dsh-reading-rail="right"]')
+          const leftRail = document.querySelector('[data-dsh-reading-rail="left"]')
+          const pill = rightRail.querySelector('.dsh-rwr-pill')
+          const line = rightRail.querySelector('.dsh-rwr-line')
+          const rr = rightRail.getBoundingClientRect()
+          const lr = leftRail.getBoundingClientRect()
+          const rs = getComputedStyle(rightRail)
+          const ps = getComputedStyle(pill)
+          const ls = getComputedStyle(line)
+          return {
+            rightOpacity: rs.opacity,
+            leftOpacity: getComputedStyle(leftRail).opacity,
+            cursor: rs.cursor,
+            railWidth: Math.round(rr.width),
+            railTopBelowHeader: rr.top >= headerRect.bottom - 1,
+            railBottomMatchesBody: Math.abs(rr.bottom - bodyRect.bottom) <= 1,
+            pillWidth: Math.round(Number.parseFloat(ps.width)),
+            pillHeight: Math.round(Number.parseFloat(ps.height)),
+            lineWidth: Math.round(Number.parseFloat(ls.width)),
+            proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+            composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+            rightCenterX: rr.left + rr.width / 2,
+            rightCenterY: rr.top + rr.height / 2,
+            leftCenterX: lr.left + lr.width / 2,
+            leftCenterY: lr.top + lr.height / 2,
+          }
+        })
+        assert.equal(idleCheck.rightOpacity, '0', 'Right drag rail must be completely invisible (opacity=0) at rest')
+        assert.equal(idleCheck.leftOpacity, '0', 'Left drag rail must be completely invisible (opacity=0) at rest')
+        assert.equal(idleCheck.cursor, 'col-resize')
+        assert.equal(idleCheck.railWidth, 16)
+        assert.equal(idleCheck.railTopBelowHeader, true, 'Rail must start strictly below conversation header')
+        assert.equal(idleCheck.railBottomMatchesBody, true, 'Rail must extend down to bottom composer edge')
+        assert.equal(idleCheck.pillWidth, 4)
+        assert.equal(idleCheck.pillHeight, 36)
+        assert.equal(idleCheck.lineWidth, 1)
+        assert.equal(idleCheck.proseWidth, 760)
+        assert.equal(idleCheck.composerWidth, 760)
+
+        // Hover right edge -> rail smoothly becomes visible (opacity === '1')
+        await pageG.mouse.move(idleCheck.rightCenterX, idleCheck.rightCenterY)
+        await pageG.waitForFunction(
+          () => getComputedStyle(document.querySelector('[data-dsh-reading-rail="right"]')).opacity === '1',
+        )
+
+        // Real drag right rail by +80px -> symmetrical +160px expansion (760px -> 920px) for BOTH prose & composer
+        await pageG.mouse.down()
+        await pageG.mouse.move(idleCheck.rightCenterX + 80, idleCheck.rightCenterY, { steps: 6 })
+        await pageG.waitForFunction(
+          () => document.documentElement.style.getPropertyValue('--dsh-reading-axis-px') === '920px',
+        )
+
+        const duringDrag = await pageG.evaluate(() => {
+          const rightRail = document.querySelector('[data-dsh-reading-rail="right"]')
+          const badge = rightRail.querySelector('[data-dsh-reading-rail-badge="right"]')
+          return {
+            draggingAttr: document.documentElement.getAttribute('data-reading-width-dragging'),
+            badgeText: badge.textContent,
+            badgeOpacity: getComputedStyle(badge).opacity,
+            proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+            composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+            tbl3Width: Math.round(document.getElementById('g-tbl-3col').getBoundingClientRect().width),
+          }
+        })
+        assert.equal(duringDrag.draggingAttr, 'true')
+        assert.equal(duringDrag.badgeText, '920px')
+        assert.equal(duringDrag.proseWidth, 920, 'Prose column must widen symmetrically by +160px (760 -> 920)')
+        assert.equal(duringDrag.composerWidth, 920, 'Bottom composer card must stay dead-aligned with prose at 920px')
+        assert.ok(
+          duringDrag.tbl3Width > 920 && duringDrag.tbl3Width <= 1160,
+          `Wide table must still break out past 920px up to min(1160px, 100cqw) (got ${duringDrag.tbl3Width}px)`,
+        )
+
+        await pageG.mouse.up()
+        await pageG.waitForFunction(
+          () =>
+            window.__PART_G__.hostState.readingWidthPx === 920 &&
+            document.querySelector('[data-reading-width-custom-badge="true"]')?.textContent === '自定义 920px',
+        )
+
+        const afterDrag = await pageG.evaluate(() => {
+          const rightRail = document.querySelector('[data-dsh-reading-rail="right"]')
+          const badge = rightRail.querySelector('[data-dsh-reading-rail-badge="right"]')
+          const customBadge = document.querySelector('[data-reading-width-custom-badge="true"]')
+          const slider = document.querySelector('[data-reading-width-slider="true"]')
+          const activePresets = Array.from(document.querySelectorAll('[data-reading-width-option][data-active="true"]')).length
+          return {
+            draggingAttr: document.documentElement.getAttribute('data-reading-width-dragging'),
+            badgeOpacity: getComputedStyle(badge).opacity,
+            customBadgeText: customBadge?.textContent ?? null,
+            sliderVal: slider?.value ?? null,
+            activePresets,
+            putBodies: [...window.__PART_G__.putBodies],
+            storedPx: localStorage.getItem('dsh-sora:reading-width-px:v1'),
+            rightRailLeftAfter920: Math.round(rightRail.getBoundingClientRect().left),
+          }
+        })
+        assert.equal(afterDrag.draggingAttr, null)
+        assert.equal(afterDrag.customBadgeText, '自定义 920px', 'Appearance Settings must live-sync custom width badge')
+        assert.equal(afterDrag.sliderVal, '920')
+        assert.equal(afterDrag.activePresets, 0, 'No preset radio should stay active while in custom px width')
+        assert.equal(afterDrag.storedPx, '920')
+        assert.deepEqual(afterDrag.putBodies.at(-1), { readingWidth: 'standard', readingWidthPx: 920 })
+
+        // Bidirectional sync: click 宽屏 (1040px) in Appearance Settings -> clears custom px & repositions rail!
+        await pageG.click('[data-reading-width-option="wide"]')
+        await pageG.waitForFunction(
+          () =>
+            window.__PART_G__.hostState.readingWidth === 'wide' &&
+            window.__PART_G__.hostState.readingWidthPx === null &&
+            !document.querySelector('[data-reading-width-custom-badge="true"]'),
+        )
+        const afterWidePreset = await pageG.evaluate(() => ({
+          proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+          composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+          rightRailLeft: Math.round(document.querySelector('[data-dsh-reading-rail="right"]').getBoundingClientRect().left),
+          rightRailHidden: document.querySelector('[data-dsh-reading-rail="right"]').getAttribute('data-hidden'),
+        }))
+        assert.equal(afterWidePreset.proseWidth, 1040)
+        assert.equal(afterWidePreset.composerWidth, 1040)
+        assert.equal(afterWidePreset.rightRailHidden, null)
+        assert.ok(
+          afterWidePreset.rightRailLeft > afterDrag.rightRailLeftAfter920 + 50,
+          'Right rail must automatically move outward when switching from 920px to wide (1040px)',
+        )
+
+        // Click 铺满 -> prose & composer expand full width and rails hide cleanly
+        await pageG.click('[data-reading-width-option="full"]')
+        await pageG.waitForFunction(
+          () =>
+            window.__PART_G__.hostState.readingWidth === 'full' &&
+            document.querySelector('[data-dsh-reading-rail="right"]').getAttribute('data-hidden') === 'true',
+        )
+
+        // Click 标准 (760px) -> rails reappear at 760px edges
+        await pageG.click('[data-reading-width-option="standard"]')
+        await pageG.waitForFunction(
+          () =>
+            window.__PART_G__.hostState.readingWidth === 'standard' &&
+            document.querySelector('[data-dsh-reading-rail="right"]').getAttribute('data-hidden') === null,
+        )
+
+        // Drag left rail outward (-60px -> +120px width = 880px), then double-click rail to reset to 760px!
+        const leftBox = await pageG.evaluate(() => {
+          window.scrollTo(0, 0)
+          const r = document.querySelector('[data-dsh-reading-rail="left"]').getBoundingClientRect()
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+        })
+        await pageG.mouse.move(leftBox.x, leftBox.y)
+        await pageG.mouse.down()
+        await pageG.mouse.move(leftBox.x - 60, leftBox.y, { steps: 5 })
+        await pageG.mouse.up()
+        await pageG.waitForFunction(
+          () =>
+            window.__PART_G__.hostState.readingWidthPx === 880 &&
+            document.querySelector('[data-reading-width-custom-badge="true"]')?.textContent === '自定义 880px',
+        )
+
+        const afterLeftDrag = await pageG.evaluate(() => ({
+          proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+          composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+          badgeText: document.querySelector('[data-reading-width-custom-badge="true"]')?.textContent ?? null,
+        }))
+        assert.equal(afterLeftDrag.proseWidth, 880)
+        assert.equal(afterLeftDrag.composerWidth, 880)
+        assert.equal(afterLeftDrag.badgeText, '自定义 880px')
+
+        // Double-click right rail -> resets immediately back to 760px standard preset
+        const rightBox880 = await pageG.evaluate(() => {
+          window.scrollTo(0, 0)
+          const r = document.querySelector('[data-dsh-reading-rail="right"]').getBoundingClientRect()
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+        })
+        await pageG.mouse.dblclick(rightBox880.x, rightBox880.y)
+        await pageG.waitForFunction(
+          () =>
+            window.__PART_G__.hostState.readingWidth === 'standard' &&
+            window.__PART_G__.hostState.readingWidthPx === null &&
+            document.querySelector('[data-reading-width-option="standard"]')?.getAttribute('data-active') === 'true',
+        )
+        const afterDblClick = await pageG.evaluate(() => ({
+          proseWidth: Math.round(document.getElementById('g-prose').getBoundingClientRect().width),
+          composerWidth: Math.round(document.getElementById('g-composer-card').getBoundingClientRect().width),
+        }))
+        assert.equal(afterDblClick.proseWidth, 760, 'Double-click rail must reset prose to 760px')
+        assert.equal(afterDblClick.composerWidth, 760, 'Double-click rail must reset composer to 760px')
+
+        // Settings dialog open -> rails auto-hide; dialog close -> rails reappear
+        await pageG.evaluate(() => {
+          const dlg = document.createElement('div')
+          dlg.id = 'g-fake-settings-dialog'
+          dlg.setAttribute('role', 'dialog')
+          dlg.setAttribute('aria-modal', 'true')
+          dlg.setAttribute('data-shortcut-modal', 'settings')
+          document.body.appendChild(dlg)
+        })
+        await pageG.waitForFunction(
+          () => document.querySelector('[data-dsh-reading-rail="right"]').getAttribute('data-hidden') === 'true',
+        )
+        await pageG.evaluate(() => {
+          document.getElementById('g-fake-settings-dialog')?.remove()
+        })
+        await pageG.waitForFunction(
+          () => document.querySelector('[data-dsh-reading-rail="right"]').getAttribute('data-hidden') === null,
+        )
+
+        // Narrow center column (opening 420px right sidebar leaves < 44px margin per side) -> auto-hide rails!
+        await pageG.evaluate(() => {
+          document.getElementById('g-right-sidebar').style.width = '420px'
+        })
+        await pageG.waitForFunction(
+          () => document.querySelector('[data-dsh-reading-rail="right"]').getAttribute('data-hidden') === 'true',
+        )
+        const narrowRailStyle = await pageG.evaluate(() => {
+          const s = getComputedStyle(document.querySelector('[data-dsh-reading-rail="right"]'))
+          return { visibility: s.visibility, pointerEvents: s.pointerEvents, opacity: s.opacity }
+        })
+        assert.equal(narrowRailStyle.visibility, 'hidden')
+        assert.equal(narrowRailStyle.pointerEvents, 'none')
+        assert.equal(narrowRailStyle.opacity, '0')
+
+        // Teardown removes all rails, wired attributes, and injected rail stylesheet
+        const afterDispose = await pageG.evaluate(() => {
+          window.__PART_G__.root?.unmount()
+          for (const c of window.__PART_G__.cleanups) c()
+          return {
+            rails: document.querySelectorAll('[data-dsh-reading-rail]').length,
+            wired: document.querySelectorAll('[data-dsh-reading-rail-wired]').length,
+            styleEl: Boolean(document.getElementById('dsh-sora-reading-width-rail-css')),
+          }
+        })
+        assert.equal(afterDispose.rails, 0)
+        assert.equal(afterDispose.wired, 0)
+        assert.equal(afterDispose.styleEl, false)
+
+        await ctxG.close()
       }
     } finally {
       if (browser) await browser.close()

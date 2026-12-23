@@ -47,6 +47,7 @@ import {
 } from './background-store.ts'
 import {
   derivePaletteTokens,
+  normalizeReadingWidthPx,
   validateCorePalette,
   validatePaletteContrast,
   type CorePalette,
@@ -90,6 +91,7 @@ export interface PersistedAppearanceState {
   readonly background: CustomBackgroundState | null
   readonly motion?: MotionPreference
   readonly readingWidth?: ReadingWidthPreference
+  readonly readingWidthPx?: number | null
   readonly updatedAt: string
 }
 
@@ -564,12 +566,16 @@ export function validateAppearanceStateUpdate(
   const hasMotion = obj.motion !== undefined
   const hasBackground = obj.background !== undefined
   const hasReadingWidth = obj.readingWidth !== undefined
+  const hasReadingWidthPx = obj.readingWidthPx !== undefined
 
   // Support true partial incremental updates (e.g. `{ motion: "off" }`, `{ readingWidth: "wide" }`,
-  // or `{ background: { ... } }`) without overwriting existing persisted `activeThemeId`,
-  // `customPalette`, or legacy background opacity.
+  // `{ readingWidthPx: 920 }`, or `{ background: { ... } }`) without overwriting existing persisted
+  // `activeThemeId`, `customPalette`, or legacy background opacity.
   const isPartialPatch =
-    !hasActiveThemeId && !hasCustomPalette && existing !== null && (hasMotion || hasBackground || hasReadingWidth)
+    !hasActiveThemeId &&
+    !hasCustomPalette &&
+    existing !== null &&
+    (hasMotion || hasBackground || hasReadingWidth || hasReadingWidthPx)
 
   let activeThemeId: string
   let customPalette: CorePalette | null
@@ -634,6 +640,11 @@ export function validateAppearanceStateUpdate(
     readingWidth = obj.readingWidth
   }
 
+  let readingWidthPx: number | null = normalizeReadingWidthPx(existing?.readingWidthPx)
+  if (obj.readingWidthPx !== undefined) {
+    readingWidthPx = normalizeReadingWidthPx(obj.readingWidthPx)
+  }
+
   // Always treat server-side background identity (`fileName`, `mimeType`, `revision`)
   // as authoritative and completely ignore any client-supplied metadata.
   // When `obj.background` is omitted, preserve `serverBackground` intact (including legacy opacity up to 0.45).
@@ -669,6 +680,7 @@ export function validateAppearanceStateUpdate(
       background: nextBackground,
       motion,
       readingWidth,
+      readingWidthPx,
       updatedAt: new Date().toISOString(),
     },
   }
@@ -694,6 +706,7 @@ export class OfflineSkinsStateStore {
       background: null,
       motion: 'standard',
       readingWidth: 'standard',
+      readingWidthPx: null,
       updatedAt: new Date(0).toISOString(),
     }
   }
@@ -926,6 +939,7 @@ export function apply(
               },
               motion: existing.motion ?? 'standard',
               readingWidth: existing.readingWidth ?? 'standard',
+              readingWidthPx: normalizeReadingWidthPx(existing.readingWidthPx),
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
@@ -948,6 +962,7 @@ export function apply(
               background: null,
               motion: existing.motion ?? 'standard',
               readingWidth: existing.readingWidth ?? 'standard',
+              readingWidthPx: normalizeReadingWidthPx(existing.readingWidthPx),
               updatedAt: new Date().toISOString(),
             }
             const committed = await store.writeStateDirect(nextState)
