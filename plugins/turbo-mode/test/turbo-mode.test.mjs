@@ -43,6 +43,7 @@ import {
   COMPOSER_TOGGLE_CSS,
   COMPOSER_TOGGLE_SLOT_ID,
   COMPOSER_TOGGLE_SLOT_ORDER,
+  MODEL_POPOVER_CSS,
   MODEL_SLOT_NAME,
   MODEL_SLOT_PRIORITY,
   SETTINGS_SECTION_ID,
@@ -1722,9 +1723,11 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
     const iconTree = iconEntry.component({ size: 16, active: true })
     assert.equal(iconTree.type, 'svg')
 
-    // Click "开启" -> enters saving state, awaits Promise, then transitions to saved state!
-    const enableBtn = findButtons(initialTree).find((b) => b.children.includes('开启'))
+    // Toggle master switch ON -> enters saving state, awaits Promise, then transitions to saved state!
+    const enableBtn = findButtons(initialTree).find((b) => b.props?.['data-turbo-switch'] === 'enabled')
     assert.ok(enableBtn)
+    assert.equal(enableBtn.props.role, 'switch')
+    assert.equal(enableBtn.props['aria-checked'], 'false')
     enableBtn.props.onClick()
     assert.deepEqual(setCalls[0], ['enabled', true])
 
@@ -1741,8 +1744,9 @@ test('N03: Client Settings section executes real useEffect subscription + awaite
     assert.equal(snap.value.enabled, true)
 
     // Also test rejected/false save result displays error notice!
-    const disableBtn = findButtons(savedTree).find((b) => b.children.includes('关闭'))
+    const disableBtn = findButtons(savedTree).find((b) => b.props?.['data-turbo-switch'] === 'enabled')
     assert.ok(disableBtn)
+    assert.equal(disableBtn.props['aria-checked'], 'true')
     disableBtn.props.onClick()
     pendingResolve(false)
     await new Promise((r) => setImmediate(r))
@@ -3164,6 +3168,7 @@ test('Composer quick-toggle lightning button: 3 states, in-flight anti-double-cl
     assert.ok(COMPOSER_TOGGLE_CSS.includes('border:1px solid transparent'))
     assert.ok(COMPOSER_TOGGLE_CSS.includes('box-shadow:none'))
     assert.ok(COMPOSER_TOGGLE_CSS.includes('.dsh-tm-tooltip{'))
+    assert.ok(MODEL_POPOVER_CSS.includes('html[data-motion="off"] .dsh-ump-spinner'))
     assert.ok(COMPOSER_TOGGLE_CSS.includes('pointer-events:none'))
 
     const unwrapToggle = (tree) => {

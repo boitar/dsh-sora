@@ -705,9 +705,9 @@ const PROMPT_STASH_CSS = `
   flex-direction: column;
   box-sizing: border-box;
   overflow: hidden;
-  background: var(--dsw-alias-bg-base, #ffffff);
-  color: var(--dsw-alias-label-primary, #18181b);
-  font-size: 12.5px;
+  background: var(--dsh-bg, var(--dsw-alias-bg-base, #fbfbf9));
+  color: var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19));
+  font-size: 13px;
   user-select: none;
 }
 .dsh-ps-pane *,
@@ -726,33 +726,27 @@ const PROMPT_STASH_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  height: 36px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   flex-shrink: 0;
   min-width: 0;
 }
 .dsh-ps-title-wrap {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   min-width: 0;
   flex: 1 1 auto;
-}
-.dsh-ps-title {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
 }
 .dsh-ps-count {
   font-size: 11px;
-  font-weight: 550;
+  font-weight: 500;
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14));
-  color: var(--dsw-alias-label-secondary, #71717a);
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
@@ -768,43 +762,43 @@ const PROMPT_STASH_CSS = `
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 27px;
-  padding: 0 9px;
-  border-radius: 7px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.26));
-  background: var(--dsw-alias-bg-base, transparent);
-  color: inherit;
-  font-size: 11.5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff));
+  color: var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19));
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
-  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+  transition: background-color var(--dsh-dur-fast, 100ms) ease, border-color var(--dsh-dur-fast, 100ms) ease, opacity var(--dsh-dur-fast, 100ms) ease;
 }
 .dsh-ps-btn:hover:not(:disabled) {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12));
+  background: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover, #eae9e5));
 }
 .dsh-ps-btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
 }
 .dsh-ps-btn-primary {
-  background: var(--dsw-alias-state-business-primary, #2b5ce6);
-  color: var(--dsw-alias-label-on-color, #ffffff);
-  border-color: transparent;
+  background: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
+  color: var(--dsh-accent-fg, var(--dsw-alias-label-on-color, #ffffff));
+  border-color: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
 }
 .dsh-ps-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
-  background: var(--dsw-alias-state-business-primary, #2b5ce6);
+  background: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
 }
 .dsh-ps-btn-primary:disabled {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14));
-  color: var(--dsw-alias-label-tertiary, #71717a);
-  border-color: var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
+  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
+  border-color: var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   opacity: 0.72;
 }
 .dsh-ps-btn-icon {
-  width: 27px;
+  width: 26px;
   padding: 0;
 }
 .dsh-ps-subbar {
@@ -812,31 +806,31 @@ const PROMPT_STASH_CSS = `
   align-items: center;
   gap: 6px;
   padding: 8px 12px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+  border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   flex-shrink: 0;
   min-width: 0;
 }
 .dsh-ps-search {
   flex: 1 1 0;
   min-width: 0;
-  height: 27px;
+  height: 28px;
   padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
-  background: var(--dsw-alias-bg-base, transparent);
+  border-radius: 8px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff));
   color: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   user-select: text;
 }
 .dsh-ps-mode-select {
-  height: 27px;
+  height: 28px;
   max-width: 132px;
-  padding: 0 6px;
-  border-radius: 7px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
-  background: var(--dsw-alias-bg-base, transparent);
-  color: inherit;
-  font-size: 11px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff));
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
+  font-size: 12px;
   flex-shrink: 0;
 }
 .dsh-ps-body {
@@ -867,19 +861,19 @@ const PROMPT_STASH_CSS = `
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.08));
-  color: var(--dsw-alias-label-secondary, #71717a);
-  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
 }
 .dsh-ps-empty-title {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-  color: var(--dsw-alias-label-primary, inherit);
+  color: var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19));
 }
 .dsh-ps-empty-desc {
   font-size: 12px;
   line-height: 1.5;
-  color: var(--dsw-alias-label-secondary, #71717a);
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
   max-width: 260px;
 }
 .dsh-ps-empty-actions {
@@ -891,8 +885,8 @@ const PROMPT_STASH_CSS = `
   flex-wrap: wrap;
 }
 .dsh-ps-empty-actions .dsh-ps-btn {
-  border-radius: 999px;
-  padding: 0 13px;
+  border-radius: 8px;
+  padding: 0 14px;
   height: 30px;
 }
 .dsh-ps-composer-form {
@@ -900,9 +894,9 @@ const PROMPT_STASH_CSS = `
   flex-direction: column;
   gap: 8px;
   padding: 10px;
-  border-radius: 10px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.26));
-  background: var(--dsw-alias-bg-layer-1, transparent);
+  border-radius: 12px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff));
   width: 100%;
   max-width: 100%;
   overflow: hidden;
@@ -913,9 +907,9 @@ const PROMPT_STASH_CSS = `
   max-width: 100%;
   min-width: 0;
   padding: 7px 9px;
-  border-radius: 7px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.24));
-  background: var(--dsw-alias-bg-base, transparent);
+  border-radius: 8px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-bg, var(--dsw-alias-bg-base, #fbfbf9));
   color: inherit;
   font-size: 12px;
   font-family: inherit;
@@ -934,14 +928,14 @@ const PROMPT_STASH_CSS = `
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
-  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.03));
-  transition: border-color 120ms ease;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff));
+  transition: border-color var(--dsh-dur-fast, 100ms) ease;
 }
 .dsh-ps-card:hover {
-  border-color: var(--dsw-alias-border-l3, rgba(128,128,128,0.38));
+  border-color: var(--dsh-line-2, var(--dsw-alias-border-l3, #d4d2cc));
 }
 .dsh-ps-card-head {
   display: flex;
@@ -954,7 +948,7 @@ const PROMPT_STASH_CSS = `
 .dsh-ps-card-title {
   flex: 1 1 0;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -962,7 +956,7 @@ const PROMPT_STASH_CSS = `
 }
 .dsh-ps-card-age {
   font-size: 11px;
-  color: var(--dsw-alias-label-tertiary, #71717a);
+  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
   white-space: nowrap;
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
@@ -971,7 +965,7 @@ const PROMPT_STASH_CSS = `
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
-  color: var(--dsw-alias-label-secondary, #52525b);
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
@@ -995,8 +989,8 @@ const PROMPT_STASH_CSS = `
   height: 44px;
   border-radius: 6px;
   object-fit: cover;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.22));
-  background: var(--dsw-alias-bg-layer-1, rgba(128,128,128,0.08));
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
   flex-shrink: 0;
   display: block;
 }
@@ -1017,9 +1011,9 @@ const PROMPT_STASH_CSS = `
   padding: 2px 7px;
   border-radius: 6px;
   font-size: 11px;
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12));
-  color: var(--dsw-alias-label-secondary, #52525b);
-  border: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.16));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
 }
 .dsh-ps-chip-label {
   min-width: 0;
@@ -1030,7 +1024,7 @@ const PROMPT_STASH_CSS = `
 }
 .dsh-ps-card-meta {
   font-size: 11px;
-  color: var(--dsw-alias-label-tertiary, #71717a);
+  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1043,7 +1037,7 @@ const PROMPT_STASH_CSS = `
   justify-content: space-between;
   gap: 6px;
   padding-top: 7px;
-  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.14));
+  border-top: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   min-width: 0;
   max-width: 100%;
 }
@@ -1055,42 +1049,43 @@ const PROMPT_STASH_CSS = `
 }
 .dsh-ps-tool-btn {
   appearance: none;
-  height: 25px;
+  height: 26px;
   padding: 0 7px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: transparent;
-  color: var(--dsw-alias-label-secondary, #71717a);
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
   font-size: 11px;
+  font-weight: 400;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
 }
 .dsh-ps-tool-btn:hover {
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.12));
-  color: var(--dsw-alias-label-primary, inherit);
+  background: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover, #eae9e5));
+  color: var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19));
 }
 .dsh-ps-tool-btn-danger:hover {
-  color: #dc2626;
-  background: rgba(220, 38, 38, 0.1);
+  color: var(--dsh-danger, var(--dsw-alias-state-error-primary, #c0392f));
+  background: var(--dsh-danger-soft, #f9e6e4);
 }
 .dsh-ps-footer {
   display: flex;
   flex-direction: column;
   gap: 4px;
   padding: 8px 12px;
-  border-top: 1px solid var(--dsw-alias-border-l1, rgba(128,128,128,0.18));
+  border-top: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   font-size: 11px;
-  color: var(--dsw-alias-label-tertiary, #71717a);
+  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
   flex-shrink: 0;
   min-width: 0;
 }
 .dsh-ps-toast {
   padding: 5px 8px;
   border-radius: 6px;
-  background: var(--dsw-alias-interactive-bg-hover, rgba(128,128,128,0.14));
-  color: var(--dsw-alias-label-primary, inherit);
-  font-size: 11.5px;
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
+  color: var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19));
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1762,7 +1757,7 @@ function createPromptStashPane(
         'data-prompt-stash-pane': 'true',
         'aria-label': t(locale, 'drawer.title'),
       },
-      // Header
+      // Header (Option A12 + C5: 36px flush with topbar; omit duplicate tab title)
       React.createElement(
         'div',
         { className: 'dsh-ps-header' },
@@ -1770,7 +1765,6 @@ function createPromptStashPane(
           'div',
           { className: 'dsh-ps-title-wrap' },
           StackedPaperIcon(React, 15),
-          React.createElement('h3', { className: 'dsh-ps-title' }, t(locale, 'drawer.title')),
           items.length > 0
             ? React.createElement('span', { className: 'dsh-ps-count' }, String(items.length))
             : null,
@@ -1934,7 +1928,7 @@ function createPromptStashPane(
                 { className: 'dsh-ps-empty' },
                 React.createElement('div', { className: 'dsh-ps-empty-desc' }, t(locale, 'drawer.noMatch')),
               )
-            : filteredItems.map((item) => {
+            : filteredItems.map((item, cardIndex) => {
                 const isEditing = editingId === item.id
                 const images = item.attachments.filter((a) => a.kind === 'image')
                 const files = item.attachments.filter((a) => a.kind !== 'image')
@@ -2049,7 +2043,7 @@ function createPromptStashPane(
                       'button',
                       {
                         type: 'button',
-                        className: 'dsh-ps-btn dsh-ps-btn-primary',
+                        className: cardIndex === 0 ? 'dsh-ps-btn dsh-ps-btn-primary' : 'dsh-ps-btn',
                         'data-prompt-stash-insert': item.id,
                         disabled: restoringId === item.id,
                         onClick: () => void handleRestoreItem(item),

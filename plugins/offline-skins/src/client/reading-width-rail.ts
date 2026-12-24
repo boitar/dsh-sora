@@ -70,7 +70,7 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   z-index: 10;
   cursor: col-resize;
   opacity: 0;
-  transition: opacity 150ms ease;
+  transition: opacity var(--dsh-dur-base, 140ms) ease;
   touch-action: none;
   -webkit-user-select: none;
   user-select: none;
@@ -103,7 +103,7 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   background: var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.34)));
   pointer-events: none;
   contain: layout style paint;
-  transition: background-color 150ms ease;
+  transition: background-color var(--dsh-dur-base, 140ms) ease;
 }
 
 .dsh-rwr-rail[data-dragging="true"] .dsh-rwr-line {
@@ -127,7 +127,7 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   box-shadow: 0 0 0 1px var(--dsh-bg, var(--dsw-alias-bg-base, transparent));
   pointer-events: none;
   contain: layout style paint;
-  transition: background-color 150ms ease, transform 150ms ease;
+  transition: background-color var(--dsh-dur-base, 140ms) ease, transform var(--dsh-dur-base, 140ms) ease;
 }
 
 .dsh-rwr-rail[data-dragging="true"] .dsh-rwr-pill {
@@ -141,20 +141,20 @@ html[data-dsh-theme] ${CHAT_CONTAINER_SELECTOR} {
   transform: translate3d(0, -50%, 0);
   padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28)));
-  background: var(--dsh-raised, var(--dsw-alias-bg-base, #1c1b19));
-  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #ececee));
+  border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, #d4d2cc));
+  background: var(--dsh-raised, var(--dsw-alias-bg-base, #ffffff));
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
   font-size: 11px;
   font-weight: 500;
   line-height: 16px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.16);
+  box-shadow: var(--dsh-shadow-control, 0 1px 2px rgba(24, 24, 20, 0.08));
   opacity: 0;
   pointer-events: none;
   contain: layout style paint;
   will-change: transform;
-  transition: opacity 120ms ease;
+  transition: opacity var(--dsh-dur-fast, 100ms) ease;
 }
 
 .dsh-rwr-rail[data-snapped="true"] .dsh-rwr-badge {

@@ -155,7 +155,7 @@ export function SessionHoverCard(props: SessionHoverCardProps): unknown {
             React.createElement(
               'span',
               { className: 'dsh-ts-hover-card-value dsh-ts-tabular' },
-              formatSnoozeTarget(meta.snoozedUntil, locale),
+              formatSnoozeTarget(meta.snoozedUntil, locale, { includeTime: true }),
             ),
           )
         : null,

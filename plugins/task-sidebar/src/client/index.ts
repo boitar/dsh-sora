@@ -2388,24 +2388,7 @@ export function createTaskSidebarComponent(
           slotName: 'sidebar.session.row.leading',
           sessionId: s.id,
         }),
-        // Subtle 11px pin micro-icon ONLY on pinned rows (click to unpin)
-        s.pinned && !s.archived
-          ? React.createElement(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-ts-pin-micro',
-                title: t(locale, 'action.unpin'),
-                'aria-label': t(locale, 'action.unpin'),
-                onClick: (e: MouseEvent) => {
-                  e.stopPropagation()
-                  void handleTogglePin(s)
-                },
-              },
-              IconSvg(React, 11, ICONS.pin),
-            )
-          : null,
-        // Main text & project/snippet line
+        // Main text & project/snippet line (Option A1: titles stay flush on the 20px text axis)
         React.createElement(
           'div',
           { className: 'dsh-ts-row-main' },
@@ -2463,7 +2446,7 @@ export function createTaskSidebarComponent(
               )
             : null,
         ),
-        // Right single-slot: Status/Time default + in-place Hover/Focus-visible Action Overlay + Alt 1–9 Keycap
+        // Right single-slot: Status/Time default + trailing pin indicator (non-pinned sections) + in-place Hover/Focus Action Overlay + Alt 1–9 Keycap
         React.createElement(
           'div',
           { className: 'dsh-ts-row-trailing' },
@@ -2478,6 +2461,23 @@ export function createTaskSidebarComponent(
               slotName: 'sidebar.session.row.trailing',
               sessionId: s.id,
             }),
+            // Option A1: Mode B Pinned section omits redundant inline pin; Mode A/other views show trailing pin without indenting title
+            s.pinned && !s.archived && !(opts.section === 'pinned' && opts.showProjectTag)
+              ? React.createElement(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-ts-pin-micro',
+                    title: t(locale, 'action.unpin'),
+                    'aria-label': t(locale, 'action.unpin'),
+                    onClick: (e: MouseEvent) => {
+                      e.stopPropagation()
+                      void handleTogglePin(s)
+                    },
+                  },
+                  IconSvg(React, 11, ICONS.pin),
+                )
+              : null,
             trailingStatus.kind !== 'time'
               ? React.createElement(
                   'span',
@@ -3691,7 +3691,7 @@ export function createTaskSidebarComponent(
                     {
                       type: 'button',
                       className: 'dsh-ts-popover-item',
-                      style: { fontWeight: 560 },
+                      style: { fontWeight: 500 },
                       onClick: () => applyBatchWake([snoozeTargetSession]),
                     },
                     t(locale, 'action.wakeNow'),

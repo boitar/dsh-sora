@@ -113,7 +113,7 @@ export const TABLE_EXPAND_CSS = `
   border-radius: 6px;
   background: transparent;
   box-shadow: none;
-  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #71717a));
+  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
   cursor: pointer;
   pointer-events: auto;
   display: inline-flex;
@@ -180,7 +180,7 @@ export const TABLE_EXPAND_CSS = `
 
 .dsh-te-modal-title {
   margin: 0;
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--dsh-fg, var(--dsw-alias-label-primary, inherit));
   white-space: nowrap;
@@ -191,8 +191,8 @@ export const TABLE_EXPAND_CSS = `
   font-variant-numeric: tabular-nums;
   padding: 2px 8px;
   border-radius: 999px;
-  background: var(--dsh-sunken, var(--dsw-alias-bg-skeleton, rgba(128, 128, 128, 0.14)));
-  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #71717a));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-skeleton, #f5f4f1));
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
   white-space: nowrap;
 }
 
@@ -208,8 +208,8 @@ export const TABLE_EXPAND_CSS = `
   -webkit-appearance: none;
   height: 28px;
   padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28)));
+  border-radius: 8px;
+  border: 1px solid var(--dsh-line-2, var(--dsw-alias-border-l2, #d4d2cc));
   background: var(--dsh-raised, var(--dsw-alias-bg-base, transparent));
   color: var(--dsh-fg, var(--dsw-alias-label-primary, inherit));
   font-size: 12px;
@@ -224,7 +224,7 @@ export const TABLE_EXPAND_CSS = `
 }
 
 .dsh-te-action-btn:hover {
-  background: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12)));
+  background: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover, #eae9e5));
 }
 
 .dsh-te-action-btn[data-copied="true"] {
@@ -239,7 +239,7 @@ export const TABLE_EXPAND_CSS = `
   height: 28px;
   padding: 0;
   border: 0;
-  border-radius: 7px;
+  border-radius: 8px;
   background: transparent;
   color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, inherit));
   font-size: 18px;
@@ -275,7 +275,7 @@ export const TABLE_EXPAND_CSS = `
   width: max-content;
   min-width: 100%;
   border-collapse: collapse;
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.55;
   color: var(--dsh-fg, var(--dsw-alias-label-primary, inherit));
   -webkit-user-select: text;

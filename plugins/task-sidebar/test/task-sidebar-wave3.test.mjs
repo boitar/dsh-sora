@@ -567,15 +567,17 @@ test('#11 UI renders Mode B sort toggle, zero status-dot clutter, pin micro-icon
       'Wave 3 eliminates left-side status dot clutter',
     )
 
-    // Pinned row keeps subtle pin micro-icon; idle row recedes; urgent row has full contrast
-    assert.equal(nodes.filter((n) => n.props?.className === 'dsh-ts-pin-micro').length, 1)
+    // Option A1: Mode B Pinned section omits redundant inline pin so titles align on the 20px axis;
+    // idle row recedes; urgent row has full contrast
+    assert.equal(nodes.filter((n) => n.props?.className === 'dsh-ts-pin-micro').length, 0)
     const idleRow = nodes.find((n) => n.props?.['data-row-session-id'] === 'idle1')
     const urgRow = nodes.find((n) => n.props?.['data-row-session-id'] === 'urg1')
     assert.equal(idleRow.props['data-recede'], 'true')
     assert.equal(urgRow.props['data-recede'], undefined)
     assert.equal(urgRow.props['data-attention'], 'true')
 
-    // Switch to Mode A via mode toggle radio button -> subtoolbar & sort toggle disappear
+    // Switch to Mode A via mode toggle radio button -> subtoolbar & sort toggle disappear,
+    // and pinned row displays its pin icon in the trailing slot without shifting title left edge
     const wsRadio = nodes.find(
       (n) => n.props?.role === 'radio' && n.props?.['aria-checked'] === 'false',
     )
@@ -587,6 +589,11 @@ test('#11 UI renders Mode B sort toggle, zero status-dot clutter, pin micro-icon
       nodesA.find((n) => n.props?.['data-sort-toggle'] === 'true'),
       undefined,
       'Mode A must hide Mode B sub-toolbar and sort toggle',
+    )
+    assert.equal(
+      nodesA.filter((n) => n.props?.className === 'dsh-ts-pin-micro').length,
+      1,
+      'Mode A shows pin micro-icon in the trailing slot on pinned rows',
     )
   } finally {
     if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__

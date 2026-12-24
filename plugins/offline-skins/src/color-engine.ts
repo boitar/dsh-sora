@@ -54,6 +54,16 @@ export interface DerivedPaletteTokens extends CorePalette {
   readonly line: string
   /** Stronger 1px interactive border (e.g. composer resting border). */
   readonly line2: string
+  /** Solid pre-mixed sidebar divider hairline (VDI-safe replacement for alpha borders). */
+  readonly sideHair: string
+  /** Solid pre-mixed subtle capsule fill on sidebar surface. */
+  readonly pillBg: string
+  /** Solid pre-mixed subtle chip fill on sidebar surface. */
+  readonly chipBg: string
+  /** Solid segmented-control track surface (Kettu neutral track). */
+  readonly segTrack: string
+  /** Solid segmented-control active thumb surface (Kettu neutral thumb). */
+  readonly segThumb: string
   /** Secondary text with >= 4.5:1 contrast vs both `bg` and `side` (also exposed as legacy `fgMuted`). */
   readonly fg2: string
   /** Tertiary text with >= 3.0:1 contrast vs both `bg` and `side`. */
@@ -85,6 +95,11 @@ export interface HandTunedPaletteOverrides {
   readonly active?: string
   readonly line?: string
   readonly line2?: string
+  readonly sideHair?: string
+  readonly pillBg?: string
+  readonly chipBg?: string
+  readonly segTrack?: string
+  readonly segThumb?: string
   readonly fg2?: string
   readonly fg3?: string
   readonly accentFg?: string
@@ -145,6 +160,9 @@ export const OLED_FLOOR_TOKENS = {
   line2: '#323238',
   hover: '#18181b',
   active: '#222226',
+  sideHair: '#1c1c20',
+  segTrack: '#18181b',
+  segThumb: '#26262b',
 } as const
 
 export const QUICK_ACCENT_PRESETS: readonly QuickAccentPreset[] = [
@@ -560,6 +578,21 @@ export function derivePaletteTokens(
   let line2 = overrides?.line2 ? (normalizeHex(overrides.line2) ?? overrides.line2) : (
     mixOklab(bg, fg, isLight ? 0.18 : 0.19)
   )
+  let sideHair = overrides?.sideHair ? (normalizeHex(overrides.sideHair) ?? overrides.sideHair) : (
+    mixOklab(side, fg, 0.085)
+  )
+  let pillBg = overrides?.pillBg ? (normalizeHex(overrides.pillBg) ?? overrides.pillBg) : (
+    mixOklab(side, fg, 0.035)
+  )
+  let chipBg = overrides?.chipBg ? (normalizeHex(overrides.chipBg) ?? overrides.chipBg) : (
+    mixOklab(side, fg, 0.045)
+  )
+  let segTrack = overrides?.segTrack ? (normalizeHex(overrides.segTrack) ?? overrides.segTrack) : (
+    isLight ? mixOklab(bg, fg, 0.06) : mixOklab(bg, fg, 0.065)
+  )
+  let segThumb = overrides?.segThumb ? (normalizeHex(overrides.segThumb) ?? overrides.segThumb) : (
+    isLight ? raised : mixOklab(raised, fg, 0.09)
+  )
 
   if (isNearPureBlack && !overrides) {
     raised = applyRgbFloor(raised, OLED_FLOOR_TOKENS.raised)
@@ -568,6 +601,9 @@ export function derivePaletteTokens(
     line2 = applyRgbFloor(line2, OLED_FLOOR_TOKENS.line2)
     hover = applyRgbFloor(hover, OLED_FLOOR_TOKENS.hover)
     active = applyRgbFloor(active, OLED_FLOOR_TOKENS.active)
+    sideHair = applyRgbFloor(sideHair, OLED_FLOOR_TOKENS.sideHair)
+    segTrack = applyRgbFloor(segTrack, OLED_FLOOR_TOKENS.segTrack)
+    segThumb = applyRgbFloor(segThumb, OLED_FLOOR_TOKENS.segThumb)
   }
 
   let fg2: string
@@ -640,6 +676,11 @@ export function derivePaletteTokens(
     active,
     line,
     line2,
+    sideHair,
+    pillBg,
+    chipBg,
+    segTrack,
+    segThumb,
     fg2,
     fg3,
     accentFg,

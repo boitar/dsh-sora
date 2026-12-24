@@ -485,18 +485,18 @@ export const COMPOSER_TOGGLE_CSS = `
   padding:0;
   margin:0;
   flex:0 0 auto;
-  border-radius:var(--dsw-radius-sm,8px);
+  border-radius:var(--dsh-radius-md,8px);
   border:1px solid transparent;
   background:transparent;
   box-shadow:none;
   outline:none;
-  color:var(--dsw-alias-label-secondary,#71717a);
+  color:var(--dsh-fg-3,var(--dsw-alias-label-tertiary,#8c8a83));
   cursor:pointer;
-  transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease,box-shadow 140ms ease;
+  transition:background-color var(--dsh-dur-base,140ms) ease,border-color var(--dsh-dur-base,140ms) ease,color var(--dsh-dur-base,140ms) ease,box-shadow var(--dsh-dur-base,140ms) ease;
 }
 .dsh-tm-composer-btn[data-turbo-state="off"]:hover:not(:disabled){
-  background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));
-  color:var(--dsw-alias-label-primary,#18181b);
+  background:var(--dsh-hover,var(--dsw-alias-interactive-bg-hover,#eae9e5));
+  color:var(--dsh-fg,var(--dsw-alias-label-primary,#1c1b19));
 }
 .dsh-tm-composer-btn[data-turbo-state="on"]{
   color:#d97706;
@@ -517,26 +517,21 @@ body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="on"]:hover:not(:
   border-color:rgba(245,158,11,.46);
 }
 .dsh-tm-composer-btn[data-turbo-state="degraded"]{
-  color:#b45309;
-  background:rgba(180,83,9,.10);
-  border-color:rgba(180,83,9,.26);
+  color:var(--dsh-warn,#9a5b07);
+  background:var(--dsh-warn-soft,#f8efe1);
+  border-color:color-mix(in srgb,var(--dsh-warn,#9a5b07) 28%,transparent);
 }
 .dsh-tm-composer-btn[data-turbo-state="degraded"]:hover:not(:disabled){
-  background:rgba(180,83,9,.16);
-  border-color:rgba(180,83,9,.38);
+  border-color:color-mix(in srgb,var(--dsh-warn,#9a5b07) 44%,transparent);
 }
 body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="degraded"]{
-  color:#d97706;
-  background:rgba(217,119,6,.14);
-  border-color:rgba(217,119,6,.30);
-}
-body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="degraded"]:hover:not(:disabled){
-  background:rgba(217,119,6,.22);
-  border-color:rgba(217,119,6,.42);
+  color:var(--dsh-warn,#e6b05a);
+  background:var(--dsh-warn-soft,#2b2316);
+  border-color:color-mix(in srgb,var(--dsh-warn,#e6b05a) 32%,transparent);
 }
 .dsh-tm-composer-btn:focus-visible{
   outline:none;
-  box-shadow:0 0 0 2px rgba(245,158,11,.42);
+  box-shadow:0 0 0 2px var(--dsh-accent,var(--dsw-focus-ring-color,#2f5bd8));
 }
 .dsh-tm-composer-btn:disabled{
   opacity:.55;
@@ -549,15 +544,15 @@ body[data-ds-dark-theme] .dsh-tm-composer-btn[data-turbo-state="degraded"]:hover
   width:5px;
   height:5px;
   border-radius:999px;
-  background:#9ca3af;
-  box-shadow:0 0 0 1.5px var(--dsw-specific-input-major,var(--dsw-alias-bg-base,#ffffff));
+  background:var(--dsh-fg-3,#8c8a83);
+  box-shadow:0 0 0 1.5px var(--dsh-raised,var(--dsw-specific-input-major,#ffffff));
   pointer-events:none;
 }
 .dsh-tm-composer-btn[data-turbo-state="degraded"] .dsh-tm-offline-dot{
-  background:#d97706;
+  background:var(--dsh-warn,#9a5b07);
 }
 body[data-ds-dark-theme] .dsh-tm-offline-dot{
-  box-shadow:0 0 0 1.5px var(--dsw-specific-input-major,var(--dsw-alias-bg-base,#18181b));
+  box-shadow:0 0 0 1.5px var(--dsh-raised,var(--dsw-specific-input-major,#1d1d20));
 }
 .dsh-tm-tooltip{
   position:absolute;
@@ -568,18 +563,18 @@ body[data-ds-dark-theme] .dsh-tm-offline-dot{
   max-width:min(264px,calc(100vw - 24px));
   box-sizing:border-box;
   padding:8px 10px;
-  border-radius:9px;
+  border-radius:8px;
   border:1px solid rgba(255,255,255,.12);
   background:var(--dsw-alias-tooltip-bg,#1c1b19);
-  color:var(--dsw-alias-tooltip-label,#f4f4f5);
-  box-shadow:0 8px 22px rgba(0,0,0,.28),0 1px 3px rgba(0,0,0,.18);
+  color:var(--dsw-alias-tooltip-label,#ececee);
+  box-shadow:var(--dsh-shadow-popover,0 0 0 1px rgba(255,255,255,.12),0 6px 16px -6px rgba(24,24,20,.28));
   text-align:left;
   white-space:normal;
   pointer-events:none;
   opacity:0;
   visibility:hidden;
   transform:translate3d(0,4px,0);
-  transition:opacity 120ms ease 0ms,transform 120ms ease 0ms,visibility 0ms linear 120ms;
+  transition:opacity var(--dsh-dur-fast,100ms) ease 0ms,transform var(--dsh-dur-fast,100ms) ease 0ms,visibility 0ms linear var(--dsh-dur-fast,100ms);
 }
 .dsh-tm-tooltip::after{
   content:"";
@@ -599,7 +594,7 @@ body[data-ds-dark-theme] .dsh-tm-offline-dot{
   opacity:1;
   visibility:visible;
   transform:translate3d(0,0,0);
-  transition:opacity 120ms ease 80ms,transform 120ms ease 80ms,visibility 0ms linear 0ms;
+  transition:opacity var(--dsh-dur-fast,100ms) ease 80ms,transform var(--dsh-dur-fast,100ms) ease 80ms,visibility 0ms linear 0ms;
 }
 .dsh-tm-tooltip-head{
   display:flex;
@@ -612,7 +607,7 @@ body[data-ds-dark-theme] .dsh-tm-offline-dot{
   font-size:12px;
   font-weight:600;
   line-height:16px;
-  color:var(--dsw-alias-tooltip-label,#f4f4f5);
+  color:var(--dsw-alias-tooltip-label,#ececee);
   white-space:nowrap;
 }
 .dsh-tm-tooltip-pill{
@@ -620,26 +615,26 @@ body[data-ds-dark-theme] .dsh-tm-offline-dot{
   align-items:center;
   padding:1px 6px;
   border-radius:999px;
-  font-size:10.5px;
+  font-size:11px;
   font-weight:600;
   line-height:14px;
   white-space:nowrap;
   background:rgba(255,255,255,.14);
-  color:#e4e4e7;
+  color:#ececee;
 }
 .dsh-tm-tooltip[data-turbo-tooltip-state="on"] .dsh-tm-tooltip-pill{
   background:rgba(245,158,11,.24);
-  color:#fbbf24;
+  color:#f59e0b;
 }
 .dsh-tm-tooltip[data-turbo-tooltip-state="degraded"] .dsh-tm-tooltip-pill{
   background:rgba(217,119,6,.26);
-  color:#fdba74;
+  color:#e6b05a;
 }
 .dsh-tm-tooltip-desc{
   display:block;
-  font-size:11.5px;
+  font-size:12px;
   line-height:16px;
-  color:rgba(244,244,245,.86);
+  color:rgba(236,236,238,.86);
 }
 .dsh-tm-tooltip-hint{
   display:block;
@@ -648,10 +643,12 @@ body[data-ds-dark-theme] .dsh-tm-offline-dot{
   border-top:1px solid rgba(255,255,255,.10);
   font-size:11px;
   line-height:15px;
-  color:rgba(244,244,245,.66);
+  color:rgba(236,236,238,.66);
 }
 html[data-motion="off"] .dsh-tm-composer-btn,
-html[data-motion="off"] .dsh-tm-tooltip{
+html[data-motion="off"] .dsh-tm-tooltip,
+html[data-motion="off"] .dsh-tm-switch,
+html[data-motion="off"] .dsh-tm-switch-knob{
   transition:none!important;
 }
 html[data-motion="off"] .dsh-tm-tooltip{
@@ -684,7 +681,7 @@ const STYLES = {
     display: 'flex',
     flexDirection: 'column',
     gap: '16px',
-    color: 'var(--dsw-alias-label-primary, #18181b)',
+    color: 'var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19))',
     fontSize: '13px',
   },
   header: {
@@ -699,14 +696,14 @@ const STYLES = {
   },
   subtitle: {
     margin: 0,
-    fontSize: '12.5px',
-    color: 'var(--dsw-alias-label-secondary, #71717a)',
+    fontSize: '12px',
+    color: 'var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54))',
   },
   card: {
     borderRadius: '12px',
-    border: '1px solid var(--dsh-border, rgba(128,128,128,0.22))',
-    background: 'var(--dsw-alias-bg-layer-1, transparent)',
-    padding: '13px 14px',
+    border: '1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df))',
+    background: 'var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff))',
+    padding: '12px 16px',
     display: 'flex',
     flexDirection: 'column',
     gap: '10px',
@@ -722,23 +719,23 @@ const STYLES = {
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
-    padding: '2px 9px',
+    padding: '2px 8px',
     borderRadius: '999px',
-    fontSize: '11.5px',
+    fontSize: '12px',
     fontWeight: 600,
-    background: 'rgba(22, 163, 74, 0.14)',
-    color: '#16a34a',
+    background: 'var(--dsh-ok-soft, #e6f4ec)',
+    color: 'var(--dsh-ok, #2f7d4f)',
   },
   badgeFallback: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
-    padding: '2px 9px',
+    padding: '2px 8px',
     borderRadius: '999px',
-    fontSize: '11.5px',
+    fontSize: '12px',
     fontWeight: 600,
-    background: 'rgba(234, 179, 8, 0.16)',
-    color: '#ca8a04',
+    background: 'var(--dsh-warn-soft, #f8efe1)',
+    color: 'var(--dsh-warn, #9a5b07)',
   },
   statusGrid: {
     display: 'grid',
@@ -747,21 +744,21 @@ const STYLES = {
     fontSize: '12px',
   },
   statCell: {
-    padding: '7px 9px',
+    padding: '8px 10px',
     borderRadius: '8px',
-    border: '1px solid var(--dsh-border, rgba(128,128,128,0.16))',
-    background: 'var(--dsw-alias-bg-base, transparent)',
+    border: '1px solid transparent',
+    background: 'var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1))',
     display: 'flex',
     flexDirection: 'column',
     gap: '2px',
   },
   statLabel: {
     fontSize: '11px',
-    color: 'var(--dsw-alias-label-secondary, #71717a)',
+    color: 'var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83))',
   },
   statVal: {
-    fontSize: '12.5px',
-    fontWeight: 550,
+    fontSize: '13px',
+    fontWeight: 500,
     fontVariantNumeric: 'tabular-nums',
   },
   row: {
@@ -770,7 +767,7 @@ const STYLES = {
     justifyContent: 'space-between',
     gap: '16px',
     padding: '12px 0',
-    borderBottom: '1px solid var(--dsh-border, rgba(128,128,128,0.16))',
+    borderBottom: '1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df))',
     flexWrap: 'wrap',
   },
   rowLast: {
@@ -786,65 +783,123 @@ const STYLES = {
     minWidth: 0,
     display: 'flex',
     flexDirection: 'column',
-    gap: '4px',
+    gap: '3px',
   },
   rowTitle: {
-    fontSize: '13.5px',
-    fontWeight: 550,
+    fontSize: '13px',
+    fontWeight: 500,
   },
   rowDesc: {
     fontSize: '12px',
     lineHeight: '18px',
-    color: 'var(--dsw-alias-label-secondary, #71717a)',
+    color: 'var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54))',
   },
   warningBox: {
     marginTop: '6px',
     padding: '8px 10px',
     borderRadius: '8px',
-    fontSize: '11.5px',
-    lineHeight: '17px',
-    background: 'rgba(220, 38, 38, 0.10)',
-    border: '1px solid rgba(220, 38, 38, 0.28)',
-    color: 'var(--dsw-alias-label-primary, #18181b)',
+    fontSize: '12px',
+    lineHeight: '18px',
+    background: 'var(--dsh-danger-soft, #f9e6e4)',
+    border: '1px solid color-mix(in srgb, var(--dsh-danger, #c0392f) 28%, transparent)',
+    color: 'var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19))',
   },
   seg: {
     display: 'inline-flex',
     borderRadius: '8px',
-    padding: '2px',
-    border: '1px solid var(--dsh-border, rgba(128,128,128,0.24))',
-    background: 'var(--dsw-alias-bg-base, transparent)',
+    padding: '3px',
+    gap: '2px',
+    border: 'none',
+    background: 'var(--dsh-seg-track, var(--dsh-sunken, #edece8))',
     flexShrink: 0,
   },
   segBtn: {
     appearance: 'none',
     border: 0,
     background: 'transparent',
-    color: 'var(--dsw-alias-label-secondary, #71717a)',
+    color: 'var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54))',
     fontSize: '12px',
-    padding: '4px 10px',
+    fontWeight: 500,
+    height: '24px',
+    padding: '0 10px',
     borderRadius: '6px',
     cursor: 'pointer',
   },
   segBtnActive: {
     appearance: 'none',
     border: 0,
-    background: 'var(--dsh-accent, #2f5bd8)',
-    color: 'var(--dsh-accent-fg, #ffffff)',
+    background: 'var(--dsh-seg-thumb, var(--dsh-raised, #ffffff))',
+    color: 'var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19))',
+    boxShadow: 'var(--dsh-shadow-control, 0 1px 2px rgba(24, 24, 20, 0.08))',
     fontSize: '12px',
     fontWeight: 600,
-    padding: '4px 10px',
+    height: '24px',
+    padding: '0 10px',
     borderRadius: '6px',
     cursor: 'pointer',
   },
+  switchTrackOff: {
+    appearance: 'none',
+    position: 'relative',
+    width: '36px',
+    height: '20px',
+    borderRadius: '999px',
+    border: 'none',
+    padding: '2px',
+    cursor: 'pointer',
+    background: 'var(--dsh-line-2, var(--dsw-alias-border-l3, #d4d2cc))',
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    transition: 'background-color var(--dsh-dur-base, 140ms) ease',
+  },
+  switchTrackOn: {
+    appearance: 'none',
+    position: 'relative',
+    width: '36px',
+    height: '20px',
+    borderRadius: '999px',
+    border: 'none',
+    padding: '2px',
+    cursor: 'pointer',
+    background: 'var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8))',
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    transition: 'background-color var(--dsh-dur-base, 140ms) ease',
+  },
+  switchKnobOff: {
+    display: 'block',
+    width: '16px',
+    height: '16px',
+    borderRadius: '999px',
+    background: '#ffffff',
+    boxShadow: '0 1px 2px rgba(24, 24, 20, 0.22)',
+    transform: 'translate3d(0, 0, 0)',
+    transition: 'transform var(--dsh-dur-base, 140ms) cubic-bezier(0.2, 0.8, 0.2, 1)',
+    pointerEvents: 'none',
+  },
+  switchKnobOn: {
+    display: 'block',
+    width: '16px',
+    height: '16px',
+    borderRadius: '999px',
+    background: '#ffffff',
+    boxShadow: '0 1px 2px rgba(24, 24, 20, 0.22)',
+    transform: 'translate3d(16px, 0, 0)',
+    transition: 'transform var(--dsh-dur-base, 140ms) cubic-bezier(0.2, 0.8, 0.2, 1)',
+    pointerEvents: 'none',
+  },
   btn: {
     appearance: 'none',
-    height: '28px',
-    padding: '0 10px',
-    borderRadius: '7px',
-    border: '1px solid var(--dsh-border, rgba(128,128,128,0.28))',
-    background: 'var(--dsw-alias-bg-base, transparent)',
+    height: '30px',
+    padding: '0 12px',
+    borderRadius: '8px',
+    border: '1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df))',
+    background: 'var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff))',
     color: 'inherit',
-    fontSize: '12px',
+    fontSize: '13px',
+    fontWeight: 500,
     cursor: 'pointer',
   },
   inputRow: {
@@ -857,17 +912,17 @@ const STYLES = {
   textInput: {
     flex: '1 1 220px',
     minWidth: '180px',
-    height: '28px',
-    padding: '0 8px',
-    borderRadius: '6px',
-    border: '1px solid var(--dsh-border, rgba(128,128,128,0.28))',
-    background: 'var(--dsw-alias-bg-base, transparent)',
+    height: '30px',
+    padding: '0 10px',
+    borderRadius: '8px',
+    border: '1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df))',
+    background: 'var(--dsh-bg, var(--dsw-alias-bg-base, #fbfbf9))',
     color: 'inherit',
-    fontSize: '12px',
+    fontSize: '13px',
   },
   notice: {
     fontSize: '12px',
-    color: 'var(--dsw-alias-label-secondary, #71717a)',
+    color: 'var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54))',
   },
 } as const
 
@@ -1207,30 +1262,29 @@ export function createTurboModeSettingsSection(
         })
     }
 
-    const renderToggle = (field: keyof TurboModeSettingsValues, current: boolean): unknown =>
+    const renderToggle = (
+      field: keyof TurboModeSettingsValues,
+      current: boolean,
+      ariaLabel: string,
+    ): unknown =>
       React.createElement(
-        'div',
-        { style: STYLES.seg, role: 'group' },
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            disabled,
-            style: !current ? STYLES.segBtnActive : STYLES.segBtn,
-            onClick: () => updateField(field, false),
-          },
-          tr('opt.off'),
-        ),
-        React.createElement(
-          'button',
-          {
-            type: 'button',
-            disabled,
-            style: current ? STYLES.segBtnActive : STYLES.segBtn,
-            onClick: () => updateField(field, true),
-          },
-          tr('opt.on'),
-        ),
+        'button',
+        {
+          type: 'button',
+          role: 'switch',
+          className: 'dsh-tm-switch',
+          'aria-checked': current ? 'true' : 'false',
+          'aria-label': ariaLabel,
+          'data-turbo-switch': field,
+          disabled,
+          style: current ? STYLES.switchTrackOn : STYLES.switchTrackOff,
+          onClick: () => updateField(field, !current),
+        },
+        React.createElement('span', {
+          className: 'dsh-tm-switch-knob',
+          style: current ? STYLES.switchKnobOn : STYLES.switchKnobOff,
+          'aria-hidden': 'true',
+        }),
       )
 
     const renderOptions = (
@@ -1372,7 +1426,7 @@ export function createTurboModeSettingsSection(
             React.createElement('div', { style: STYLES.rowTitle }, tr('field.enabled.title')),
             React.createElement('div', { style: STYLES.rowDesc }, tr('field.enabled.desc')),
           ),
-          renderToggle('enabled', values.enabled),
+          renderToggle('enabled', values.enabled, tr('field.enabled.title')),
         ),
 
         // 2. VDI concurrency tiers (2 / 4 / 8)
@@ -1438,7 +1492,7 @@ export function createTurboModeSettingsSection(
             React.createElement('div', { style: STYLES.rowDesc }, tr('field.allowDirectExec.desc')),
             React.createElement('div', { style: STYLES.warningBox }, tr('field.allowDirectExec.warning')),
           ),
-          renderToggle('allowDirectExec', values.allowDirectExec),
+          renderToggle('allowDirectExec', values.allowDirectExec, tr('field.allowDirectExec.title')),
         ),
 
         // 6. Web digest toggle + allowed CIDRs input
@@ -1455,7 +1509,7 @@ export function createTurboModeSettingsSection(
               { style: { marginTop: '8px' } },
               React.createElement(
                 'div',
-                { style: { fontSize: '12px', fontWeight: 550 } },
+                { style: { fontSize: '12px', fontWeight: 500 } },
                 tr('field.webAllowedCidrs.title'),
               ),
               React.createElement('div', { style: STYLES.rowDesc }, tr('field.webAllowedCidrs.desc')),
@@ -1485,7 +1539,7 @@ export function createTurboModeSettingsSection(
               ),
             ),
           ),
-          renderToggle('allowWebDigest', values.allowWebDigest),
+          renderToggle('allowWebDigest', values.allowWebDigest, tr('field.allowWebDigest.title')),
         ),
 
         // 7. Read-only shell guidance toggle
@@ -1502,7 +1556,7 @@ export function createTurboModeSettingsSection(
             ),
             React.createElement('div', { style: STYLES.rowDesc }, tr('field.guardReadonlyShell.desc')),
           ),
-          renderToggle('guardReadonlyShell', values.guardReadonlyShell),
+          renderToggle('guardReadonlyShell', values.guardReadonlyShell, tr('field.guardReadonlyShell.title')),
         ),
       ),
     )

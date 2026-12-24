@@ -433,20 +433,26 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     assert.ok(MINIMAL_SHELL_CSS.includes('--dsw-menu-backdrop-filter: none'))
     assert.ok(MINIMAL_SHELL_CSS.includes('backdrop-filter: none !important'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-motion="off"]'))
-    // User bubble exact selector & directional radius
+    // User bubble exact selector & directional radius (Option B: 12px 12px 4px 12px, borderless)
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-chat-flow-kind="user"] [data-message-bubble]'))
-    assert.ok(MINIMAL_SHELL_CSS.includes('border-radius: 14px 14px 4px 14px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('border-radius: 12px 12px 4px 12px'))
     assert.ok(!MINIMAL_SHELL_CSS.includes('[data-chat-flow-kind="user"] > div'))
-    // Composer 14px radius, --line-2 border, --raised bg, solid 3px --accent-soft focus ring
-    assert.ok(MINIMAL_SHELL_CSS.includes('box-shadow: 0 0 0 3px var(--accent-soft, var(--dsh-accent-soft))'))
-    // Code block <= 32px header, >= 40px line-number gutter, DiffBlock +/- column
+    // Composer 12px radius, --line-2 border, --raised bg, restrained neutral focus border (Option B)
+    assert.ok(MINIMAL_SHELL_CSS.includes('border-color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary))'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-radius-lg: 12px'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('--dsh-dur-fast: 0ms'))
+    // Code block <= 32px header, >= 32px borderless line-number gutter, tab-size: 4, DiffBlock +/- column
     assert.ok(MINIMAL_SHELL_CSS.includes('max-height: 32px'))
-    assert.ok(MINIMAL_SHELL_CSS.includes('max(40px,'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('max(32px,'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('tab-size: 4'))
     assert.ok(MINIMAL_SHELL_CSS.includes('[data-diff]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('var(--diff-add'))
     assert.ok(MINIMAL_SHELL_CSS.includes('var(--diff-del'))
 
     const allCss = renderAllBuiltinThemesCss()
+    assert.ok(allCss.includes('--dsh-side-hair:'))
+    assert.ok(allCss.includes('--dsh-seg-track:'))
+    assert.ok(allCss.includes('--dsh-seg-thumb:'))
     assert.ok(allCss.includes('rgba(24, 24, 20, 0.28)'))
     assert.ok(allCss.includes('rgba(0, 0, 0, 0.55)'))
     assert.ok(allCss.length < 95_000, `All 10 themes + minimal shell CSS unexpectedly large: ${allCss.length}`)
@@ -1358,7 +1364,7 @@ test('client plugin withdraws from sidebar, registers settings.section + setting
   assert.match(UI_CSS, /\.dsh-os-derived-grid\s*\{[^}]*repeat\(5,\s*minmax\(0,\s*1fr\)\);/s)
   assert.match(
     UI_CSS,
-    /\.dsh-os-derived-label\s*\{[^}]*min-width:\s*0;[^}]*font-size:\s*10\.5px;[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
+    /\.dsh-os-derived-label\s*\{[^}]*min-width:\s*0;[^}]*font-size:\s*11px;[^}]*white-space:\s*nowrap;[^}]*overflow:\s*hidden;[^}]*text-overflow:\s*ellipsis;/s,
   )
 })
 

@@ -386,7 +386,11 @@ export function formatExactDateTime(tsMs: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
-export function formatSnoozeTarget(until: string | null, locale: SupportedLocale): string {
+export function formatSnoozeTarget(
+  until: string | null,
+  locale: SupportedLocale,
+  opts?: { readonly includeTime?: boolean },
+): string {
   if (!until) return ''
   if (until === 'inf') return t(locale, 'snooze.untilInf')
   const ms = Date.parse(until)
@@ -400,7 +404,8 @@ export function formatSnoozeTarget(until: string | null, locale: SupportedLocale
     d.getMonth() === now.getMonth() &&
     d.getDate() === now.getDate()
   if (sameDay) return `${hh}:${mm}`
-  return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`
+  if (opts?.includeTime) return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`
+  return `${d.getMonth() + 1}/${d.getDate()}`
 }
 
 export function defaultCustomDatetimeValue(): string {

@@ -795,7 +795,7 @@ boot().catch((err) => {
 
       // Turn Turbo OFF from Settings -> capsule updates live
       helperOnline = true
-      await page.locator('#settings-mount button', { hasText: '关闭' }).first().click()
+      await page.locator('#settings-mount [data-turbo-switch="enabled"]').click()
       await page.waitForFunction(() =>
         document.querySelector('[data-unified-model-trigger="true"]')?.getAttribute('data-turbo-state') === 'off',
       )
