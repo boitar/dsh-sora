@@ -5887,7 +5887,7 @@ def patch_client_ui_approval_session_grants(pkg_dir: Path) -> dict[str, bool]:
 # ── Conversation Header Utilities Order & Symmetrical Bottom-Toggle Icon ──────
 
 _CONVERSATION_HEADER_MORE_ORDER_MARKER = "/* dsh-sora:conversation-header-more-order:v1 */"
-_BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER = "/* dsh-sora:better-sidebar-bottom-toggle:v1 */"
+_BETTER_SIDEBAR_BOTTOM_TOGGLE_MARKER = "/* dsh-sora:better-sidebar-bottom-toggle:v2 */"
 
 _CONV_HEADER_UTILITIES_ANCHOR = (
     "(0,react_jsx_runtime.jsxs)(`div`,{className:ConversationRoot_module_css_default.headerUtilities,"
@@ -6015,10 +6015,134 @@ _BS_BOTTOM_ICON_REPLACEMENT = (
     '\t\t});'
 )
 
+_BS_DOCK_FALLBACK_ANCHOR = (
+    'function DockFallback({ store }) {\n'
+    '\t\t\tconst phase = useSessionPhase((0, react.useSyncExternalStore)((0, react.useCallback)((callback) => store.subscribe(callback), [store]), (0, react.useCallback)(() => store.getSnapshot(), [store])).sessionId);\n'
+    '\t\t\tconst rightOpen = useRightPanelOpen();\n'
+    '\t\t\tconst [pos, setPos] = (0, react.useState)(() => measure(rightOpen));\n'
+    '\t\t\tconst [headerEntry, setHeaderEntry] = (0, react.useState)(headerEntryPresent);\n'
+    '\t\t\tconst rendered = phase !== void 0 && phase.blank && !headerEntry;\n'
+    '\t\t\tconst onResize = (0, react.useCallback)(() => {\n'
+    '\t\t\t\tif (document.hidden) return;\n'
+    '\t\t\t\tconst next = measure(rightOpen);\n'
+    '\t\t\t\tsetPos((prev) => prev.top === next.top && prev.left === next.left ? prev : next);\n'
+    '\t\t\t\tsetHeaderEntry(headerEntryPresent());\n'
+    '\t\t\t}, [rightOpen]);\n'
+    '\t\t\t(0, react.useEffect)(() => {\n'
+    '\t\t\t\twindow.addEventListener("resize", onResize);\n'
+    '\t\t\t\treturn () => {\n'
+    '\t\t\t\t\twindow.removeEventListener("resize", onResize);\n'
+    '\t\t\t\t};\n'
+    '\t\t\t}, [onResize]);\n'
+    '\t\t\t(0, react.useEffect)(() => {\n'
+    '\t\t\t\tif (!rendered) return;\n'
+    '\t\t\t\tonResize();\n'
+    '\t\t\t\tconst timer = setInterval(onResize, REALIGN_MS);\n'
+    '\t\t\t\tconst onVisibilityChange = () => {\n'
+    '\t\t\t\t\tif (!document.hidden) onResize();\n'
+    '\t\t\t\t};\n'
+    '\t\t\t\tdocument.addEventListener("visibilitychange", onVisibilityChange);\n'
+    '\t\t\t\treturn () => {\n'
+    '\t\t\t\t\tclearInterval(timer);\n'
+    '\t\t\t\t\tdocument.removeEventListener("visibilitychange", onVisibilityChange);\n'
+    '\t\t\t\t};\n'
+    '\t\t\t}, [rendered, onResize]);\n'
+    '\t\t\tif (phase === void 0 || !phase.blank) return null;\n'
+    '\t\t\tif (headerEntry) return null;\n'
+    '\t\t\treturn (0, react_dom.createPortal)(/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {\n'
+    '\t\t\t\tclassName: sidebar_module_css_default.dockFallback,\n'
+    '\t\t\t\t"data-dsh-dock-fallback": true,\n'
+    '\t\t\t\tstyle: {\n'
+    '\t\t\t\t\ttop: pos.top,\n'
+    '\t\t\t\t\tleft: pos.left\n'
+    '\t\t\t\t},\n'
+    '\t\t\t\tchildren: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BottomDockToggle, { store })\n'
+    '\t\t\t}), document.body);\n'
+    '\t\t}'
+)
+
+_BS_DOCK_FALLBACK_REPLACEMENT = (
+    'function findBlankHeaderTitleRow() {\n'
+    '\t\t\tif (typeof document === "undefined") return null;\n'
+    '\t\t\treturn document.querySelector("header.wSkVaW_headerBlank .wSkVaW_titleRow");\n'
+    '\t\t}\n'
+    '\t\tfunction DockFallback({ store }) {\n'
+    '\t\t\tconst phase = useSessionPhase((0, react.useSyncExternalStore)((0, react.useCallback)((callback) => store.subscribe(callback), [store]), (0, react.useCallback)(() => store.getSnapshot(), [store])).sessionId);\n'
+    '\t\t\tconst rightOpen = useRightPanelOpen();\n'
+    '\t\t\tconst [pos, setPos] = (0, react.useState)(() => measure(rightOpen));\n'
+    '\t\t\tconst [headerEntry, setHeaderEntry] = (0, react.useState)(headerEntryPresent);\n'
+    '\t\t\tconst [inlineHost, setInlineHost] = (0, react.useState)(findBlankHeaderTitleRow);\n'
+    '\t\t\tconst isBlank = phase !== void 0 && phase.blank;\n'
+    '\t\t\tconst activeInlineHost = inlineHost !== null && inlineHost.isConnected ? inlineHost : null;\n'
+    '\t\t\tconst rendered = isBlank && !headerEntry;\n'
+    '\t\t\tconst onResize = (0, react.useCallback)(() => {\n'
+    '\t\t\t\tif (document.hidden) return;\n'
+    '\t\t\t\tconst nextHeaderEntry = headerEntryPresent();\n'
+    '\t\t\t\tsetHeaderEntry((prev) => prev === nextHeaderEntry ? prev : nextHeaderEntry);\n'
+    '\t\t\t\tconst nextHost = findBlankHeaderTitleRow();\n'
+    '\t\t\t\tsetInlineHost((prev) => prev === nextHost ? prev : nextHost);\n'
+    '\t\t\t\tif (nextHost === null && !nextHeaderEntry) {\n'
+    '\t\t\t\t\tconst next = measure(rightOpen);\n'
+    '\t\t\t\t\tsetPos((prev) => prev.top === next.top && prev.left === next.left ? prev : next);\n'
+    '\t\t\t\t}\n'
+    '\t\t\t}, [rightOpen]);\n'
+    '\t\t\t(0, react.useEffect)(() => {\n'
+    '\t\t\t\twindow.addEventListener("resize", onResize);\n'
+    '\t\t\t\treturn () => {\n'
+    '\t\t\t\t\twindow.removeEventListener("resize", onResize);\n'
+    '\t\t\t\t};\n'
+    '\t\t\t}, [onResize]);\n'
+    '\t\t\t(0, react.useEffect)(() => {\n'
+    '\t\t\t\tif (!isBlank) {\n'
+    '\t\t\t\t\tsetInlineHost(null);\n'
+    '\t\t\t\t\treturn;\n'
+    '\t\t\t\t}\n'
+    '\t\t\t\tonResize();\n'
+    '\t\t\t\tconst observerTarget = document.querySelector(".pI_x6G_centerCol") ?? document.body;\n'
+    '\t\t\t\tconst mo = typeof MutationObserver === "function" && observerTarget ? new MutationObserver(() => {\n'
+    '\t\t\t\t\tconst nextHeaderEntry = headerEntryPresent();\n'
+    '\t\t\t\t\tsetHeaderEntry((prev) => prev === nextHeaderEntry ? prev : nextHeaderEntry);\n'
+    '\t\t\t\t\tconst nextHost = findBlankHeaderTitleRow();\n'
+    '\t\t\t\t\tsetInlineHost((prev) => prev === nextHost ? prev : nextHost);\n'
+    '\t\t\t\t}) : null;\n'
+    '\t\t\t\tmo?.observe(observerTarget, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });\n'
+    '\t\t\t\tconst timer = activeInlineHost === null ? setInterval(onResize, REALIGN_MS) : void 0;\n'
+    '\t\t\t\tconst onVisibilityChange = () => {\n'
+    '\t\t\t\t\tif (!document.hidden) onResize();\n'
+    '\t\t\t\t};\n'
+    '\t\t\t\tdocument.addEventListener("visibilitychange", onVisibilityChange);\n'
+    '\t\t\t\treturn () => {\n'
+    '\t\t\t\t\tmo?.disconnect();\n'
+    '\t\t\t\t\tif (timer !== void 0) clearInterval(timer);\n'
+    '\t\t\t\t\tdocument.removeEventListener("visibilitychange", onVisibilityChange);\n'
+    '\t\t\t\t};\n'
+    '\t\t\t}, [isBlank, activeInlineHost, onResize]);\n'
+    '\t\t\tif (!rendered) return null;\n'
+    '\t\t\tif (activeInlineHost !== null) {\n'
+    '\t\t\t\treturn (0, react_dom.createPortal)(/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {\n'
+    '\t\t\t\t\tclassName: sidebar_module_css_default.dockFallback,\n'
+    '\t\t\t\t\t"data-dsh-dock-fallback": true,\n'
+    '\t\t\t\t\t"data-dsh-dock-fallback-inline": "true",\n'
+    '\t\t\t\t\tchildren: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BottomDockToggle, { store })\n'
+    '\t\t\t\t}), activeInlineHost);\n'
+    '\t\t\t}\n'
+    '\t\t\treturn (0, react_dom.createPortal)(/* @__PURE__ */ (0, react_jsx_runtime.jsx)("span", {\n'
+    '\t\t\t\tclassName: sidebar_module_css_default.dockFallback,\n'
+    '\t\t\t\t"data-dsh-dock-fallback": true,\n'
+    '\t\t\t\tstyle: {\n'
+    '\t\t\t\t\ttop: pos.top,\n'
+    '\t\t\t\t\tleft: pos.left\n'
+    '\t\t\t\t},\n'
+    '\t\t\t\tchildren: /* @__PURE__ */ (0, react_jsx_runtime.jsx)(BottomDockToggle, { store })\n'
+    '\t\t\t}), document.body);\n'
+    '\t\t}'
+)
+
 _BS_BOTTOM_TOGGLE_REQUIRED_SNIPPETS = (
     'id: "dsh-better-sidebar:bottom-toggle",\n\t\t\t\torder: 990,',
     '"data-dsh-sora-icon": "panel-bottom-outline"',
     'd: "M1.5 10.5H14.5"',
+    '"data-dsh-dock-fallback-inline": "true"',
 )
 
 
@@ -6032,6 +6156,10 @@ def patch_better_sidebar_bottom_toggle(pkg_dir: Path) -> dict[str, bool]:
          strictly homologous 16×16 SVG matching `IconPanelLeftOutlineRegular`
          (identical `viewBox`, outer 13×13 rounded frame, `strokeWidth="1"`, and
          symmetric `y = 10.5` bottom pane divider).
+      3. Mount blank-session `DockFallback` inline inside
+         `header.wSkVaW_headerBlank .wSkVaW_titleRow` (when present) so the
+         bottom-bar toggle rides AppFrame's native `grid-template-columns`
+         transition with 0ms lag instead of waiting on a 500ms `setInterval` poll.
 
     Idempotent with strict `count == 1` marker & required_snippets integrity checks.
     Callers on `minimal` presets without `dsh-better-sidebar` skip invoking this helper.
@@ -6045,6 +6173,7 @@ def patch_better_sidebar_bottom_toggle(pkg_dir: Path) -> dict[str, bool]:
     replacements = [
         ("registerBottomToggle order 990", _BS_BOTTOM_TOGGLE_ANCHOR, _BS_BOTTOM_TOGGLE_REPLACEMENT),
         ("IconPanelBottomOutline16 symmetric 16x16 SVG", _BS_BOTTOM_ICON_ANCHOR, _BS_BOTTOM_ICON_REPLACEMENT),
+        ("DockFallback inline blank-header portal (0ms rightbar sync)", _BS_DOCK_FALLBACK_ANCHOR, _BS_DOCK_FALLBACK_REPLACEMENT),
     ]
 
     client_patched = _apply_strict_marker_patch(

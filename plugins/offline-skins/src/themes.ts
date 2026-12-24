@@ -709,18 +709,48 @@ html[data-dsh-theme] header.wSkVaW_header .wSkVaW_viewsMoreActive {
 }
 
 html[data-dsh-theme] header.wSkVaW_header .wSkVaW_headerUtilities button,
-html[data-dsh-theme] header.wSkVaW_header .wSkVaW_headerCorner button {
+html[data-dsh-theme] header.wSkVaW_header .wSkVaW_headerCorner button,
+html[data-dsh-theme] header.wSkVaW_header [data-dsh-dock-fallback-inline="true"] button {
   color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary));
 }
 
 html[data-dsh-theme] header.wSkVaW_header .wSkVaW_headerUtilities button:hover:not(:disabled),
-html[data-dsh-theme] header.wSkVaW_header .wSkVaW_headerCorner button:hover:not(:disabled) {
+html[data-dsh-theme] header.wSkVaW_header .wSkVaW_headerCorner button:hover:not(:disabled),
+html[data-dsh-theme] header.wSkVaW_header [data-dsh-dock-fallback-inline="true"] button:hover:not(:disabled) {
   color: var(--dsh-fg, var(--dsw-alias-label-primary));
 }
 
 html[data-dsh-theme] header[data-window-drag][class*="headerBlank"] {
   border-bottom: none;
   background: transparent;
+  align-content: start;
+}
+
+/* Inline DockFallback inside blank Hero header: rides AppFrame's native grid transition at 0ms lag */
+html[data-dsh-theme] header.wSkVaW_headerBlank .wSkVaW_titleRow > [data-dsh-dock-fallback-inline="true"] {
+  position: static;
+  z-index: auto;
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  order: 1;
+  flex: none;
+  --app-region: no-drag;
+  -webkit-app-region: no-drag;
+  transition: transform var(--ds-transition-duration-slow, 300ms) var(--ds-ease-in-out, cubic-bezier(0.4, 0, 0.2, 1));
+}
+
+html[data-dsh-theme] header.wSkVaW_headerBlank .wSkVaW_titleRow:has(> [data-dsh-dock-fallback-inline="true"]) > .wSkVaW_headerCorner {
+  margin-left: 8px;
+  order: 2;
+}
+
+html[data-dsh-theme] .pI_x6G_frame:has([data-sidebar-right-panel="overlay"][data-sidebar-right-open]) header.wSkVaW_headerBlank .wSkVaW_titleRow > [data-dsh-dock-fallback-inline="true"] {
+  transform: translateX(calc(-1 * min(360px, 100vw) + 12px));
+}
+
+html[data-motion="off"] header.wSkVaW_headerBlank .wSkVaW_titleRow > [data-dsh-dock-fallback-inline="true"] {
+  transition: none !important;
 }
 
 /* Sidebar Option A1 + A4 + A11 + B1 + B6: soft solid hairline, borderless 2x2 capsules, clean MoreMenu */

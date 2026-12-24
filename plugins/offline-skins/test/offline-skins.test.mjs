@@ -414,6 +414,8 @@ describe('10 WCAG builtin pure-CSS themes & OKLab 9-token derivation', () => {
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] [data-dockkit-strip]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] [data-dockkit-strip]'))
     assert.ok(MINIMAL_SHELL_CSS.includes('height: 38px;'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('data-dsh-dock-fallback-inline="true"'))
+    assert.ok(MINIMAL_SHELL_CSS.includes('align-content: start;'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-win-titlebar="true"] header.wSkVaW_headerBlank'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"] .hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_logoRow'))
     assert.ok(MINIMAL_SHELL_CSS.includes('html[data-sora-mac-titlebar="true"]:not([data-fullscreen]) .hHd-Xa_root.hHd-Xa_collapsed'))

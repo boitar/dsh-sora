@@ -2719,9 +2719,18 @@ async function run() {
             bs_pkg = root / "dsh-better-sidebar"
             (bs_pkg / "lib").mkdir(parents=True)
             bs_stub = (
+                "const react = { useState() { return [null, () => {}]; }, useCallback(fn) { return fn; }, useEffect() {}, useSyncExternalStore() { return {}; } };\n"
+                "const react_dom = { createPortal(c) { return c; } };\n"
                 "const react_jsx_runtime = { jsx() {}, jsxs() {} };\n"
+                "const sidebar_module_css_default = { dockFallback: 'df' };\n"
+                "const REALIGN_MS = 500;\n"
+                "function useSessionPhase() {}\n"
+                "function useRightPanelOpen() { return false; }\n"
+                "function measure() { return { top: 8, left: 8 }; }\n"
+                "function headerEntryPresent() { return false; }\n"
                 "const _deepseek_ai_dsh_client_ui_primitives = { IconPanelLeftOutlineRegular() {} };\n"
                 "function BottomDockToggle() {}\n"
+                f"{bc._BS_DOCK_FALLBACK_ANCHOR}\n"
                 f"{bc._BS_BOTTOM_ICON_ANCHOR}\n"
                 f"{bc._BS_BOTTOM_TOGGLE_ANCHOR}\n"
             )
@@ -2744,6 +2753,7 @@ async function run() {
             self.assertNotIn("rotate(-90deg)", patched_bs)
             self.assertIn('d: "M1.5 10.5H14.5"', patched_bs)
             self.assertIn('"data-dsh-sora-icon": "panel-bottom-outline"', patched_bs)
+            self.assertIn('"data-dsh-dock-fallback-inline": "true"', patched_bs)
 
             # Contract 3: duplicate marker fails loud
             (bs_pkg / "lib" / "client.js").write_text(
