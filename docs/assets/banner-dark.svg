@@ -1,0 +1,209 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 360" width="1280" height="360" role="img" aria-label="DSH Sora — 轻量原生系统 WebView 桌面端">
+  <defs>
+    <clipPath id="sora-dark-frame">
+      <rect x="0.5" y="0.5" width="1279" height="359" rx="16"/>
+    </clipPath>
+    <clipPath id="sora-dark-win">
+      <rect x="676" y="42" width="548" height="276" rx="12"/>
+    </clipPath>
+    <pattern id="sora-dark-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#F4F4F5" stroke-width="1" stroke-opacity="0.036"/>
+    </pattern>
+    <radialGradient id="sora-dark-grid-fade" cx="68%" cy="48%" r="62%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="1"/>
+      <stop offset="72%" stop-color="#FFFFFF" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="sora-dark-grid-mask">
+      <rect width="1280" height="360" fill="url(#sora-dark-grid-fade)"/>
+    </mask>
+    <filter id="sora-dark-shadow" x="-6%" y="-6%" width="112%" height="118%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#sora-dark-frame)">
+    <!-- Graphite Dark Base -->
+    <rect width="1280" height="360" fill="#141417"/>
+    <!-- Subtle Architectural Grid -->
+    <rect width="1280" height="360" fill="url(#sora-dark-grid)" mask="url(#sora-dark-grid-mask)"/>
+    <!-- Subtle top hairline highlight -->
+    <line x1="16" y1="1.5" x2="1264" y2="1.5" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1"/>
+
+    <!-- LEFT COLUMN: Brand Mark, Typography & Metadata Pills -->
+    <g id="brand-left-dark">
+      <!-- Minimalist Geometric >_ Mark -->
+      <rect x="64" y="64" width="42" height="42" rx="10" fill="#1F1F24" stroke="#32323A" stroke-width="1"/>
+      <path d="M 76.5 78.5 L 83.5 85 L 76.5 91.5" fill="none" stroke="#F4F4F5" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <line x1="87.5" y1="91.5" x2="95.5" y2="91.5" stroke="#F4F4F5" stroke-width="2.4" stroke-linecap="round"/>
+      <circle cx="96.5" cy="76.5" r="2.3" fill="#7EA6FF"/>
+
+      <!-- Eyebrow Label -->
+      <text x="120" y="82" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="500" letter-spacing="1.4" fill="#8E8E98">OPEN-SOURCE DESKTOP SHELL</text>
+      <text x="120" y="99" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12" font-weight="400" fill="#6E6E77">DeepSeek Harness · System WebView</text>
+
+      <!-- Main Title + Seal -->
+      <text x="64" y="166" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', system-ui, sans-serif" font-size="48" font-weight="600" letter-spacing="-1.2" fill="#F4F4F5">DSH Sora</text>
+
+      <!-- Minimalist Stamp "空" -->
+      <rect x="282" y="133" width="32" height="32" rx="7" fill="#1D2440" stroke="#344678" stroke-width="1"/>
+      <text x="298" y="154.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="15.5" font-weight="500" fill="#7EA6FF">空</text>
+
+      <!-- Subtitle -->
+      <text x="64" y="208" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif" font-size="18" font-weight="500" fill="#D4D4D8">轻量原生系统 WebView 桌面端 · 专为本地 AI 编程工作流打造</text>
+      <text x="64" y="236" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif" font-size="13.5" font-weight="400" fill="#8E8E98">纯 Go 零 Electron 架构 · 内置 Node 24 运行时 · 零遥测离线可用</text>
+
+      <!-- 3 Minimalist Hairline Pills -->
+      <!-- Pill 1 -->
+      <rect x="64" y="268" width="144" height="30" rx="15" fill="#1B1B1F" stroke="#2C2C33" stroke-width="1"/>
+      <circle cx="80" cy="283" r="3" fill="#7EA6FF"/>
+      <text x="91" y="287.5" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="500" fill="#D4D4D8">macOS · Windows</text>
+
+      <!-- Pill 2 -->
+      <rect x="218" y="268" width="114" height="30" rx="15" fill="#1B1B1F" stroke="#2C2C33" stroke-width="1"/>
+      <text x="275" y="287.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" font-weight="500" fill="#D4D4D8">原生 WebView</text>
+
+      <!-- Pill 3 -->
+      <rect x="342" y="268" width="152" height="30" rx="15" fill="#1B1B1F" stroke="#2C2C33" stroke-width="1"/>
+      <text x="418" y="287.5" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', system-ui, sans-serif" font-size="12.5" font-weight="500" fill="#D4D4D8">低内存 · 零 Electron</text>
+    </g>
+
+    <!-- RIGHT COLUMN: Minimalist Line-Art 3-Column Workspace Silhouette -->
+    <g id="workspace-preview-dark" filter="url(#sora-dark-shadow)">
+      <rect x="676" y="42" width="548" height="276" rx="12" fill="#18181C" stroke="#2C2C33" stroke-width="1"/>
+
+      <g clip-path="url(#sora-dark-win)">
+        <!-- Left Sidebar Surface -->
+        <rect x="676" y="42" width="140" height="276" fill="#111114"/>
+        <line x1="816" y1="42" x2="816" y2="318" stroke="#26262C" stroke-width="1"/>
+
+        <!-- Right Drawer Surface -->
+        <rect x="1116" y="76" width="108" height="242" fill="#141418"/>
+        <line x1="1116" y1="76" x2="1116" y2="318" stroke="#26262C" stroke-width="1"/>
+
+        <!-- Window Topbar -->
+        <rect x="816" y="42" width="408" height="34" fill="#18181C"/>
+        <line x1="816" y1="76" x2="1224" y2="76" stroke="#26262C" stroke-width="1"/>
+
+        <!-- Subtle Window Controls (Neutral Dots) -->
+        <circle cx="694" cy="59" r="3.5" fill="#35353D"/>
+        <circle cx="706" cy="59" r="3.5" fill="#35353D"/>
+        <circle cx="718" cy="59" r="3.5" fill="#35353D"/>
+
+        <!-- Topbar Session Title + Active Tab Hairline -->
+        <rect x="832" y="54" width="84" height="7" rx="3.5" fill="#ECECEE" fill-opacity="0.82"/>
+        <rect x="928" y="55" width="38" height="5" rx="2.5" fill="#3D3D46"/>
+        <rect x="974" y="55" width="30" height="5" rx="2.5" fill="#2D2D35"/>
+        <line x1="832" y1="75" x2="878" y2="75" stroke="#ECECEE" stroke-width="1.5"/>
+
+        <!-- Topbar Right Minimal Controls -->
+        <rect x="1174" y="53" width="14" height="12" rx="3" fill="none" stroke="#45454F" stroke-width="1"/>
+        <rect x="1194" y="53" width="14" height="12" rx="3" fill="none" stroke="#45454F" stroke-width="1"/>
+        <line x1="1203" y1="53" x2="1203" y2="65" stroke="#45454F" stroke-width="1"/>
+
+        <!-- Sidebar: New Session Button -->
+        <rect x="690" y="76" width="112" height="24" rx="7" fill="#1C1C21" stroke="#303038" stroke-width="1"/>
+        <line x1="702" y1="88" x2="708" y2="88" stroke="#A5A5AD" stroke-width="1.3" stroke-linecap="round"/>
+        <line x1="705" y1="85" x2="705" y2="91" stroke="#A5A5AD" stroke-width="1.3" stroke-linecap="round"/>
+        <rect x="715" y="85.5" width="46" height="5" rx="2.5" fill="#C4C4CC" fill-opacity="0.72"/>
+
+        <!-- Sidebar: 2x1 Mini Nav Capsules -->
+        <rect x="690" y="108" width="53" height="18" rx="5" fill="#1B1B20"/>
+        <rect x="749" y="108" width="53" height="18" rx="5" fill="#1B1B20"/>
+        <rect x="701" y="115" width="30" height="4" rx="2" fill="#63636D"/>
+        <rect x="760" y="115" width="30" height="4" rx="2" fill="#63636D"/>
+
+        <!-- Sidebar: Task Status Stream -->
+        <!-- Group Label: Active -->
+        <rect x="692" y="138" width="32" height="4" rx="2" fill="#52525B"/>
+        <!-- Active Selected Row -->
+        <rect x="688" y="148" width="116" height="26" rx="6" fill="#1D2440"/>
+        <rect x="691" y="154" width="2.5" height="14" rx="1.25" fill="#7EA6FF"/>
+        <circle cx="702" cy="161" r="2.5" fill="#7EA6FF"/>
+        <rect x="710" y="158.5" width="66" height="5" rx="2.5" fill="#ECECEE" fill-opacity="0.88"/>
+        <!-- Running Row -->
+        <circle cx="702" cy="187" r="2.5" fill="#6FCA93"/>
+        <rect x="710" y="184.5" width="76" height="5" rx="2.5" fill="#8E8E98" fill-opacity="0.65"/>
+        <!-- Normal Row -->
+        <circle cx="702" cy="208" r="2.5" fill="#45454F"/>
+        <rect x="710" y="205.5" width="58" height="5" rx="2.5" fill="#6E6E77" fill-opacity="0.65"/>
+
+        <!-- Group Label: Settled -->
+        <rect x="692" y="232" width="38" height="4" rx="2" fill="#45454F"/>
+        <circle cx="702" cy="248" r="2.5" fill="#383840"/>
+        <rect x="710" y="245.5" width="70" height="5" rx="2.5" fill="#5E5E67" fill-opacity="0.7"/>
+        <circle cx="702" cy="268" r="2.5" fill="#383840"/>
+        <rect x="710" y="265.5" width="54" height="5" rx="2.5" fill="#52525B" fill-opacity="0.6"/>
+        <circle cx="702" cy="288" r="2.5" fill="#383840"/>
+        <rect x="710" y="285.5" width="64" height="5" rx="2.5" fill="#45454F" fill-opacity="0.6"/>
+
+        <!-- CENTER COLUMN: Conversation Stream + Composer with Effort Ruler -->
+        <!-- User Bubble -->
+        <rect x="944" y="92" width="148" height="28" rx="9" fill="#222228" stroke="#303038" stroke-width="1"/>
+        <rect x="958" y="103.5" width="118" height="5" rx="2.5" fill="#D4D4D8" fill-opacity="0.78"/>
+
+        <!-- Assistant Reply Block -->
+        <circle cx="842" cy="140" r="6" fill="#1D2440" stroke="#344678" stroke-width="1"/>
+        <circle cx="842" cy="140" r="2" fill="#7EA6FF"/>
+        <rect x="856" y="137.5" width="186" height="5" rx="2.5" fill="#D4D4D8" fill-opacity="0.8"/>
+        <rect x="856" y="149.5" width="144" height="4.5" rx="2.25" fill="#71717A" fill-opacity="0.72"/>
+
+        <!-- Minimal Code Card -->
+        <rect x="856" y="164" width="234" height="48" rx="7" fill="#121215" stroke="#28282F" stroke-width="1"/>
+        <rect x="866" y="174" width="48" height="4" rx="2" fill="#7EA6FF" fill-opacity="0.85"/>
+        <rect x="920" y="174" width="84" height="4" rx="2" fill="#71717A" fill-opacity="0.65"/>
+        <rect x="876" y="186" width="128" height="4" rx="2" fill="#A1A1AA" fill-opacity="0.58"/>
+        <rect x="876" y="198" width="92" height="4" rx="2" fill="#6E6E77" fill-opacity="0.62"/>
+
+        <!-- Composer Card (Centered, Crisp 1px Border) -->
+        <rect x="836" y="232" width="260" height="72" rx="11" fill="#1E1E23" stroke="#34343D" stroke-width="1"/>
+        <!-- Draft Line -->
+        <rect x="850" y="246" width="146" height="5" rx="2.5" fill="#8E8E98" fill-opacity="0.7"/>
+        <rect x="850" y="258" width="94" height="4.5" rx="2.25" fill="#52525B"/>
+
+        <!-- Composer Footer: Unified Model + Thinking Effort Ruler Capsule -->
+        <!-- Effort Ruler Capsule -->
+        <rect x="848" y="274" width="104" height="20" rx="6" fill="#16161A" stroke="#2D2D35" stroke-width="1"/>
+        <rect x="856" y="281.5" width="32" height="4.5" rx="2.25" fill="#A1A1AA" fill-opacity="0.8"/>
+        <!-- 4-step Effort Ruler Ticks -->
+        <rect x="896" y="280" width="9" height="8" rx="2" fill="#2E2E36"/>
+        <rect x="907" y="280" width="9" height="8" rx="2" fill="#2E2E36"/>
+        <rect x="918" y="280" width="9" height="8" rx="2" fill="#7EA6FF"/>
+        <rect x="929" y="280" width="9" height="8" rx="2" fill="#2E2E36"/>
+
+        <!-- Permission / Stash Mini Pill -->
+        <rect x="958" y="274" width="54" height="20" rx="6" fill="#16161A" stroke="#2D2D35" stroke-width="1"/>
+        <circle cx="968" cy="284" r="2.2" fill="#6FCA93"/>
+        <rect x="975" y="282" width="28" height="4" rx="2" fill="#8E8E98" fill-opacity="0.7"/>
+
+        <!-- Send Button (Luminous Ice-Cobalt Accent) -->
+        <circle cx="1078" cy="284" r="10.5" fill="#7EA6FF"/>
+        <path d="M 1078 288.2 L 1078 279.8 M 1074.8 283 L 1078 279.8 L 1081.2 283" fill="none" stroke="#0C1022" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+        <!-- RIGHT DRAWER: Prompt Stash / Context Cards -->
+        <rect x="1128" y="90" width="46" height="5" rx="2.5" fill="#71717A" fill-opacity="0.85"/>
+        <circle cx="1206" cy="92.5" r="3" fill="#2D2D35"/>
+
+        <!-- Stash Card 1 -->
+        <rect x="1128" y="106" width="84" height="56" rx="7" fill="#1B1B20" stroke="#2C2C33" stroke-width="1"/>
+        <rect x="1137" y="116" width="48" height="4.5" rx="2.25" fill="#B4B4BC" fill-opacity="0.72"/>
+        <rect x="1137" y="127" width="64" height="4" rx="2" fill="#5E5E67"/>
+        <rect x="1137" y="136" width="52" height="4" rx="2" fill="#45454F"/>
+        <rect x="1137" y="148" width="26" height="6" rx="3" fill="#1D2440"/>
+
+        <!-- Stash Card 2 -->
+        <rect x="1128" y="172" width="84" height="52" rx="7" fill="#1B1B20" stroke="#2C2C33" stroke-width="1"/>
+        <rect x="1137" y="182" width="42" height="4.5" rx="2.25" fill="#9E9EA8" fill-opacity="0.65"/>
+        <rect x="1137" y="193" width="62" height="4" rx="2" fill="#52525B"/>
+        <rect x="1137" y="202" width="46" height="4" rx="2" fill="#3E3E47"/>
+
+        <!-- Subtle Bottom Drawer Line -->
+        <rect x="1128" y="236" width="84" height="32" rx="7" fill="none" stroke="#2C2C33" stroke-width="1" stroke-dasharray="3 3"/>
+        <rect x="1146" y="250" width="48" height="4" rx="2" fill="#3E3E47"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Crisp 1px Outer Border -->
+  <rect x="0.5" y="0.5" width="1279" height="359" rx="16" fill="none" stroke="#27272A" stroke-width="1"/>
+</svg>
