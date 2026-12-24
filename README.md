@@ -1,6 +1,13 @@
-# DSH Sora (`v0.2.7`)
+# DSH Sora (`v0.2.8`)
 
 A lightweight, pure-Go (`CGO_ENABLED=0`), zero-telemetry open-source desktop shell for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (`dsh-v0.2.2-rc.5`), powered by [egoist/mygo](https://github.com/egoist/mygo) system WebView (`WKWebView` on macOS, `WebView2` on Windows) and an embedded Node 24 runtime.
+
+## Changes in v0.2.8
+
+- **Visual Unification & Calmer Sidebar Hierarchy (`@dsh-sora/dsh-offline-skins` & Built-in Plugins)**: Unifies surface tokens, semantic colors, radii, typography, and interactive controls across all built-in plugins and themes, delivering a calmer, higher-focus sidebar and cohesive hover/active states.
+- **Cross-Platform Titlebar & Rightbar Geometry Alignment**: Aligns Windows and macOS frameless titlebar and `76px` rightbar divider geometry with clean platform-aware styling (without injecting `html[data-platform]`), eliminating header misalignment across platforms.
+- **Hero Bottom-Bar Toggle Animation Sync**: Synchronizes the Hero view bottom-bar toggle inline with the rightbar collapse/expand animation for jitter-free layout transitions.
+- **Release `v0.2.8` Metadata & Packaging Hygiene**: Upgrades all 7 built-in `@dsh-sora/*` plugins, `@dsh-sora/dsh-deployment-bundle` default version, bilingual About page copy, and macOS `Info.plist` (`0.2.8` / `CFBundleVersion = 20800`) while keeping upstream `dsh-v0.2.2-rc.5`, `Node 24.24.0`, and `dsh-auto-approve 0.8.0` locks untouched.
 
 ## Changes in v0.2.7
 
