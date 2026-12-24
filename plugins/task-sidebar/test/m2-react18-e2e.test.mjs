@@ -262,16 +262,29 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
   <meta charset="utf-8" />
   <link rel="stylesheet" href="/assets/${vendorCssName}" />
   <link rel="stylesheet" href="/assets/${indexCssName}" />
-  <style id="dsh-sora-offline-themes-bundle">${allThemesCss}</style>
-  <style>
+  <style id="dsh-upstream-conversation-header-base">
     html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
     .m2-conv-shell { display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; background: var(--dsw-alias-bg-base, #fff); }
-    .m2-conv-header { height: 48px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); }
+    .wSkVaW_header { box-sizing: border-box; border-bottom: .5px solid var(--dsw-alias-border-l3, rgba(128,128,128,0.18)); flex: none; grid-template-columns: auto minmax(0,1fr); min-height: 76px; padding: 10px 28px 0 20px; display: grid; }
+    .wSkVaW_header:where(:not(:has(.wSkVaW_tabs))) { min-height: 0; padding-bottom: 10px; }
+    .wSkVaW_headerBlank { border-bottom: none; min-height: 0; padding-bottom: 0; }
+    .wSkVaW_headerLeading { flex: none; grid-area: 1/1; align-items: center; gap: 8px; display: flex; }
+    .wSkVaW_titleRow { min-height: 30px; grid-column: 2; align-items: center; gap: 0; padding-inline-start: max(0px, calc(var(--dsh-frame-leading-clearance,0px) - 20px)); display: flex; min-width: 0; }
+    .wSkVaW_titleCluster { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; }
+    .wSkVaW_crumbCurrent { color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 20px; padding: 4px 8px; font-weight: 500; }
+    .wSkVaW_headerUtilities { flex: none; align-items: center; gap: 8px; margin-left: 20px; display: flex; }
+    .wSkVaW_headerUtilities:empty { display: none; }
+    .wSkVaW_headerCorner { flex: none; align-items: center; margin-left: 8px; margin-right: -16px; display: flex; }
+    .wSkVaW_headerCorner:empty { display: none; }
+    .wSkVaW_tabs { z-index: 1; box-sizing: border-box; flex-wrap: wrap; grid-column: 1/-1; align-items: flex-start; gap: 16px 20px; width: 100%; min-width: 0; margin-top: 10px; padding-left: 8px; display: flex; position: relative; }
+    .wSkVaW_viewTabs { flex-wrap: wrap; gap: 32px; min-width: 0; min-height: 25px; display: flex; }
+    .wSkVaW_tab { --dsh-tab-hit-inline: 10px; box-sizing: border-box; min-height: 35px; margin: -10px calc(-1 * var(--dsh-tab-hit-inline)) 0; padding: 10px var(--dsh-tab-hit-inline) 9px; color: var(--dsw-alias-label-tertiary); cursor: pointer; background: 0 0; border: none; font-size: 13px; font-weight: 500; line-height: 16px; position: relative; }
     .m2-conv-body { flex: 1 1 auto; min-height: 0; padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
     .m2-code-block { padding: 12px; border-radius: 8px; background: var(--dsw-alias-bg-layer-1, #f4f4f5); border: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.2)); display: flex; align-items: center; justify-content: space-between; }
     .m2-composer { flex-shrink: 0; padding: 12px 16px; border-top: 1px solid var(--dsw-alias-border-l2, rgba(128,128,128,0.18)); display: flex; align-items: center; gap: 8px; }
     .m2-composer-input { flex: 1 1 auto; min-width: 0; height: 34px; padding: 0 10px; border: 1px solid rgba(128,128,128,0.28); border-radius: 8px; }
   </style>
+  <style id="dsh-sora-offline-themes-bundle">${allThemesCss}</style>
   <script>
     // Intercept real dsh-web-frontend staticModules without starting full WebSocket boot
     window.__DSH_BOOT__ = { plugins: [] };
@@ -939,29 +952,43 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
                 className: heroBlank ? 'm2-conv-header wSkVaW_header wSkVaW_headerBlank' : 'm2-conv-header wSkVaW_header',
                 'data-window-drag': 'true',
               },
+              React.createElement('div', { className: 'wSkVaW_headerLeading' }),
               React.createElement(
                 'div',
-                { className: 'wSkVaW_headerLeading' },
-                React.createElement('span', null, `Session: ${activeSid}`),
-              ),
-              React.createElement(
-                'div',
-                { style: { display: 'flex', alignItems: 'center', gap: '8px' } },
+                { className: 'wSkVaW_titleRow' },
+                React.createElement(
+                  'div',
+                  { className: 'wSkVaW_titleCluster' },
+                  heroBlank
+                    ? null
+                    : React.createElement('span', { className: 'wSkVaW_crumbCurrent' }, `Session: ${activeSid}`),
+                ),
                 React.createElement(
                   'div',
                   {
                     className: 'wSkVaW_headerUtilities',
                     'data-conversation-header-utilities': '',
-                    style: { display: 'flex', alignItems: 'center', gap: '8px' },
                   },
                   renderSlot('conversation.session.header.utilities', { hideChrome: heroBlank }),
                 ),
                 React.createElement(
                   'div',
-                  { className: 'wSkVaW_headerCorner', 'data-conversation-header-corner': '', style: { display: 'flex', alignItems: 'center' } },
+                  { className: 'wSkVaW_headerCorner', 'data-conversation-header-corner': '' },
                   renderSlot('conversation.session.header.corner', { hideChrome: heroBlank }),
                 ),
               ),
+              heroBlank
+                ? null
+                : React.createElement(
+                    'div',
+                    { className: 'wSkVaW_tabs' },
+                    React.createElement(
+                      'div',
+                      { className: 'wSkVaW_viewTabs', role: 'tablist' },
+                      React.createElement('button', { type: 'button', role: 'tab', 'aria-selected': 'true', className: 'wSkVaW_tab wSkVaW_tabActive' }, '对话'),
+                      React.createElement('button', { type: 'button', role: 'tab', 'aria-selected': 'false', className: 'wSkVaW_tab' }, '轨迹'),
+                    ),
+                  ),
             ),
             React.createElement(
               'div',
@@ -1837,15 +1864,30 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         root.style.setProperty('--mygo-titlebar-inset-right', '138px')
         root.style.setProperty('--mygo-titlebar-height', '48px')
         const hdr = document.querySelector('header[data-window-drag]')
+        const titleRow = document.querySelector('.wSkVaW_titleRow')
+        const logoRow = document.querySelector('.hHd-Xa_logoRow')
+        const sidebarToggle = logoRow?.querySelector('[data-sidebar-toggle]')
         const btn = document.querySelector('[data-header-panel="artifact"]')
+        const panelBtns = [...document.querySelectorAll('[data-header-panel]')]
         const panels = document.querySelector('.dsh-hdr-panels')
         const corner = document.querySelector('.wSkVaW_headerCorner')
         const cornerAfterCs = getComputedStyle(corner, '::after')
         const panelsAfterCs = getComputedStyle(panels, '::after')
+        const cy = (el) => {
+          const r = el.getBoundingClientRect()
+          return Number(((r.top + r.bottom) / 2).toFixed(2))
+        }
         return {
           hasDataPlatform: root.hasAttribute('data-platform'),
           hdrPadRight: getComputedStyle(hdr).paddingRight,
           hdrRegion: getComputedStyle(hdr).getPropertyValue('--app-region').trim(),
+          hdrBottom: Number(hdr.getBoundingClientRect().bottom.toFixed(2)),
+          titleRowCenterY: cy(titleRow),
+          logoRowHeight: Number(logoRow.getBoundingClientRect().height.toFixed(2)),
+          logoRowCenterY: cy(logoRow),
+          sidebarToggleTop: Number(sidebarToggle.getBoundingClientRect().top.toFixed(2)),
+          sidebarToggleCenterY: cy(sidebarToggle),
+          panelBtnCenterYs: panelBtns.map(cy),
           btnRegion: getComputedStyle(btn).getPropertyValue('--app-region').trim(),
           cornerAfterContent: cornerAfterCs.content,
           cornerAfterWidth: cornerAfterCs.width,
@@ -1857,10 +1899,34 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.equal(winCollapsedCheck.hdrPadRight, '154px', 'Windows collapsed rightbar header must clear 138px + 16px')
       assert.equal(winCollapsedCheck.hdrRegion, 'drag')
       assert.equal(winCollapsedCheck.btnRegion, 'no-drag')
+      assert.ok(Math.abs(winCollapsedCheck.hdrBottom - 76) <= 1, `Windows header bottom=${winCollapsedCheck.hdrBottom}px must be 76±1px`)
+      assert.ok(Math.abs(winCollapsedCheck.titleRowCenterY - 24) <= 1, `Windows titleRow centerY=${winCollapsedCheck.titleRowCenterY}px must align to 24±1px`)
+      assert.ok(Math.abs(winCollapsedCheck.logoRowHeight - 48) <= 1, `Windows expanded logoRow height=${winCollapsedCheck.logoRowHeight}px must be 48±1px`)
+      assert.ok(Math.abs(winCollapsedCheck.logoRowCenterY - 24) <= 1, `Windows logoRow centerY=${winCollapsedCheck.logoRowCenterY}px must align to 24±1px`)
+      assert.ok(winCollapsedCheck.sidebarToggleTop >= 8, `Windows sidebar toggle top=${winCollapsedCheck.sidebarToggleTop}px must clear 8px top resize strip`)
+      assert.ok(Math.abs(winCollapsedCheck.sidebarToggleCenterY - 24) <= 1, `Windows sidebar toggle centerY=${winCollapsedCheck.sidebarToggleCenterY}px must align to 24±1px`)
+      for (const btnCy of winCollapsedCheck.panelBtnCenterYs) {
+        assert.ok(Math.abs(btnCy - 24) <= 1, `Windows header panel button centerY=${btnCy}px must align to 24±1px`)
+      }
       assert.notEqual(winCollapsedCheck.cornerAfterContent, 'none', 'Windows .wSkVaW_headerCorner::after divider must render when rightbar is collapsed')
       assert.equal(winCollapsedCheck.cornerAfterWidth, '1px')
       assert.equal(winCollapsedCheck.cornerAfterHeight, '16px')
       assert.equal(winCollapsedCheck.panelsAfterContent, 'none', 'legacy .dsh-hdr-panels::after must be removed so divider never sits in the middle')
+
+      // Windows collapsed sidebar toggle clears 8px top resize strip & remains clickable
+      await page.click('.hHd-Xa_logoRow [data-sidebar-toggle]')
+      await page.waitForSelector('.hHd-Xa_root.hHd-Xa_collapsed')
+      const winCollapsedRail = await page.evaluate(() => {
+        const toggleBtn = document.querySelector('.hHd-Xa_root.hHd-Xa_collapsed [data-sidebar-toggle]')
+        return {
+          top: Number(toggleBtn.getBoundingClientRect().top.toFixed(2)),
+          region: getComputedStyle(toggleBtn).getPropertyValue('--app-region').trim(),
+        }
+      })
+      assert.ok(winCollapsedRail.top >= 8, `Windows collapsed rail toggle top=${winCollapsedRail.top}px must clear 8px top resize strip`)
+      assert.equal(winCollapsedRail.region, 'no-drag')
+      await page.click('.hHd-Xa_root.hHd-Xa_collapsed [data-sidebar-toggle]')
+      await page.waitForSelector('.hHd-Xa_root:not(.hHd-Xa_collapsed)')
 
       // Windows blank Hero keeps 48px min-height without hairline; global panel clears top drag bar & right controls
       await page.evaluate(() => window.__REAL_M2__.setHeroBlank(true))
@@ -1896,18 +1962,37 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       await page.evaluate(() => window.__REAL_M2__.selectPanel(null))
       await page.waitForSelector('[data-dsh-sora-header-panels="true"]')
 
-      // Expand rightbar in push mode -> main header does NOT reserve 138px gap, ::after hides, dockkit strip clears 138+8px
-      await page.click('[data-header-panel="artifact"]')
-      await page.waitForSelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"] [data-dockkit-strip]')
+      // Expand rightbar in push mode -> main header does NOT reserve 138px gap, ::after hides, dockkit strip clears 138+8px,
+      // strip height is strictly 38px (centerY 24px), Prompt Stash header aligns bottom to 76px & buttons stay at y >= 48px
+      await page.click('[data-header-panel="prompt-stash"]')
+      await page.waitForSelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"] .dsh-ps-header')
       const winPushCheck = await page.evaluate(() => {
         const hdr = document.querySelector('header[data-window-drag]')
         const corner = document.querySelector('.wSkVaW_headerCorner')
         const strip = document.querySelector('[data-dockkit-strip]')
         const stripTabs = strip?.querySelector('[data-dockkit-strip-tabs]')
+        const tabEl = stripTabs?.querySelector('[role="tab"]') ?? stripTabs?.firstElementChild
+        const psHeader = document.querySelector('.dsh-ps-header')
+        const psBtns = [...(psHeader?.querySelectorAll('button') ?? [])]
+        const cy = (el) => {
+          const r = el.getBoundingClientRect()
+          return Number(((r.top + r.bottom) / 2).toFixed(2))
+        }
         return {
           hdrPadRight: parseFloat(getComputedStyle(hdr).paddingRight),
+          hdrBottom: Number(hdr.getBoundingClientRect().bottom.toFixed(2)),
           afterContent: getComputedStyle(corner, '::after').content,
           stripPadRight: getComputedStyle(strip).paddingRight,
+          stripHeight: Number(strip.getBoundingClientRect().height.toFixed(2)),
+          stripTabCenterY: tabEl ? cy(tabEl) : -1,
+          psHeaderBottom: Number(psHeader.getBoundingClientRect().bottom.toFixed(2)),
+          psButtons: psBtns.map((b) => {
+            const r = b.getBoundingClientRect()
+            return {
+              top: Number(r.top.toFixed(2)),
+              rightDist: Number((window.innerWidth - r.right).toFixed(2)),
+            }
+          }),
           stripRegion: getComputedStyle(strip).getPropertyValue('--app-region').trim(),
           tabsRegion: stripTabs ? getComputedStyle(stripTabs).getPropertyValue('--app-region').trim() : '',
         }
@@ -1915,13 +2000,23 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.ok(winPushCheck.hdrPadRight < 40, `push mode main header must not waste 138px whitespace, got ${winPushCheck.hdrPadRight}px`)
       assert.equal(winPushCheck.afterContent, 'none', '::after divider must hide while rightbar occupies push track')
       assert.equal(winPushCheck.stripPadRight, '146px', 'rightbar dockkit strip must clear 138px + 8px')
+      assert.ok(Math.abs(winPushCheck.stripHeight - 38) <= 1, `Windows dockkit strip height=${winPushCheck.stripHeight}px must be 38±1px`)
+      assert.ok(Math.abs(winPushCheck.stripTabCenterY - 24) <= 1, `Windows dockkit tab centerY=${winPushCheck.stripTabCenterY}px must align to 24±1px`)
+      assert.ok(Math.abs(winPushCheck.psHeaderBottom - 76) <= 1, `Windows rightbar strip+header bottom=${winPushCheck.psHeaderBottom}px must be 76±1px`)
+      assert.ok(Math.abs(winPushCheck.psHeaderBottom - winPushCheck.hdrBottom) <= 1, `Windows rightbar bottom (${winPushCheck.psHeaderBottom}) must align with main header (${winPushCheck.hdrBottom})`)
+      assert.ok(winPushCheck.psButtons.length > 0, 'Windows Prompt Stash header must render action buttons')
+      for (const b of winPushCheck.psButtons) {
+        const invadesCaption = b.top < 48 && b.rightDist < 138
+        assert.equal(invadesCaption, false, `Windows Prompt Stash button (top=${b.top}, rightDist=${b.rightDist}) must not invade MyGoCaption (y<48 && right<138)`)
+        assert.ok(b.top >= 48, `Windows Prompt Stash button top=${b.top}px must stay at y >= 48px`)
+      }
       assert.equal(winPushCheck.stripRegion, 'drag')
       if (winPushCheck.tabsRegion) {
         assert.equal(winPushCheck.tabsRegion, 'no-drag')
       }
 
       // Close rightbar & verify Windows fullscreen resets clearance to 0 / 16px and hides ::after divider
-      await page.click('[data-header-panel="artifact"]')
+      await page.click('[data-header-panel="prompt-stash"]')
       await page.waitForFunction(() => !document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open="true"]'))
       const winFullscreenCheck = await page.evaluate(() => {
         const root = document.documentElement
@@ -2000,14 +2095,16 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           phase: 'ready',
         })
         const allowStore = createSnapshotStore(true)
+        const macSessionSnapStore = createSnapshotStore({ id: 's-mac-1', blank: true, messageCount: 0 })
+        const macConvSnapStore = createSnapshotStore({ phase: 'blank', turnCount: 0 })
         const macBinding = createSnapshotStore({
           key: 's-mac-1',
           ctx: { effect: () => () => {} },
           ready: true,
           props: { sessionId: 's-mac-1' },
           hooks: {
-            session: createSnapshotStore({ id: 's-mac-1', blank: true, messageCount: 0 }),
-            conversation: createSnapshotStore({ phase: 'blank', turnCount: 0 }),
+            session: macSessionSnapStore,
+            conversation: macConvSnapStore,
           },
           keyedHooks: {},
         })
@@ -2015,7 +2112,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
           store: sessionsStore,
           list: sessionsStore,
           retain: (id) => ({ sessionId: id, ready: Promise.resolve(), release() {} }),
-          binding: () => ({ session: createSnapshotStore({ id: 's-mac-1', blank: true, messageCount: 0 }) }),
+          binding: () => ({ session: macSessionSnapStore }),
           scope: (id) => id,
         })
         ctx.reflect.provide('uiSession', {
@@ -2048,19 +2145,79 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
         ctx.plugin(M['@deepseek-ai/dsh-client-ui-entry-customization'])
         ctx.plugin(M['@deepseek-ai/dsh-client-ui-sidebar-right'])
         ctx.plugin(M['dsh-artifact'])
-        slots.inject('main', () =>
-          slots.register({ name: 'main', key: 'conversation', scope: 'session' }, () =>
+        const macHeroBlankStore = createSnapshotStore(true)
+        function MacConversationSurface({ renderSlot }) {
+          const [, setTick] = React.useState(0)
+          React.useEffect(() => macHeroBlankStore.subscribe(() => setTick((n) => n + 1)), [])
+          const heroBlank = macHeroBlankStore.getSnapshot()
+          return React.createElement(
+            'div',
+            { className: 'm2-conv-shell' },
             React.createElement(
-              'div',
-              { className: 'm2-conv-shell' },
-              React.createElement('header', { className: 'wSkVaW_header wSkVaW_headerBlank', 'data-window-drag': 'true' }),
+              'header',
+              {
+                className: heroBlank ? 'wSkVaW_header wSkVaW_headerBlank' : 'wSkVaW_header',
+                'data-window-drag': 'true',
+              },
+              React.createElement('div', { className: 'wSkVaW_headerLeading' }),
+              React.createElement(
+                'div',
+                { className: 'wSkVaW_titleRow' },
+                React.createElement(
+                  'div',
+                  { className: 'wSkVaW_titleCluster' },
+                  heroBlank ? null : React.createElement('span', { className: 'wSkVaW_crumbCurrent' }, 'Mac Session'),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'wSkVaW_headerUtilities', 'data-conversation-header-utilities': '' },
+                  renderSlot('conversation.session.header.utilities', { hideChrome: heroBlank }),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'wSkVaW_headerCorner', 'data-conversation-header-corner': '' },
+                  renderSlot('conversation.session.header.corner', { hideChrome: heroBlank }),
+                ),
+              ),
+              heroBlank
+                ? null
+                : React.createElement(
+                    'div',
+                    { className: 'wSkVaW_tabs' },
+                    React.createElement(
+                      'div',
+                      { className: 'wSkVaW_viewTabs', role: 'tablist' },
+                      React.createElement('button', { type: 'button', role: 'tab', 'aria-selected': 'true', className: 'wSkVaW_tab wSkVaW_tabActive' }, '对话'),
+                      React.createElement('button', { type: 'button', role: 'tab', 'aria-selected': 'false', className: 'wSkVaW_tab' }, '轨迹'),
+                    ),
+                  ),
             ),
+          )
+        }
+        slots.inject('main', () =>
+          slots.register(
+            {
+              name: 'main',
+              key: 'conversation',
+              scope: 'session',
+              children: {
+                'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+                'conversation.session.header.corner': { kind: 'single', scope: 'session' },
+              },
+            },
+            MacConversationSurface,
           ),
         )
+        ctx.plugin(M['@dsh-sora/dsh-prompt-stash'])
         ctx.plugin(M['@dsh-sora/dsh-task-sidebar'])
-        await new Promise((r) => setTimeout(r, 60))
+        await new Promise((r) => setTimeout(r, 80))
         ctx.get('uiRenderer').mount(document.getElementById('root'))
         window.__MAC_CTX__ = ctx
+        window.__MAC_SET_HERO_BLANK__ = (b) => {
+          macSessionSnapStore.set({ id: 's-mac-1', blank: b, messageCount: b ? 0 : 2 })
+          macConvSnapStore.set({ phase: b ? 'blank' : 'active', turnCount: b ? 0 : 1 })
+          macHeroBlankStore.set(b)
+        }
       })
 
       await macPage.waitForSelector('.hHd-Xa_logoRow [data-sidebar-toggle]')
@@ -2122,6 +2279,48 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       assert.equal(macCheck.blankHeaderBorderBottom, '0px')
       assert.equal(macCheck.blankHeaderRegion, 'drag')
 
+      // Switch macOS view to active conversation with tabs + expanded Prompt Stash rightbar ->
+      // verify logoRow, titleRow, panel buttons & dockkit tab all share centerY = 22±1px and 76±1px bottom rule
+      await macPage.evaluate(() => window.__MAC_SET_HERO_BLANK__(false))
+      await macPage.waitForSelector('[data-header-panel="prompt-stash"]')
+      await macPage.click('[data-header-panel="prompt-stash"]')
+      await macPage.waitForSelector('[data-sidebar-right-panel="push"][data-sidebar-right-open="true"] .dsh-ps-header')
+      const macGeometry = await macPage.evaluate(() => {
+        const cy = (el) => {
+          const r = el.getBoundingClientRect()
+          return Number(((r.top + r.bottom) / 2).toFixed(2))
+        }
+        const logoRow = document.querySelector('.hHd-Xa_logoRow')
+        const hdr = document.querySelector('header.wSkVaW_header')
+        const titleRow = document.querySelector('.wSkVaW_titleRow')
+        const panelBtns = [...document.querySelectorAll('[data-header-panel]')]
+        const strip = document.querySelector('[data-dockkit-strip]')
+        const stripTabs = strip?.querySelector('[data-dockkit-strip-tabs]')
+        const tabEl = stripTabs?.querySelector('[role="tab"]') ?? stripTabs?.firstElementChild
+        const psHeader = document.querySelector('.dsh-ps-header')
+        return {
+          logoRowCenterY: cy(logoRow),
+          titleRowCenterY: cy(titleRow),
+          panelBtnCenterYs: panelBtns.map(cy),
+          hdrBottom: Number(hdr.getBoundingClientRect().bottom.toFixed(2)),
+          stripHeight: Number(strip.getBoundingClientRect().height.toFixed(2)),
+          stripTabCenterY: tabEl ? cy(tabEl) : -1,
+          psHeaderBottom: Number(psHeader.getBoundingClientRect().bottom.toFixed(2)),
+        }
+      })
+      assert.ok(Math.abs(macGeometry.logoRowCenterY - 22) <= 1, `macOS logoRow centerY=${macGeometry.logoRowCenterY}px must align to 22±1px`)
+      assert.ok(Math.abs(macGeometry.titleRowCenterY - 22) <= 1, `macOS titleRow centerY=${macGeometry.titleRowCenterY}px must align to 22±1px`)
+      for (const btnCy of macGeometry.panelBtnCenterYs) {
+        assert.ok(Math.abs(btnCy - 22) <= 1, `macOS header panel button centerY=${btnCy}px must align to 22±1px`)
+      }
+      assert.ok(Math.abs(macGeometry.hdrBottom - 76) <= 1, `macOS header bottom=${macGeometry.hdrBottom}px must be 76±1px`)
+      assert.ok(Math.abs(macGeometry.stripHeight - 38) <= 1, `macOS dockkit strip height=${macGeometry.stripHeight}px must be 38±1px`)
+      assert.ok(Math.abs(macGeometry.stripTabCenterY - 22) <= 1, `macOS dockkit tab centerY=${macGeometry.stripTabCenterY}px must align to 22±1px`)
+      assert.ok(Math.abs(macGeometry.psHeaderBottom - 76) <= 1, `macOS rightbar strip+header bottom=${macGeometry.psHeaderBottom}px must be 76±1px`)
+      assert.ok(Math.abs(macGeometry.psHeaderBottom - macGeometry.hdrBottom) <= 1, `macOS rightbar bottom (${macGeometry.psHeaderBottom}) must align with main header (${macGeometry.hdrBottom})`)
+      await macPage.click('[data-header-panel="prompt-stash"]')
+      await macPage.waitForFunction(() => !document.querySelector('[data-sidebar-right-panel][data-sidebar-right-open="true"]'))
+
       // Collapse sidebar in macOS non-Electron mode -> 56px narrow rail clears traffic lights (>= 44px top)
       // and automatically restores standard padding in native fullscreen
       await macPage.click('.hHd-Xa_logoRow [data-sidebar-toggle]')
@@ -2167,9 +2366,11 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       await macPage.waitForSelector('.pI_x6G_leadingSeat')
       const macLeadingCheck = await macPage.evaluate(() => {
         const seat = document.querySelector('.pI_x6G_leadingSeat')
+        const seatRect = seat.getBoundingClientRect()
         const normal = {
           left: getComputedStyle(seat).left,
           top: getComputedStyle(seat).top,
+          centerY: Number(((seatRect.top + seatRect.bottom) / 2).toFixed(2)),
           region: getComputedStyle(seat).getPropertyValue('--app-region').trim(),
         }
         document.documentElement.toggleAttribute('data-fullscreen', true)
@@ -2182,6 +2383,7 @@ describe('Milestone 2 Real Upstream Runtime + React 18 + Playwright Chromium E2E
       })
       assert.equal(macLeadingCheck.normal.left, '90px', 'macOS drawer .pI_x6G_leadingSeat must clear traffic lights (78px + 12px)')
       assert.equal(macLeadingCheck.normal.top, '8px', 'macOS .pI_x6G_leadingSeat must center vertically in 44px strip')
+      assert.ok(Math.abs(macLeadingCheck.normal.centerY - 22) <= 1, `macOS .pI_x6G_leadingSeat centerY=${macLeadingCheck.normal.centerY}px must align to 22±1px`)
       assert.equal(macLeadingCheck.normal.region, 'no-drag')
       assert.equal(macLeadingCheck.fullscreen.left, '12px', 'macOS fullscreen .pI_x6G_leadingSeat must flush back to 12px')
       await macPage.close()

@@ -623,25 +623,56 @@ html[data-motion="off"] *::after {
   scroll-behavior: auto !important;
 }
 
-/* Header bar (Option A7 + B4: align title centerline to sidebar brand row; restrain accent to send/selection/focus) */
+/* Header bar (Option A7 + B4: platform-aware centerline alignment + 76px total with tabs; restrain accent to send/selection/focus) */
 html[data-dsh-theme] header[data-window-drag]:not([class*="headerBlank"]) {
   border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1));
   background: var(--dsh-bg, var(--dsw-alias-bg-base));
 }
 
-html[data-dsh-theme] header.wSkVaW_header:not(.wSkVaW_headerBlank):has(.wSkVaW_tabs) {
+/* Non-titlebar browser mode: align titleRow with 60px sidebar logoRow (y: 6..66, centerY 36px); 20+30+0+25+1 = 76px */
+html[data-dsh-theme]:not([data-sora-win-titlebar="true"]):not([data-sora-mac-titlebar="true"]) header.wSkVaW_header:not(.wSkVaW_headerBlank):has(.wSkVaW_tabs) {
   min-height: 76px;
-  padding-top: 21px;
+  padding-top: 20px;
+}
+
+html[data-dsh-theme]:not([data-sora-win-titlebar="true"]):not([data-sora-mac-titlebar="true"]) header.wSkVaW_header .wSkVaW_tabs {
+  margin-top: 0;
+  min-height: 25px;
+}
+
+/* Windows hidden title bar: padding-top 9px (> 8px top resize strip) -> titleRow centerY = 9+15 = 24px flush with native controls; 9+30+11+25+1 = 76px */
+html[data-dsh-theme][data-sora-win-titlebar="true"] header.wSkVaW_header {
+  padding-top: 9px;
+}
+
+html[data-dsh-theme][data-sora-win-titlebar="true"] header.wSkVaW_header:not(.wSkVaW_headerBlank):has(.wSkVaW_tabs) {
+  min-height: 76px;
+  padding-top: 9px;
+}
+
+html[data-dsh-theme][data-sora-win-titlebar="true"] header.wSkVaW_header .wSkVaW_tabs {
+  margin-top: 11px;
+  min-height: 25px;
+}
+
+/* macOS hidden title bar: padding-top 7px -> titleRow centerY = 7+15 = 22px flush with traffic lights / 44px logoRow / leadingSeat; 7+30+13+25+1 = 76px */
+html[data-dsh-theme][data-sora-mac-titlebar="true"] header.wSkVaW_header {
+  padding-top: 7px;
+}
+
+html[data-dsh-theme][data-sora-mac-titlebar="true"] header.wSkVaW_header:not(.wSkVaW_headerBlank):has(.wSkVaW_tabs) {
+  min-height: 76px;
+  padding-top: 7px;
+}
+
+html[data-dsh-theme][data-sora-mac-titlebar="true"] header.wSkVaW_header .wSkVaW_tabs {
+  margin-top: 13px;
+  min-height: 25px;
 }
 
 html[data-dsh-theme] header.wSkVaW_header .wSkVaW_crumbCurrent {
   font-size: var(--dsh-text-md, 14px);
   font-weight: var(--dsh-weight-semibold, 600);
-}
-
-html[data-dsh-theme] header.wSkVaW_header .wSkVaW_tabs {
-  margin-top: 0;
-  min-height: 25px;
 }
 
 html[data-dsh-theme] header.wSkVaW_header .wSkVaW_tab {
@@ -783,13 +814,24 @@ html[data-dsh-theme] .hHd-Xa_moreMenu [data-sidebar-nav-toggle-item="true"]::bef
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3.5' y='4.5' width='17' height='15' rx='2'/%3E%3Cpath d='M3.5 9.5h17M9.5 15.5l2.5-2.5 2.5 2.5'/%3E%3C/svg%3E") center / 15px 15px no-repeat;
 }
 
-/* Option A12: Rightbar dockkit tab strip (40px) + Prompt Stash header (36px) = 76px flush with main header */
+/* Option A12 (2A): Rightbar dockkit tab strip (38px border-box) + 38px pane header = 76px flush with main header */
 html[data-dsh-theme] [data-dockkit-strip] {
-  height: 40px;
-  min-height: 40px;
+  box-sizing: border-box;
+  height: 38px;
+  min-height: 38px;
+  padding-top: 10px;
+  padding-bottom: 0;
 }
 
 /* Windows native hidden title bar (strictly gated by data-sora-win-titlebar) */
+html[data-sora-win-titlebar="true"] .hHd-Xa_root:not(.hHd-Xa_collapsed) .hHd-Xa_logoRow {
+  height: max(48px, var(--mygo-titlebar-height, 48px));
+  min-height: max(48px, var(--mygo-titlebar-height, 48px));
+  margin: -6px calc(-1 * var(--dsh-sidebar-inline-padding, 8px)) 4px;
+  padding: 0 12px 0 16px;
+  align-items: center;
+}
+
 html[data-sora-win-titlebar="true"] header[data-window-drag],
 html[data-sora-win-titlebar="true"] .hHd-Xa_logoRow,
 html[data-sora-win-titlebar="true"] [data-dockkit-strip],
@@ -869,7 +911,30 @@ html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .pI_x6G_frame[data-ri
 }
 
 html[data-sora-win-titlebar="true"] [data-dockkit-strip] {
+  box-sizing: border-box;
+  height: 38px;
+  min-height: 38px;
+  padding-top: 10px;
+  padding-bottom: 0;
   padding-right: calc(var(--mygo-titlebar-inset-right, 0px) + 8px);
+}
+
+/* Windows 2A: keep 38px native rightbar pane headers (38+38=76px flush rule) while keeping interactive controls at y >= 48px below MyGoCaption */
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .k-1LKG_header,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .dhJKeW_header,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .SB_kFW_toolbar,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .IP6KhG_header {
+  padding-top: 10px;
+  padding-bottom: 2px;
+}
+
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .k-1LKG_header button,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .dhJKeW_header button,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .SB_kFW_toolbar button,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .SB_kFW_toolbar .SB_kFW_address,
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .IP6KhG_header button {
+  height: 24px;
+  min-height: 24px;
 }
 
 html[data-sora-win-titlebar="true"] header.wSkVaW_headerBlank {
@@ -1058,6 +1123,14 @@ html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root:not
 
 html[data-sora-mac-titlebar="true"]:not([data-dsh-bg="custom"]) .hHd-Xa_root:not([role="dialog"]).hHd-Xa_collapsed .hHd-Xa_newSession:hover {
   background: var(--dsw-alias-interactive-bg-hover, var(--dsh-hover));
+}
+
+html[data-sora-mac-titlebar="true"] [data-dockkit-strip] {
+  box-sizing: border-box;
+  height: 38px;
+  min-height: 38px;
+  padding-top: 8px;
+  padding-bottom: 2px;
 }
 
 html[data-sora-mac-titlebar="true"] header.wSkVaW_headerBlank {

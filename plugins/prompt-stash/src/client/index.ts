@@ -726,11 +726,23 @@ const PROMPT_STASH_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 36px;
+  height: 38px;
   padding: 0 12px;
   border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   flex-shrink: 0;
   min-width: 0;
+}
+/* Windows 2A: keep 38px header (38+38=76px flush rule) while keeping action controls at y >= 48px below native caption buttons */
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .dsh-ps-header {
+  padding-top: 10px;
+  padding-bottom: 2px;
+}
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .dsh-ps-header .dsh-ps-btn {
+  height: 24px;
+}
+html[data-sora-win-titlebar="true"]:not([data-fullscreen]) .dsh-ps-header .dsh-ps-btn-icon {
+  width: 24px;
+  height: 24px;
 }
 .dsh-ps-title-wrap {
   display: flex;
@@ -1757,7 +1769,7 @@ function createPromptStashPane(
         'data-prompt-stash-pane': 'true',
         'aria-label': t(locale, 'drawer.title'),
       },
-      // Header (Option A12 + C5: 36px flush with topbar; omit duplicate tab title)
+      // Header (Option A12 + C5 + 2A: 38px flush with 38px dockkit strip = 76px; omit duplicate tab title)
       React.createElement(
         'div',
         { className: 'dsh-ps-header' },
