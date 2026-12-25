@@ -1,0 +1,6 @@
+# Cordis patch snippet for @dsh-sora/dsh-privacy-mask
+- insert:
+    - id: dsh-sora-privacy-mask
+      name: '@dsh-sora/dsh-privacy-mask'
+      config:
+        defaultEnabled: false

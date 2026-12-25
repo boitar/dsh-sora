@@ -69,6 +69,7 @@ from build_common import (
     patch_fs_sandbox_session_grants,
     patch_layout_three_column_360px,
     patch_llm_pi_ai_package,
+    patch_llm_stream_override,
     patch_official_bundles_protected_grants,
     patch_official_bundles_web_template,
     patch_primitives_animated_rows_motion,
@@ -1323,7 +1324,7 @@ def build_runtime(
             if fav_target.exists() or fav_name == "favicon.svg":
                 shutil.copy2(brand_svg_path, fav_target)
 
-    # 6. Apply 0001-llm-pi-ai-request-body-patch + offline plugin-manager & RC preview notice removal!
+    # 6. Apply 0001-llm-pi-ai-request-body-patch + @deepseek-ai/dsh-llm stream override + offline UI patches!
     patch_file = repo_dir / "runtime" / "patches" / "0001-llm-pi-ai-request-body-patch.patch"
     llm_pi_ai_dirs = [
         p for p in dsh_nm.rglob("@deepseek-ai/dsh-llm-pi-ai") if (p / "lib" / "index.js").is_file()
@@ -1331,6 +1332,14 @@ def build_runtime(
     if not llm_pi_ai_dirs:
         raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-llm-pi-ai/lib/index.js")
     patch_results = [patch_llm_pi_ai_package(p, patch_file) for p in llm_pi_ai_dirs]
+
+    llm_dirs = [
+        p for p in dsh_nm.rglob("@deepseek-ai/dsh-llm") if (p / "lib" / "index.js").is_file()
+    ]
+    if not llm_dirs:
+        raise RuntimeError("Installed runtime is missing @deepseek-ai/dsh-llm/lib/index.js")
+    llm_stream_override_results = [patch_llm_stream_override(p) for p in llm_dirs]
+    verify_patched_js_dirs(host_node, llm_dirs, ("lib/index.js",))
 
     # 6a. Patch @deepseek-ai/dsh-official-bundles PROFILE_TEMPLATES.web.bundles
     # so newly initialized `web` profiles automatically mount `@dsh-sora/dsh-deployment-bundle`.
@@ -1733,6 +1742,7 @@ def build_runtime(
     size_report = generate_size_report(out_dir, platform, preset)
     size_report["patchResults"] = patch_results
     size_report["uiOfflinePatches"] = {
+        "llmStreamOverride": llm_stream_override_results,
         "officialBundlesWebTemplate": official_bundles_patch_results,
         "officialBundlesProtectedGrants": official_bundles_protected_grants_results,
         "toolsSessionGrants": tools_session_grants_results,

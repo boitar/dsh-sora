@@ -32,6 +32,7 @@ DEFAULT_PLUGINS = (
     "prompt-stash",
     "session-grants",
     "turbo-mode",
+    "privacy-mask",
 )
 
 

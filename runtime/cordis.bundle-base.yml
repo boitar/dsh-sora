@@ -59,3 +59,7 @@
       config:
         enabled: false
         maxParallel: 4
+    - id: dsh-sora-privacy-mask
+      name: '@dsh-sora/dsh-privacy-mask'
+      config:
+        defaultEnabled: false

@@ -82,6 +82,11 @@
           "name": "@dsh-sora/dsh-turbo-mode",
           "path": "plugins/turbo-mode",
           "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-privacy-mask",
+          "path": "plugins/privacy-mask",
+          "license": "MIT"
         }
       ],
       "communityPlugins": []
@@ -125,6 +130,11 @@
         {
           "name": "@dsh-sora/dsh-turbo-mode",
           "path": "plugins/turbo-mode",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-privacy-mask",
+          "path": "plugins/privacy-mask",
           "license": "MIT"
         }
       ],

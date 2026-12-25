@@ -6322,3 +6322,77 @@ def patch_composer_predictions_single_suggestion(pkg_dir: Path) -> dict[str, boo
         "clientJsPatched": client_patched,
         "localePatched": locale_patched,
     }
+
+
+_LLM_STREAM_OVERRIDE_MARKER = "/* dsh-sora:llm-stream-override-v1 */"
+_LLM_STREAM_OVERRIDE_ANCHOR = (
+    "\t\tstreamWithRegistration(options, prepared) {\n"
+    '\t\t\treturn this.ctx.waterfall(this, "llm/stream", options, () => this.adapterStream(options, prepared));\n'
+    "\t\t}"
+)
+_LLM_STREAM_OVERRIDE_REPLACEMENT = (
+    "\t\tstreamWithRegistration(options, prepared) {\n"
+    f"\t\t\t{_LLM_STREAM_OVERRIDE_MARKER}\n"
+    '\t\t\tif (this.ctx?.events && typeof this.ctx.events.dispatch === "function") {\n'
+    '\t\t\t\tconst callbacks = this.ctx.events.dispatch("waterfall", [this, "llm/stream", options]);\n'
+    "\t\t\t\tlet currentOptions = options;\n"
+    "\t\t\t\tlet overridden = false;\n"
+    "\t\t\t\tconst run = (index) => {\n"
+    "\t\t\t\t\tif (index >= callbacks.length) {\n"
+    "\t\t\t\t\t\treturn overridden ? this.adapterStream(currentOptions, void 0) : this.adapterStream(options, prepared);\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t\tlet called = false;\n"
+    "\t\t\t\t\tconst next = (overrideOptions) => {\n"
+    '\t\t\t\t\t\tif (called) throw new Error("next() called multiple times");\n'
+    "\t\t\t\t\t\tcalled = true;\n"
+    "\t\t\t\t\t\tif (overrideOptions !== void 0) {\n"
+    "\t\t\t\t\t\t\tcurrentOptions = overrideOptions;\n"
+    "\t\t\t\t\t\t\toverridden = true;\n"
+    "\t\t\t\t\t\t}\n"
+    "\t\t\t\t\t\treturn run(index + 1);\n"
+    "\t\t\t\t\t};\n"
+    "\t\t\t\t\treturn callbacks[index](currentOptions, next);\n"
+    "\t\t\t\t};\n"
+    "\t\t\t\treturn run(0);\n"
+    "\t\t\t}\n"
+    '\t\t\treturn this.ctx.waterfall(this, "llm/stream", options, (overrideOptions) => overrideOptions === void 0 ? this.adapterStream(options, prepared) : this.adapterStream(overrideOptions, void 0));\n'
+    "\t\t}"
+)
+_LLM_STREAM_OVERRIDE_REQUIRED_SNIPPETS = (
+    "return overridden ? this.adapterStream(currentOptions, void 0) : this.adapterStream(options, prepared);",
+    "overrideOptions === void 0 ? this.adapterStream(options, prepared) : this.adapterStream(overrideOptions, void 0)",
+)
+
+
+def patch_llm_stream_override(pkg_dir: Path) -> dict[str, bool]:
+    """
+    Minimal surgical patch for `@deepseek-ai/dsh-llm/lib/index.js` so `llm/stream`
+    waterfall listeners may call `next(overrideOptions)` with a cloned, redacted
+    `GenerateOptions` payload without re-entering `llm/stream`:
+      - Calling `next()` with `undefined` preserves exact upstream behavior
+        `this.adapterStream(options, prepared)` (100% backward compatible).
+      - Calling `next(overrideOptions)` dispatches `this.adapterStream(overrideOptions, undefined)`
+        directly without re-triggering any `llm/stream` listeners.
+      - Works both under real Cordis `ctx.events.dispatch('waterfall', ...)` (whose
+        default `ctx.waterfall` drops arguments to `next()`) and standalone `ctx.waterfall`
+        mocks.
+
+    Idempotent with strict marker & required_snippets checks.
+    """
+    lib_js = pkg_dir / "lib" / "index.js"
+    if not lib_js.is_file():
+        raise FileNotFoundError(f"Expected @deepseek-ai/dsh-llm bundle missing: {lib_js}")
+
+    lib_patched = _apply_strict_marker_patch(
+        lib_js,
+        marker=_LLM_STREAM_OVERRIDE_MARKER,
+        required_snippets=_LLM_STREAM_OVERRIDE_REQUIRED_SNIPPETS,
+        replacements=[
+            (
+                "streamWithRegistration overrideOptions support",
+                _LLM_STREAM_OVERRIDE_ANCHOR,
+                _LLM_STREAM_OVERRIDE_REPLACEMENT,
+            ),
+        ],
+    )
+    return {"libJsPatched": lib_patched}

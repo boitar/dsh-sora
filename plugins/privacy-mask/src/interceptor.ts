@@ -1,0 +1,606 @@
+/**
+ * `llm/stream` waterfall interceptor, deep frozen-request cloner, JSON-leaf
+ * tool-argument redactor, block short-circuit stream, and zero-side-effect
+ * preview engine for `@dsh-sora/dsh-privacy-mask`.
+ *
+ * @module @dsh-sora/dsh-privacy-mask/interceptor
+ */
+
+import { createHmac, randomBytes } from 'node:crypto'
+import type { MaskAction, PrivacyMaskConfig, PrivacyMaskConfigStore } from './config.ts'
+import { scanText, type DetectionMatch, type DetectionSource } from './detector.ts'
+import { escapeJsonStringContent, wrapRestoringStream, type StreamChunkLike } from './stream-restorer.ts'
+import {
+  buildSafeHeadPreview,
+  MAX_SNIPPET_CHARS,
+  normalizeSessionKey,
+  type AuditHitMetadata,
+  type SessionVault,
+} from './vault.ts'
+
+export const PRIVACY_MASK_BLOCKED_CODE = 'PRIVACY_MASK_BLOCKED'
+export const PRIVACY_MASK_CHANGED_EVENT = 'dsh-sora/privacy-mask-changed'
+
+export interface GenerateOptionsLike {
+  readonly provider: string
+  readonly model: string
+  readonly messages: readonly RequestMessageLike[]
+  readonly system?: string
+  readonly sessionId?: string
+  readonly purpose?: string
+  readonly [key: string]: unknown
+}
+
+export interface RequestMessageLike {
+  readonly role: string
+  readonly content: readonly ContentBlockLike[] | string
+  readonly [key: string]: unknown
+}
+
+export interface ContentBlockLike {
+  readonly type: string
+  readonly text?: string
+  readonly arguments?: string
+  readonly name?: string
+  readonly path?: string
+  readonly content?: string | readonly ContentBlockLike[]
+  readonly attachment?: Readonly<Record<string, unknown>>
+  readonly [key: string]: unknown
+}
+
+export interface PreviewHitItem {
+  readonly start: number
+  readonly end: number
+  readonly kind: string
+  readonly placeholder: string
+  readonly headPreview: string
+  readonly length: number
+  readonly by: DetectionSource
+  readonly action: MaskAction
+}
+
+export interface PreviewResult {
+  readonly original: string
+  readonly masked: string
+  readonly blocked: boolean
+  readonly maskedCount: number
+  readonly warnCount: number
+  readonly blockCount: number
+  readonly hits: readonly PreviewHitItem[]
+}
+
+interface HitAccumulatorEntry {
+  readonly kind: string
+  readonly placeholder: string
+  readonly headPreview: string
+  readonly length: number
+  count: number
+  readonly by: DetectionSource
+  action: MaskAction
+}
+
+interface RedactionContext {
+  readonly config: PrivacyMaskConfig
+  readonly intern: (kind: string, raw: string) => string
+  readonly hitMap: Map<string, HitAccumulatorEntry>
+  readonly rawByPlaceholder: Record<string, string>
+  readonly originalSnippets: string[]
+  readonly maskedSnippets: string[]
+  maskedCount: number
+  warnCount: number
+  blockedKinds: Set<string>
+}
+
+function actionSeverity(a: MaskAction): number {
+  if (a === 'block') return 3
+  if (a === 'warn') return 2
+  return 1
+}
+
+function redactPlainText(text: string, rctx: RedactionContext, captureSnippet: boolean = true): string {
+  if (!text) return text
+  const matches = scanText(text, rctx.config)
+  if (matches.length === 0) return text
+
+  let cursor = 0
+  let out = ''
+  for (const m of matches) {
+    out += text.slice(cursor, m.start)
+    const placeholder = rctx.intern(m.kind, m.raw)
+    out += placeholder
+    cursor = m.end
+
+    if (m.action === 'block') {
+      rctx.blockedKinds.add(m.kind)
+    } else if (m.action === 'warn') {
+      rctx.warnCount += 1
+      rctx.maskedCount += 1
+    } else {
+      rctx.maskedCount += 1
+    }
+
+    rctx.rawByPlaceholder[placeholder] = m.raw
+    const existing = rctx.hitMap.get(placeholder)
+    if (existing) {
+      existing.count += 1
+      if (actionSeverity(m.action) > actionSeverity(existing.action)) {
+        existing.action = m.action
+      }
+    } else {
+      rctx.hitMap.set(placeholder, {
+        kind: m.kind,
+        placeholder,
+        headPreview: buildSafeHeadPreview(m.raw),
+        length: m.raw.length,
+        count: 1,
+        by: m.by,
+        action: m.action,
+      })
+    }
+  }
+  out += text.slice(cursor)
+
+  if (captureSnippet && rctx.originalSnippets.join('\n').length < MAX_SNIPPET_CHARS) {
+    rctx.originalSnippets.push(text.slice(0, MAX_SNIPPET_CHARS))
+    rctx.maskedSnippets.push(out.slice(0, MAX_SNIPPET_CHARS))
+  }
+  return out
+}
+
+/**
+ * Recursively scan and mask ONLY JSON string leaf values (never object keys).
+ */
+function redactJsonLeaves(value: unknown, rctx: RedactionContext): { readonly value: unknown; readonly changed: boolean } {
+  if (typeof value === 'string') {
+    const next = redactPlainText(value, rctx)
+    return { value: next, changed: next !== value }
+  }
+  if (Array.isArray(value)) {
+    let changed = false
+    const nextArr = value.map((item) => {
+      const res = redactJsonLeaves(item, rctx)
+      if (res.changed) changed = true
+      return res.value
+    })
+    return { value: changed ? nextArr : value, changed }
+  }
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>
+    let changed = false
+    const nextObj: Record<string, unknown> = {}
+    for (const [k, v] of Object.entries(obj)) {
+      const res = redactJsonLeaves(v, rctx)
+      if (res.changed) changed = true
+      nextObj[k] = res.value
+    }
+    return { value: changed ? nextObj : value, changed }
+  }
+  return { value, changed: false }
+}
+
+function redactToolCallArguments(rawArgs: string, rctx: RedactionContext): string {
+  if (!rawArgs) return rawArgs
+  try {
+    const parsed = JSON.parse(rawArgs) as unknown
+    const res = redactJsonLeaves(parsed, rctx)
+    return res.changed ? JSON.stringify(res.value) : rawArgs
+  } catch {
+    // Malformed JSON fallback: escape placeholders safely
+    const matches = scanText(rawArgs, rctx.config)
+    if (matches.length === 0) return rawArgs
+    let cursor = 0
+    let out = ''
+    for (const m of matches) {
+      out += rawArgs.slice(cursor, m.start)
+      const placeholder = rctx.intern(m.kind, m.raw)
+      out += escapeJsonStringContent(placeholder)
+      cursor = m.end
+      if (m.action === 'block') rctx.blockedKinds.add(m.kind)
+      else if (m.action === 'warn') { rctx.warnCount += 1; rctx.maskedCount += 1 }
+      else rctx.maskedCount += 1
+      rctx.rawByPlaceholder[placeholder] = m.raw
+      const existing = rctx.hitMap.get(placeholder)
+      if (existing) existing.count += 1
+      else {
+        rctx.hitMap.set(placeholder, {
+          kind: m.kind,
+          placeholder,
+          headPreview: buildSafeHeadPreview(m.raw),
+          length: m.raw.length,
+          count: 1,
+          by: m.by,
+          action: m.action,
+        })
+      }
+    }
+    out += rawArgs.slice(cursor)
+    return out
+  }
+}
+
+function redactContentBlock(block: ContentBlockLike, rctx: RedactionContext): ContentBlockLike {
+  if (!block || typeof block !== 'object') return block
+
+  // Never touch image binary or ImageAttachmentRef
+  if (block.type === 'image') {
+    return block
+  }
+
+  if (block.type === 'text' || block.type === 'reasoning') {
+    if (typeof block.text !== 'string') return block
+    const nextText = redactPlainText(block.text, rctx)
+    return nextText === block.text ? block : { ...block, text: nextText }
+  }
+
+  if (block.type === 'tool-call') {
+    if (typeof block.arguments !== 'string') return block
+    const nextArgs = redactToolCallArguments(block.arguments, rctx)
+    return nextArgs === block.arguments ? block : { ...block, arguments: nextArgs }
+  }
+
+  if (block.type === 'tool-result') {
+    let changed = false
+    let nextContent = block.content
+    if (typeof block.content === 'string') {
+      const masked = redactPlainText(block.content, rctx)
+      if (masked !== block.content) {
+        nextContent = masked
+        changed = true
+      }
+    } else if (Array.isArray(block.content)) {
+      const mapped = block.content.map((inner) => {
+        const res = redactContentBlock(inner, rctx)
+        if (res !== inner) changed = true
+        return res
+      })
+      if (changed) nextContent = mapped
+    }
+    let nextText = block.text
+    if (typeof block.text === 'string') {
+      const masked = redactPlainText(block.text, rctx)
+      if (masked !== block.text) {
+        nextText = masked
+        changed = true
+      }
+    }
+    if (!changed) return block
+    return {
+      ...block,
+      ...(nextContent !== undefined ? { content: nextContent } : {}),
+      ...(nextText !== undefined ? { text: nextText } : {}),
+    }
+  }
+
+  if (block.type === 'file') {
+    let changed = false
+    let nextPath = block.path
+    if (typeof block.path === 'string') {
+      const masked = redactPlainText(block.path, rctx)
+      if (masked !== block.path) {
+        nextPath = masked
+        changed = true
+      }
+    }
+    let nextText = block.text
+    if (typeof block.text === 'string') {
+      const masked = redactPlainText(block.text, rctx)
+      if (masked !== block.text) {
+        nextText = masked
+        changed = true
+      }
+    }
+    let nextAttachment = block.attachment
+    if (block.attachment && typeof block.attachment === 'object') {
+      let attChanged = false
+      const clonedAtt: Record<string, unknown> = { ...block.attachment }
+      if (typeof clonedAtt.name === 'string') {
+        const maskedName = redactPlainText(clonedAtt.name, rctx)
+        if (maskedName !== clonedAtt.name) {
+          clonedAtt.name = maskedName
+          attChanged = true
+        }
+      }
+      if (typeof clonedAtt.path === 'string') {
+        const maskedAttPath = redactPlainText(clonedAtt.path, rctx)
+        if (maskedAttPath !== clonedAtt.path) {
+          clonedAtt.path = maskedAttPath
+          attChanged = true
+        }
+      }
+      if (attChanged) {
+        nextAttachment = clonedAtt
+        changed = true
+      }
+    }
+    if (!changed) return block
+    return {
+      ...block,
+      ...(nextPath !== undefined ? { path: nextPath } : {}),
+      ...(nextText !== undefined ? { text: nextText } : {}),
+      ...(nextAttachment !== undefined ? { attachment: nextAttachment } : {}),
+    }
+  }
+
+  return block
+}
+
+function redactMessage(msg: RequestMessageLike, rctx: RedactionContext): RequestMessageLike {
+  if (!msg || typeof msg !== 'object') return msg
+  if (typeof msg.content === 'string') {
+    const next = redactPlainText(msg.content, rctx)
+    return next === msg.content ? msg : { ...msg, content: next }
+  }
+  if (!Array.isArray(msg.content)) return msg
+  let changed = false
+  const nextBlocks = msg.content.map((block) => {
+    const next = redactContentBlock(block, rctx)
+    if (next !== block) changed = true
+    return next
+  })
+  return changed ? { ...msg, content: nextBlocks } : msg
+}
+
+/**
+ * Resolve whether masking is active for a specific LLM call.
+ * Precedence: per-session override (`on`/`off`) > provider exemption (`unmaskedProviders`) > global `config.enabled`.
+ */
+export function isMaskingEffective(
+  config: PrivacyMaskConfig,
+  vault: SessionVault,
+  provider: string,
+  sessionId?: string,
+): { readonly active: boolean; readonly reason: 'session-on' | 'session-off' | 'provider-exempt' | 'global-on' | 'global-off' } {
+  const override = vault.getSessionOverride(sessionId)
+  if (override === 'off') return { active: false, reason: 'session-off' }
+  if (override === 'on') return { active: true, reason: 'session-on' }
+  if (provider && config.unmaskedProviders.includes(provider)) {
+    return { active: false, reason: 'provider-exempt' }
+  }
+  return config.enabled
+    ? { active: true, reason: 'global-on' }
+    : { active: false, reason: 'global-off' }
+}
+
+/**
+ * Pure in-memory preview calculation for the Settings Try-It sandbox.
+ * Zero mutation to `SessionVault`, zero disk writes, zero side effects.
+ */
+export function previewText(text: string, config: PrivacyMaskConfig): PreviewResult {
+  const matches: DetectionMatch[] = scanText(text, config)
+  if (matches.length === 0) {
+    return {
+      original: text,
+      masked: text,
+      blocked: false,
+      maskedCount: 0,
+      warnCount: 0,
+      blockCount: 0,
+      hits: [],
+    }
+  }
+  const ephemeralSalt = randomBytes(32)
+  const cache = new Map<string, string>()
+  const internLocal = (kind: string, raw: string): string => {
+    const key = `${kind}\u0000${raw}`
+    const existing = cache.get(key)
+    if (existing) return existing
+    const hex8 = createHmac('sha256', ephemeralSalt)
+      .update(kind)
+      .update('\u0000')
+      .update(raw)
+      .digest('hex')
+      .slice(0, 8)
+    const ph = `{{${kind}_${hex8}}}`
+    cache.set(key, ph)
+    return ph
+  }
+
+  let cursor = 0
+  let masked = ''
+  let maskedCount = 0
+  let warnCount = 0
+  let blockCount = 0
+  const hits: PreviewHitItem[] = []
+
+  for (const m of matches) {
+    masked += text.slice(cursor, m.start)
+    const placeholder = internLocal(m.kind, m.raw)
+    masked += placeholder
+    cursor = m.end
+    if (m.action === 'block') blockCount += 1
+    else if (m.action === 'warn') { warnCount += 1; maskedCount += 1 }
+    else maskedCount += 1
+    hits.push({
+      start: m.start,
+      end: m.end,
+      kind: m.kind,
+      placeholder,
+      headPreview: buildSafeHeadPreview(m.raw),
+      length: m.raw.length,
+      by: m.by,
+      action: m.action,
+    })
+  }
+  masked += text.slice(cursor)
+
+  return {
+    original: text,
+    masked,
+    blocked: blockCount > 0,
+    maskedCount,
+    warnCount,
+    blockCount,
+    hits,
+  }
+}
+
+async function* createBlockedErrorStream<TChunk extends StreamChunkLike>(
+  kinds: readonly string[],
+): AsyncGenerator<TChunk> {
+  const kindList = kinds.join(', ')
+  yield {
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        code: PRIVACY_MASK_BLOCKED_CODE,
+        message: `隐私脱敏已拦截本次请求：检测到禁止发送的敏感类别（${kindList}）。请在「设置 › 隐私脱敏」调整处置策略或移除敏感内容后重试。 / Privacy Mask blocked this request: detected blocked sensitive category (${kindList}).`,
+      },
+    },
+  } as unknown as TChunk
+}
+
+export interface PrivacyMaskInterceptorOptions {
+  readonly configStore: PrivacyMaskConfigStore
+  readonly vault: SessionVault
+  readonly onAuditChanged?: (sessionId: string) => void
+}
+
+export type LlmStreamListener = (
+  options: GenerateOptionsLike,
+  next: (overrideOptions?: GenerateOptionsLike) => AsyncIterable<StreamChunkLike>,
+) => AsyncIterable<StreamChunkLike>
+
+/**
+ * Create the `llm/stream` waterfall listener that performs:
+ * 1. Effective policy evaluation (session override > provider exemption > global toggle)
+ * 2. Deep-cloned request redaction (safe on deep-frozen `GenerateOptions`)
+ * 3. Zero-network short-circuit when any hit has `action === 'block'`
+ * 4. Forwarding `next(redactedOptions)` and streaming bidirectional restoration
+ */
+export function createLlmStreamInterceptor(opts: PrivacyMaskInterceptorOptions): LlmStreamListener {
+  const { configStore, vault, onAuditChanged } = opts
+
+  return (options, next) => {
+    const config = configStore.getConfig()
+    const sessionId = typeof options.sessionId === 'string' ? options.sessionId : undefined
+    const provider = typeof options.provider === 'string' ? options.provider : ''
+    const model = typeof options.model === 'string' ? options.model : ''
+    const purpose = typeof options.purpose === 'string' && options.purpose.length > 0 ? options.purpose : 'chat'
+
+    const eff = isMaskingEffective(config, vault, provider, sessionId)
+    if (!eff.active) {
+      // Even when masking is paused for this call, if this session previously masked values,
+      // keep restoring stream placeholders? No — bypassing completely preserves raw passthrough.
+      return next()
+    }
+
+    const rctx: RedactionContext = {
+      config,
+      intern: (kind, raw) => vault.intern(sessionId, kind, raw),
+      hitMap: new Map<string, HitAccumulatorEntry>(),
+      rawByPlaceholder: Object.create(null) as Record<string, string>,
+      originalSnippets: [],
+      maskedSnippets: [],
+      maskedCount: 0,
+      warnCount: 0,
+      blockedKinds: new Set<string>(),
+    }
+
+    let changed = false
+    let nextSystem = options.system
+    if (typeof options.system === 'string') {
+      const maskedSys = redactPlainText(options.system, rctx)
+      if (maskedSys !== options.system) {
+        nextSystem = maskedSys
+        changed = true
+      }
+    }
+
+    const origMessages = Array.isArray(options.messages) ? options.messages : []
+    const nextMessages = origMessages.map((msg) => {
+      const redacted = redactMessage(msg, rctx)
+      if (redacted !== msg) changed = true
+      return redacted
+    })
+
+    const hits: AuditHitMetadata[] = [...rctx.hitMap.values()].map((h) => ({
+      kind: h.kind,
+      placeholder: h.placeholder,
+      headPreview: h.headPreview,
+      length: h.length,
+      count: h.count,
+      by: h.by,
+      action: h.action,
+    }))
+
+    // Short-circuit immediately on any `block` hit — ZERO network I/O
+    if (rctx.blockedKinds.size > 0) {
+      const blockedList = [...rctx.blockedKinds].sort()
+      vault.recordRequest({
+        sessionId,
+        provider,
+        model,
+        purpose,
+        blocked: true,
+        blockReason: blockedList.join(', '),
+        maskedCount: rctx.maskedCount,
+        warnCount: rctx.warnCount,
+        hits,
+        originalPreview: rctx.originalSnippets.join('\n---\n'),
+        maskedPreview: rctx.maskedSnippets.join('\n---\n'),
+        rawByPlaceholder: rctx.rawByPlaceholder,
+      })
+      onAuditChanged?.(normalizeSessionKey(sessionId))
+      return createBlockedErrorStream(blockedList)
+    }
+
+    let recordId: string | null = null
+    if (hits.length > 0) {
+      const rec = vault.recordRequest({
+        sessionId,
+        provider,
+        model,
+        purpose,
+        blocked: false,
+        maskedCount: rctx.maskedCount,
+        warnCount: rctx.warnCount,
+        hits,
+        originalPreview: rctx.originalSnippets.join('\n---\n'),
+        maskedPreview: rctx.maskedSnippets.join('\n---\n'),
+        rawByPlaceholder: rctx.rawByPlaceholder,
+      })
+      recordId = rec.id
+      onAuditChanged?.(normalizeSessionKey(sessionId))
+    }
+
+    // Call downstream adapter: pass cloned overrideOptions ONLY when modified, else pass no args.
+    const upstreamStream = changed
+      ? next({
+          ...options,
+          ...(nextSystem !== undefined ? { system: nextSystem } : {}),
+          messages: nextMessages,
+        })
+      : next()
+
+    // Always wrap stream when either this request had hits OR this session already has vaulted placeholders
+    // (the model may reference a placeholder introduced in an earlier turn!).
+    if (hits.length === 0 && vault.sessionEntryCount(sessionId) === 0) {
+      return upstreamStream
+    }
+
+    return wrapRestoringStream(upstreamStream, vault, sessionId, (stats) => {
+      if (recordId && (stats.putBackCount > 0 || stats.unresolvedCount > 0)) {
+        vault.updateStreamStats(recordId, stats.putBackCount, stats.unresolvedCount)
+        onAuditChanged?.(normalizeSessionKey(sessionId))
+      } else if (!recordId && (stats.putBackCount > 0 || stats.unresolvedCount > 0)) {
+        // Turn where no new secret was sent, yet model referenced an earlier-turn placeholder
+        const rec = vault.recordRequest({
+          sessionId,
+          provider,
+          model,
+          purpose,
+          blocked: false,
+          maskedCount: 0,
+          warnCount: 0,
+          hits: [],
+          originalPreview: '',
+          maskedPreview: '',
+          rawByPlaceholder: {},
+        })
+        vault.updateStreamStats(rec.id, stats.putBackCount, stats.unresolvedCount)
+        onAuditChanged?.(normalizeSessionKey(sessionId))
+      }
+    })
+  }
+}

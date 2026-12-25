@@ -552,6 +552,7 @@ async function run() {
                 "plugins/prompt-stash",
                 "plugins/session-grants",
                 "plugins/turbo-mode",
+                "plugins/privacy-mask",
             ):
                 out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
                 pkg = json.loads((out / "package.json").read_text(encoding="utf-8"))
@@ -3057,6 +3058,138 @@ async function run() {
             (pkg_dir / "index.js").write_text("// empty stub\n", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 bc.patch_composer_predictions_single_suggestion(pkg_dir)
+
+    def test_patch_llm_stream_override_idempotent_and_behavioral(self) -> None:
+        import subprocess
+        import build_common as bc
+
+        node = bc.find_host_node24()
+        if node is None:
+            self.skipTest("Node >= 24.9.0 not available on host")
+
+        sample_js = (
+            "export class FakeLlmRuntime {\n"
+            "\tconstructor(ctx) {\n"
+            "\t\tthis.ctx = ctx;\n"
+            "\t\tthis.calls = [];\n"
+            "\t}\n"
+            "\tasync *adapterStream(options, prepared) {\n"
+            "\t\tthis.calls.push({ options, prepared });\n"
+            '\t\tyield { type: "text-delta", index: 0, text: options.tag };\n'
+            "\t}\n"
+            "\tstream(options) {\n"
+            "\t\treturn this.streamWithRegistration(options);\n"
+            "\t}\n"
+            "\t\tstreamWithRegistration(options, prepared) {\n"
+            '\t\t\treturn this.ctx.waterfall(this, "llm/stream", options, () => this.adapterStream(options, prepared));\n'
+            "\t\t}\n"
+            "}\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="dsh-sora-llm-override-") as td:
+            pkg_dir = Path(td)
+            lib_dir = pkg_dir / "lib"
+            lib_dir.mkdir(parents=True)
+            target_js = lib_dir / "index.js"
+            target_js.write_text(sample_js, encoding="utf-8")
+
+            # 1. First apply -> True + node --check
+            r1 = bc.patch_llm_stream_override(pkg_dir)
+            self.assertEqual(r1, {"libJsPatched": True})
+            subprocess.run([str(node), "--check", str(target_js)], check=True)
+
+            # 2. Second apply -> idempotent False
+            r2 = bc.patch_llm_stream_override(pkg_dir)
+            self.assertEqual(r2, {"libJsPatched": False})
+            patched_src = target_js.read_text(encoding="utf-8")
+            self.assertEqual(patched_src.count(bc._LLM_STREAM_OVERRIDE_MARKER), 1)
+
+            # 3. Runtime behavioral verification under Node 24 (waterfall fallback & Cordis dispatch)
+            verify_script = (
+                f"import {{ FakeLlmRuntime }} from {json.dumps(target_js.as_uri())};\n"
+                "async function collect(iter) { const out = []; for await (const c of iter) out.push(c); return out; }\n"
+                "const preparedSentinel = { id: 'prep-1' };\n"
+                "\n"
+                "// A. ctx.waterfall-only mode: next() with no args preserves prepared\n"
+                "let wfCount = 0;\n"
+                "const rt1 = new FakeLlmRuntime({\n"
+                "  waterfall(thisArg, ev, opts, inner) {\n"
+                "    wfCount += 1;\n"
+                "    if (ev !== 'llm/stream') throw new Error('bad event');\n"
+                "    return inner();\n"
+                "  },\n"
+                "});\n"
+                "const chunks1 = await collect(rt1.streamWithRegistration({ tag: 'orig' }, preparedSentinel));\n"
+                "if (wfCount !== 1 || chunks1[0].text !== 'orig') throw new Error('case A1 failed');\n"
+                "if (rt1.calls.length !== 1 || rt1.calls[0].prepared !== preparedSentinel) throw new Error('case A1 prepared lost');\n"
+                "\n"
+                "// B. ctx.waterfall-only mode: next(overrideOptions) clears prepared and does NOT re-enter\n"
+                "let wfCount2 = 0;\n"
+                "const rt2 = new FakeLlmRuntime({\n"
+                "  waterfall(thisArg, ev, opts, inner) {\n"
+                "    wfCount2 += 1;\n"
+                "    return inner({ tag: 'masked' });\n"
+                "  },\n"
+                "});\n"
+                "const chunks2 = await collect(rt2.streamWithRegistration({ tag: 'orig' }, preparedSentinel));\n"
+                "if (wfCount2 !== 1 || chunks2[0].text !== 'masked') throw new Error('case B failed');\n"
+                "if (rt2.calls.length !== 1 || rt2.calls[0].prepared !== undefined) throw new Error('case B prepared must be undefined');\n"
+                "\n"
+                "// C. Cordis ctx.events.dispatch multi-listener mode: no-override & override + no re-entry\n"
+                "let dispatchCalls = 0;\n"
+                "let downstreamSeen = null;\n"
+                "const listeners = [\n"
+                "  (opts, next) => next(),\n"
+                "  (opts, next) => next({ tag: 'redacted-' + opts.tag }),\n"
+                "  (opts, next) => { downstreamSeen = opts.tag; return next(); },\n"
+                "];\n"
+                "const rt3 = new FakeLlmRuntime({\n"
+                "  events: {\n"
+                "    dispatch(type, args) {\n"
+                "      dispatchCalls += 1;\n"
+                "      if (type !== 'waterfall' || args[1] !== 'llm/stream') throw new Error('bad dispatch');\n"
+                "      return listeners.map((fn) => fn.bind(args[0]));\n"
+                "    },\n"
+                "  },\n"
+                "});\n"
+                "const chunks3 = await collect(rt3.streamWithRegistration({ tag: 'raw' }, preparedSentinel));\n"
+                "if (dispatchCalls !== 1 || downstreamSeen !== 'redacted-raw' || chunks3[0].text !== 'redacted-raw') throw new Error('case C failed');\n"
+                "if (rt3.calls.length !== 1 || rt3.calls[0].prepared !== undefined) throw new Error('case C prepared must be undefined');\n"
+                "\n"
+                "// D. Cordis dispatch mode with no override preserves prepared\n"
+                "const rt4 = new FakeLlmRuntime({\n"
+                "  events: {\n"
+                "    dispatch(_type, args) {\n"
+                "      return [((opts, next) => next()).bind(args[0])];\n"
+                "    },\n"
+                "  },\n"
+                "});\n"
+                "const chunks4 = await collect(rt4.streamWithRegistration({ tag: 'plain' }, preparedSentinel));\n"
+                "if (chunks4[0].text !== 'plain' || rt4.calls[0].prepared !== preparedSentinel) throw new Error('case D failed');\n"
+                "\n"
+                "// E. Calling next() twice throws\n"
+                "let threwDouble = false;\n"
+                "const rt5 = new FakeLlmRuntime({\n"
+                "  events: {\n"
+                "    dispatch(_type, args) {\n"
+                "      return [((opts, next) => { next(); return next(); }).bind(args[0])];\n"
+                "    },\n"
+                "  },\n"
+                "});\n"
+                "try { rt5.streamWithRegistration({ tag: 'x' }, preparedSentinel); } catch (err) { threwDouble = String(err).includes('multiple times'); }\n"
+                "if (!threwDouble) throw new Error('case E failed');\n"
+            )
+            subprocess.run([str(node), "--input-type=module", "-e", verify_script], check=True)
+
+            # 4. Duplicate marker -> raises RuntimeError
+            target_js.write_text(f"{bc._LLM_STREAM_OVERRIDE_MARKER}\n{patched_src}", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Corrupted or duplicate patch marker"):
+                bc.patch_llm_stream_override(pkg_dir)
+
+            # 5. Missing anchor -> raises RuntimeError
+            target_js.write_text("// empty\n", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                bc.patch_llm_stream_override(pkg_dir)
 
 
 if __name__ == "__main__":

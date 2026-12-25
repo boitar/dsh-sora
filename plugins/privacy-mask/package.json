@@ -1,0 +1,45 @@
+{
+  "name": "@dsh-sora/dsh-privacy-mask",
+  "version": "0.2.8",
+  "description": "Bidirectional transparent privacy masking, in-memory session vault, live streaming restoration, and audit UI for DSH Sora.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./src": "./src/index.ts",
+    "./config": "./lib/config.js",
+    "./detector": "./lib/detector.js",
+    "./vault": "./lib/vault.js",
+    "./stream-restorer": "./lib/stream-restorer.js",
+    "./interceptor": "./lib/interceptor.js",
+    "./http": "./lib/http.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}
