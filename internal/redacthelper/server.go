@@ -333,27 +333,61 @@ func (s *Server) handleScanMask(ctx context.Context, p ScanMaskPayload) (ScanMas
 	}
 
 	texts := make([]string, len(p.Items))
+	needModelTexts := make(map[string]struct{}, len(p.Items))
+	hasModelCandidate := false
 	for i, item := range p.Items {
 		texts[i] = item.Text
+		if !item.SkipModel {
+			hasModelCandidate = true
+			if len(item.Text) >= 3 {
+				needModelTexts[item.Text] = struct{}{}
+			}
+		}
 	}
 
+	// rulesOnly is true ONLY when the local model is disabled OR at least one
+	// non-skipped (!SkipModel) item degraded to rules because the model was
+	// unavailable, busy, or timed out. SkipModel items (e.g. system prompts)
+	// intentionally bypass CPU ONNX inference while still running 100% of
+	// Magpie rules, and MUST NOT cause the request to be marked rulesOnly=true.
 	rulesOnly := true
 	var modelFn redact.Model
 	if cfg.localModel.Enabled {
-		if !s.models.IsLoaded() {
-			_ = s.models.EnsureLoaded(cfg.localModel.ModelDir)
-		}
-		if s.models.IsLoaded() {
-			minScore := cfg.localModel.MinScore
-			timeoutMs := cfg.localModel.TimeoutMs
-			modelFn = func(ask []string) [][]redact.Found {
-				res, fellBack := s.models.FindWithTimeout(ctx, ask, minScore, timeoutMs)
-				if fellBack {
-					rulesOnly = true
-					return make([][]redact.Found, len(ask))
-				}
+		if !hasModelCandidate {
+			rulesOnly = false
+		} else {
+			if !s.models.IsLoaded() {
+				_ = s.models.EnsureLoaded(cfg.localModel.ModelDir)
+			}
+			if s.models.IsLoaded() {
 				rulesOnly = false
-				return res
+				minScore := cfg.localModel.MinScore
+				timeoutMs := cfg.localModel.TimeoutMs
+				modelFn = func(ask []string) [][]redact.Found {
+					out := make([][]redact.Found, len(ask))
+					filtered := make([]string, 0, len(ask))
+					origIdx := make([]int, 0, len(ask))
+					for i, t := range ask {
+						if _, ok := needModelTexts[t]; ok {
+							filtered = append(filtered, t)
+							origIdx = append(origIdx, i)
+						}
+					}
+					if len(filtered) == 0 {
+						return out
+					}
+					res, fellBack := s.models.FindWithTimeout(ctx, filtered, minScore, timeoutMs)
+					if fellBack {
+						rulesOnly = true
+						return out
+					}
+					for j, idx := range origIdx {
+						if j < len(res) {
+							out[idx] = res[j]
+						}
+					}
+					return out
+				}
 			}
 		}
 	}

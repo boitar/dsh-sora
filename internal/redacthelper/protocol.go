@@ -111,8 +111,9 @@ type PingResult struct {
 
 // ScanItem is one text segment in a scan_mask batch.
 type ScanItem struct {
-	ID   string `json:"id"`
-	Text string `json:"text"`
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	SkipModel bool   `json:"skipModel,omitempty"`
 }
 
 // ScanMaskPayload is the input to scan_mask.

@@ -97,6 +97,7 @@ export interface RedactHelperPingResult {
 export interface RedactHelperScanItem {
   readonly id: string
   readonly text: string
+  readonly skipModel?: boolean
 }
 
 export interface RedactHelperScanMaskPayload {

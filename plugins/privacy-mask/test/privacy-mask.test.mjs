@@ -2363,4 +2363,129 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  it('marks ONLY system prompts with skipModel: true while keeping user/assistant/tool/preview on local model', async () => {
+    const home = makeTempHome()
+    try {
+      const configStore = new PrivacyMaskConfigStore({
+        dshHome: home,
+        defaultEnabled: true,
+        secretStoreOptions: { masterKey: Buffer.alloc(32, 0x33) },
+      })
+      const up = configStore.updateCas(
+        {
+          enabled: true,
+          maskSecrets: true,
+          maskPersonal: true,
+          kinds: { ...configStore.getConfig().kinds, PRIVATE_IP: true },
+          words: ['ProjectNebula'],
+          localModel: { enabled: true },
+        },
+        configStore.getConfig().revision,
+      )
+      assert.equal(up.ok, true)
+
+      const vault = new SessionVault({ dshHome: home })
+      const capturedBatches = []
+      const fakeHelperClient = {
+        isConfigured: true,
+        isClosed: false,
+        setDesiredConfig() {},
+        async scanMask(payload) {
+          capturedBatches.push(payload)
+          return {
+            items: payload.items.map((item) => ({
+              id: item.id,
+              text: item.text
+                .replace(FAKE_OPENAI_KEY, '{{API_KEY_a1b2c3d4}}')
+                .replace('10.88.99.77', '{{PRIVATE_IP_11223344}}')
+                .replace('ProjectNebula', '{{CUSTOM_WORD_55667788}}')
+                .replace('张明远', '{{NAME_99aabbcc}}'),
+            })),
+            hits: [
+              { itemId: 's0', kind: 'API_KEY', placeholder: '{{API_KEY_a1b2c3d4}}', shape: false, by: 'secret', action: 'mask', head: 'sk-p…cd', len: FAKE_OPENAI_KEY.length },
+              { itemId: 's2', kind: 'NAME', placeholder: '{{NAME_99aabbcc}}', shape: false, by: 'model', action: 'mask', head: '张…远', len: 3 },
+            ],
+            blockedKinds: [],
+            rulesOnly: false,
+            phToRaw: {
+              '{{API_KEY_a1b2c3d4}}': FAKE_OPENAI_KEY,
+              '{{PRIVATE_IP_11223344}}': '10.88.99.77',
+              '{{CUSTOM_WORD_55667788}}': 'ProjectNebula',
+              '{{NAME_99aabbcc}}': '张明远',
+            },
+          }
+        },
+      }
+
+      const interceptor = createLlmStreamInterceptor({
+        configStore,
+        vault,
+        helperClient: fakeHelperClient,
+      })
+
+      const largeSys = `${'System instruction line.\n'.repeat(1050)}host=10.88.99.77 key=${FAKE_OPENAI_KEY} word=ProjectNebula`
+      let capturedNext = null
+      const stream = interceptor(
+        {
+          provider: 'openai',
+          model: 'gpt-4o',
+          sessionId: 'sess-skip-node',
+          system: largeSys,
+          messages: [
+            { role: 'system', content: 'Extra system prompt block' },
+            { role: 'user', content: '我叫张明远' },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'text', text: 'Checking config' },
+                { type: 'tool-call', id: 'tc1', name: 'lookup', arguments: '{"q":"张明远"}' },
+              ],
+            },
+            { role: 'tool-result', content: 'Result for 张明远' },
+          ],
+        },
+        (override) => {
+          capturedNext = override
+          return (async function* () {
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      )
+      for await (const _ of stream) { /* drain */ }
+
+      assert.equal(capturedBatches.length, 1)
+      const items = capturedBatches[0].items
+      // Top-level system & role=system message MUST set skipModel: true
+      assert.equal(items[0].skipModel, true, 'top-level options.system must have skipModel: true')
+      assert.equal(items[1].skipModel, true, 'role=system message must have skipModel: true')
+      // user, assistant text, tool-call arg, and tool-result MUST NOT set skipModel
+      for (let i = 2; i < items.length; i += 1) {
+        assert.notEqual(items[i].skipModel, true, `non-system item #${i} (${items[i].text}) must NOT skip model`)
+      }
+
+      // System prompt secrets/IP/custom words are still masked in forwarded options
+      assert.ok(capturedNext)
+      assert.equal(capturedNext.system.includes(FAKE_OPENAI_KEY), false)
+      assert.equal(capturedNext.system.includes('10.88.99.77'), false)
+      assert.equal(capturedNext.system.includes('ProjectNebula'), false)
+      // Audit record must NOT mark rulesOnly when model ran cleanly on non-skipped items
+      const listed = vault.listRecords({ sessionId: 'sess-skip-node', limit: 5 })
+      assert.equal(listed.records.length, 1)
+      assert.notEqual(listed.records[0].rulesOnly, true)
+
+      // Preview sandbox MUST NEVER set skipModel: true
+      const prev = await previewTextAsync('我叫张明远', configStore.getConfig(), {
+        configStore,
+        helperClient: fakeHelperClient,
+      })
+      assert.equal(prev.rulesOnly, false)
+      assert.equal(capturedBatches.length, 2)
+      assert.notEqual(capturedBatches[1].items[0].skipModel, true, 'preview sandbox must NOT set skipModel: true')
+
+      vault.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })

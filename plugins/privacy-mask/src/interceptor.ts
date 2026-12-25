@@ -388,11 +388,11 @@ function collectAndApplyOptions(
   let snippetLen = 0
   let anyChanged = false
 
-  const visitText = (text: string): string => {
+  const visitText = (text: string, skipModel = false): string => {
     if (!text) return text
     const id = `s${seq++}`
     if (!replacements) {
-      items.push({ id, text })
+      items.push(skipModel ? { id, text, skipModel: true } : { id, text })
       return text
     }
     const next = replacements.get(id)
@@ -409,28 +409,28 @@ function collectAndApplyOptions(
     return text
   }
 
-  const visitToolArgs = (rawArgs: string): string => {
+  const visitToolArgs = (rawArgs: string, skipModel = false): string => {
     if (!rawArgs) return rawArgs
-    const lexRes = transformJsonStringValueTokens(rawArgs, (decoded) => visitText(decoded))
+    const lexRes = transformJsonStringValueTokens(rawArgs, (decoded) => visitText(decoded, skipModel))
     if (lexRes.ok) {
       return lexRes.text
     }
-    return visitText(rawArgs)
+    return visitText(rawArgs, skipModel)
   }
 
-  const visitBlock = (block: ContentBlockLike): ContentBlockLike => {
+  const visitBlock = (block: ContentBlockLike, skipModel = false): ContentBlockLike => {
     if (!block || typeof block !== 'object') return block
     if (block.type === 'image') return block
 
     if (block.type === 'text' || block.type === 'reasoning') {
       if (typeof block.text !== 'string') return block
-      const nextText = visitText(block.text)
+      const nextText = visitText(block.text, skipModel)
       return nextText === block.text ? block : { ...block, text: nextText }
     }
 
     if (block.type === 'tool-call') {
       if (typeof block.arguments !== 'string') return block
-      const nextArgs = visitToolArgs(block.arguments)
+      const nextArgs = visitToolArgs(block.arguments, skipModel)
       return nextArgs === block.arguments ? block : { ...block, arguments: nextArgs }
     }
 
@@ -438,14 +438,14 @@ function collectAndApplyOptions(
       let c = false
       let nextContent = block.content
       if (typeof block.content === 'string') {
-        const m = visitText(block.content)
+        const m = visitText(block.content, skipModel)
         if (m !== block.content) {
           nextContent = m
           c = true
         }
       } else if (Array.isArray(block.content)) {
         const mapped = block.content.map((inner) => {
-          const r = visitBlock(inner)
+          const r = visitBlock(inner, skipModel)
           if (r !== inner) c = true
           return r
         })
@@ -453,7 +453,7 @@ function collectAndApplyOptions(
       }
       let nextText = block.text
       if (typeof block.text === 'string') {
-        const m = visitText(block.text)
+        const m = visitText(block.text, skipModel)
         if (m !== block.text) {
           nextText = m
           c = true
@@ -471,7 +471,7 @@ function collectAndApplyOptions(
       let c = false
       let nextPath = block.path
       if (typeof block.path === 'string') {
-        const m = visitText(block.path)
+        const m = visitText(block.path, skipModel)
         if (m !== block.path) {
           nextPath = m
           c = true
@@ -479,7 +479,7 @@ function collectAndApplyOptions(
       }
       let nextText = block.text
       if (typeof block.text === 'string') {
-        const m = visitText(block.text)
+        const m = visitText(block.text, skipModel)
         if (m !== block.text) {
           nextText = m
           c = true
@@ -490,14 +490,14 @@ function collectAndApplyOptions(
         let attChanged = false
         const clonedAtt: Record<string, unknown> = { ...block.attachment }
         if (typeof clonedAtt.name === 'string') {
-          const m = visitText(clonedAtt.name)
+          const m = visitText(clonedAtt.name, skipModel)
           if (m !== clonedAtt.name) {
             clonedAtt.name = m
             attChanged = true
           }
         }
         if (typeof clonedAtt.path === 'string') {
-          const m = visitText(clonedAtt.path)
+          const m = visitText(clonedAtt.path, skipModel)
           if (m !== clonedAtt.path) {
             clonedAtt.path = m
             attChanged = true
@@ -522,20 +522,21 @@ function collectAndApplyOptions(
 
   let nextSystem = options.system
   if (typeof options.system === 'string') {
-    nextSystem = visitText(options.system)
+    nextSystem = visitText(options.system, true)
   }
 
   const origMessages = Array.isArray(options.messages) ? options.messages : []
   const nextMessages = origMessages.map((msg) => {
     if (!msg || typeof msg !== 'object') return msg
+    const isSystemRole = typeof msg.role === 'string' && msg.role.trim().toLowerCase() === 'system'
     if (typeof msg.content === 'string') {
-      const next = visitText(msg.content)
+      const next = visitText(msg.content, isSystemRole)
       return next === msg.content ? msg : { ...msg, content: next }
     }
     if (!Array.isArray(msg.content)) return msg
     let c = false
     const nextBlocks = msg.content.map((b: ContentBlockLike) => {
-      const next = visitBlock(b)
+      const next = visitBlock(b, isSystemRole)
       if (next !== b) c = true
       return next
     })

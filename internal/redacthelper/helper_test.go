@@ -1202,6 +1202,128 @@ func TestRound2I4LoadVerifiedModelRespectsCancelDuringLoadWindow(t *testing.T) {
 	}
 }
 
+func TestSkipModelBypassesLocalModelButRunsFullRules(t *testing.T) {
+	modelDir := t.TempDir()
+	srv := NewServer(modelDir)
+	var mu sync.Mutex
+	var modelSeen []string
+
+	en := true
+	if err := srv.applyConfigure(ConfigurePayload{
+		Enabled:      &en,
+		MaskSecrets:  &en,
+		MaskPersonal: &en,
+		Kinds:        map[string]bool{"PRIVATE_IP": true},
+		Words:        []string{"ProjectNebula"},
+		LocalModel: &LocalModelConfig{
+			Enabled:   true,
+			ModelDir:  modelDir,
+			MinScore:  0.8,
+			TimeoutMs: 2500,
+		},
+	}); err != nil {
+		t.Fatalf("configure failed: %v", err)
+	}
+
+	// Install fake local model after configure so applyConfigure does not unload it.
+	const targetName = "张明远"
+	srv.models.mu.Lock()
+	srv.models.loadedDir = modelDir
+	srv.models.loadedModel = &fakeGuard{
+		fn: func(text string) []guard.Span {
+			mu.Lock()
+			modelSeen = append(modelSeen, text)
+			mu.Unlock()
+			idx := strings.Index(text, targetName)
+			if idx < 0 {
+				return nil
+			}
+			return []guard.Span{{
+				Start: idx,
+				End:   idx + len(targetName),
+				Label: "private_person",
+				Score: 0.96,
+			}}
+		},
+	}
+	srv.models.mu.Unlock()
+
+	dynKey := strings.Join([]string{"sk", "proj", "SkipModelRuleTestKey0123456789abcdef"}, "-")
+	largeSystem := strings.Repeat("You are an engineering assistant following strict repository conventions.\n", 360) +
+		"\n<available_skills>internal host 10.88.99.77 key=" + dynKey + " codename ProjectNebula</available_skills>"
+	if len(largeSystem) < 25*1024 {
+		t.Fatalf("expected >25KB system prompt, got %d bytes", len(largeSystem))
+	}
+	userMsg := "我叫张明远，请帮我检查这条配置。"
+
+	res, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "sess-skip-model",
+		Items: []ScanItem{
+			{ID: "sys", Text: largeSystem, SkipModel: true},
+			{ID: "usr", Text: userMsg, SkipModel: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("scan_mask failed: %v", err)
+	}
+
+	// 1. Model MUST only see the non-skipped user message, NEVER the 25KB system prompt.
+	mu.Lock()
+	seenCopy := append([]string(nil), modelSeen...)
+	mu.Unlock()
+	if len(seenCopy) != 1 || seenCopy[0] != userMsg {
+		t.Fatalf("expected model to inspect ONLY userMsg, got %d call(s): %q", len(seenCopy), seenCopy)
+	}
+
+	// 2. rulesOnly MUST be false when model succeeded on non-skipped items.
+	if res.RulesOnly {
+		t.Fatalf("expected rulesOnly=false for mixed batch with loaded model, got true")
+	}
+
+	// 3. System prompt (skipModel=true) MUST STILL run 100% of Magpie rules (API key, PRIVATE_IP, custom word).
+	sysOut := res.Items[0].Text
+	if strings.Contains(sysOut, dynKey) {
+		t.Fatalf("skipModel=true system item leaked API key")
+	}
+	if strings.Contains(sysOut, "10.88.99.77") {
+		t.Fatalf("skipModel=true system item leaked PRIVATE_IP")
+	}
+	if strings.Contains(sysOut, "ProjectNebula") {
+		t.Fatalf("skipModel=true system item leaked custom word")
+	}
+
+	// 4. User item MUST be masked by local model (by="model").
+	usrOut := res.Items[1].Text
+	if strings.Contains(usrOut, targetName) {
+		t.Fatalf("user item leaked Chinese name: %q", usrOut)
+	}
+	sawModelHit := false
+	for _, h := range res.Hits {
+		if h.ItemID == "usr" && h.By == "model" {
+			sawModelHit = true
+			break
+		}
+	}
+	if !sawModelHit {
+		t.Fatalf("expected at least one by=model hit on usr item, got hits=%+v", res.Hits)
+	}
+
+	// 5. All-skipModel batch MUST NOT falsely report rulesOnly=true (even when model is not invoked).
+	resSysOnly, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "sess-skip-only",
+		Items:     []ScanItem{{ID: "sys0", Text: "token=" + dynKey, SkipModel: true}},
+	})
+	if err != nil {
+		t.Fatalf("sys-only scan_mask failed: %v", err)
+	}
+	if resSysOnly.RulesOnly {
+		t.Fatalf("all-skipModel batch must not be marked rulesOnly=true")
+	}
+	if strings.Contains(resSysOnly.Items[0].Text, dynKey) {
+		t.Fatalf("all-skipModel batch leaked API key")
+	}
+}
+
 func TestRound2I4ZipExtractAndInstallRespectCancellation(t *testing.T) {
 	specs, payloads := makeSyntheticSpecs(t)
 
