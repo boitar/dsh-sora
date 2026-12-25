@@ -133,7 +133,13 @@ function safeGetService<T>(ctx: PrivacyMaskClientContext, serviceName: string): 
       if (val !== undefined) return val as T
     }
   } catch { /* ignore */ }
-  return (ctx as unknown as Record<string, unknown>)[serviceName] as T | undefined
+  // Bare stub contexts in unit tests without Cordis Proxy
+  if (!ctx.reflect && typeof ctx.get !== 'function') {
+    try {
+      return (ctx as unknown as Record<string, unknown>)[serviceName] as T | undefined
+    } catch { /* ignore */ }
+  }
+  return undefined
 }
 
 function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {

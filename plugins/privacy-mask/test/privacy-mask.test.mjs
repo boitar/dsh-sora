@@ -1196,5 +1196,28 @@ describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registrati
     assert.equal(registeredTabs.length, 1)
     assert.equal(registeredTabs[0].id, AUDIT_TAB_ID)
     dispose()
+
+    // Cordis Proxy regression: reading uninjected properties directly throws; apply() must never fail
+    const throwingProxyCtx = new Proxy(
+      {
+        slots,
+        locale: { register() { return () => {} }, getSnapshot: () => ({ active: 'zh' }) },
+        get: () => undefined,
+        reflect: { get: () => undefined },
+        inject(_deps, cb) {
+          cb({ slots, get: () => undefined, reflect: { get: () => undefined } })
+        },
+      },
+      {
+        get(target, prop, receiver) {
+          if (prop === 'sidebarRight' || prop === 'sidebarRightTabs' || prop === 'remote') {
+            throw new Error(`cannot get property "${String(prop)}" without inject`)
+          }
+          return Reflect.get(target, prop, receiver)
+        },
+      },
+    )
+    const disposeProxy = applyClientPlugin(throwingProxyCtx)
+    disposeProxy()
   })
 })

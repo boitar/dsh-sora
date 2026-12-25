@@ -311,7 +311,10 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
         'data-privacy-mask-pill': 'true',
         'data-state': stateAttr,
         'data-has-hits': sessionMasked > 0 ? 'true' : 'false',
-        onClick: () => setOpen((v) => !v),
+        onClick: () => {
+          setHovering(false)
+          setOpen((v) => !v)
+        },
       },
       effectiveActive
         ? ShieldCheckIcon(React, 15)
@@ -374,6 +377,7 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
                   disabled: busy,
                   'data-pm-onboard-primary': 'true',
                   onClick: () => {
+                    setHovering(false)
                     if (enabled) {
                       void handleDismissOnboard()
                       props.onOpenSettings()
@@ -522,6 +526,7 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
                   style: { flex: '1' },
                   'data-pm-popover-audit': 'true',
                   onClick: () => {
+                    setHovering(false)
                     setOpen(false)
                     props.onOpenAudit()
                   },
@@ -537,6 +542,7 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
                   style: { flex: '1' },
                   'data-pm-popover-settings': 'true',
                   onClick: () => {
+                    setHovering(false)
                     setOpen(false)
                     props.onOpenSettings()
                   },
