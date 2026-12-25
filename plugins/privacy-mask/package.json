@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-privacy-mask",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Bidirectional transparent privacy masking, in-memory session vault, live streaming restoration, and audit UI for DSH Sora.",
   "license": "MIT",
   "type": "module",

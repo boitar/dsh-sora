@@ -8,7 +8,7 @@
  *   `sidebar.brand.mark` and `conversation.hero.brand.mark`.
  * - Registers a high-craft bilingual "About / 关于" settings page with a
  *   rounded Hero card, responsive multi-column metadata grid (including
- *   conditional "问题反馈" card), and v0.2.8 highlights card.
+ *   conditional "问题反馈" card), and v0.2.9 highlights card.
  *
  * @module @dsh-sora/dsh-brand/client
  */

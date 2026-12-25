@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-prompt-stash",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "Kettu-style prompt stash drawer with lossless text, @reference, image, and file attachment persistence for DSH Sora.",
   "license": "MIT",
   "type": "module",

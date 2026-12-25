@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-turbo-mode",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "description": "High-throughput concurrent workspace batching, Go stdio turbo engine, structured web digest, and strict permission-gated execution for DSH Sora.",
   "license": "MIT",
   "type": "module",

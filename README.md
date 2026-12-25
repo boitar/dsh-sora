@@ -13,7 +13,7 @@
 
 <br />
 
-[![Release](https://img.shields.io/badge/release-v0.2.8-2f5bd8?style=flat-square)](https://github.com/boitar/dsh-sora/releases/tag/v0.2.8)
+[![Release](https://img.shields.io/badge/release-v0.2.9-2f5bd8?style=flat-square)](https://github.com/boitar/dsh-sora/releases/tag/v0.2.9)
 [![License](https://img.shields.io/badge/license-MIT-52525b?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20arm64%20%7C%20Windows%20x64-52525b?style=flat-square)](#下载与使用)
 [![Upstream](https://img.shields.io/badge/based%20on-%40deepseek--ai%2Fdsh%20v0.2.2--rc.5-52525b?style=flat-square)](runtime/upstream.lock.json)
@@ -37,31 +37,36 @@
 
 ## 内置增强特性
 
-DSH Sora 围绕高频本地研发场景内建了 7 个模块化自研插件，全部在打包期本地编译随包分发：
+DSH Sora 围绕高频本地研发场景内建了 **8 大内置增强能力**（对应 8 个模块化自研插件），全部在打包期本地编译随包分发：
 
-### 1. 任务流状态侧栏
+### 1. 双向透明隐私脱敏
+- **本地透明占位与无损还原**：默认关闭，可在输入框盾牌按钮或「设置 › 隐私脱敏」一键启用（支持单会话临时覆盖与免脱敏供应商白名单）。发往模型前在本地对 API 密钥、PEM 私钥、令牌密码、个人敏感信息、私有地址（RFC1918 IP）以及自定义敏感词与线性安全正则自动做会话级占位替换；支持**「保留密钥格式」**模式（以同形态伪密钥发往模型），并在流式回复与工具调用参数中实时无损还原。
+- **对照审计与零明文落盘**：右侧栏内置「脱敏」审计面板，支持按请求/按值查看原文与模型所见对照、按需显露内存原值及一键加入「永不脱敏」白名单；所有敏感原值仅驻进程内存，自定义敏感词与白名单配置采用本机静态加密落盘。
+- **可选纯 Go 本地中文识别模型（`AstrLink Guard`）**：为保持安装包极致轻量，默认**不打入**任何模型权重；用户可在「设置 › 隐私脱敏」按需在线下载（支持自定义镜像地址）或离线导入 `AstrLink Guard`（约 37 MB，自动 SHA-256 校验），以纯 Go CPU 推理补强中文姓名、口语地址与未标注密码识别。
+
+### 2. 任务流状态侧栏
 - **双视图一键切换**：默认提供按任务状态归类的流畅视图（置顶 / 活跃 / 运行中 / 稍后处理 / 已沉淀），亦可随时切回经典工作区目录树（支持排序、置顶与多工作区管理）。
 - **克制导航定制**：支持一键折叠/展开顶部导航，可在「设置 › 侧栏导航」自由固定、排序或恢复面板入口。
 
-### 2. 统一模型、思考刻度尺与狂暴模式
+### 3. 统一模型、思考刻度尺与狂暴模式
 - **直观推理强度调控**：在输入栏内聚合模型选择与思考深度刻度尺，随手切换推理档位，无需反复跳转设置页。
 - **可控并行加速（狂暴模式）**：内置纯 Go 并发引擎，提供受权限护栏约束的并行文件操作、结果缓存与网页摘要（默认关闭，可在输入栏闪电按钮或「设置 › 狂暴模式」按需开启）。
 
-### 3. 提示词暂存箱
+### 4. 提示词暂存箱
 - **草稿随手暂存与回填**：通过输入框快捷按钮与右侧抽屉管理多条待发提示词，完整保留正文文本、`@引用`、粘贴图片与文件附件，避免切换思路时丢失草稿。
 
-### 4. 离线多主题、阅读宽度与 VDI 动效开关
+### 5. 离线多主题、阅读宽度与 VDI 动效开关
 - **10 套纯 CSS 离线主题**：内置手调旗舰主题「纸墨白 / 石墨黑」及 8 套经 WCAG 对比度校验的经典明暗配色，附带实时 OKLab 四色调色盘与本地背景图支持。
 - **舒适阅读体验**：提供三档阅读宽度（标准 `760px` / 宽屏 `1040px` / 全宽）与隐形边缘拖拽调宽、宽 Markdown 表格展开弹窗，以及面向云桌面的「动效关闭」开关。
 
-### 5. 多工具历史会话、Skills 与 MCP 导入
+### 6. 多工具历史会话、Skills 与 MCP 导入
 - **7 种来源只读导入**：自动扫描并无损导入来自 `Claude Code`、`Codex`、`OpenCode`、`Pi`、`OMP`、`Pi Desktop` 与 `DSH` 的历史会话，支持后台多线程扫描与实时进度取消。
 - **Skills 与 MCP 一键迁移**：本地发现并规范化常见目录中的 Skills；导入 MCP 服务时自动剥离密钥写入 `.credentials.yaml`，默认禁用未审阅的 `stdio` 服务并支持连通性检测与热重载。
 
-### 6. 会话级权限授权
+### 7. 会话级权限授权
 - **三态细粒度审批**：在「单次允许 / 拒绝」之外提供纯内存作用域的「本次会话允许」，严格按目录路径与只读命令白名单收口，并在输入栏底部提供当前会话授权列表，随时一键撤销。
 
-### 7. 品牌视觉与本地数据目录管理
+### 8. 品牌视觉与本地数据目录管理
 - **清晰窗口识别与安全迁移**：自动同步会话标题至系统原生窗口栏；内置「关于」页与本地 `$DSH_HOME` 数据目录迁移向导，在确认安全停机与自动备份后完成迁移。
 
 ---
@@ -85,8 +90,8 @@ DSH Sora 围绕高频本地研发场景内建了 7 个模块化自研插件，�
 
 | 预设 | 包含内容 | 适用场景 |
 | :--- | :--- | :--- |
-| **`standard`**（推荐 / Release 默认） | 完整核心 + 7 个内置自研插件 + 10 项离线 Skills + 12 个精选离线社区插件（本地 SQLite 长期记忆、会话/文件同步回退、Artifact 预览、`Sandboxed Auto` 审批、输入预测等） | 日常开箱即用的完整本地 AI 编程工作台 |
-| **`minimal`** | 完整核心 + 7 个内置自研插件 + 10 项离线 Skills（不含社区插件） | 追求极致体积、或计划完全自定义插件组合的进阶用户 |
+| **`standard`**（推荐 / Release 默认） | 完整核心 + 8 个内置自研插件 + 10 项离线 Skills + 12 个精选离线社区插件（本地 SQLite 长期记忆、会话/文件同步回退、Artifact 预览、`Sandboxed Auto` 审批、输入预测等） | 日常开箱即用的完整本地 AI 编程工作台 |
+| **`minimal`** | 完整核心 + 8 个内置自研插件 + 10 项离线 Skills（不含社区插件） | 追求极致体积、或计划完全自定义插件组合的进阶用户 |
 
 ---
 
@@ -167,12 +172,25 @@ python3 scripts/build_windows.py \
 | 路径 | 说明 |
 | :--- | :--- |
 | `cmd/dsh-sora/` | 纯 Go 桌面端入口程序 |
-| `internal/` | 桌面壳核心模块（系统 WebView 托管、单实例唤醒、回环鉴权代理、子进程监管、配置迁移、Turbo 与受限文件辅助引擎） |
-| `plugins/` | 7 个自研内置 `@dsh-sora/*` 插件源码与单测 |
+| `internal/` | 桌面壳核心模块（系统 WebView 托管、单实例唤醒、回环鉴权代理、子进程监管、配置迁移、Turbo 并发引擎、受限文件辅助引擎，以及纯 Go 隐私脱敏与可选 CPU 推理引擎） |
+| `plugins/` | 8 个自研内置 `@dsh-sora/*` 插件源码与单测 |
 | `runtime/` | 上游版本锁定、两层 Cordis 配置基线、8 套开源网关预设、`llm-pi-ai` 补丁与离线 Skills 清单 |
 | `scripts/` | 跨平台构建、运行时裁剪、打包审计、类型检查与 Overlay 合成脚本 |
 | `assets/` · `docs/assets/` | 应用图标源码与文档双主题矢量视觉资产 |
 | `overlay.example/` | 外部 Overlay 定制结构示例 |
+
+### 内置 8 个自研插件清单
+
+| 插件包 | 目录 | 职责说明 |
+| :--- | :--- | :--- |
+| `@dsh-sora/dsh-privacy-mask` | `plugins/privacy-mask/` | 双向透明隐私脱敏、会话级内存映射、流式/工具参数无损还原、右侧栏脱敏审计与可选本地模型管理 |
+| `@dsh-sora/dsh-task-sidebar` | `plugins/task-sidebar/` | 任务流状态侧栏、工作区树双视图切换与导航定制 |
+| `@dsh-sora/dsh-turbo-mode` | `plugins/turbo-mode/` | 合一模型与思考刻度尺面板、狂暴并发引擎调度与网页摘要 |
+| `@dsh-sora/dsh-prompt-stash` | `plugins/prompt-stash/` | 提示词暂存箱与输入框快捷存取（含正文、`@引用`、图片与文件附件） |
+| `@dsh-sora/dsh-offline-skins` | `plugins/offline-skins/` | 10 套离线高对比度明暗主题、OKLab 调色盘、阅读宽度调宽与 VDI 减弱动效 |
+| `@dsh-sora/dsh-session-import` | `plugins/session-import/` | 多来源历史会话、Skills 与 MCP 离线只读扫描导入 |
+| `@dsh-sora/dsh-session-grants` | `plugins/session-grants/` | 纯内存「本次会话允许」细粒度授权引擎与一键撤销 |
+| `@dsh-sora/dsh-brand` | `plugins/brand/` | 窗口品牌视觉、「关于」设置页与 `$DSH_HOME` 数据目录无损迁移向导 |
 
 ---
 
@@ -180,6 +198,8 @@ python3 scripts/build_windows.py \
 
 - 感谢 [DeepSeek Harness (`@deepseek-ai/dsh`)](https://github.com/deepseek-ai/deepseek-harness) 提供强大的本地 AI 编程工作台核心。
 - 感谢 [egoist/mygo](https://github.com/egoist/mygo) 提供零 CGO 的轻量原生系统 WebView 绑定。
+- 感谢 [yetone/magpie](https://github.com/yetone/magpie)（MIT）提供纯 Go 隐私脱敏规则与 CPU INT8 推理引擎架构灵感。
+- 感谢 [QuantumNous/astrlink-guard](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0）提供可选的本地敏感信息识别模型（默认不随仓或安装包分发，由用户按需在线下载或离线导入）。
 - 感谢各内置离线 Skills 与精选社区插件的开源作者，完整版权与许可声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 本项目基于 **[MIT License](LICENSE)** 开源发布。
