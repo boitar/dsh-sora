@@ -46,8 +46,22 @@ func readONNX(path string) (map[string]*tensor, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parseONNX(b, isMapped, filepath.Dir(path), nil)
+}
+
+// readONNXBytes parses ONNX initializers directly from already-verified
+// in-memory buffers (eliminating verify-vs-load TOCTOU).
+func readONNXBytes(onnxBytes, extDataBytes []byte) (map[string]*tensor, error) {
+	preloaded := map[string]extFile{}
+	if extDataBytes != nil {
+		preloaded["model_int8.onnx_data"] = extFile{b: extDataBytes, mapped: false}
+	}
+	return parseONNX(onnxBytes, false, "", preloaded)
+}
+
+func parseONNX(b []byte, isMapped bool, dir string, preloaded map[string]extFile) (map[string]*tensor, error) {
 	var graph []byte
-	err = fields(b, func(num int, wire int, v uint64, data []byte) error {
+	err := fields(b, func(num int, wire int, v uint64, data []byte) error {
 		if num == 7 && wire == 2 { // ModelProto.graph
 			graph = data
 		}
@@ -61,11 +75,14 @@ func readONNX(path string) (map[string]*tensor, error) {
 	}
 	out := map[string]*tensor{}
 	ext := map[string]extFile{}
+	for k, v := range preloaded {
+		ext[k] = v
+	}
 	err = fields(graph, func(num int, wire int, v uint64, data []byte) error {
 		if num != 5 || wire != 2 { // GraphProto.initializer
 			return nil
 		}
-		name, t, err := readTensor(data, isMapped, filepath.Dir(path), ext)
+		name, t, err := readTensor(data, isMapped, dir, ext)
 		if err != nil {
 			return fmt.Errorf("initializer %q: %w", name, err)
 		}
@@ -149,6 +166,9 @@ func readTensor(b []byte, isMapped bool, dir string, ext map[string]extFile) (st
 		}
 		e, ok := ext[location]
 		if !ok {
+			if dir == "" {
+				return name, nil, fmt.Errorf("unexpected external data %q when loading from memory", location)
+			}
 			e.b, e.mapped, err = readMapped(filepath.Join(dir, location))
 			if err != nil {
 				return name, nil, err

@@ -112,7 +112,7 @@ func mergeConfig(base liveConfig, p ConfigurePayload) (liveConfig, error) {
 	if p.Words != nil {
 		words := make([]string, 0, len(p.Words))
 		for _, w := range p.Words {
-			if t := strings.TrimSpace(w); len(t) >= 2 {
+			if t := strings.TrimSpace(w); len(t) >= 1 {
 				words = append(words, t)
 			}
 		}
@@ -152,6 +152,11 @@ func mergeConfig(base liveConfig, p ConfigurePayload) (liveConfig, error) {
 			nv := strings.ToLower(strings.TrimSpace(v))
 			if nv == redact.Warn || nv == redact.Block {
 				acts[nk] = nv
+				if nk == "CUSTOM_WORD" {
+					acts["TERM"] = nv
+				} else if nk == "TERM" {
+					acts["CUSTOM_WORD"] = nv
+				}
 			}
 		}
 		out.actions = acts
@@ -354,21 +359,24 @@ func (s *Server) handleScanMask(ctx context.Context, p ScanMaskPayload) (ScanMas
 	}
 
 	opts := redact.Options{
-		Secrets:      cfg.maskSecrets,
-		Personal:     cfg.maskPersonal,
-		Words:        cfg.words,
-		WordsAnyCase: cfg.wordsAnyCase,
-		WordsWhole:   cfg.wordsWhole,
-		Rules:        cfg.rules,
-		Kinds:        cfg.kinds,
-		Shape:        cfg.keepKeyForm,
-		Actions:      cfg.actions,
-		Allow:        cfg.allowList,
-		AllowHashes:  cfg.allowHashes,
-		AllowHashKey: cfg.hmacKey,
-		Model:        modelFn,
-		MinScore:     cfg.localModel.MinScore,
-		NamesByModel: modelFn != nil,
+		Secrets:         cfg.maskSecrets,
+		Personal:        cfg.maskPersonal,
+		Words:           cfg.words,
+		WordsAnyCase:    cfg.wordsAnyCase,
+		WordsWhole:      cfg.wordsWhole,
+		Rules:           cfg.rules,
+		Kinds:           cfg.kinds,
+		Shape:           cfg.keepKeyForm,
+		Actions:         cfg.actions,
+		Allow:           cfg.allowList,
+		AllowHashes:     cfg.allowHashes,
+		AllowHashKey:    cfg.hmacKey,
+		Model:           modelFn,
+		MinScore:        cfg.localModel.MinScore,
+		NamesByModel:    modelFn != nil,
+		WarnMasks:       true,
+		WordKind:        "CUSTOM_WORD",
+		AllowShortWords: true,
 	}
 
 	var (
@@ -392,12 +400,16 @@ func (s *Server) handleScanMask(ctx context.Context, p ScanMaskPayload) (ScanMas
 	hits := make([]ScanHit, 0, len(sessionHits))
 	blockedSet := make(map[string]struct{})
 	for _, h := range sessionHits {
+		normKind := h.Kind
+		if normKind == "TERM" {
+			normKind = "CUSTOM_WORD"
+		}
 		act := h.Action
 		if act == "" {
 			act = "mask"
 		}
 		if act == redact.Block {
-			blockedSet[h.Kind] = struct{}{}
+			blockedSet[normKind] = struct{}{}
 		}
 		itemID := ""
 		if h.ItemIndex >= 0 && h.ItemIndex < len(p.Items) {
@@ -405,7 +417,7 @@ func (s *Server) handleScanMask(ctx context.Context, p ScanMaskPayload) (ScanMas
 		}
 		hits = append(hits, ScanHit{
 			ItemID:      itemID,
-			Kind:        h.Kind,
+			Kind:        normKind,
 			Placeholder: h.Placeholder,
 			Shape:       h.Shape,
 			By:          h.By,
@@ -534,24 +546,16 @@ func (s *Server) Handle(ctx context.Context, req Request) Response {
 			customURL = cfg.localModel.CustomBaseURL
 		}
 		if p.Async {
-			// Validate URL synchronously before returning started=true.
-			if strings.TrimSpace(srcMode) == "custom_url" {
-				if _, err := validateHTTPURL(customURL); err != nil {
-					return errorResponse(req.ID, protoErr(CodeInvalidRequest, "invalid customBaseUrl: %v", err))
-				}
+			st, err := s.models.StartDownloadAsync(dir, srcMode, customURL, cfg.localModel.Enabled)
+			if err != nil {
+				return errorResponse(req.ID, err)
 			}
-			if s.models.Status(dir).Downloading {
-				return errorResponse(req.ID, protoErr(CodeBusy, "a model download is already in progress"))
-			}
-			go func() {
-				_, _ = s.models.Download(context.Background(), dir, srcMode, customURL, cfg.localModel.Enabled)
-			}()
 			return Response{
 				ID: req.ID,
 				OK: true,
 				Data: map[string]any{
 					"started": true,
-					"status":  s.models.Status(dir),
+					"status":  st,
 				},
 			}
 		}

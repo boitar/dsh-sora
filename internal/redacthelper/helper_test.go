@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -274,7 +275,8 @@ func TestModelDownloadProgressCancelAndTamperRejection(t *testing.T) {
 
 	mm := NewModelManager(modelDir)
 	mm.specs = specs
-	mm.loadFn = func(dir string) (guardRunner, error) { return &fakeGuard{}, nil }
+	mm.allowLoopbackForTest = true
+	mm.loadBytesFn = func(onnx, data, tok []byte) (guardRunner, error) { return &fakeGuard{}, nil }
 
 	st, err := mm.Download(context.Background(), modelDir, "custom_url", ts.URL, true)
 	if err != nil {
@@ -406,7 +408,7 @@ func TestModelImportDirZipSlipAndSafeDelete(t *testing.T) {
 
 	mm := NewModelManager(targetDir)
 	mm.specs = specs
-	mm.loadFn = func(dir string) (guardRunner, error) { return &fakeGuard{}, nil }
+	mm.loadBytesFn = func(onnx, data, tok []byte) (guardRunner, error) { return &fakeGuard{}, nil }
 
 	st, err := mm.Import(srcRoot, targetDir, true)
 	if err != nil {
@@ -632,6 +634,7 @@ func TestDownloadCheckRedirectAndOversizeLimit(t *testing.T) {
 
 	mm1 := NewModelManager(t.TempDir())
 	mm1.specs = specs
+	mm1.allowLoopbackForTest = true
 	if _, err := mm1.Download(context.Background(), t.TempDir(), "custom_url", tsBadScheme.URL, false); err == nil || !strings.Contains(err.Error(), "disallowed URL scheme") {
 		t.Fatalf("expected redirect to file:// to fail, got err=%v", err)
 	}
@@ -644,6 +647,7 @@ func TestDownloadCheckRedirectAndOversizeLimit(t *testing.T) {
 
 	mm2 := NewModelManager(t.TempDir())
 	mm2.specs = specs
+	mm2.allowLoopbackForTest = true
 	if _, err := mm2.Download(context.Background(), t.TempDir(), "custom_url", tsLoop.URL, false); err == nil || !strings.Contains(err.Error(), "5 redirects") {
 		t.Fatalf("expected >5 redirect rejection, got err=%v", err)
 	}
@@ -664,11 +668,13 @@ func TestDownloadCheckRedirectAndOversizeLimit(t *testing.T) {
 	targetDir := t.TempDir()
 	mm3 := NewModelManager(targetDir)
 	mm3.specs = specs
+	mm3.allowLoopbackForTest = true
 	if _, err := mm3.Download(context.Background(), targetDir, "custom_url", tsOversize.URL, false); err == nil || !strings.Contains(err.Error(), "exceeds expected size") {
 		t.Fatalf("expected oversize body rejection, got err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(targetDir, ".model_int8.onnx.part")); !os.IsNotExist(err) {
-		t.Fatalf("expected .part file cleanup after oversize failure")
+	leftovers, _ := os.ReadDir(targetDir)
+	if len(leftovers) != 0 {
+		t.Fatalf("expected temp file cleanup after oversize failure, left %d entries", len(leftovers))
 	}
 }
 
@@ -795,5 +801,257 @@ func TestScanMaskKnownAndKeepKeyFormExportsPhToRaw(t *testing.T) {
 	}
 	if !foundRaw {
 		t.Fatalf("expected known turn to export placeholder->raw in phToRaw! masked=%q phToRaw=%+v", rKnown.Items[0].Text, rKnown.PhToRaw)
+	}
+}
+
+func TestB1B2B3WarnMasksCustomWordBlockAndShortWords(t *testing.T) {
+	srv := NewServer(t.TempDir())
+	en := true
+	if err := srv.applyConfigure(ConfigurePayload{
+		Enabled:      &en,
+		MaskSecrets:  &en,
+		MaskPersonal: &en,
+		Words:        []string{"XY", "Z", "ProjectOmega"},
+		WordsAnyCase: boolPtr(false),
+		WordsWhole:   boolPtr(true),
+		Actions: map[string]string{
+			"API_KEY":     "warn",
+			"CUSTOM_WORD": "block",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// B1: warn action MUST still mask with placeholder (never leak raw value) while preserving action="warn".
+	rawKey := strings.Join([]string{"sk", "proj", "Wn8mK2qR9tLp4Vx7Zb3Yc1Df5Gh6Jk0M"}, "-")
+	rWarn, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "s-b1",
+		Items:     []ScanItem{{ID: "0", Text: "token=" + rawKey}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(rWarn.Items[0].Text, rawKey) {
+		t.Fatalf("B1 failed: warn action leaked raw secret: %q", rWarn.Items[0].Text)
+	}
+	if len(rWarn.Hits) != 1 || rWarn.Hits[0].Action != "warn" {
+		t.Fatalf("B1 failed: expected 1 hit with action=warn, got %+v", rWarn.Hits)
+	}
+	if len(rWarn.PhToRaw) == 0 {
+		t.Fatalf("B1 failed: warn hit must still populate phToRaw for stream restoration")
+	}
+
+	// B2 & B3: short words ("XY", "Z") sent alone MUST NOT bypass masking, and CUSTOM_WORD=block MUST block with kind="CUSTOM_WORD".
+	for _, shortWord := range []string{"XY", "Z"} {
+		rShort, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+			SessionID: "s-b23",
+			Items:     []ScanItem{{ID: "0", Text: shortWord}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(rShort.Items[0].Text, shortWord) {
+			t.Fatalf("B3 failed: short word %q was leaked: %q", shortWord, rShort.Items[0].Text)
+		}
+		if len(rShort.BlockedKinds) != 1 || rShort.BlockedKinds[0] != "CUSTOM_WORD" {
+			t.Fatalf("B2 failed: expected blockedKinds=[CUSTOM_WORD] for %q, got %+v", shortWord, rShort.BlockedKinds)
+		}
+		if len(rShort.Hits) != 1 || rShort.Hits[0].Kind != "CUSTOM_WORD" || rShort.Hits[0].Action != "block" {
+			t.Fatalf("B2 failed: expected hit kind=CUSTOM_WORD action=block, got %+v", rShort.Hits)
+		}
+	}
+}
+
+func TestB4HardlinkToPartFileCannotBeTruncated(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+	srcDir := t.TempDir()
+	for name, data := range payloads {
+		if err := os.WriteFile(filepath.Join(srcDir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	victimDir := t.TempDir()
+	victimFile := filepath.Join(victimDir, "victim.txt")
+	if err := os.WriteFile(victimFile, []byte("IMMUTABLE-VICTIM-CONTENT"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targetDir := t.TempDir()
+	// Pre-plant a hardlink at the old predictable ".model_int8.onnx.part" name!
+	if err := os.Link(victimFile, filepath.Join(targetDir, ".model_int8.onnx.part")); err != nil {
+		t.Skipf("hardlink not supported: %v", err)
+	}
+
+	mm := NewModelManager(targetDir)
+	mm.specs = specs
+	if _, err := mm.Import(srcDir, targetDir, false); err != nil {
+		t.Fatalf("import failed: %v", err)
+	}
+	got, err := os.ReadFile(victimFile)
+	if err != nil || string(got) != "IMMUTABLE-VICTIM-CONTENT" {
+		t.Fatalf("B4 failed: hardlinked victim file was modified/truncated! err=%v got=%q", err, string(got))
+	}
+}
+
+func TestB5DeleteRefusesForeignTokenizerJson(t *testing.T) {
+	specs, _ := makeSyntheticSpecs(t)
+	otherModelDir := t.TempDir()
+	foreignTok := filepath.Join(otherModelDir, "tokenizer.json")
+	if err := os.WriteFile(foreignTok, []byte(`{"model":"some-other-llm"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mm := NewModelManager(otherModelDir)
+	mm.specs = specs
+	if _, err := mm.Delete(otherModelDir); err == nil || !strings.Contains(err.Error(), "unrecognized file") {
+		t.Fatalf("B5 failed: expected Delete to refuse foreign tokenizer.json, got err=%v", err)
+	}
+	got, err := os.ReadFile(foreignTok)
+	if err != nil || string(got) != `{"model":"some-other-llm"}` {
+		t.Fatalf("B5 failed: foreign tokenizer.json was modified or deleted!")
+	}
+}
+
+func TestI6EnsureLoadedLoadsVerifiedBytesWithoutMtimeCacheBypass(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+	dir := t.TempDir()
+	for name, data := range payloads {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var receivedOnnx, receivedData, receivedTok []byte
+	mm := NewModelManager(dir)
+	mm.specs = specs
+	mm.loadBytesFn = func(onnx, data, tok []byte) (guardRunner, error) {
+		receivedOnnx, receivedData, receivedTok = onnx, data, tok
+		return &fakeGuard{}, nil
+	}
+
+	if err := mm.EnsureLoaded(dir); err != nil {
+		t.Fatalf("EnsureLoaded failed: %v", err)
+	}
+	if !bytes.Equal(receivedOnnx, payloads["model_int8.onnx"]) ||
+		!bytes.Equal(receivedData, payloads["model_int8.onnx_data"]) ||
+		!bytes.Equal(receivedTok, payloads["tokenizer.json"]) {
+		t.Fatalf("I6 failed: loadBytesFn did not receive exact verified byte buffers")
+	}
+
+	// Unload, tamper same-size byte while preserving mtime, and verify EnsureLoaded rejects!
+	mm.Unload()
+	tokPath := filepath.Join(dir, "tokenizer.json")
+	origInfo, _ := os.Stat(tokPath)
+	corrupt := append([]byte(nil), payloads["tokenizer.json"]...)
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(tokPath, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(tokPath, origInfo.ModTime(), origInfo.ModTime())
+
+	if err := mm.EnsureLoaded(dir); err == nil {
+		t.Fatalf("I6 failed: EnsureLoaded accepted same-size/same-mtime tampered file!")
+	}
+}
+
+func TestI7SSRFProtectionLoopbackMetadataAndPublicToPrivateRedirect(t *testing.T) {
+	specs, _ := makeSyntheticSpecs(t)
+
+	// 1. Default production mode (allowLoopbackForTest=false) MUST reject loopback 127.0.0.1 and cloud metadata 169.254.169.254
+	mm := NewModelManager(t.TempDir())
+	mm.specs = specs
+	if _, err := mm.Download(context.Background(), t.TempDir(), "custom_url", "http://127.0.0.1:8080/models", false); err == nil {
+		t.Fatal("I7 failed: loopback URL must be rejected by default")
+	}
+	if _, err := mm.Download(context.Background(), t.TempDir(), "custom_url", "http://169.254.169.254/latest/meta-data", false); err == nil {
+		t.Fatal("I7 failed: link-local metadata IP must be rejected")
+	}
+	if _, err := mm.Download(context.Background(), t.TempDir(), "custom_url", "http://0.0.0.0:8080/models", false); err == nil {
+		t.Fatal("I7 failed: unspecified 0.0.0.0 must be rejected")
+	}
+
+	// 2. huggingface mode MUST reject private RFC1918 IP via DNS
+	mmHF := NewModelManager(t.TempDir())
+	mmHF.specs = specs
+	mmHF.lookupIPFn = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.0.0.8")}, nil
+	}
+	if _, err := mmHF.Download(context.Background(), t.TempDir(), "huggingface", "", false); err == nil || !strings.Contains(err.Error(), "private/internal") {
+		t.Fatalf("I7 failed: huggingface mode must block private IP, got err=%v", err)
+	}
+
+	// 3. custom_url with PUBLIC initial host MUST reject redirect to private RFC1918 IP!
+	mmRedir := NewModelManager(t.TempDir())
+	mmRedir.specs = specs
+	mmRedir.lookupIPFn = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "public.example.test" {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+		if host == "private-hop.example.test" {
+			return []netip.Addr{netip.MustParseAddr("10.20.30.40")}, nil
+		}
+		return nil, os.ErrNotExist
+	}
+	pubURL, _ := validateHTTPURL("https://public.example.test/models")
+	client, err := mmRedir.buildPinnedDownloadClient(context.Background(), pubURL, "custom_url")
+	if err != nil {
+		t.Fatalf("public custom_url client build failed: %v", err)
+	}
+	redirReq, _ := http.NewRequest(http.MethodGet, "https://private-hop.example.test/secret", nil)
+	if err := client.CheckRedirect(redirReq, []*http.Request{{}}); err == nil || !strings.Contains(err.Error(), "private/internal") {
+		t.Fatalf("I7 failed: redirect from public host to private IP must be blocked, got err=%v", err)
+	}
+
+	// 4. custom_url with explicit enterprise intranet initial host IS permitted (compatible with VDI mirrors)
+	mmCorp := NewModelManager(t.TempDir())
+	mmCorp.specs = specs
+	mmCorp.lookupIPFn = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("10.20.30.40")}, nil
+	}
+	corpURL, _ := validateHTTPURL("https://mirror.private.example/astrlink-guard")
+	if _, err := mmCorp.buildPinnedDownloadClient(context.Background(), corpURL, "custom_url"); err != nil {
+		t.Fatalf("I7 failed: explicit enterprise intranet custom_url should be allowed, got err=%v", err)
+	}
+}
+
+func TestI8StartDownloadAsyncClaimsStateAndCancelSynchronously(t *testing.T) {
+	specs, _ := makeSyntheticSpecs(t)
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			_, _ = w.Write([]byte("partial"))
+			f.Flush()
+		}
+		select {
+		case <-blockCh:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slowSrv.Close()
+
+	dir := t.TempDir()
+	mm := NewModelManager(dir)
+	mm.specs = specs
+	mm.allowLoopbackForTest = true
+
+	st, err := mm.StartDownloadAsync(dir, "custom_url", slowSrv.URL, false)
+	if err != nil {
+		t.Fatalf("StartDownloadAsync failed: %v", err)
+	}
+	// Immediately after return (zero sleep!), status MUST already report Downloading=true
+	if !st.Downloading {
+		t.Fatalf("I8 failed: expected Downloading=true synchronously upon StartDownloadAsync return")
+	}
+	// Immediate second StartDownloadAsync MUST be rejected with BUSY
+	if _, err := mm.StartDownloadAsync(dir, "custom_url", slowSrv.URL, false); err == nil {
+		t.Fatalf("I8 failed: expected concurrent StartDownloadAsync to fail with BUSY")
+	}
+	// Immediate CancelDownload MUST return true with zero race!
+	if !mm.CancelDownload() {
+		t.Fatalf("I8 failed: immediate CancelDownload returned false")
 	}
 }

@@ -82,7 +82,7 @@ func fillMats(path string, ms []*qmat) {
 	}
 	head, offs, size := prepLayout(ms, h.Sum32())
 	var b []byte
-	if mapsFiles {
+	if mapsFiles && path != "" {
 		if f, ok, _ := readMapped(path); ok && prepOK(f, head, size) {
 			b = f
 		}
@@ -94,7 +94,7 @@ func fillMats(path string, ms []*qmat) {
 			layOut(m, b[offs[i]:])
 		}
 		binary.LittleEndian.PutUint32(b[24:], crc32.Checksum(b[alignUp(len(head)):], castagnoli))
-		if mapsFiles && writePrep(path, b) == nil {
+		if mapsFiles && path != "" && writePrep(path, b) == nil {
 			if f, ok, _ := readMapped(path); ok && bytes.Equal(f, b) {
 				b = f
 			}

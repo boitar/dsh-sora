@@ -16,7 +16,12 @@ import {
   type RedactHelperScanItem,
   type RedactHelperScanMaskResult,
 } from './helper-client.ts'
-import { escapeJsonStringContent, wrapRestoringStream, type StreamChunkLike } from './stream-restorer.ts'
+import {
+  escapeJsonStringContent,
+  transformJsonStringValueTokens,
+  wrapRestoringStream,
+  type StreamChunkLike,
+} from './stream-restorer.ts'
 import {
   buildSafeHeadPreview,
   MAX_SNIPPET_CHARS,
@@ -199,75 +204,42 @@ function extractHitContextWindow(
   }
 }
 
-/**
- * Recursively scan and mask ONLY JSON string leaf values (never object keys).
- */
-function redactJsonLeaves(value: unknown, rctx: RedactionContext): { readonly value: unknown; readonly changed: boolean } {
-  if (typeof value === 'string') {
-    const next = redactPlainText(value, rctx)
-    return { value: next, changed: next !== value }
-  }
-  if (Array.isArray(value)) {
-    let changed = false
-    const nextArr = value.map((item) => {
-      const res = redactJsonLeaves(item, rctx)
-      if (res.changed) changed = true
-      return res.value
-    })
-    return { value: changed ? nextArr : value, changed }
-  }
-  if (value && typeof value === 'object') {
-    const obj = value as Record<string, unknown>
-    let changed = false
-    const nextObj: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(obj)) {
-      const res = redactJsonLeaves(v, rctx)
-      if (res.changed) changed = true
-      nextObj[k] = res.value
-    }
-    return { value: changed ? nextObj : value, changed }
-  }
-  return { value, changed: false }
-}
-
 function redactToolCallArguments(rawArgs: string, rctx: RedactionContext): string {
   if (!rawArgs) return rawArgs
-  try {
-    const parsed = JSON.parse(rawArgs) as unknown
-    const res = redactJsonLeaves(parsed, rctx)
-    return res.changed ? JSON.stringify(res.value) : rawArgs
-  } catch {
-    // Malformed JSON fallback: escape placeholders safely
-    const matches = scanText(rawArgs, rctx.config, rctx.scanOptions)
-    if (matches.length === 0) return rawArgs
-    let cursor = 0
-    let out = ''
-    for (const m of matches) {
-      out += rawArgs.slice(cursor, m.start)
-      const placeholder = rctx.intern(m.kind, m.raw)
-      out += escapeJsonStringContent(placeholder)
-      cursor = m.end
-      if (m.action === 'block') rctx.blockedKinds.add(m.kind)
-      else if (m.action === 'warn') { rctx.warnCount += 1; rctx.maskedCount += 1 }
-      else rctx.maskedCount += 1
-      rctx.rawByPlaceholder[placeholder] = m.raw
-      const existing = rctx.hitMap.get(placeholder)
-      if (existing) existing.count += 1
-      else {
-        rctx.hitMap.set(placeholder, {
-          kind: m.kind,
-          placeholder,
-          headPreview: buildSafeHeadPreview(m.raw),
-          length: m.raw.length,
-          count: 1,
-          by: m.by,
-          action: m.action,
-        })
-      }
-    }
-    out += rawArgs.slice(cursor)
-    return out
+  const lexRes = transformJsonStringValueTokens(rawArgs, (decoded) => redactPlainText(decoded, rctx))
+  if (lexRes.ok) {
+    return lexRes.text
   }
+  // Malformed JSON fallback: escape placeholders safely
+  const matches = scanText(rawArgs, rctx.config, rctx.scanOptions)
+  if (matches.length === 0) return rawArgs
+  let cursor = 0
+  let out = ''
+  for (const m of matches) {
+    out += rawArgs.slice(cursor, m.start)
+    const placeholder = rctx.intern(m.kind, m.raw)
+    out += escapeJsonStringContent(placeholder)
+    cursor = m.end
+    if (m.action === 'block') rctx.blockedKinds.add(m.kind)
+    else if (m.action === 'warn') { rctx.warnCount += 1; rctx.maskedCount += 1 }
+    else rctx.maskedCount += 1
+    rctx.rawByPlaceholder[placeholder] = m.raw
+    const existing = rctx.hitMap.get(placeholder)
+    if (existing) existing.count += 1
+    else {
+      rctx.hitMap.set(placeholder, {
+        kind: m.kind,
+        placeholder,
+        headPreview: buildSafeHeadPreview(m.raw),
+        length: m.raw.length,
+        count: 1,
+        by: m.by,
+        action: m.action,
+      })
+    }
+  }
+  out += rawArgs.slice(cursor)
+  return out
 }
 
 function redactContentBlock(block: ContentBlockLike, rctx: RedactionContext): ContentBlockLike {
@@ -437,43 +409,13 @@ function collectAndApplyOptions(
     return text
   }
 
-  const visitJsonLeaves = (value: unknown): { readonly value: unknown; readonly changed: boolean } => {
-    if (typeof value === 'string') {
-      const next = visitText(value)
-      return { value: next, changed: next !== value }
-    }
-    if (Array.isArray(value)) {
-      let c = false
-      const out = value.map((item) => {
-        const res = visitJsonLeaves(item)
-        if (res.changed) c = true
-        return res.value
-      })
-      return { value: c ? out : value, changed: c }
-    }
-    if (value && typeof value === 'object') {
-      const obj = value as Record<string, unknown>
-      let c = false
-      const out: Record<string, unknown> = {}
-      for (const [k, v] of Object.entries(obj)) {
-        const res = visitJsonLeaves(v)
-        if (res.changed) c = true
-        out[k] = res.value
-      }
-      return { value: c ? out : value, changed: c }
-    }
-    return { value, changed: false }
-  }
-
   const visitToolArgs = (rawArgs: string): string => {
     if (!rawArgs) return rawArgs
-    try {
-      const parsed = JSON.parse(rawArgs) as unknown
-      const res = visitJsonLeaves(parsed)
-      return res.changed ? JSON.stringify(res.value) : rawArgs
-    } catch {
-      return visitText(rawArgs)
+    const lexRes = transformJsonStringValueTokens(rawArgs, (decoded) => visitText(decoded))
+    if (lexRes.ok) {
+      return lexRes.text
     }
+    return visitText(rawArgs)
   }
 
   const visitBlock = (block: ContentBlockLike): ContentBlockLike => {

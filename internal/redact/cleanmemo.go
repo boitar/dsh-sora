@@ -217,6 +217,9 @@ func cleanOf(body []byte, o *Options) *cleanPass {
 func appendCleanHeader(b []byte, o *Options) []byte {
 	b = appendSentHeader(b, sentModel, *o)
 	b = appendRuleHeader(b, dateClock().Format("2006-01-02"), o)
+	b = strconv.AppendBool(append(b, 0), o.WarnMasks)
+	b = strconv.AppendBool(append(b, 0), o.AllowShortWords)
+	b = strconv.AppendQuote(append(b, 0), o.WordKind)
 	for _, l := range [2][]string{o.Words, o.Allow} {
 		b = strconv.AppendInt(b, int64(len(l)), 10)
 		for _, w := range l {

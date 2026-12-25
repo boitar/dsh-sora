@@ -60,6 +60,10 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 	if err != nil {
 		return nil, err
 	}
+	return loadTokenizerBytes(b, size)
+}
+
+func loadTokenizerBytes(b []byte, size int) (*tokenizer, error) {
 	var f struct {
 		AddedTokens []struct {
 			ID      int    `json:"id"`
@@ -106,7 +110,7 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 	text.Grow(room)
 	starts := make([]uint32, 1, size+1)
 	least := 0.0
-	err = f.Model.Vocab.each(true, func(piece []byte, quoted bool, score float64) error {
+	if err := f.Model.Vocab.each(true, func(piece []byte, quoted bool, score float64) error {
 		if quoted {
 			var p string
 			if err := json.Unmarshal(piece, &p); err != nil {
@@ -122,8 +126,7 @@ func loadTokenizer(path string, size int) (*tokenizer, error) {
 		t.scores = append(t.scores, score)
 		least = min(least, score)
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		return nil, err
 	}
 	if len(t.scores) != size {

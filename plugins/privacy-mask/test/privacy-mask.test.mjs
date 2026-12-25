@@ -1564,6 +1564,8 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
     const mockPort = mockServer.address().port
     const mockBase = `http://127.0.0.1:${mockPort}`
 
+    const prevAllowLoopback = process.env.DSH_SORA_REDACT_HELPER_TEST_ALLOW_LOOPBACK
+    process.env.DSH_SORA_REDACT_HELPER_TEST_ALLOW_LOOPBACK = '1'
     const helperClient = new RedactHelperClient({
       helperBin: tmpBin,
       defaultModelDir: modelDir,
@@ -1813,23 +1815,85 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
       assert.equal(rZipSlip.status, 422)
       assert.equal(existsSync(join(home, 'models', 'escape.txt')), false)
 
-      // 7f. Whitelist delete removes ONLY the 3 model files and preserves unrelated user files
+      // 7f. Regression [B5]: model/delete MUST refuse to delete unrecognized foreign tokenizer.json
       mkdirSync(modelDir, { recursive: true })
-      writeFileSync(join(modelDir, 'model_int8.onnx'), 'x')
-      writeFileSync(join(modelDir, 'model_int8.onnx_data'), 'y')
-      writeFileSync(join(modelDir, 'tokenizer.json'), 'z')
+      writeFileSync(join(modelDir, 'tokenizer.json'), '{"foreign":"other-model"}')
       writeFileSync(join(modelDir, 'keep-me.txt'), 'user-file')
-      const rDelModel = await invokeHttp(handler, {
+      const rDelForeign = await invokeHttp(handler, {
         method: 'POST',
         url: '/api/dsh-sora/privacy-mask/model/delete',
         headers: writeHeaders,
         body: {},
       })
-      assert.equal(rDelModel.status, 200)
-      assert.equal(existsSync(join(modelDir, 'model_int8.onnx')), false)
-      assert.equal(existsSync(join(modelDir, 'model_int8.onnx_data')), false)
-      assert.equal(existsSync(join(modelDir, 'tokenizer.json')), false)
+      assert.equal(rDelForeign.status, 400)
+      assert.equal(readFileSync(join(modelDir, 'tokenizer.json'), 'utf8'), '{"foreign":"other-model"}')
       assert.equal(readFileSync(join(modelDir, 'keep-me.txt'), 'utf8'), 'user-file')
+      rmSync(join(modelDir, 'tokenizer.json'), { force: true })
+
+      // 7g. Regression [B1/B2/B3]: live Go helper enforces warn=still-masked, CUSTOM_WORD=block, and 1-2 byte short custom words
+      const rB123Cfg = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: {
+          expectedRevision: configStore.getConfig().revision,
+          config: {
+            words: ['XY', 'Z'],
+            wordsAnyCase: false,
+            wordsWhole: true,
+            actions: { API_KEY: 'warn', CUSTOM_WORD: 'block' },
+          },
+        },
+      })
+      assert.equal(rB123Cfg.status, 200)
+      syncToHelper()
+      await helperClient.syncConfig()
+
+      // B1: warn action still masks secret (zero raw leak) and restores cleanly
+      const warnScan = await helperClient.scanMask({
+        sessionId: 'sess-e2e-warn',
+        items: [{ id: '0', text: `warnKey=${FAKE_ANTHROPIC_KEY}` }],
+      })
+      assert.equal(warnScan.items[0].text.includes(FAKE_ANTHROPIC_KEY), false, 'warn must still mask raw secret')
+      assert.equal(warnScan.hits.length, 1)
+      assert.equal(warnScan.hits[0].action, 'warn')
+      assert.ok(Object.values(warnScan.phToRaw).includes(FAKE_ANTHROPIC_KEY))
+
+      // B2 & B3: short custom words "XY" and "Z" sent alone MUST trigger CUSTOM_WORD block (zero network)
+      for (const sw of ['XY', 'Z']) {
+        let upstreamHit = false
+        const blockedStream = interceptor(
+          {
+            provider: 'openai',
+            model: 'gpt-4o',
+            sessionId: 'sess-e2e-cw-block',
+            messages: [{ role: 'user', content: [{ type: 'text', text: sw }] }],
+          },
+          () => {
+            upstreamHit = true
+            return (async function* () {})()
+          },
+        )
+        const chunks = []
+        for await (const c of blockedStream) chunks.push(c)
+        assert.equal(upstreamHit, false, `CUSTOM_WORD block for "${sw}" must short-circuit with zero network`)
+        assert.equal(chunks[0]?.reason?.failure?.code, PRIVACY_MASK_BLOCKED_CODE)
+        assert.ok(chunks[0]?.reason?.failure?.message.includes('CUSTOM_WORD'))
+      }
+
+      // Restore clean actions for remaining E2E assertions
+      const rResetAct = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: {
+          expectedRevision: configStore.getConfig().revision,
+          config: { words: [], actions: {} },
+        },
+      })
+      assert.equal(rResetAct.status, 200)
+      syncToHelper()
+      await helperClient.syncConfig()
 
       // 8. Regression [B2]: keepKeyForm shaped key mixed with similar-prefix plain text across 1-2 char chunks + block-end flush
       const shapedMixed = ['sk', 'proj', 'ZzYyXxWwVvUuTtSsRrQqPpOo998877665544'].join('-')
@@ -1924,8 +1988,192 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
       csrf.dispose()
       vault.dispose()
     } finally {
+      if (prevAllowLoopback === undefined) {
+        delete process.env.DSH_SORA_REDACT_HELPER_TEST_ALLOW_LOOPBACK
+      } else {
+        process.env.DSH_SORA_REDACT_HELPER_TEST_ALLOW_LOOPBACK = prevAllowLoopback
+      }
       await helperClient.close()
       await new Promise((r) => mockServer.close(() => r()))
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces I9 session isolation, I10 StreamRestorer boundaries (abcdefga & {{...}}{), I11 JSON bigint/unicode token replacer, and I12 encrypted allowHashes preview', async () => {
+    const home = makeTempHome()
+    try {
+      // ── I9: Strict per-session Vault isolation in reveal & allow ──────────
+      const configStore = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: true })
+      const vault = new SessionVault({ dshHome: home })
+      const csrf = new PrivacyMaskCsrfStore()
+      const ownerPeer = { id: 'owner-iso', principal: { kind: 'owner' } }
+      const handler = createPrivacyMaskHttpHandler({
+        configStore,
+        vault,
+        csrf,
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+      })
+      const baseHeaders = {
+        [PRIVACY_MASK_CUSTOM_HEADER]: '1',
+        origin: 'http://127.0.0.1:3080',
+        'sec-fetch-site': 'same-origin',
+      }
+      const cfgRes = await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/config', headers: baseHeaders })
+      const writeHeaders = {
+        ...baseHeaders,
+        'content-type': 'application/json',
+        [PRIVACY_MASK_CSRF_HEADER]: cfgRes.json.csrfToken,
+      }
+
+      const phSessB = vault.intern('sess-B', 'API_KEY', FAKE_OPENAI_KEY)
+      vault.recordRequest({
+        sessionId: 'sess-B',
+        provider: 'openai',
+        model: 'gpt-4o',
+        blocked: false,
+        maskedCount: 1,
+        warnCount: 0,
+        hits: [{ kind: 'API_KEY', placeholder: phSessB, headPreview: 'sk-p…89 (44)', length: 44, count: 1, by: 'secret', action: 'mask' }],
+        originalPreview: `key=${FAKE_OPENAI_KEY}`,
+        maskedPreview: `key=${phSessB}`,
+        rawByPlaceholder: { [phSessB]: FAKE_OPENAI_KEY },
+      })
+
+      // Requesting sess-B's placeholder with sessionId="sess-A" MUST NOT leak raw value or allowlist it!
+      const rCrossReveal = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/reveal',
+        headers: writeHeaders,
+        body: { placeholder: phSessB, sessionId: 'sess-A' },
+      })
+      assert.equal(rCrossReveal.status, 200)
+      assert.equal(rCrossReveal.json.inMemory, false)
+      assert.equal(rCrossReveal.json.raw, undefined)
+
+      const rCrossAllow = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/allow',
+        headers: writeHeaders,
+        body: { placeholder: phSessB, sessionId: 'sess-A' },
+      })
+      assert.equal(rCrossAllow.status, 404)
+      assert.equal(rCrossAllow.json.code, 'NOT_IN_MEMORY')
+
+      // Same sessionId="sess-B" succeeds cleanly
+      const rOwnReveal = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/reveal',
+        headers: writeHeaders,
+        body: { placeholder: phSessB, sessionId: 'sess-B' },
+      })
+      assert.equal(rOwnReveal.status, 200)
+      assert.equal(rOwnReveal.json.inMemory, true)
+      assert.equal(rOwnReveal.json.raw, FAKE_OPENAI_KEY)
+
+      // ── I10: StreamRestorer boundaries (self-overlapping "abcdefga" & "{{...}}{") ──
+      vault.registerPlaceholders('sess-i10', {
+        abcdefga: 'RAW_SELF_OVERLAP_SECRET',
+        '{{API_KEY_11111111}}': 'RAW_FIRST_KEY',
+        '{{API_KEY_22222222}}': 'RAW_SECOND_KEY',
+      })
+
+      // Case 10a: 1-char-at-a-time streaming of self-overlapping shaped placeholder "abcdefga"
+      const inputA = 'xabcdefgay'
+      let outA = ''
+      for await (const c of wrapRestoringStream(
+        (async function* () {
+          for (let i = 0; i < inputA.length; i += 1) {
+            yield { type: 'text-delta', index: 0, text: inputA[i] }
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+        vault,
+        'sess-i10',
+      )) {
+        if (c.type === 'text-delta') outA += c.text
+      }
+      assert.equal(outA, 'xRAW_SELF_OVERLAP_SECRETy')
+
+      // Case 10b: "{{API_KEY_11111111}}{" immediately followed by "{API_KEY_22222222}}"
+      let outB = ''
+      for await (const c of wrapRestoringStream(
+        (async function* () {
+          yield { type: 'text-delta', index: 0, text: '{{API_KEY_11111111}}{' }
+          yield { type: 'text-delta', index: 0, text: '{API_KEY_22222222}}' }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+        vault,
+        'sess-i10',
+      )) {
+        if (c.type === 'text-delta') outB += c.text
+      }
+      assert.equal(outB, 'RAW_FIRST_KEYRAW_SECOND_KEY')
+
+      // ── I11: ToolCall JSON bigint precision & Unicode-escaped placeholder ──
+      const unicodeEscapedJson = '{"id":9007199254740993,"token":"\\u007b\\u007bAPI_KEY_11111111\\u007d\\u007d"}'
+      const restoredJson = restoreToolCallArgumentsJson(unicodeEscapedJson, (ph) => vault.lookup('sess-i10', ph))
+      assert.equal(restoredJson.putBackCount, 1)
+      assert.ok(restoredJson.arguments.includes('"id":9007199254740993'), `bigint precision lost: ${restoredJson.arguments}`)
+      assert.ok(restoredJson.arguments.includes('"token":"RAW_FIRST_KEY"'), `unicode placeholder not restored: ${restoredJson.arguments}`)
+
+      // Outbound interceptor tool-call JSON also preserves >53-bit integer and decodes unicode-escaped secret
+      const unicodeSecret = `\\u0073k-proj-${FAKE_OPENAI_KEY.slice('sk-proj-'.length)}`
+      const outboundArgs = `{"orderId":9007199254740993,"apiKey":"${unicodeSecret}"}`
+      let outboundCaptured = null
+      const tsInterceptor = createLlmStreamInterceptor({ configStore, vault })
+      const tsStream = tsInterceptor(
+        {
+          provider: 'openai',
+          model: 'gpt-4o',
+          sessionId: 'sess-i11-out',
+          messages: [
+            {
+              role: 'assistant',
+              content: [{ type: 'tool-call', id: 'tc-big', name: 'submit', arguments: outboundArgs }],
+            },
+          ],
+        },
+        (override) => {
+          outboundCaptured = override
+          return (async function* () {
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      )
+      for await (const _ of tsStream) { /* drain */ }
+      const maskedToolArgs = outboundCaptured.messages[0].content[0].arguments
+      assert.ok(maskedToolArgs.includes('"orderId":9007199254740993'), `outbound bigint precision lost: ${maskedToolArgs}`)
+      assert.equal(maskedToolArgs.includes(FAKE_OPENAI_KEY), false)
+      assert.match(maskedToolArgs, /\{\{API_KEY_[0-9a-z]{8}\}\}/)
+
+      // ── I12: Imported allowHashes[].preview MUST NEVER be written in plaintext to disk ──
+      const sensitivePreview = 'SUPER_SECRET_IMPORTED_PREVIEW_XYZ'
+      const fakeHash64 = 'a'.repeat(64)
+      const rImp = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/config/import',
+        headers: writeHeaders,
+        body: {
+          config: {
+            ...exportPortableConfig(configStore.getConfig()),
+            allowHashes: [{ hash: fakeHash64, preview: sensitivePreview, kind: 'API_KEY' }],
+          },
+        },
+      })
+      assert.equal(rImp.status, 200)
+      const diskRaw = readFileSync(configStore.getPath(), 'utf8')
+      assert.equal(diskRaw.includes(sensitivePreview), false, 'allowHashes[].preview MUST NOT appear in plaintext on disk')
+      const diskObj = JSON.parse(diskRaw)
+      assert.equal('preview' in diskObj.allowHashes[0], false)
+
+      // Reload from disk recovers encrypted preview cleanly in RAM
+      const reloaded = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: true })
+      assert.equal(reloaded.getConfig().allowHashes.length, 1)
+      assert.equal(reloaded.getConfig().allowHashes[0].preview, sensitivePreview)
+
+      csrf.dispose()
+      vault.dispose()
+    } finally {
       rmSync(home, { recursive: true, force: true })
     }
   })

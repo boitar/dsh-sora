@@ -74,6 +74,18 @@ func loadNet(path string) (*net, error) {
 	if err != nil {
 		return nil, err
 	}
+	return buildNet(ts, path+".prep")
+}
+
+func loadNetBytes(onnxBytes, extDataBytes []byte) (*net, error) {
+	ts, err := readONNXBytes(onnxBytes, extDataBytes)
+	if err != nil {
+		return nil, err
+	}
+	return buildNet(ts, "")
+}
+
+func buildNet(ts map[string]*tensor, prepPath string) (*net, error) {
 	var missing error
 	get := func(name string, dtype int, dims ...int64) *tensor {
 		t := ts[name]
@@ -185,7 +197,7 @@ func loadNet(path string) (*net, error) {
 	if missing != nil {
 		return nil, missing
 	}
-	fillMats(path+".prep", nt.mats())
+	fillMats(prepPath, nt.mats())
 	return nt, nil
 }
 

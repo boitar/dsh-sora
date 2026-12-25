@@ -1348,6 +1348,11 @@ export function atomicWriteFile0600(filePath: string, content: string): void {
   }
 }
 
+interface DiskAllowHashEntry {
+  readonly hash: string
+  readonly kind?: string
+}
+
 interface DiskConfigEnvelope {
   readonly version: 1
   readonly revision: number
@@ -1362,7 +1367,7 @@ interface DiskConfigEnvelope {
   readonly wordsWhole: boolean
   readonly rules: readonly CustomMaskRule[]
   readonly actions: Readonly<Record<string, MaskAction>>
-  readonly allowHashes: readonly AllowHashEntry[]
+  readonly allowHashes: readonly DiskAllowHashEntry[]
   readonly unmaskedProviders: readonly string[]
   readonly sensitiveEncrypted?: EncryptedSensitiveBlob
 }
@@ -1442,7 +1447,16 @@ export class PrivacyMaskConfigStore {
   }
 
   private serializeForDisk(cfg: PrivacyMaskConfig): string {
-    const hasSensitive = cfg.words.length > 0 || cfg.allowList.length > 0
+    const allowHashPreviews: Record<string, string> = {}
+    for (const h of cfg.allowHashes) {
+      if (h.preview && h.preview.trim().length > 0) {
+        allowHashPreviews[h.hash.toLowerCase()] = h.preview.trim().slice(0, 64)
+      }
+    }
+    const hasSensitive =
+      cfg.words.length > 0 ||
+      cfg.allowList.length > 0 ||
+      Object.keys(allowHashPreviews).length > 0
     const envelope: DiskConfigEnvelope = {
       version: cfg.version,
       revision: cfg.revision,
@@ -1464,15 +1478,15 @@ export class PrivacyMaskConfigStore {
       wordsWhole: cfg.wordsWhole,
       rules: cfg.rules.map((r) => ({ kind: r.kind, mode: r.mode, pattern: r.pattern })),
       actions: { ...cfg.actions },
-      allowHashes: cfg.allowHashes.map((h) =>
-        h.kind ? { hash: h.hash, preview: h.preview, kind: h.kind } : { hash: h.hash, preview: h.preview },
-      ),
+      // Never write plaintext allowHashes[].preview to disk — stored encrypted in sensitiveEncrypted.
+      allowHashes: cfg.allowHashes.map((h) => (h.kind ? { hash: h.hash, kind: h.kind } : { hash: h.hash })),
       unmaskedProviders: [...cfg.unmaskedProviders],
       ...(hasSensitive
         ? {
             sensitiveEncrypted: this.secretStore.encryptSensitive({
               words: cfg.words,
               allowList: cfg.allowList,
+              ...(Object.keys(allowHashPreviews).length > 0 ? { allowHashPreviews } : {}),
             }),
           }
         : {}),
@@ -1500,25 +1514,53 @@ export class PrivacyMaskConfigStore {
         return
       }
       const obj = parsed as Record<string, unknown>
+      const rawAllowHashes = Array.isArray(obj.allowHashes) ? obj.allowHashes : []
+      const hadLegacyPlaintextPreview = rawAllowHashes.some(
+        (item) =>
+          item &&
+          typeof item === 'object' &&
+          !Array.isArray(item) &&
+          typeof (item as Record<string, unknown>).preview === 'string' &&
+          ((item as Record<string, unknown>).preview as string).trim().length > 0,
+      )
       const hadLegacyPlaintext =
         Object.prototype.hasOwnProperty.call(obj, 'words') ||
-        Object.prototype.hasOwnProperty.call(obj, 'allowList')
+        Object.prototype.hasOwnProperty.call(obj, 'allowList') ||
+        hadLegacyPlaintextPreview
 
       let words: readonly string[] | unknown = obj.words
       let allowList: readonly string[] | unknown = obj.allowList
+      let encryptedPreviews: Readonly<Record<string, string>> = {}
       if (obj.sensitiveEncrypted !== undefined) {
         const decrypted = this.secretStore.decryptSensitive(obj.sensitiveEncrypted)
         if (decrypted) {
           words = decrypted.words
           allowList = decrypted.allowList
+          encryptedPreviews = decrypted.allowHashPreviews ?? {}
         }
       }
+
+      const rehydratedAllowHashes = rawAllowHashes.map((item) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+        const rec = item as Record<string, unknown>
+        const hash = typeof rec.hash === 'string' ? rec.hash.trim().toLowerCase() : ''
+        const decryptedPreview = hash ? encryptedPreviews[hash] : undefined
+        const fallbackPreview =
+          typeof rec.preview === 'string' && rec.preview.trim().length > 0
+            ? rec.preview.trim().slice(0, 64)
+            : (hash ? `*** (${hash.slice(0, 6)})` : '***')
+        return {
+          ...rec,
+          preview: decryptedPreview || fallbackPreview,
+        }
+      })
 
       const checked = validateAndNormalizeConfig(
         {
           ...obj,
           words: words ?? [],
           allowList: allowList ?? [],
+          allowHashes: rehydratedAllowHashes,
         },
         {
           defaultEnabled: this.defaultEnabled,

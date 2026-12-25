@@ -179,7 +179,10 @@ func TestCleanUnderItsOptions(t *testing.T) {
 		"ExtraModels": func(o *Options, _ *time.Time) {
 			o.ExtraModels = []PluginModel{{Model: func(ts []string) [][]Found { return make([][]Found, len(ts)) }}}
 		},
-		"time": func(_ *Options, at *time.Time) { *at = at.Add(cleanFor * time.Second) },
+		"WarnMasks":       func(o *Options, _ *time.Time) { o.WarnMasks = true },
+		"WordKind":        func(o *Options, _ *time.Time) { o.WordKind = "CUSTOM_WORD" },
+		"AllowShortWords": func(o *Options, _ *time.Time) { o.AllowShortWords = true },
+		"time":            func(_ *Options, at *time.Time) { *at = at.Add(cleanFor * time.Second) },
 		"day":  func(_ *Options, at *time.Time) { *at = at.Add(24 * time.Hour) },
 	}
 	// every option there is, but for what is no part of what is found

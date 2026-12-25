@@ -36,6 +36,7 @@ export interface EncryptedSensitiveBlob {
 export interface SensitivePolicyPayload {
   readonly words: readonly string[]
   readonly allowList: readonly string[]
+  readonly allowHashPreviews?: Readonly<Record<string, string>>
 }
 
 export interface SecretKeyStoreOptions {
@@ -300,6 +301,9 @@ export class LocalSecretKeyStore {
       JSON.stringify({
         words: [...payload.words],
         allowList: [...payload.allowList],
+        ...(payload.allowHashPreviews && Object.keys(payload.allowHashPreviews).length > 0
+          ? { allowHashPreviews: { ...payload.allowHashPreviews } }
+          : {}),
       }),
       'utf8',
     )
@@ -343,7 +347,21 @@ export class LocalSecretKeyStore {
       const allowList = Array.isArray(parsed.allowList)
         ? parsed.allowList.filter((v): v is string => typeof v === 'string')
         : []
-      return { words, allowList }
+      let allowHashPreviews: Record<string, string> | undefined
+      if (
+        parsed.allowHashPreviews &&
+        typeof parsed.allowHashPreviews === 'object' &&
+        !Array.isArray(parsed.allowHashPreviews)
+      ) {
+        const clean: Record<string, string> = {}
+        for (const [k, v] of Object.entries(parsed.allowHashPreviews as Record<string, unknown>)) {
+          if (typeof v === 'string' && v.trim().length > 0) {
+            clean[k.toLowerCase()] = v.trim().slice(0, 64)
+          }
+        }
+        if (Object.keys(clean).length > 0) allowHashPreviews = clean
+      }
+      return allowHashPreviews ? { words, allowList, allowHashPreviews } : { words, allowList }
     } catch {
       return null
     }

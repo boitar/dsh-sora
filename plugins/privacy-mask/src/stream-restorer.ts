@@ -114,9 +114,16 @@ export function escapeJsonStringContent(raw: string): string {
 
 /**
  * Split raw model output into `(safePrefix, pendingTail)` where `pendingTail`
- * is strictly empty unless the end of `input` could still complete a valid
- * `{{KIND_xxxxxxxx}}` placeholder OR any active shaped placeholder in `matcher`
- * on subsequent chunks.
+ * is strictly empty unless the unclosed trailing region after the last complete
+ * placeholder match could still complete a valid `{{KIND_xxxxxxxx}}` tag OR any
+ * active shaped placeholder in `matcher` on subsequent chunks.
+ *
+ * Key invariants:
+ * - Complete matches (`{{...}}` or full shaped placeholders such as `abcdefga`)
+ *   establish `safeFloor` so a self-overlapping trailing character (e.g. final
+ *   `a` of `abcdefga`) NEVER slices through an already-complete placeholder.
+ * - Trailing single `{` is checked independently of prior `{{` matches so
+ *   `{{KIND_12345678}}{` always holds `{` in `pendingTail`.
  */
 export function splitSafeStreamingPrefix(
   input: string,
@@ -127,24 +134,44 @@ export function splitSafeStreamingPrefix(
 } {
   if (!input) return { safePrefix: '', pendingTail: '' }
 
-  let cut = input.length
+  const compiled = Array.isArray(matcher) ? buildShapedMatcher(matcher) : (matcher as ShapedMatcher | null)
 
-  // 1. Check trailing partial `{{...` or `{`
-  const windowStart = Math.max(0, input.length - MAX_BRACE_PLACEHOLDER_LEN)
+  // 1. Find the end offset of the last complete non-overlapping placeholder match.
+  //    Nothing before `safeFloor` may be deferred into `pendingTail`.
+  let safeFloor = 0
+  if (compiled || input.includes('{{')) {
+    const scanRe = compiled ? compiled.combinedRe : FULL_PLACEHOLDER_RE
+    scanRe.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = scanRe.exec(input)) !== null) {
+      safeFloor = m.index + m[0].length
+      if (m[0].length === 0) scanRe.lastIndex += 1
+    }
+  }
+
+  let cut = input.length
+  if (safeFloor >= input.length) {
+    return { safePrefix: input, pendingTail: '' }
+  }
+
+  // 2. Check trailing partial `{{...` within [safeFloor, input.length)
+  const braceWindowStart = Math.max(safeFloor, input.length - MAX_BRACE_PLACEHOLDER_LEN)
   const lastDouble = input.lastIndexOf('{{')
-  if (lastDouble >= windowStart) {
+  if (lastDouble >= braceWindowStart) {
     const tail = input.slice(lastDouble)
     if (PARTIAL_PLACEHOLDER_TAIL_RE.test(tail)) {
       cut = Math.min(cut, lastDouble)
     }
-  } else if (input.endsWith('{')) {
-    cut = Math.min(cut, input.length - 1)
+  }
+  // Independently preserve a single trailing `{` after safeFloor (even when an
+  // earlier `{{...}}` appeared within MAX_BRACE_PLACEHOLDER_LEN).
+  if (cut === input.length && input.length > safeFloor && input.endsWith('{')) {
+    cut = input.length - 1
   }
 
-  // 2. Check trailing partial prefix of any active shaped placeholder (longest-first safe)
-  const compiled = Array.isArray(matcher) ? buildShapedMatcher(matcher) : (matcher as ShapedMatcher | null)
+  // 3. Check trailing partial prefix of any active shaped placeholder within [safeFloor, cut)
   if (compiled && compiled.maxLen > 1) {
-    const earliest = Math.max(0, input.length - (compiled.maxLen - 1))
+    const earliest = Math.max(safeFloor, input.length - (compiled.maxLen - 1))
     for (let pos = earliest; pos < cut; pos += 1) {
       if (!compiled.firstChars.has(input[pos]!)) continue
       const tail = input.slice(pos)
@@ -221,43 +248,199 @@ export function restorePlaceholdersInText(
   return { text: restored, putBackCount, unresolvedCount }
 }
 
+interface JsonContainerFrame {
+  readonly kind: 'object' | 'array'
+  // object states: 'key_or_end' -> 'colon' -> 'val' -> 'comma_or_end' -> 'key'
+  // array  states: 'val_or_end' -> 'comma_or_end' -> 'val'
+  state: 'key_or_end' | 'key' | 'colon' | 'val_or_end' | 'val' | 'comma_or_end'
+}
+
 /**
- * Recursively restore placeholders inside every JSON string leaf node
- * (NEVER modifying object keys).
+ * RFC 8259 lexical JSON string-value transformer:
+ * - Visits ONLY JSON string tokens in value position (NEVER object keys).
+ * - Decodes each string token via `JSON.parse(rawToken)` so Unicode escapes
+ *   like `\u007b\u007bAPI_KEY_12345678\u007d\u007d` are decoded before transform.
+ * - Replaces ONLY changed string token byte ranges in place, leaving all JSON
+ *   numbers (including >53-bit integers like `9007199254740993`), keys,
+ *   booleans, and whitespace 100% byte-for-byte untouched!
  */
-function restoreJsonValueLeaves(
-  value: unknown,
-  lookup: (placeholder: string) => string | undefined,
-  matcher: ShapedMatcher | null,
-  counters: { putBack: number; unresolved: number },
-): unknown {
-  if (typeof value === 'string') {
-    const res = restorePlaceholdersInText(value, lookup, { matcher })
-    counters.putBack += res.putBackCount
-    counters.unresolved += res.unresolvedCount
-    return res.text
-  }
-  if (Array.isArray(value)) {
-    let changed = false
-    const out = value.map((item) => {
-      const next = restoreJsonValueLeaves(item, lookup, matcher, counters)
-      if (next !== item) changed = true
-      return next
-    })
-    return changed ? out : value
-  }
-  if (value && typeof value === 'object') {
-    const obj = value as Record<string, unknown>
-    let changed = false
-    const out: Record<string, unknown> = {}
-    for (const [k, v] of Object.entries(obj)) {
-      const next = restoreJsonValueLeaves(v, lookup, matcher, counters)
-      if (next !== v) changed = true
-      out[k] = next
+export function transformJsonStringValueTokens(
+  rawJson: string,
+  transform: (decodedValue: string) => string,
+): { readonly ok: true; readonly text: string; readonly changed: boolean } | { readonly ok: false } {
+  const n = rawJson.length
+  let i = 0
+
+  const skipWs = (): void => {
+    while (i < n) {
+      const c = rawJson.charCodeAt(i)
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) i += 1
+      else break
     }
-    return changed ? out : value
   }
-  return value
+
+  const scanStringEnd = (start: number): number => {
+    let p = start + 1
+    while (p < n) {
+      const ch = rawJson.charCodeAt(p)
+      if (ch === 0x22) return p + 1 // closing '"'
+      if (ch === 0x5c) {
+        // backslash escape
+        p += 1
+        if (p >= n) return -1
+        const esc = rawJson[p]!
+        if (esc === 'u') {
+          if (p + 4 >= n || !/^[0-9a-fA-F]{4}$/.test(rawJson.slice(p + 1, p + 5))) return -1
+          p += 5
+        } else if ('"\\/bfnrt'.includes(esc)) {
+          p += 1
+        } else {
+          return -1
+        }
+        continue
+      }
+      if (ch < 0x20) return -1 // unescaped control char forbidden by RFC 8259
+      p += 1
+    }
+    return -1
+  }
+
+  const stack: JsonContainerFrame[] = []
+  const edits: Array<{ readonly start: number; readonly end: number; readonly replacement: string }> = []
+  let sawRootValue = false
+
+  const advanceAfterValue = (): boolean => {
+    const top = stack[stack.length - 1]
+    if (!top) {
+      if (sawRootValue) return false
+      sawRootValue = true
+      return true
+    }
+    if (top.kind === 'object') {
+      if (top.state !== 'val') return false
+      top.state = 'comma_or_end'
+      return true
+    }
+    if (top.state !== 'val_or_end' && top.state !== 'val') return false
+    top.state = 'comma_or_end'
+    return true
+  }
+
+  const canStartValue = (): boolean => {
+    const top = stack[stack.length - 1]
+    if (!top) return !sawRootValue
+    if (top.kind === 'object') return top.state === 'val'
+    return top.state === 'val_or_end' || top.state === 'val'
+  }
+
+  while (true) {
+    skipWs()
+    if (i >= n) break
+    const ch = rawJson[i]!
+
+    if (ch === '{') {
+      if (!canStartValue()) return { ok: false }
+      stack.push({ kind: 'object', state: 'key_or_end' })
+      i += 1
+      continue
+    }
+    if (ch === '}') {
+      const top = stack[stack.length - 1]
+      if (!top || top.kind !== 'object' || (top.state !== 'key_or_end' && top.state !== 'comma_or_end')) {
+        return { ok: false }
+      }
+      stack.pop()
+      i += 1
+      if (!advanceAfterValue()) return { ok: false }
+      continue
+    }
+    if (ch === '[') {
+      if (!canStartValue()) return { ok: false }
+      stack.push({ kind: 'array', state: 'val_or_end' })
+      i += 1
+      continue
+    }
+    if (ch === ']') {
+      const top = stack[stack.length - 1]
+      if (!top || top.kind !== 'array' || (top.state !== 'val_or_end' && top.state !== 'comma_or_end')) {
+        return { ok: false }
+      }
+      stack.pop()
+      i += 1
+      if (!advanceAfterValue()) return { ok: false }
+      continue
+    }
+    if (ch === ':') {
+      const top = stack[stack.length - 1]
+      if (!top || top.kind !== 'object' || top.state !== 'colon') return { ok: false }
+      top.state = 'val'
+      i += 1
+      continue
+    }
+    if (ch === ',') {
+      const top = stack[stack.length - 1]
+      if (!top || top.state !== 'comma_or_end') return { ok: false }
+      top.state = top.kind === 'object' ? 'key' : 'val'
+      i += 1
+      continue
+    }
+    if (ch === '"') {
+      const start = i
+      const end = scanStringEnd(start)
+      if (end < 0) return { ok: false }
+      i = end
+
+      const top = stack[stack.length - 1]
+      if (top && top.kind === 'object' && (top.state === 'key_or_end' || top.state === 'key')) {
+        top.state = 'colon'
+        continue
+      }
+      if (!canStartValue()) return { ok: false }
+      let decoded: string
+      try {
+        decoded = JSON.parse(rawJson.slice(start, end)) as string
+      } catch {
+        return { ok: false }
+      }
+      const nextVal = transform(decoded)
+      if (nextVal !== decoded) {
+        edits.push({ start, end, replacement: JSON.stringify(nextVal) })
+      }
+      if (!advanceAfterValue()) return { ok: false }
+      continue
+    }
+
+    // Primitive literal (number / true / false / null) — preserve raw bytes verbatim!
+    if (!canStartValue()) return { ok: false }
+    if (rawJson.startsWith('true', i)) {
+      i += 4
+    } else if (rawJson.startsWith('false', i)) {
+      i += 5
+    } else if (rawJson.startsWith('null', i)) {
+      i += 4
+    } else {
+      const numMatch = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/.exec(rawJson.slice(i))
+      if (!numMatch) return { ok: false }
+      i += numMatch[0].length
+    }
+    if (!advanceAfterValue()) return { ok: false }
+  }
+
+  if (stack.length !== 0 || !sawRootValue) {
+    return { ok: false }
+  }
+  if (edits.length === 0) {
+    return { ok: true, text: rawJson, changed: false }
+  }
+  let out = ''
+  let cursor = 0
+  for (const e of edits) {
+    out += rawJson.slice(cursor, e.start)
+    out += e.replacement
+    cursor = e.end
+  }
+  out += rawJson.slice(cursor)
+  return { ok: true, text: out, changed: true }
 }
 
 export function restoreToolCallArgumentsJson(
@@ -279,36 +462,36 @@ export function restoreToolCallArgumentsJson(
         ? buildShapedMatcher(options.shapedPlaceholders)
         : null
 
-  if (!rawArguments.includes('{{') && !matcher) {
+  // Note: do NOT skip when rawArguments contains `\u` escapes (could encode `{{...}}` or shaped chars).
+  if (!rawArguments.includes('{{') && !rawArguments.includes('\\u') && !matcher) {
     return { arguments: rawArguments, putBackCount: 0, unresolvedCount: 0 }
   }
-  try {
-    const parsed = JSON.parse(rawArguments) as unknown
-    const counters = { putBack: 0, unresolved: 0 }
-    const restored = restoreJsonValueLeaves(parsed, lookup, matcher, counters)
-    if (counters.putBack === 0) {
-      return {
-        arguments: rawArguments,
-        putBackCount: 0,
-        unresolvedCount: counters.unresolved,
-      }
-    }
+
+  let putBackCount = 0
+  let unresolvedCount = 0
+  const lexRes = transformJsonStringValueTokens(rawArguments, (decoded) => {
+    const res = restorePlaceholdersInText(decoded, lookup, { matcher })
+    putBackCount += res.putBackCount
+    unresolvedCount += res.unresolvedCount
+    return res.text
+  })
+  if (lexRes.ok) {
     return {
-      arguments: JSON.stringify(restored),
-      putBackCount: counters.putBack,
-      unresolvedCount: counters.unresolved,
+      arguments: lexRes.text,
+      putBackCount,
+      unresolvedCount,
     }
-  } catch {
-    // Fallback for malformed JSON produced by upstream model
-    const fallback = restorePlaceholdersInText(rawArguments, lookup, {
-      jsonStringEscape: true,
-      matcher,
-    })
-    return {
-      arguments: fallback.text,
-      putBackCount: fallback.putBackCount,
-      unresolvedCount: fallback.unresolvedCount,
-    }
+  }
+
+  // Fallback for malformed JSON produced by upstream model
+  const fallback = restorePlaceholdersInText(rawArguments, lookup, {
+    jsonStringEscape: true,
+    matcher,
+  })
+  return {
+    arguments: fallback.text,
+    putBackCount: fallback.putBackCount,
+    unresolvedCount: fallback.unresolvedCount,
   }
 }
 

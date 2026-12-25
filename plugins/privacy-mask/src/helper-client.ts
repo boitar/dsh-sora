@@ -235,7 +235,13 @@ export function buildHelperConfigurePayload(
   const actions: Record<string, string> = {}
   for (const [k, v] of Object.entries(config.actions)) {
     if (v === 'warn' || v === 'block' || v === 'mask') {
-      actions[k.toUpperCase()] = v
+      const upper = k.toUpperCase()
+      actions[upper] = v
+      if (upper === 'CUSTOM_WORD') {
+        actions.TERM = v
+      } else if (upper === 'TERM') {
+        actions.CUSTOM_WORD = v
+      }
     }
   }
   return {

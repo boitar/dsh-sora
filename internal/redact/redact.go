@@ -134,6 +134,15 @@ type Options struct {
 	// Session, when set, isolates placeholders, made-up shapes, and known
 	// values to this session instead of the package-global maps.
 	Session *Session
+	// WarnMasks, when true, still replaces Warn-action hits with placeholders
+	// (never forwarding raw sensitive values upstream) while keeping Hit.Action == Warn.
+	WarnMasks bool
+	// WordKind overrides the default "TERM" kind emitted for custom Words hits
+	// (e.g. "CUSTOM_WORD" so actions and audit metadata match across runtimes).
+	WordKind string
+	// AllowShortWords, when true, allows 1-byte custom Words instead of dropping
+	// words shorter than 2 bytes.
+	AllowShortWords bool
 
 	// Seen, where set, is told of each value masked, warned of or blocked
 	Seen func(Hit)
@@ -1476,8 +1485,29 @@ func Preview(s string, o Options) string {
 // longer, and Ollama Cloud turned away every turn that replayed the call
 // with 400 "invalid tool call arguments" (#3022).
 func mask(raw string, o Options, put func(kind, v string) string, escaped bool) (string, int) {
-	if len(raw) < 3 {
+	if len(raw) == 0 {
 		return raw, 0
+	}
+	minWord := 2
+	if o.AllowShortWords {
+		minWord = 1
+	}
+	if len(raw) < 3 {
+		hasShortWord := false
+		for _, w := range o.Words {
+			w = strings.TrimSpace(w)
+			if len(w) >= minWord && len(w) <= len(raw) {
+				hasShortWord = true
+				break
+			}
+		}
+		if !hasShortWord {
+			return raw, 0
+		}
+	}
+	wordKind := o.WordKind
+	if wordKind == "" {
+		wordKind = "TERM"
 	}
 	s := raw // what the finders read: as long as raw, a place in one is the same in the other
 	if escaped {
@@ -1487,7 +1517,7 @@ func mask(raw string, o Options, put func(kind, v string) string, escaped bool) 
 	var found []span
 	sASCIIChecked, sASCII := false, false
 	for _, w := range o.Words {
-		if w = strings.TrimSpace(w); len(w) < 2 {
+		if w = strings.TrimSpace(w); len(w) < minWord {
 			continue
 		}
 		// a date is matched as that date, however it is written (dateword.go)
@@ -1554,7 +1584,7 @@ func mask(raw string, o Options, put func(kind, v string) string, escaped bool) 
 				i = a + max(n, 1)
 				continue
 			}
-			found = append(found, span{a, b, "TERM", ByWord, 0, false, knownByUnknown, ""})
+			found = append(found, span{a, b, wordKind, ByWord, 0, false, knownByUnknown, ""})
 			i = max(b, a+1)
 		}
 	}
@@ -2359,6 +2389,13 @@ func apply(s string, found []span, put func(kind, v string) string, o Options) (
 	warnBy := "" // the finder of that value
 	for _, f := range found {
 		act := o.Actions[f.kind]
+		if act == "" && f.by == ByWord {
+			if f.kind == "TERM" {
+				act = o.Actions["CUSTOM_WORD"]
+			} else if f.kind == "CUSTOM_WORD" {
+				act = o.Actions["TERM"]
+			}
+		}
 		if act != Warn && act != Block {
 			act = ""
 		}
@@ -2400,7 +2437,7 @@ func apply(s string, found []span, put func(kind, v string) string, o Options) (
 		}
 		h := Hit{Kind: f.kind, By: f.by, Action: act}
 		h.Head, h.Len = hintKind(f.kind, o.pluginPersonalKind(f.kind) || f.cat != "", v)
-		if act == Warn {
+		if act == Warn && !o.WarnMasks {
 			// a value warned of goes as written, and so moves no cursor:
 			// a mask or a block inside it still masks (#9232)
 			warnEnd, warnBy = f.end, f.by

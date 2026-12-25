@@ -345,13 +345,28 @@ export class SessionVault {
   }
 
   /**
-   * Lookup raw value across the given session first, then across any live memory
-   * snapshot / bucket (used strictly by owner-authenticated `POST /reveal`).
+   * Lookup raw value for a placeholder (used strictly by owner-authenticated
+   * `POST /reveal` and `POST /allow`).
+   *
+   * Strict session isolation:
+   * - When `sessionId` is provided, searches ONLY that session's bucket and
+   *   snapshots belonging to that exact `sessionId` — NEVER falling back across
+   *   other sessions.
+   * - Only when `sessionId` is omitted (global by-value view) does it scan
+   *   across live in-memory sessions/snapshots.
    */
   revealPlaceholder(placeholder: string, sessionId?: string): string | undefined {
-    if (sessionId) {
-      const direct = this.lookup(sessionId, placeholder)
+    const trimmedSid = typeof sessionId === 'string' ? sessionId.trim() : ''
+    if (trimmedSid.length > 0) {
+      const key = normalizeSessionKey(trimmedSid)
+      const direct = this.lookup(key, placeholder)
       if (direct !== undefined) return direct
+      for (const snap of this.snapshots.values()) {
+        if (snap.sessionId === key && Object.prototype.hasOwnProperty.call(snap.rawByPlaceholder, placeholder)) {
+          return snap.rawByPlaceholder[placeholder]
+        }
+      }
+      return undefined
     }
     for (const bucket of this.sessions.values()) {
       const hit = bucket.placeholderToRaw.get(placeholder)

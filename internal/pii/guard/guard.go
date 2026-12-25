@@ -78,6 +78,23 @@ func Load(dir string) (*Model, error) {
 	return &Model{tok: tok, net: nt}, nil
 }
 
+// LoadBytes builds a Model directly from already-verified in-memory bytes
+// (no disk re-open, eliminating verify-to-load TOCTOU).
+func LoadBytes(onnxBytes, dataBytes, tokenizerBytes []byte) (*Model, error) {
+	tok, err := loadTokenizerBytes(tokenizerBytes, vocabSize)
+	if err != nil {
+		return nil, fmt.Errorf("tokenizer: %w", err)
+	}
+	nt, err := loadNetBytes(onnxBytes, dataBytes)
+	if err != nil {
+		return nil, fmt.Errorf("model: %w", err)
+	}
+	if nt.labels != len(labels) {
+		return nil, fmt.Errorf("model: %d labels, not %d", nt.labels, len(labels))
+	}
+	return &Model{tok: tok, net: nt}, nil
+}
+
 // Close releases references held by the loaded model.
 func (m *Model) Close() {}
 
