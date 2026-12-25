@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1053,5 +1055,151 @@ func TestI8StartDownloadAsyncClaimsStateAndCancelSynchronously(t *testing.T) {
 	// Immediate CancelDownload MUST return true with zero race!
 	if !mm.CancelDownload() {
 		t.Fatalf("I8 failed: immediate CancelDownload returned false")
+	}
+}
+
+func TestRound2B1OverlappingOuterWarnInnerBlockPreservesBlock(t *testing.T) {
+	srv := NewServer(t.TempDir())
+	en := true
+	dis := false
+	if err := srv.applyConfigure(ConfigurePayload{
+		Enabled:      &en,
+		MaskSecrets:  &en,
+		MaskPersonal: &dis,
+		Actions: map[string]string{
+			"SECRET":  "warn",
+			"API_KEY": "block",
+		},
+	}); err != nil {
+		t.Fatalf("configure failed: %v", err)
+	}
+
+	// Build an OpenAI-style key dynamically so audit_repo never flags a literal secret.
+	// "Authorization: Bearer <key>" triggers an outer SECRET (warn) overlapping inner API_KEY (block).
+	dynKey := strings.Join([]string{"sk", "proj", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcd"}, "-")
+	text := "Authorization: Bearer " + dynKey
+	res, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "sess-r2-b1",
+		Items:     []ScanItem{{ID: "0", Text: text}},
+	})
+	if err != nil {
+		t.Fatalf("scan_mask failed: %v", err)
+	}
+	foundBlockKind := false
+	for _, k := range res.BlockedKinds {
+		if k == "API_KEY" {
+			foundBlockKind = true
+			break
+		}
+	}
+	if !foundBlockKind {
+		t.Fatalf("Round2-B1 failed: inner API_KEY=block under outer SECRET=warn MUST block, got blockedKinds=%v hits=%+v", res.BlockedKinds, res.Hits)
+	}
+}
+
+func TestRound2I3MixedPublicPrivateDNSRejected(t *testing.T) {
+	specs, _ := makeSyntheticSpecs(t)
+	mm := NewModelManager(t.TempDir())
+	mm.specs = specs
+	mm.lookupIPFn = func(_ context.Context, _ string) ([]netip.Addr, error) {
+		return []netip.Addr{
+			netip.MustParseAddr("93.184.216.34"),
+			netip.MustParseAddr("10.20.30.40"),
+		}, nil
+	}
+	u, err := validateHTTPURL("https://dual-homed.example.test/models")
+	if err != nil {
+		t.Fatalf("validateHTTPURL failed: %v", err)
+	}
+	if _, err := mm.buildPinnedDownloadClient(context.Background(), u, "custom_url"); err == nil || !strings.Contains(err.Error(), "mixed public and private") {
+		t.Fatalf("Round2-I3 failed: mixed public+private DNS must be rejected outright, got err=%v", err)
+	}
+}
+
+func TestRound2I4ZipExtractAndInstallRespectCancellation(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+
+	// Build a valid zip archive containing all 3 synthetic model files
+	var zipBuf bytes.Buffer
+	zw := zip.NewWriter(&zipBuf)
+	for _, spec := range specs {
+		fw, err := zw.Create(spec.Name)
+		if err != nil {
+			t.Fatalf("zip create: %v", err)
+		}
+		if _, err := fw.Write(payloads[spec.Name]); err != nil {
+			t.Fatalf("zip write: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	zipBytes := zipBuf.Bytes()
+
+	// 1. extractZipVerified with already-cancelled ctx MUST abort immediately without installing any file
+	dir1 := t.TempDir()
+	zipFile := filepath.Join(dir1, "bundle.zip")
+	if err := os.WriteFile(zipFile, zipBytes, 0o600); err != nil {
+		t.Fatalf("write zip: %v", err)
+	}
+	dst1 := filepath.Join(dir1, "model")
+	if err := os.MkdirAll(dst1, 0o700); err != nil {
+		t.Fatalf("mkdir dst1: %v", err)
+	}
+	root1, err := os.OpenRoot(dst1)
+	if err != nil {
+		t.Fatalf("open root1: %v", err)
+	}
+	defer root1.Close()
+
+	mm1 := NewModelManager(dst1)
+	mm1.specs = specs
+	cancelledCtx, cancel1 := context.WithCancel(context.Background())
+	cancel1()
+	if err := mm1.extractZipVerified(cancelledCtx, zipFile, root1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Round2-I4 failed: expected context.Canceled during extractZipVerified, got %v", err)
+	}
+	for _, spec := range specs {
+		if _, err := os.Stat(filepath.Join(dst1, spec.Name)); !os.IsNotExist(err) {
+			t.Fatalf("Round2-I4 failed: cancelled zip extraction installed %s", spec.Name)
+		}
+	}
+
+	// 2. Download(.zip, autoLoad=true) cancelled just as zip bytes finish MUST NOT install or load model
+	dst2 := filepath.Join(t.TempDir(), "model2")
+	var loadCalled atomic.Int32
+	mm2 := NewModelManager(dst2)
+	mm2.specs = specs
+	mm2.allowLoopbackForTest = true
+	mm2.loadBytesFn = func(_, _, _ []byte) (guardRunner, error) {
+		loadCalled.Add(1)
+		return &fakeGuard{}, nil
+	}
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	zipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/zip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(zipBytes)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		// Cancel download context as soon as the zip payload is sent (racing extraction/install)
+		parentCancel()
+	}))
+	defer zipSrv.Close()
+
+	st, err := mm2.Download(parentCtx, dst2, "custom_url", zipSrv.URL+"/astrlink-guard.zip", true)
+	if err == nil {
+		t.Fatalf("Round2-I4 failed: cancelled zip download must return error, got installed=%v", st.Installed)
+	}
+	if loadCalled.Load() != 0 {
+		t.Fatalf("Round2-I4 failed: cancelled zip download must NOT invoke model loader, got %d calls", loadCalled.Load())
+	}
+	entries, _ := os.ReadDir(dst2)
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".tmp") {
+			t.Fatalf("Round2-I4 failed: leaked temp file %q after cancellation", e.Name())
+		}
 	}
 }

@@ -69,6 +69,7 @@ export interface StreamRestoreStats {
 interface BlockStreamState {
   kind: 'text' | 'reasoning' | 'tool-call'
   pendingTail: string
+  jsonRestorer?: StreamingJsonToolCallRestorer
   toolCallId?: string
   toolCallName?: string
   deltaPutBack: number
@@ -136,21 +137,41 @@ export function splitSafeStreamingPrefix(
 
   const compiled = Array.isArray(matcher) ? buildShapedMatcher(matcher) : (matcher as ShapedMatcher | null)
 
-  // 1. Find the end offset of the last complete non-overlapping placeholder match.
+  // 1. Find the end offset of the last UNAMBIGUOUS complete placeholder match.
   //    Nothing before `safeFloor` may be deferred into `pendingTail`.
+  //    Crucially, if a match at `m.index` still sits within `compiled.maxLen` of
+  //    the buffer end AND `input.slice(m.index)` is a strict prefix of a longer
+  //    active shaped placeholder (e.g. `abcdefga` when `abcdefgabc` is also
+  //    active, or `ab` in `abc` when `abcd` is active), defer from `m.index`
+  //    into `pendingTail` until subsequent characters disambiguate or flush!
   let safeFloor = 0
+  let cut = input.length
   if (compiled || input.includes('{{')) {
     const scanRe = compiled ? compiled.combinedRe : FULL_PLACEHOLDER_RE
     scanRe.lastIndex = 0
     let m: RegExpExecArray | null
     while ((m = scanRe.exec(input)) !== null) {
+      if (compiled && input.length - m.index < compiled.maxLen) {
+        const tailFromMatch = input.slice(m.index)
+        let isStrictPrefixOfLonger = false
+        for (const ph of compiled.list) {
+          if (ph.length <= tailFromMatch.length) break // sorted longest-first
+          if (ph.startsWith(tailFromMatch)) {
+            isStrictPrefixOfLonger = true
+            break
+          }
+        }
+        if (isStrictPrefixOfLonger) {
+          cut = Math.min(cut, m.index)
+          break
+        }
+      }
       safeFloor = m.index + m[0].length
       if (m[0].length === 0) scanRe.lastIndex += 1
     }
   }
 
-  let cut = input.length
-  if (safeFloor >= input.length) {
+  if (cut >= input.length && safeFloor >= input.length) {
     return { safePrefix: input, pendingTail: '' }
   }
 
@@ -495,6 +516,432 @@ export function restoreToolCallArgumentsJson(
   }
 }
 
+const JSON_PRIMITIVE_RE = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/
+
+/**
+ * Stateful incremental RFC 8259 JSON string-value lexer & placeholder restorer
+ * for `tool-call-delta` streaming chunks:
+ * - Tracks object/array container frames so object property keys, numbers
+ *   (including >53-bit integers), booleans, null, and JSON punctuation pass
+ *   through verbatim without placeholder substitution.
+ * - Inside string values ONLY, decodes JSON escapes (including `\uXXXX` split
+ *   across arbitrary chunk boundaries), defers ambiguous placeholder prefixes
+ *   via `splitSafeStreamingPrefix` (with UTF-16 high-surrogate guard), restores
+ *   placeholders, and re-escapes via `escapeJsonStringContent`.
+ * - Falls back gracefully to JSON-escaped text restoration if the upstream
+ *   model emits malformed JSON.
+ */
+export class StreamingJsonToolCallRestorer {
+  private readonly stack: JsonContainerFrame[] = []
+  private sawRootValue = false
+  private mode: 'struct' | 'key_str' | 'val_str' | 'primitive' | 'malformed' = 'struct'
+  private strEscState: 'none' | 'slash' | 'u1' | 'u2' | 'u3' | 'u4' = 'none'
+  private uHex = ''
+  private valDecodedPending = ''
+  private primBuf = ''
+  private malformedPending = ''
+
+  private canStartValue(): boolean {
+    const top = this.stack[this.stack.length - 1]
+    if (!top) return !this.sawRootValue
+    if (top.kind === 'object') return top.state === 'val'
+    return top.state === 'val_or_end' || top.state === 'val'
+  }
+
+  private advanceAfterValue(): boolean {
+    const top = this.stack[this.stack.length - 1]
+    if (!top) {
+      if (this.sawRootValue) return false
+      this.sawRootValue = true
+      return true
+    }
+    if (top.kind === 'object') {
+      if (top.state !== 'val') return false
+      top.state = 'comma_or_end'
+      return true
+    }
+    if (top.state !== 'val_or_end' && top.state !== 'val') return false
+    top.state = 'comma_or_end'
+    return true
+  }
+
+  private pendingIncompleteEscapeLiteral(): string {
+    if (this.strEscState === 'slash') return '\\'
+    if (this.strEscState === 'u1' || this.strEscState === 'u2' || this.strEscState === 'u3' || this.strEscState === 'u4') {
+      return `\\u${this.uHex}`
+    }
+    return ''
+  }
+
+  hasPending(): boolean {
+    if (this.mode === 'val_str') {
+      return this.valDecodedPending.length > 0 || this.strEscState !== 'none'
+    }
+    if (this.mode === 'malformed') {
+      return this.malformedPending.length > 0
+    }
+    return false
+  }
+
+  feed(
+    chunk: string,
+    lookup: (placeholder: string) => string | undefined,
+    matcher: ShapedMatcher | null,
+  ): { readonly text: string; readonly putBackCount: number; readonly unresolvedCount: number } {
+    if (!chunk) return { text: '', putBackCount: 0, unresolvedCount: 0 }
+
+    let out = ''
+    let putBackCount = 0
+    let unresolvedCount = 0
+
+    const drainValDecoded = (forceAll: boolean): void => {
+      if (!this.valDecodedPending) return
+      if (forceAll) {
+        const res = restorePlaceholdersInText(this.valDecodedPending, lookup, { matcher })
+        this.valDecodedPending = ''
+        putBackCount += res.putBackCount
+        unresolvedCount += res.unresolvedCount
+        out += escapeJsonStringContent(res.text)
+        return
+      }
+      let { safePrefix, pendingTail } = splitSafeStreamingPrefix(this.valDecodedPending, matcher)
+      // Protect UTF-16 surrogate pairs from being split across JSON.stringify boundaries
+      if (safePrefix.length > 0) {
+        const lastCode = safePrefix.charCodeAt(safePrefix.length - 1)
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          pendingTail = safePrefix.slice(-1) + pendingTail
+          safePrefix = safePrefix.slice(0, -1)
+        }
+      }
+      this.valDecodedPending = pendingTail
+      if (safePrefix.length > 0) {
+        const res = restorePlaceholdersInText(safePrefix, lookup, { matcher })
+        putBackCount += res.putBackCount
+        unresolvedCount += res.unresolvedCount
+        out += escapeJsonStringContent(res.text)
+      }
+    }
+
+    const enterMalformed = (remaining: string): void => {
+      if (this.mode === 'val_str') {
+        drainValDecoded(true)
+        const escLit = this.pendingIncompleteEscapeLiteral()
+        if (escLit) out += escLit
+        this.strEscState = 'none'
+        this.uHex = ''
+      }
+      this.mode = 'malformed'
+      const combined = this.malformedPending + remaining
+      const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined, matcher)
+      this.malformedPending = pendingTail
+      if (safePrefix.length > 0) {
+        const res = restorePlaceholdersInText(safePrefix, lookup, {
+          jsonStringEscape: true,
+          matcher,
+        })
+        putBackCount += res.putBackCount
+        unresolvedCount += res.unresolvedCount
+        out += res.text
+      }
+    }
+
+    if (this.mode === 'malformed') {
+      enterMalformed(chunk)
+      return { text: out, putBackCount, unresolvedCount }
+    }
+
+    const isHex = (ch: string): boolean => {
+      const c = ch.charCodeAt(0)
+      return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x46) || (c >= 0x61 && c <= 0x66)
+    }
+
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ch = chunk[i]!
+      const code = ch.charCodeAt(0)
+
+      if (this.mode === 'struct') {
+        if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+          out += ch
+          continue
+        }
+        if (ch === '{') {
+          if (!this.canStartValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.stack.push({ kind: 'object', state: 'key_or_end' })
+          out += ch
+          continue
+        }
+        if (ch === '}') {
+          const top = this.stack[this.stack.length - 1]
+          if (!top || top.kind !== 'object' || (top.state !== 'key_or_end' && top.state !== 'comma_or_end')) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.stack.pop()
+          if (!this.advanceAfterValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          out += ch
+          continue
+        }
+        if (ch === '[') {
+          if (!this.canStartValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.stack.push({ kind: 'array', state: 'val_or_end' })
+          out += ch
+          continue
+        }
+        if (ch === ']') {
+          const top = this.stack[this.stack.length - 1]
+          if (!top || top.kind !== 'array' || (top.state !== 'val_or_end' && top.state !== 'comma_or_end')) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.stack.pop()
+          if (!this.advanceAfterValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          out += ch
+          continue
+        }
+        if (ch === ':') {
+          const top = this.stack[this.stack.length - 1]
+          if (!top || top.kind !== 'object' || top.state !== 'colon') {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          top.state = 'val'
+          out += ch
+          continue
+        }
+        if (ch === ',') {
+          const top = this.stack[this.stack.length - 1]
+          if (!top || top.state !== 'comma_or_end') {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          top.state = top.kind === 'object' ? 'key' : 'val'
+          out += ch
+          continue
+        }
+        if (ch === '"') {
+          const top = this.stack[this.stack.length - 1]
+          if (top && top.kind === 'object' && (top.state === 'key_or_end' || top.state === 'key')) {
+            this.mode = 'key_str'
+            this.strEscState = 'none'
+            this.uHex = ''
+            out += ch
+            continue
+          }
+          if (!this.canStartValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.mode = 'val_str'
+          this.strEscState = 'none'
+          this.uHex = ''
+          this.valDecodedPending = ''
+          out += ch
+          continue
+        }
+        if (ch === 't' || ch === 'f' || ch === 'n' || ch === '-' || (code >= 0x30 && code <= 0x39)) {
+          if (!this.canStartValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.mode = 'primitive'
+          this.primBuf = ch
+          out += ch
+          continue
+        }
+        enterMalformed(chunk.slice(i))
+        return { text: out, putBackCount, unresolvedCount }
+      }
+
+      if (this.mode === 'primitive') {
+        if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || ch === ',' || ch === '}' || ch === ']') {
+          if (!JSON_PRIMITIVE_RE.test(this.primBuf) || !this.advanceAfterValue()) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.primBuf = ''
+          this.mode = 'struct'
+          i -= 1 // re-process delimiter in struct mode
+          continue
+        }
+        if ((code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x7a) || ch === 'E' || ch === '+' || ch === '-' || ch === '.') {
+          this.primBuf += ch
+          out += ch
+          continue
+        }
+        enterMalformed(chunk.slice(i))
+        return { text: out, putBackCount, unresolvedCount }
+      }
+
+      if (this.mode === 'key_str') {
+        // Object keys are NEVER placeholder-substituted; pass raw JSON bytes verbatim
+        if (this.strEscState === 'none') {
+          if (ch === '"') {
+            const top = this.stack[this.stack.length - 1]
+            if (!top || top.kind !== 'object') {
+              enterMalformed(chunk.slice(i))
+              return { text: out, putBackCount, unresolvedCount }
+            }
+            top.state = 'colon'
+            this.mode = 'struct'
+            out += ch
+            continue
+          }
+          if (ch === '\\') {
+            this.strEscState = 'slash'
+            out += ch
+            continue
+          }
+          if (code < 0x20) {
+            enterMalformed(chunk.slice(i))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          out += ch
+          continue
+        }
+        if (this.strEscState === 'slash') {
+          if (ch === 'u') {
+            this.strEscState = 'u1'
+            out += ch
+            continue
+          }
+          if ('"\\/bfnrt'.includes(ch)) {
+            this.strEscState = 'none'
+            out += ch
+            continue
+          }
+          enterMalformed(chunk.slice(i))
+          return { text: out, putBackCount, unresolvedCount }
+        }
+        if (!isHex(ch)) {
+          enterMalformed(chunk.slice(i))
+          return { text: out, putBackCount, unresolvedCount }
+        }
+        out += ch
+        if (this.strEscState === 'u1') this.strEscState = 'u2'
+        else if (this.strEscState === 'u2') this.strEscState = 'u3'
+        else if (this.strEscState === 'u3') this.strEscState = 'u4'
+        else this.strEscState = 'none'
+        continue
+      }
+
+      // this.mode === 'val_str'
+      if (this.strEscState === 'none') {
+        if (ch === '"') {
+          drainValDecoded(true)
+          out += '"'
+          if (!this.advanceAfterValue()) {
+            enterMalformed(chunk.slice(i + 1))
+            return { text: out, putBackCount, unresolvedCount }
+          }
+          this.mode = 'struct'
+          continue
+        }
+        if (ch === '\\') {
+          this.strEscState = 'slash'
+          continue
+        }
+        if (code < 0x20) {
+          enterMalformed(chunk.slice(i))
+          return { text: out, putBackCount, unresolvedCount }
+        }
+        this.valDecodedPending += ch
+        continue
+      }
+
+      if (this.strEscState === 'slash') {
+        switch (ch) {
+          case '"': this.valDecodedPending += '"'; this.strEscState = 'none'; break
+          case '\\': this.valDecodedPending += '\\'; this.strEscState = 'none'; break
+          case '/': this.valDecodedPending += '/'; this.strEscState = 'none'; break
+          case 'b': this.valDecodedPending += '\b'; this.strEscState = 'none'; break
+          case 'f': this.valDecodedPending += '\f'; this.strEscState = 'none'; break
+          case 'n': this.valDecodedPending += '\n'; this.strEscState = 'none'; break
+          case 'r': this.valDecodedPending += '\r'; this.strEscState = 'none'; break
+          case 't': this.valDecodedPending += '\t'; this.strEscState = 'none'; break
+          case 'u': this.strEscState = 'u1'; this.uHex = ''; break
+          default:
+            enterMalformed(`\\${chunk.slice(i)}`)
+            return { text: out, putBackCount, unresolvedCount }
+        }
+        continue
+      }
+
+      // u1..u4 inside val_str
+      if (!isHex(ch)) {
+        const partial = `\\u${this.uHex}`
+        this.strEscState = 'none'
+        this.uHex = ''
+        enterMalformed(`${partial}${chunk.slice(i)}`)
+        return { text: out, putBackCount, unresolvedCount }
+      }
+      this.uHex += ch
+      if (this.strEscState === 'u1') this.strEscState = 'u2'
+      else if (this.strEscState === 'u2') this.strEscState = 'u3'
+      else if (this.strEscState === 'u3') this.strEscState = 'u4'
+      else {
+        this.valDecodedPending += String.fromCharCode(Number.parseInt(this.uHex, 16))
+        this.uHex = ''
+        this.strEscState = 'none'
+      }
+    }
+
+    if (this.mode === 'val_str') {
+      drainValDecoded(false)
+    }
+    return { text: out, putBackCount, unresolvedCount }
+  }
+
+  flush(
+    lookup: (placeholder: string) => string | undefined,
+    matcher: ShapedMatcher | null,
+  ): { readonly text: string; readonly putBackCount: number; readonly unresolvedCount: number } {
+    let out = ''
+    let putBackCount = 0
+    let unresolvedCount = 0
+    if (this.mode === 'val_str') {
+      if (this.valDecodedPending.length > 0) {
+        const res = restorePlaceholdersInText(this.valDecodedPending, lookup, { matcher })
+        this.valDecodedPending = ''
+        putBackCount += res.putBackCount
+        unresolvedCount += res.unresolvedCount
+        out += escapeJsonStringContent(res.text)
+      }
+      const escLit = this.pendingIncompleteEscapeLiteral()
+      if (escLit) {
+        out += escLit
+        this.strEscState = 'none'
+        this.uHex = ''
+      }
+      return { text: out, putBackCount, unresolvedCount }
+    }
+    if (this.mode === 'malformed' && this.malformedPending.length > 0) {
+      const tail = this.malformedPending
+      this.malformedPending = ''
+      const res = restorePlaceholdersInText(tail, lookup, {
+        jsonStringEscape: true,
+        matcher,
+      })
+      putBackCount += res.putBackCount
+      unresolvedCount += res.unresolvedCount
+      out += res.text
+      return { text: out, putBackCount, unresolvedCount }
+    }
+    return { text: '', putBackCount: 0, unresolvedCount: 0 }
+  }
+}
+
 export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
   source: AsyncIterable<TChunk>,
   vault: SessionVault,
@@ -524,23 +971,38 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
       st = {
         kind,
         pendingTail: '',
+        ...(kind === 'tool-call' ? { jsonRestorer: new StreamingJsonToolCallRestorer() } : {}),
         deltaPutBack: 0,
         deltaUnresolved: 0,
         blockEndPutBack: 0,
         blockEndUnresolved: 0,
       }
       blocks.set(index, st)
+    } else if (kind === 'tool-call' && !st.jsonRestorer) {
+      st.jsonRestorer = new StreamingJsonToolCallRestorer()
     }
     return st
   }
 
   const buildFlushChunk = (index: number, st: BlockStreamState): TChunk | null => {
+    if (st.kind === 'tool-call' && st.jsonRestorer) {
+      if (!st.jsonRestorer.hasPending()) return null
+      const res = st.jsonRestorer.flush(lookup, getMatcher())
+      st.deltaPutBack += res.putBackCount
+      st.deltaUnresolved += res.unresolvedCount
+      if (!res.text) return null
+      return {
+        type: 'tool-call-delta',
+        index,
+        id: st.toolCallId ?? '',
+        ...(st.toolCallName !== undefined ? { name: st.toolCallName } : {}),
+        argumentsDelta: res.text,
+      } as unknown as TChunk
+    }
     if (!st.pendingTail) return null
     const tail = st.pendingTail
     st.pendingTail = ''
-    const isTool = st.kind === 'tool-call'
     const res = restorePlaceholdersInText(tail, lookup, {
-      jsonStringEscape: isTool,
       matcher: getMatcher(),
     })
     st.deltaPutBack += res.putBackCount
@@ -549,16 +1011,7 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
     if (st.kind === 'text') {
       return { type: 'text-delta', index, text: res.text } as unknown as TChunk
     }
-    if (st.kind === 'reasoning') {
-      return { type: 'reasoning-delta', index, text: res.text } as unknown as TChunk
-    }
-    return {
-      type: 'tool-call-delta',
-      index,
-      id: st.toolCallId ?? '',
-      ...(st.toolCallName !== undefined ? { name: st.toolCallName } : {}),
-      argumentsDelta: res.text,
-    } as unknown as TChunk
+    return { type: 'reasoning-delta', index, text: res.text } as unknown as TChunk
   }
 
   const computeStats = (): StreamRestoreStats => {
@@ -627,16 +1080,10 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
         const st = getOrCreateBlock(idx, 'tool-call')
         if (typeof chunk.id === 'string' && chunk.id) st.toolCallId = chunk.id
         if (typeof chunk.name === 'string' && chunk.name) st.toolCallName = chunk.name
-        const combined = st.pendingTail + chunk.argumentsDelta
-        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined, matcher)
-        st.pendingTail = pendingTail
-        if (safePrefix.length > 0) {
-          const res = restorePlaceholdersInText(safePrefix, lookup, {
-            jsonStringEscape: true,
-            matcher,
-          })
-          st.deltaPutBack += res.putBackCount
-          st.deltaUnresolved += res.unresolvedCount
+        const res = st.jsonRestorer!.feed(chunk.argumentsDelta, lookup, matcher)
+        st.deltaPutBack += res.putBackCount
+        st.deltaUnresolved += res.unresolvedCount
+        if (res.text.length > 0) {
           yield { ...chunk, argumentsDelta: res.text }
         } else if (chunk.name !== undefined && chunk.argumentsDelta.length === 0) {
           yield chunk
@@ -646,7 +1093,10 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
 
       if (chunk.type === 'block-end' && chunk.block && typeof chunk.block === 'object') {
         const existingState = blocks.get(idx)
-        if (existingState && existingState.pendingTail.length > 0) {
+        if (
+          existingState &&
+          (existingState.pendingTail.length > 0 || existingState.jsonRestorer?.hasPending())
+        ) {
           const flushed = buildFlushChunk(idx, existingState)
           if (flushed) yield flushed
         }
@@ -691,7 +1141,7 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
 
       if (chunk.type === 'finish') {
         for (const [bIdx, st] of blocks.entries()) {
-          if (st.pendingTail.length > 0) {
+          if (st.pendingTail.length > 0 || st.jsonRestorer?.hasPending()) {
             const flushed = buildFlushChunk(bIdx, st)
             if (flushed) yield flushed
           }

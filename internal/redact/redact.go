@@ -2402,6 +2402,42 @@ func apply(s string, found []span, put func(kind, v string) string, o Options) (
 		if f.start < next {
 			a, ok := pastUsers(s, f, next, nextBy)
 			if !ok {
+				// Never drop an overlapping Block decision when an outer span
+				// (such as SECRET=warn with WarnMasks=true, or an outer mask)
+				// already consumed [f.start, f.end). Unless this inner span
+				// itself is allowlisted, emit its Block Hit so callers enforce
+				// the block decision without re-writing already-masked bytes.
+				if act == Block {
+					if f.start < kept && f.by != ByWord {
+						continue
+					}
+					if f.start < keptWild && f.by != ByWord && !keyInPattern(f, o) {
+						continue
+					}
+					v := s[f.start:f.end]
+					kind := f.kind
+					if f.yours() {
+						kind = ""
+					}
+					if f.by != ByWord && o.allows(kind, v) && (!remember || !maskedBefore(textOf(), v)) {
+						continue
+					}
+					h := Hit{Kind: f.kind, By: f.by, Action: Block}
+					h.Head, h.Len = hintKind(f.kind, o.pluginPersonalKind(f.kind) || f.cat != "", v)
+					if o.Seen != nil || o.at != nil {
+						if o.Session != nil {
+							h.Placeholder = o.Session.tag(f.kind, v)
+						} else {
+							h.Placeholder = tag(f.kind, v)
+						}
+					}
+					if o.Seen != nil {
+						o.Seen(h)
+					}
+					if o.at != nil {
+						o.at(f.start, f.end, h)
+					}
+				}
 				continue
 			}
 			f.start = a

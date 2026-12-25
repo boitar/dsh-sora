@@ -189,16 +189,24 @@ func (m *ModelManager) buildPinnedDownloadClient(ctx context.Context, initialURL
 	allowPrivate := false
 	isHF := strings.TrimSpace(sourceMode) == "" || strings.TrimSpace(sourceMode) == "huggingface"
 	if !isHF {
-		// In custom_url mode, allow private/intranet IPs ONLY if the user's explicit initial URL resolves to private/intranet.
-		// If the initial URL is public, redirects or DNS rebinding into private/intranet IPs remain strictly forbidden.
+		// In custom_url mode, allow private/intranet IPs ONLY if EVERY IP
+		// resolved for the user's explicit initial URL is private/intranet.
+		// Reject mixed public+private DNS responses outright so a dual-homed
+		// or attacker-controlled public host cannot unlock private redirects.
 		hasPrivate := false
+		hasPublic := false
 		for _, ip := range initIPs {
 			if isAlwaysBlockedIP(ip, allowLoopback) {
 				return nil, fmt.Errorf("blocked target IP address %s for %q", ip.String(), initHost)
 			}
 			if isPrivateOrInternalIP(ip) {
 				hasPrivate = true
+			} else {
+				hasPublic = true
 			}
+		}
+		if hasPrivate && hasPublic {
+			return nil, fmt.Errorf("download host %q resolved to mixed public and private IP addresses", initHost)
 		}
 		allowPrivate = hasPrivate
 	} else {
@@ -584,7 +592,9 @@ func removeTempFilesInRoot(root *os.Root, names []string) {
 
 func (m *ModelManager) trackDownloadTemp(name string) {
 	m.mu.Lock()
-	m.dlTempFiles = append(m.dlTempFiles, name)
+	if m.downloading {
+		m.dlTempFiles = append(m.dlTempFiles, name)
+	}
 	m.mu.Unlock()
 }
 
@@ -860,14 +870,39 @@ func (m *ModelManager) CancelDownload() bool {
 	cancel := m.dlCancel
 	dir := m.dlDir
 	active := m.downloading
-	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	m.mu.Unlock()
 	if dir != "" {
 		m.cleanupTrackedTemps(dir, nil)
 	}
 	return active
+}
+
+// installVerifiedTemps atomically renames verified exclusive temp files into
+// their final filenames while holding m.mu so a concurrent CancelDownload
+// strictly linearizes before installation (if ctx is already cancelled, zero
+// files are renamed and the caller's defer removes all temp files).
+func (m *ModelManager) installVerifiedTemps(ctx context.Context, root *os.Root, tmpNames []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for idx, spec := range m.specs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := rejectSymlinkInRoot(root, spec.Name); err != nil {
+			return err
+		}
+		if err := root.Rename(tmpNames[idx], spec.Name); err != nil {
+			return fmt.Errorf("install %s: %w", spec.Name, err)
+		}
+		tmpNames[idx] = ""
+	}
+	return nil
 }
 
 type preparedDownload struct {
@@ -1001,6 +1036,15 @@ func (m *ModelManager) executeClaimedDownload(p *preparedDownload) (ModelStatus,
 	}
 
 	m.cleanupTrackedTemps(p.target, nil)
+	m.mu.Lock()
+	cancelledBeforeLoad := p.dlCtx.Err() != nil
+	if cancelledBeforeLoad {
+		m.dlError = "download cancelled"
+	}
+	m.mu.Unlock()
+	if cancelledBeforeLoad {
+		return m.Status(p.target), protoErr(CodeCancelled, "model download cancelled")
+	}
 	if p.autoLoad {
 		if err := m.EnsureLoaded(p.target); err != nil {
 			m.mu.Lock()
@@ -1086,16 +1130,7 @@ func (m *ModelManager) downloadBaseDirURL(ctx context.Context, client *http.Clie
 		baseDone += spec.Size
 	}
 
-	for idx, spec := range m.specs {
-		if err := rejectSymlinkInRoot(root, spec.Name); err != nil {
-			return err
-		}
-		if err := root.Rename(tmpNames[idx], spec.Name); err != nil {
-			return fmt.Errorf("install %s: %w", spec.Name, err)
-		}
-		tmpNames[idx] = ""
-	}
-	return nil
+	return m.installVerifiedTemps(ctx, root, tmpNames)
 }
 
 func (m *ModelManager) downloadZipURL(ctx context.Context, client *http.Client, root *os.Root, target, zipURL string) error {
@@ -1169,7 +1204,7 @@ func (m *ModelManager) downloadZipURL(ctx context.Context, client *http.Client, 
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return m.extractZipVerified(filepath.Join(target, zipTmpName), root)
+	return m.extractZipVerified(ctx, filepath.Join(target, zipTmpName), root)
 }
 
 func (m *ModelManager) streamVerifyToExclusiveTemp(ctx context.Context, body io.Reader, root *os.Root, spec guard.ModelFileSpec, baseDone int64) (string, error) {
@@ -1266,7 +1301,7 @@ func (m *ModelManager) Import(sourcePath, targetDir string, autoLoad bool) (Mode
 			return m.Status(target), protoErr(CodeModelError, "%v", err)
 		}
 	} else if strings.HasSuffix(strings.ToLower(sourcePath), ".zip") {
-		if err := m.extractZipVerified(sourcePath, root); err != nil {
+		if err := m.extractZipVerified(context.Background(), sourcePath, root); err != nil {
 			return m.Status(target), protoErr(CodeModelError, "%v", err)
 		}
 	} else {
@@ -1385,7 +1420,10 @@ func isAllowedModelZipLayout(normalizedPath, expectedName string) bool {
 	}
 }
 
-func (m *ModelManager) extractZipVerified(zipPath string, dstRoot *os.Root) error {
+func (m *ModelManager) extractZipVerified(ctx context.Context, zipPath string, dstRoot *os.Root) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("open zip archive: %w", err)
@@ -1397,6 +1435,9 @@ func (m *ModelManager) extractZipVerified(zipPath string, dstRoot *os.Root) erro
 	var totalUncompressed uint64
 
 	for _, zf := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if isUnsafeZipEntryPath(zf.Name) {
 			return fmt.Errorf("unsafe path traversal entry in zip: %q", zf.Name)
 		}
@@ -1440,6 +1481,9 @@ func (m *ModelManager) extractZipVerified(zipPath string, dstRoot *os.Root) erro
 
 	var totalExtracted int64
 	for _, spec := range m.specs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		zf := found[spec.Name]
 		rc, err := zf.Open()
 		if err != nil {
@@ -1451,10 +1495,11 @@ func (m *ModelManager) extractZipVerified(zipPath string, dstRoot *os.Root) erro
 			return fmt.Errorf("zip decompressed size exceeds %d bytes limit", m.maxZipBytes)
 		}
 		limited := io.LimitReader(rc, spec.Size+1)
-		tmpName, err := m.streamVerifyToExclusiveTemp(context.Background(), limited, dstRoot, spec, totalExtracted)
+		tmpName, err := m.streamVerifyToExclusiveTemp(ctx, limited, dstRoot, spec, totalExtracted)
 		_ = rc.Close()
 		if tmpName != "" {
 			tmpNames = append(tmpNames, tmpName)
+			m.trackDownloadTemp(tmpName)
 		}
 		if err != nil {
 			return err
@@ -1462,16 +1507,7 @@ func (m *ModelManager) extractZipVerified(zipPath string, dstRoot *os.Root) erro
 		totalExtracted += spec.Size
 	}
 
-	for idx, spec := range m.specs {
-		if err := rejectSymlinkInRoot(dstRoot, spec.Name); err != nil {
-			return err
-		}
-		if err := dstRoot.Rename(tmpNames[idx], spec.Name); err != nil {
-			return fmt.Errorf("install %s: %w", spec.Name, err)
-		}
-		tmpNames[idx] = ""
-	}
-	return nil
+	return m.installVerifiedTemps(ctx, dstRoot, tmpNames)
 }
 
 // Delete removes ONLY verified AstrLink Guard files inside modelDir via

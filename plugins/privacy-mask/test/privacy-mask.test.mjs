@@ -2177,4 +2177,156 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  it('Round 2 regressions: B2 decrypt failure preserves ciphertext, I5 prefix-overlapping shaped placeholders, and I6 stateful JSON tool-call streaming lexer', async () => {
+    const home = makeTempHome()
+    try {
+      // ── Round 2 B2: Decryption failure on legacy+encrypted config MUST NOT overwrite on-disk ciphertext ──
+      const store1 = new PrivacyMaskConfigStore({
+        dshHome: home,
+        defaultEnabled: true,
+        secretStoreOptions: { masterKey: Buffer.alloc(32, 0x11) },
+      })
+      const up = store1.updateCas(
+        {
+          ...store1.getConfig(),
+          words: ['TOP_SECRET_WORD_MUST_SURVIVE'],
+          allowList: ['safe.keep.example'],
+        },
+        store1.getConfig().revision,
+      )
+      assert.equal(up.ok, true)
+
+      // Inject legacy plaintext allowHashes[].preview alongside valid sensitiveEncrypted,
+      // then reload with a mismatched masterKey so decryptSensitive() fails cleanly.
+      const cfgPath = store1.getPath()
+      const diskObj = JSON.parse(readFileSync(cfgPath, 'utf8'))
+      assert.ok(diskObj.sensitiveEncrypted, 'sensitiveEncrypted must exist')
+      diskObj.allowHashes = [{ hash: 'b'.repeat(64), preview: 'legacy-plaintext-preview', kind: 'API_KEY' }]
+      const craftedDiskRaw = `${JSON.stringify(diskObj, null, 2)}\n`
+      writeFileSync(cfgPath, craftedDiskRaw, 'utf8')
+
+      const storeAfterKeyLoss = new PrivacyMaskConfigStore({
+        dshHome: home,
+        defaultEnabled: true,
+        secretStoreOptions: { masterKey: Buffer.alloc(32, 0x5a) },
+      })
+      assert.deepEqual(storeAfterKeyLoss.getConfig().words, [])
+      const diskAfterReload = readFileSync(cfgPath, 'utf8')
+      assert.equal(
+        diskAfterReload,
+        craftedDiskRaw,
+        'Round2-B2 failed: decryption failure MUST NOT auto-migrate and overwrite original sensitiveEncrypted on disk',
+      )
+      // Also verify the original key still recovers TOP_SECRET_WORD_MUST_SURVIVE untouched!
+      const storeRecovered = new PrivacyMaskConfigStore({
+        dshHome: home,
+        defaultEnabled: true,
+        secretStoreOptions: { masterKey: Buffer.alloc(32, 0x11) },
+      })
+      assert.deepEqual(storeRecovered.getConfig().words, ['TOP_SECRET_WORD_MUST_SURVIVE'])
+
+      // ── Round 2 I5: Ambiguous shorter/longer overlapping shaped placeholders defer disambiguation ──
+      const vault = new SessionVault({ dshHome: home })
+      vault.registerPlaceholders('sess-r2-i5', {
+        abcdefga: 'RAW_SHORT_VAL',
+        abcdefgabc: 'RAW_LONG_VAL',
+        ab: 'RAW_AB',
+        abcd: 'RAW_ABCD',
+      })
+
+      const runStreamText = async (chunks) => {
+        let out = ''
+        for await (const c of wrapRestoringStream(
+          (async function* () {
+            for (const text of chunks) {
+              yield { type: 'text-delta', index: 0, text }
+            }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: chunks.join('') } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })(),
+          vault,
+          'sess-r2-i5',
+        )) {
+          if (c.type === 'text-delta') out += c.text
+        }
+        return out
+      }
+
+      // Exact case: "abcdefga" + "bc" MUST resolve to RAW_LONG_VAL (not RAW_SHORT_VAL + "bc")
+      assert.equal(await runStreamText(['abcdefga', 'bc']), 'RAW_LONG_VAL')
+      // Disambiguated to shorter by non-matching continuation
+      assert.equal(await runStreamText(['abcdefga', '!']), 'RAW_SHORT_VAL!')
+      // Standalone shorter flushed at block-end
+      assert.equal(await runStreamText(['abcdefga']), 'RAW_SHORT_VAL')
+      // Generalized prefix overlap: "abc" + "d" when both "ab" and "abcd" are active
+      assert.equal(await runStreamText(['abc', 'd']), 'RAW_ABCD')
+      assert.equal(await runStreamText(['prefix ', 'abcdefga', 'bc', ' suffix']), 'prefix RAW_LONG_VAL suffix')
+
+      // ── Round 2 I6: Stateful JSON string-value lexer for tool-call-delta matches block-end byte-for-byte ──
+      const shapedKeyPh = ['sk', 'shaped', '99887766aabb'].join('-')
+      const rawBraceSecret = 'raw"quote\\slash\nline2'
+      const rawShapedSecret = ['sk', 'live', 'realSecretValue99'].join('-')
+      vault.registerPlaceholders('sess-r2-i6', {
+        '{{API_KEY_11111111}}': rawBraceSecret,
+        [shapedKeyPh]: rawShapedSecret,
+      })
+
+      // Construct JSON with:
+      // 1) Object keys that literally match active placeholders (MUST NOT be replaced!)
+      // 2) String values using \uXXXX Unicode escapes encoding both {{...}} and shaped placeholders
+      // 3) >53-bit integer bigId that MUST preserve exact digits
+      // 4) Nested arrays/objects + escaped characters
+      const shapedUnicode = `\\u0073${shapedKeyPh.slice(1)}`
+      const fullArgs =
+        `{"{{API_KEY_11111111}}":"\\u007b\\u007bAPI_KEY_11111111\\u007d\\u007d",` +
+        `"${shapedKeyPh}":"tok=${shapedUnicode}",` +
+        `"bigId":9007199254740993,` +
+        `"nested":[{"v":"pre \\u007b\\u007bAPI_KEY_11111111\\u007d\\u007d post","ok":true,"n":null}]}`
+
+      // Feed 1-2 character deltas (splitting \u007b, {{...}}, shaped keys, object keys, and bigint)
+      let streamedArgs = ''
+      let blockEndArgs = ''
+      for await (const c of wrapRestoringStream(
+        (async function* () {
+          for (let i = 0; i < fullArgs.length; i += 2) {
+            yield {
+              type: 'tool-call-delta',
+              index: 0,
+              id: 'tc-r2-i6',
+              name: 'deploy',
+              argumentsDelta: fullArgs.slice(i, i + 2),
+            }
+          }
+          yield {
+            type: 'block-end',
+            index: 0,
+            block: { type: 'tool-call', id: 'tc-r2-i6', name: 'deploy', arguments: fullArgs },
+          }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+        vault,
+        'sess-r2-i6',
+      )) {
+        if (c.type === 'tool-call-delta') streamedArgs += c.argumentsDelta
+        if (c.type === 'block-end' && c.block?.type === 'tool-call') blockEndArgs = c.block.arguments
+      }
+
+      // 1. Streaming deltas concatenation MUST match authoritative block-end byte-for-byte
+      assert.equal(streamedArgs, blockEndArgs)
+      // 2. >53-bit integer precision MUST be preserved verbatim
+      assert.ok(streamedArgs.includes('"bigId":9007199254740993'), `bigint lost in streamed tool-call: ${streamedArgs}`)
+      // 3. Parsed JSON must be valid, with object keys untouched and string values restored
+      const parsed = JSON.parse(streamedArgs)
+      assert.equal(parsed['{{API_KEY_11111111}}'], rawBraceSecret)
+      assert.equal(parsed[shapedKeyPh], `tok=${rawShapedSecret}`)
+      assert.equal(parsed.nested[0].v, `pre ${rawBraceSecret} post`)
+      assert.equal(parsed.nested[0].ok, true)
+      assert.equal(parsed.nested[0].n, null)
+
+      vault.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })

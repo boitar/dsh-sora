@@ -1531,12 +1531,15 @@ export class PrivacyMaskConfigStore {
       let words: readonly string[] | unknown = obj.words
       let allowList: readonly string[] | unknown = obj.allowList
       let encryptedPreviews: Readonly<Record<string, string>> = {}
+      let decryptFailed = false
       if (obj.sensitiveEncrypted !== undefined) {
         const decrypted = this.secretStore.decryptSensitive(obj.sensitiveEncrypted)
         if (decrypted) {
           words = decrypted.words
           allowList = decrypted.allowList
           encryptedPreviews = decrypted.allowHashPreviews ?? {}
+        } else {
+          decryptFailed = true
         }
       }
 
@@ -1570,8 +1573,10 @@ export class PrivacyMaskConfigStore {
       if (checked.ok) {
         this.current = checked.config
         this.persisted = true
-        // Auto-migrate legacy plaintext config files to encrypted at rest immediately
-        if (hadLegacyPlaintext) {
+        // Auto-migrate legacy plaintext config files to encrypted at rest immediately.
+        // NEVER overwrite the on-disk file if decrypting existing `sensitiveEncrypted`
+        // failed — otherwise empty words/allowList would clobber the original ciphertext.
+        if (hadLegacyPlaintext && !decryptFailed) {
           try {
             this.persistCurrent()
           } catch { /* ignore migration write error on read-only FS */ }
