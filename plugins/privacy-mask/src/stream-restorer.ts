@@ -488,46 +488,91 @@ export function restoreToolCallArgumentsJson(
     return { arguments: rawArguments, putBackCount: 0, unresolvedCount: 0 }
   }
 
-  let putBackCount = 0
-  let unresolvedCount = 0
-  const lexRes = transformJsonStringValueTokens(rawArguments, (decoded) => {
-    const res = restorePlaceholdersInText(decoded, lookup, { matcher })
-    putBackCount += res.putBackCount
-    unresolvedCount += res.unresolvedCount
-    return res.text
-  })
-  if (lexRes.ok) {
-    return {
-      arguments: lexRes.text,
-      putBackCount,
-      unresolvedCount,
-    }
-  }
-
-  // Fallback for malformed JSON produced by upstream model
-  const fallback = restorePlaceholdersInText(rawArguments, lookup, {
-    jsonStringEscape: true,
-    matcher,
-  })
+  // Delegate to the exact same stateful RFC 8259 string-value lexer used for
+  // streaming `tool-call-delta` so incremental chunks and authoritative
+  // `block-end` produce byte-for-byte identical JSON (preserving original escapes
+  // like `\u0041` on untouched spans, preserving >53-bit integers, leaving object
+  // keys untouched, and replacing only matched placeholder spans).
+  const restorer = new StreamingJsonToolCallRestorer()
+  const fed = restorer.feed(rawArguments, lookup, matcher)
+  const flushed = restorer.flush(lookup, matcher)
   return {
-    arguments: fallback.text,
-    putBackCount: fallback.putBackCount,
-    unresolvedCount: fallback.unresolvedCount,
+    arguments: fed.text + flushed.text,
+    putBackCount: fed.putBackCount + flushed.putBackCount,
+    unresolvedCount: fed.unresolvedCount + flushed.unresolvedCount,
   }
 }
 
 const JSON_PRIMITIVE_RE = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/
 
 /**
+ * Restore placeholders inside a decoded JSON string-value slice while preserving
+ * the EXACT original JSON escape bytes (`rawUnits`, 1 entry per UTF-16 code unit
+ * in `decoded`) for every non-replaced region (e.g. `"\u0041"` stays `"\u0041"`).
+ * Only placeholder ranges that actually resolve in `lookup` are emitted via
+ * `escapeJsonStringContent(raw)`.
+ */
+function restoreJsonValueSlicePreservingRawEscapes(
+  decoded: string,
+  rawUnits: readonly string[],
+  lookup: (placeholder: string) => string | undefined,
+  matcher: ShapedMatcher | null,
+): { readonly text: string; readonly putBackCount: number; readonly unresolvedCount: number } {
+  if (!decoded) return { text: '', putBackCount: 0, unresolvedCount: 0 }
+  const hasBraces = decoded.includes('{{')
+  if (!hasBraces && !matcher) {
+    return { text: rawUnits.join(''), putBackCount: 0, unresolvedCount: 0 }
+  }
+
+  const scanRe = matcher ? matcher.combinedRe : FULL_PLACEHOLDER_RE
+  scanRe.lastIndex = 0
+  let out = ''
+  let cursor = 0
+  let putBackCount = 0
+  let unresolvedCount = 0
+  let m: RegExpExecArray | null
+
+  while ((m = scanRe.exec(decoded)) !== null) {
+    const start = m.index
+    const matched = m[0]
+    const end = start + matched.length
+    if (start > cursor) {
+      out += rawUnits.slice(cursor, start).join('')
+    }
+    const raw = lookup(matched)
+    if (raw !== undefined) {
+      putBackCount += 1
+      out += escapeJsonStringContent(raw)
+    } else {
+      if (matched.startsWith('{{') && matched.endsWith('}}')) {
+        unresolvedCount += 1
+      }
+      out += rawUnits.slice(start, end).join('')
+    }
+    cursor = end
+    if (matched.length === 0) scanRe.lastIndex += 1
+  }
+
+  if (cursor === 0) {
+    return { text: rawUnits.join(''), putBackCount, unresolvedCount }
+  }
+  if (cursor < rawUnits.length) {
+    out += rawUnits.slice(cursor).join('')
+  }
+  return { text: out, putBackCount, unresolvedCount }
+}
+
+/**
  * Stateful incremental RFC 8259 JSON string-value lexer & placeholder restorer
- * for `tool-call-delta` streaming chunks:
+ * for `tool-call-delta` streaming chunks and `block-end` restoration:
  * - Tracks object/array container frames so object property keys, numbers
  *   (including >53-bit integers), booleans, null, and JSON punctuation pass
  *   through verbatim without placeholder substitution.
  * - Inside string values ONLY, decodes JSON escapes (including `\uXXXX` split
- *   across arbitrary chunk boundaries), defers ambiguous placeholder prefixes
- *   via `splitSafeStreamingPrefix` (with UTF-16 high-surrogate guard), restores
- *   placeholders, and re-escapes via `escapeJsonStringContent`.
+ *   across arbitrary chunk boundaries) while keeping parallel raw JSON units
+ *   (`valRawUnits`) so untouched regions emit exact original JSON escape bytes
+ *   (e.g. `"\u0041"` stays `"\u0041"`), and only resolved placeholder spans are
+ *   re-escaped via `escapeJsonStringContent`.
  * - Falls back gracefully to JSON-escaped text restoration if the upstream
  *   model emits malformed JSON.
  */
@@ -538,8 +583,14 @@ export class StreamingJsonToolCallRestorer {
   private strEscState: 'none' | 'slash' | 'u1' | 'u2' | 'u3' | 'u4' = 'none'
   private uHex = ''
   private valDecodedPending = ''
+  private valRawUnits: string[] = []
   private primBuf = ''
   private malformedPending = ''
+
+  private pushValUnit(decodedChar: string, rawJsonSlice: string): void {
+    this.valDecodedPending += decodedChar
+    this.valRawUnits.push(rawJsonSlice)
+  }
 
   private canStartValue(): boolean {
     const top = this.stack[this.stack.length - 1]
@@ -597,15 +648,21 @@ export class StreamingJsonToolCallRestorer {
     const drainValDecoded = (forceAll: boolean): void => {
       if (!this.valDecodedPending) return
       if (forceAll) {
-        const res = restorePlaceholdersInText(this.valDecodedPending, lookup, { matcher })
+        const res = restoreJsonValueSlicePreservingRawEscapes(
+          this.valDecodedPending,
+          this.valRawUnits,
+          lookup,
+          matcher,
+        )
         this.valDecodedPending = ''
+        this.valRawUnits = []
         putBackCount += res.putBackCount
         unresolvedCount += res.unresolvedCount
-        out += escapeJsonStringContent(res.text)
+        out += res.text
         return
       }
       let { safePrefix, pendingTail } = splitSafeStreamingPrefix(this.valDecodedPending, matcher)
-      // Protect UTF-16 surrogate pairs from being split across JSON.stringify boundaries
+      // Protect UTF-16 surrogate pairs from being split across chunk boundaries
       if (safePrefix.length > 0) {
         const lastCode = safePrefix.charCodeAt(safePrefix.length - 1)
         if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
@@ -615,10 +672,11 @@ export class StreamingJsonToolCallRestorer {
       }
       this.valDecodedPending = pendingTail
       if (safePrefix.length > 0) {
-        const res = restorePlaceholdersInText(safePrefix, lookup, { matcher })
+        const safeRawUnits = this.valRawUnits.splice(0, safePrefix.length)
+        const res = restoreJsonValueSlicePreservingRawEscapes(safePrefix, safeRawUnits, lookup, matcher)
         putBackCount += res.putBackCount
         unresolvedCount += res.unresolvedCount
-        out += escapeJsonStringContent(res.text)
+        out += res.text
       }
     }
 
@@ -747,6 +805,7 @@ export class StreamingJsonToolCallRestorer {
           this.strEscState = 'none'
           this.uHex = ''
           this.valDecodedPending = ''
+          this.valRawUnits = []
           out += ch
           continue
         }
@@ -856,20 +915,20 @@ export class StreamingJsonToolCallRestorer {
           enterMalformed(chunk.slice(i))
           return { text: out, putBackCount, unresolvedCount }
         }
-        this.valDecodedPending += ch
+        this.pushValUnit(ch, ch)
         continue
       }
 
       if (this.strEscState === 'slash') {
         switch (ch) {
-          case '"': this.valDecodedPending += '"'; this.strEscState = 'none'; break
-          case '\\': this.valDecodedPending += '\\'; this.strEscState = 'none'; break
-          case '/': this.valDecodedPending += '/'; this.strEscState = 'none'; break
-          case 'b': this.valDecodedPending += '\b'; this.strEscState = 'none'; break
-          case 'f': this.valDecodedPending += '\f'; this.strEscState = 'none'; break
-          case 'n': this.valDecodedPending += '\n'; this.strEscState = 'none'; break
-          case 'r': this.valDecodedPending += '\r'; this.strEscState = 'none'; break
-          case 't': this.valDecodedPending += '\t'; this.strEscState = 'none'; break
+          case '"': this.pushValUnit('"', '\\"'); this.strEscState = 'none'; break
+          case '\\': this.pushValUnit('\\', '\\\\'); this.strEscState = 'none'; break
+          case '/': this.pushValUnit('/', '\\/'); this.strEscState = 'none'; break
+          case 'b': this.pushValUnit('\b', '\\b'); this.strEscState = 'none'; break
+          case 'f': this.pushValUnit('\f', '\\f'); this.strEscState = 'none'; break
+          case 'n': this.pushValUnit('\n', '\\n'); this.strEscState = 'none'; break
+          case 'r': this.pushValUnit('\r', '\\r'); this.strEscState = 'none'; break
+          case 't': this.pushValUnit('\t', '\\t'); this.strEscState = 'none'; break
           case 'u': this.strEscState = 'u1'; this.uHex = ''; break
           default:
             enterMalformed(`\\${chunk.slice(i)}`)
@@ -891,7 +950,7 @@ export class StreamingJsonToolCallRestorer {
       else if (this.strEscState === 'u2') this.strEscState = 'u3'
       else if (this.strEscState === 'u3') this.strEscState = 'u4'
       else {
-        this.valDecodedPending += String.fromCharCode(Number.parseInt(this.uHex, 16))
+        this.pushValUnit(String.fromCharCode(Number.parseInt(this.uHex, 16)), `\\u${this.uHex}`)
         this.uHex = ''
         this.strEscState = 'none'
       }
@@ -912,11 +971,17 @@ export class StreamingJsonToolCallRestorer {
     let unresolvedCount = 0
     if (this.mode === 'val_str') {
       if (this.valDecodedPending.length > 0) {
-        const res = restorePlaceholdersInText(this.valDecodedPending, lookup, { matcher })
+        const res = restoreJsonValueSlicePreservingRawEscapes(
+          this.valDecodedPending,
+          this.valRawUnits,
+          lookup,
+          matcher,
+        )
         this.valDecodedPending = ''
+        this.valRawUnits = []
         putBackCount += res.putBackCount
         unresolvedCount += res.unresolvedCount
-        out += escapeJsonStringContent(res.text)
+        out += res.text
       }
       const escLit = this.pendingIncompleteEscapeLiteral()
       if (escLit) {

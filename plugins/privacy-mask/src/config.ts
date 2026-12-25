@@ -1386,6 +1386,7 @@ export class PrivacyMaskConfigStore {
   private readonly secretStore: LocalSecretKeyStore
   private current: PrivacyMaskConfig
   private persisted: boolean
+  private sensitiveDecryptionFailed: boolean
 
   constructor(options: PrivacyMaskConfigStoreOptions) {
     this.dshHome = resolve(options.dshHome)
@@ -1398,8 +1399,13 @@ export class PrivacyMaskConfigStore {
         ...(options.secretStoreOptions ?? {}),
       })
     this.persisted = false
+    this.sensitiveDecryptionFailed = false
     this.current = createDefaultConfig(this.defaultEnabled)
     this.loadFromDisk()
+  }
+
+  isSensitiveDecryptionFailed(): boolean {
+    return this.sensitiveDecryptionFailed
   }
 
   getDshHome(): string {
@@ -1495,11 +1501,15 @@ export class PrivacyMaskConfigStore {
   }
 
   private persistCurrent(): void {
+    if (this.sensitiveDecryptionFailed) {
+      throw new Error('SENSITIVE_DECRYPTION_FAILED: refusing to overwrite config file with unreadable sensitiveEncrypted blob')
+    }
     atomicWriteFile0600(this.configPath, this.serializeForDisk(this.current))
     this.persisted = true
   }
 
   private loadFromDisk(): void {
+    this.sensitiveDecryptionFailed = false
     if (!existsSync(this.configPath)) {
       this.persisted = false
       this.current = createDefaultConfig(this.defaultEnabled)
@@ -1531,15 +1541,15 @@ export class PrivacyMaskConfigStore {
       let words: readonly string[] | unknown = obj.words
       let allowList: readonly string[] | unknown = obj.allowList
       let encryptedPreviews: Readonly<Record<string, string>> = {}
-      let decryptFailed = false
       if (obj.sensitiveEncrypted !== undefined) {
         const decrypted = this.secretStore.decryptSensitive(obj.sensitiveEncrypted)
         if (decrypted) {
           words = decrypted.words
           allowList = decrypted.allowList
           encryptedPreviews = decrypted.allowHashPreviews ?? {}
+          this.sensitiveDecryptionFailed = false
         } else {
-          decryptFailed = true
+          this.sensitiveDecryptionFailed = true
         }
       }
 
@@ -1576,7 +1586,7 @@ export class PrivacyMaskConfigStore {
         // Auto-migrate legacy plaintext config files to encrypted at rest immediately.
         // NEVER overwrite the on-disk file if decrypting existing `sensitiveEncrypted`
         // failed — otherwise empty words/allowList would clobber the original ciphertext.
-        if (hadLegacyPlaintext && !decryptFailed) {
+        if (hadLegacyPlaintext && !this.sensitiveDecryptionFailed) {
           try {
             this.persistCurrent()
           } catch { /* ignore migration write error on read-only FS */ }
@@ -1600,6 +1610,15 @@ export class PrivacyMaskConfigStore {
   ):
     | { readonly ok: true; readonly config: PrivacyMaskConfig; readonly fingerprint: string }
     | { readonly ok: false; readonly status: 400 | 409; readonly code: string; readonly error: string; readonly current?: PrivacyMaskConfig } {
+    if (this.sensitiveDecryptionFailed) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SENSITIVE_DECRYPTION_FAILED',
+        error: 'Encrypted sensitive rules on disk could not be decrypted; refusing to overwrite config file',
+        current: this.current,
+      }
+    }
     if (expectedRevision !== undefined && expectedRevision !== this.current.revision) {
       return {
         ok: false,
@@ -1667,6 +1686,15 @@ export class PrivacyMaskConfigStore {
   ):
     | { readonly ok: true; readonly config: PrivacyMaskConfig; readonly fingerprint: string }
     | { readonly ok: false; readonly status: 400 | 409; readonly code: string; readonly error: string; readonly current?: PrivacyMaskConfig } {
+    if (this.sensitiveDecryptionFailed) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'SENSITIVE_DECRYPTION_FAILED',
+        error: 'Encrypted sensitive rules on disk could not be decrypted; refusing to overwrite config file',
+        current: this.current,
+      }
+    }
     if (expectedRevision !== undefined && expectedRevision !== this.current.revision) {
       return {
         ok: false,
@@ -1708,6 +1736,9 @@ export class PrivacyMaskConfigStore {
   }
 
   dismissOnboard(version: string = CURRENT_ONBOARD_VERSION): PrivacyMaskConfig {
+    if (this.sensitiveDecryptionFailed) {
+      return this.current
+    }
     if (this.current.onboardDismissedVersion === version && this.persisted) {
       return this.current
     }
@@ -1731,6 +1762,13 @@ export class PrivacyMaskConfigStore {
   ):
     | { readonly ok: true; readonly added: boolean; readonly entry: AllowHashEntry; readonly config: PrivacyMaskConfig; readonly fingerprint: string }
     | { readonly ok: false; readonly code: string; readonly error: string } {
+    if (this.sensitiveDecryptionFailed) {
+      return {
+        ok: false,
+        code: 'SENSITIVE_DECRYPTION_FAILED',
+        error: 'Encrypted sensitive rules on disk could not be decrypted; refusing to overwrite config file',
+      }
+    }
     const trimmed = rawValue.trim()
     if (!trimmed || trimmed.length > MAX_ALLOW_ITEM_LENGTH) {
       return { ok: false, code: 'INVALID_ALLOW_VALUE', error: 'Allowlist value must be 1..512 characters' }
@@ -1772,6 +1810,13 @@ export class PrivacyMaskConfigStore {
   ):
     | { readonly ok: true; readonly added: boolean; readonly config: PrivacyMaskConfig; readonly fingerprint: string }
     | { readonly ok: false; readonly code: string; readonly error: string } {
+    if (this.sensitiveDecryptionFailed) {
+      return {
+        ok: false,
+        code: 'SENSITIVE_DECRYPTION_FAILED',
+        error: 'Encrypted sensitive rules on disk could not be decrypted; refusing to overwrite config file',
+      }
+    }
     const trimmed = rawValue.trim()
     if (!trimmed || trimmed.length > MAX_ALLOW_ITEM_LENGTH) {
       return { ok: false, code: 'INVALID_ALLOW_VALUE', error: 'Allowlist value must be 1..512 characters' }

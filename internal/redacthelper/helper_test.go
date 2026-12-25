@@ -1114,6 +1114,92 @@ func TestRound2I3MixedPublicPrivateDNSRejected(t *testing.T) {
 	if _, err := mm.buildPinnedDownloadClient(context.Background(), u, "custom_url"); err == nil || !strings.Contains(err.Error(), "mixed public and private") {
 		t.Fatalf("Round2-I3 failed: mixed public+private DNS must be rejected outright, got err=%v", err)
 	}
+
+	// Even when allowPrivate=true (all-private initial host), mixed public+private DNS
+	// MUST still be rejected on both CheckRedirect and DialContext!
+	mmPriv := NewModelManager(t.TempDir())
+	mmPriv.specs = specs
+	mmPriv.lookupIPFn = func(_ context.Context, host string) ([]netip.Addr, error) {
+		switch host {
+		case "mirror.private.example":
+			return []netip.Addr{netip.MustParseAddr("10.20.30.40")}, nil
+		case "mixed-hop.example.test":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.20.30.41")}, nil
+		case "mixed-dial.example.test":
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.20.30.42")}, nil
+		default:
+			return nil, os.ErrNotExist
+		}
+	}
+	privURL, _ := validateHTTPURL("https://mirror.private.example/models")
+	privClient, err := mmPriv.buildPinnedDownloadClient(context.Background(), privURL, "custom_url")
+	if err != nil {
+		t.Fatalf("all-private custom_url client build failed: %v", err)
+	}
+	mixedRedirReq, _ := http.NewRequest(http.MethodGet, "https://mixed-hop.example.test/file", nil)
+	if err := privClient.CheckRedirect(mixedRedirReq, []*http.Request{{}}); err == nil || !strings.Contains(err.Error(), "mixed public and private") {
+		t.Fatalf("Round2-I3 failed: redirect to mixed public+private DNS must be blocked even with allowPrivate=true, got err=%v", err)
+	}
+	tr, ok := privClient.Transport.(*http.Transport)
+	if !ok || tr.DialContext == nil {
+		t.Fatal("expected *http.Transport with custom DialContext")
+	}
+	if _, err := tr.DialContext(context.Background(), "tcp", "mixed-dial.example.test:443"); err == nil || !strings.Contains(err.Error(), "mixed public and private") {
+		t.Fatalf("Round2-I3 failed: dial to mixed public+private DNS must be blocked even with allowPrivate=true, got err=%v", err)
+	}
+}
+
+type closeTrackingGuard struct {
+	closed atomic.Bool
+}
+
+func (g *closeTrackingGuard) Find(_ string) []guard.Span { return nil }
+func (g *closeTrackingGuard) Close()                     { g.closed.Store(true) }
+
+func TestRound2I4LoadVerifiedModelRespectsCancelDuringLoadWindow(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+	dir := t.TempDir()
+	for _, spec := range specs {
+		if err := os.WriteFile(filepath.Join(dir, spec.Name), payloads[spec.Name], 0o600); err != nil {
+			t.Fatalf("write %s: %v", spec.Name, err)
+		}
+	}
+
+	// 1. Pre-cancelled ctx MUST NOT invoke loadBytesFn or publish model
+	var preCalls atomic.Int32
+	mmPre := NewModelManager(dir)
+	mmPre.specs = specs
+	mmPre.loadBytesFn = func(_, _, _ []byte) (guardRunner, error) {
+		preCalls.Add(1)
+		return &closeTrackingGuard{}, nil
+	}
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	if err := mmPre.loadVerifiedModel(cctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if preCalls.Load() != 0 || mmPre.IsLoaded() {
+		t.Fatalf("pre-cancelled loadVerifiedModel must not load or publish: calls=%d loaded=%v", preCalls.Load(), mmPre.IsLoaded())
+	}
+
+	// 2. Cancellation occurring DURING loadBytesFn MUST discard & Close() the loaded instance and NEVER publish m.loadedModel
+	ctx, cancel := context.WithCancel(context.Background())
+	tracker := &closeTrackingGuard{}
+	mmRace := NewModelManager(dir)
+	mmRace.specs = specs
+	mmRace.loadBytesFn = func(_, _, _ []byte) (guardRunner, error) {
+		cancel() // simulate CancelDownload firing while guard.LoadBytes is running
+		return tracker, nil
+	}
+	if err := mmRace.loadVerifiedModel(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when cancelled during loadBytesFn, got %v", err)
+	}
+	if mmRace.IsLoaded() {
+		t.Fatal("Round2-I4 failed: model must NOT be published after cancellation during load window")
+	}
+	if !tracker.closed.Load() {
+		t.Fatal("Round2-I4 failed: discarded model instance must be Close()d on cancellation")
+	}
 }
 
 func TestRound2I4ZipExtractAndInstallRespectCancellation(t *testing.T) {

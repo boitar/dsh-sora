@@ -2211,12 +2211,36 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
         defaultEnabled: true,
         secretStoreOptions: { masterKey: Buffer.alloc(32, 0x5a) },
       })
+      assert.equal(storeAfterKeyLoss.isSensitiveDecryptionFailed(), true)
       assert.deepEqual(storeAfterKeyLoss.getConfig().words, [])
+
+      // Even after subsequent normal setting edits, onboarding dismissal, allow-hash, or import,
+      // ALL disk write paths MUST refuse to clobber the unreadable sensitiveEncrypted file!
+      const badUpdate = storeAfterKeyLoss.updateCas(
+        { maskPersonal: true },
+        storeAfterKeyLoss.getConfig().revision,
+      )
+      assert.equal(badUpdate.ok, false)
+      assert.equal(badUpdate.code, 'SENSITIVE_DECRYPTION_FAILED')
+
+      storeAfterKeyLoss.dismissOnboard('v2-dismissed')
+
+      const badAllow = storeAfterKeyLoss.addAllowHash('secret-to-allow', 'sec…low')
+      assert.equal(badAllow.ok, false)
+      assert.equal(badAllow.code, 'SENSITIVE_DECRYPTION_FAILED')
+
+      const badImport = storeAfterKeyLoss.importConfig(
+        exportPortableConfig(storeAfterKeyLoss.getConfig()),
+        storeAfterKeyLoss.getConfig().revision,
+      )
+      assert.equal(badImport.ok, false)
+      assert.equal(badImport.code, 'SENSITIVE_DECRYPTION_FAILED')
+
       const diskAfterReload = readFileSync(cfgPath, 'utf8')
       assert.equal(
         diskAfterReload,
         craftedDiskRaw,
-        'Round2-B2 failed: decryption failure MUST NOT auto-migrate and overwrite original sensitiveEncrypted on disk',
+        'Round2-B2 failed: decryption failure MUST block ALL disk writes and preserve original sensitiveEncrypted bytes verbatim',
       )
       // Also verify the original key still recovers TOP_SECRET_WORD_MUST_SURVIVE untouched!
       const storeRecovered = new PrivacyMaskConfigStore({
@@ -2224,6 +2248,7 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
         defaultEnabled: true,
         secretStoreOptions: { masterKey: Buffer.alloc(32, 0x11) },
       })
+      assert.equal(storeRecovered.isSensitiveDecryptionFailed(), false)
       assert.deepEqual(storeRecovered.getConfig().words, ['TOP_SECRET_WORD_MUST_SURVIVE'])
 
       // ── Round 2 I5: Ambiguous shorter/longer overlapping shaped placeholders defer disambiguation ──
@@ -2275,27 +2300,31 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
       // Construct JSON with:
       // 1) Object keys that literally match active placeholders (MUST NOT be replaced!)
       // 2) String values using \uXXXX Unicode escapes encoding both {{...}} and shaped placeholders
-      // 3) >53-bit integer bigId that MUST preserve exact digits
-      // 4) Nested arrays/objects + escaped characters
+      // 3) Untouched Unicode escape "\u0041\u0042\/" (no placeholder -> MUST preserve exact raw escapes!)
+      // 4) Mixed untouched "\u0041" + placeholder "\u007b\u007b...\u007d\u007d" in same string value
+      // 5) >53-bit integer bigId that MUST preserve exact digits
+      // 6) Nested arrays/objects + escaped characters
       const shapedUnicode = `\\u0073${shapedKeyPh.slice(1)}`
       const fullArgs =
         `{"{{API_KEY_11111111}}":"\\u007b\\u007bAPI_KEY_11111111\\u007d\\u007d",` +
         `"${shapedKeyPh}":"tok=${shapedUnicode}",` +
+        `"plainEsc":"\\u0041\\u0042\\/",` +
+        `"mixed":"\\u0041 \\u007b\\u007bAPI_KEY_11111111\\u007d\\u007d",` +
         `"bigId":9007199254740993,` +
         `"nested":[{"v":"pre \\u007b\\u007bAPI_KEY_11111111\\u007d\\u007d post","ok":true,"n":null}]}`
 
-      // Feed 1-2 character deltas (splitting \u007b, {{...}}, shaped keys, object keys, and bigint)
+      // Feed 1-character deltas (maximally splitting \u0041, \u007b, {{...}}, shaped keys, object keys, and bigint)
       let streamedArgs = ''
       let blockEndArgs = ''
       for await (const c of wrapRestoringStream(
         (async function* () {
-          for (let i = 0; i < fullArgs.length; i += 2) {
+          for (let i = 0; i < fullArgs.length; i += 1) {
             yield {
               type: 'tool-call-delta',
               index: 0,
               id: 'tc-r2-i6',
               name: 'deploy',
-              argumentsDelta: fullArgs.slice(i, i + 2),
+              argumentsDelta: fullArgs[i],
             }
           }
           yield {
@@ -2314,12 +2343,17 @@ describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-clos
 
       // 1. Streaming deltas concatenation MUST match authoritative block-end byte-for-byte
       assert.equal(streamedArgs, blockEndArgs)
-      // 2. >53-bit integer precision MUST be preserved verbatim
+      // 2. Untouched escapes (\u0041\u0042\/ and \u0041 in mixed) MUST be preserved verbatim as raw JSON escapes
+      assert.ok(streamedArgs.includes('"plainEsc":"\\u0041\\u0042\\/"'), `untouched escapes were rewritten: ${streamedArgs}`)
+      assert.ok(streamedArgs.includes('"mixed":"\\u0041 '), `untouched prefix escape in mixed value was rewritten: ${streamedArgs}`)
+      // 3. >53-bit integer precision MUST be preserved verbatim
       assert.ok(streamedArgs.includes('"bigId":9007199254740993'), `bigint lost in streamed tool-call: ${streamedArgs}`)
-      // 3. Parsed JSON must be valid, with object keys untouched and string values restored
+      // 4. Parsed JSON must be valid, with object keys untouched and string values restored
       const parsed = JSON.parse(streamedArgs)
       assert.equal(parsed['{{API_KEY_11111111}}'], rawBraceSecret)
       assert.equal(parsed[shapedKeyPh], `tok=${rawShapedSecret}`)
+      assert.equal(parsed.plainEsc, 'AB/')
+      assert.equal(parsed.mixed, `A ${rawBraceSecret}`)
       assert.equal(parsed.nested[0].v, `pre ${rawBraceSecret} post`)
       assert.equal(parsed.nested[0].ok, true)
       assert.equal(parsed.nested[0].n, null)

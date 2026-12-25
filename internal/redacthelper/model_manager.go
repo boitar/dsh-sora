@@ -167,9 +167,45 @@ func checkIPAllowed(ip netip.Addr, allowPrivate, allowLoopback bool) error {
 // buildPinnedDownloadClient constructs a per-download http.Client with:
 //   - Strict http/https scheme + max 5 redirect hops
 //   - Initial DNS resolution check + dial-time pinned-IP DialContext (blocks DNS rebinding)
+// validateResolvedIPSet classifies and validates an entire resolved IP set for a
+// host across initial URL resolution, redirect hops, and final dial-time DNS:
+// - Rejects empty sets and any always-blocked IP (unspecified, link-local/metadata,
+//   multicast, loopback unless allowLoopback is enabled for local unit tests).
+// - ALWAYS rejects mixed public + private IP sets (even when allowPrivate is true)
+//   so dual-homed or rebinding DNS responses can never straddle public and intranet.
+// - When allowPrivate is false, rejects any private/internal IP.
+// Returns allPrivate=true iff every resolved IP is private/internal.
+func validateResolvedIPSet(ips []netip.Addr, allowPrivate, allowLoopback bool) (bool, error) {
+	if len(ips) == 0 {
+		return false, errors.New("resolved zero IP addresses")
+	}
+	hasPrivate := false
+	hasPublic := false
+	for _, ip := range ips {
+		if isAlwaysBlockedIP(ip, allowLoopback) {
+			return false, fmt.Errorf("blocked target IP address %s", ip.String())
+		}
+		if isPrivateOrInternalIP(ip) {
+			if !allowPrivate {
+				return false, fmt.Errorf("blocked private/internal IP address %s", ip.String())
+			}
+			hasPrivate = true
+		} else {
+			hasPublic = true
+		}
+	}
+	if hasPrivate && hasPublic {
+		return false, errors.New("resolved to mixed public and private IP addresses")
+	}
+	return hasPrivate, nil
+}
+
+// buildPinnedDownloadClient constructs an http.Client with:
+//   - Redirect policy: max 5 hops, strictly http/https only.
 //   - Full SSRF protection: always blocks unspecified/link-local/metadata/multicast/loopback;
 //     huggingface mode blocks all private/CGNAT/ULA IPs;
-//     custom_url mode allows explicit intranet IPs, but forbids public -> private redirects/rebinding.
+//     custom_url mode allows explicit all-private intranet hosts, rejects mixed public+private
+//     DNS sets at initial/redirect/dial phases, and forbids public -> private redirects/rebinding.
 func (m *ModelManager) buildPinnedDownloadClient(ctx context.Context, initialURL *url.URL, sourceMode string) (*http.Client, error) {
 	allowLoopback := m.loopbackAllowed()
 	lookup := m.lookupIPFn
@@ -189,31 +225,14 @@ func (m *ModelManager) buildPinnedDownloadClient(ctx context.Context, initialURL
 	allowPrivate := false
 	isHF := strings.TrimSpace(sourceMode) == "" || strings.TrimSpace(sourceMode) == "huggingface"
 	if !isHF {
-		// In custom_url mode, allow private/intranet IPs ONLY if EVERY IP
-		// resolved for the user's explicit initial URL is private/intranet.
-		// Reject mixed public+private DNS responses outright so a dual-homed
-		// or attacker-controlled public host cannot unlock private redirects.
-		hasPrivate := false
-		hasPublic := false
-		for _, ip := range initIPs {
-			if isAlwaysBlockedIP(ip, allowLoopback) {
-				return nil, fmt.Errorf("blocked target IP address %s for %q", ip.String(), initHost)
-			}
-			if isPrivateOrInternalIP(ip) {
-				hasPrivate = true
-			} else {
-				hasPublic = true
-			}
+		allPrivate, verr := validateResolvedIPSet(initIPs, true, allowLoopback)
+		if verr != nil {
+			return nil, fmt.Errorf("download host %q: %w", initHost, verr)
 		}
-		if hasPrivate && hasPublic {
-			return nil, fmt.Errorf("download host %q resolved to mixed public and private IP addresses", initHost)
-		}
-		allowPrivate = hasPrivate
+		allowPrivate = allPrivate
 	} else {
-		for _, ip := range initIPs {
-			if err := checkIPAllowed(ip, false, allowLoopback); err != nil {
-				return nil, fmt.Errorf("huggingface host %q: %w", initHost, err)
-			}
+		if _, verr := validateResolvedIPSet(initIPs, false, allowLoopback); verr != nil {
+			return nil, fmt.Errorf("huggingface host %q: %w", initHost, verr)
 		}
 	}
 
@@ -233,15 +252,11 @@ func (m *ModelManager) buildPinnedDownloadClient(ctx context.Context, initialURL
 			if lerr != nil || len(ips) == 0 {
 				return nil, fmt.Errorf("resolve dial host %q: %w", host, lerr)
 			}
-			var allowed []netip.Addr
-			for _, ip := range ips {
-				if err := checkIPAllowed(ip, allowPrivate, allowLoopback); err != nil {
-					return nil, err
-				}
-				allowed = append(allowed, ip)
+			if _, verr := validateResolvedIPSet(ips, allowPrivate, allowLoopback); verr != nil {
+				return nil, fmt.Errorf("dial host %q: %w", host, verr)
 			}
 			var lastErr error
-			for _, ip := range allowed {
+			for _, ip := range ips {
 				targetAddr := net.JoinHostPort(ip.String(), port)
 				conn, derr := dialer.DialContext(dctx, network, targetAddr)
 				if derr == nil {
@@ -283,10 +298,8 @@ func (m *ModelManager) buildPinnedDownloadClient(ctx context.Context, initialURL
 			if lerr != nil || len(ips) == 0 {
 				return fmt.Errorf("resolve redirect host %q: %w", host, lerr)
 			}
-			for _, ip := range ips {
-				if err := checkIPAllowed(ip, allowPrivate, allowLoopback); err != nil {
-					return fmt.Errorf("redirect to %q: %w", host, err)
-				}
+			if _, verr := validateResolvedIPSet(ips, allowPrivate, allowLoopback); verr != nil {
+				return fmt.Errorf("redirect to %q: %w", host, verr)
 			}
 			return nil
 		},
@@ -698,6 +711,13 @@ func (m *ModelManager) Unload() {
 // in-memory buffers, and passes the verified buffers straight to guard.LoadBytes
 // (zero disk re-open, eliminating verify-to-load TOCTOU).
 func (m *ModelManager) EnsureLoaded(dir string) error {
+	return m.loadVerifiedModel(context.Background(), dir)
+}
+
+func (m *ModelManager) loadVerifiedModel(ctx context.Context, dir string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	target, err := m.CleanTargetDir(dir)
 	if err != nil {
 		return err
@@ -705,7 +725,7 @@ func (m *ModelManager) EnsureLoaded(dir string) error {
 	m.mu.Lock()
 	if m.loadedModel != nil && filepath.Clean(m.loadedDir) == filepath.Clean(target) {
 		m.mu.Unlock()
-		return nil
+		return ctx.Err()
 	}
 	m.mu.Unlock()
 
@@ -717,6 +737,9 @@ func (m *ModelManager) EnsureLoaded(dir string) error {
 
 	blobs := make(map[string][]byte, len(m.specs))
 	for _, spec := range m.specs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		b, verr := readAndVerifyBytesInRoot(root, spec.Name, spec)
 		if verr != nil {
 			return fmt.Errorf("verify %s: %w", spec.Name, verr)
@@ -724,6 +747,9 @@ func (m *ModelManager) EnsureLoaded(dir string) error {
 		blobs[spec.Name] = b
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	loaded, err := m.loadBytesFn(
 		blobs["model_int8.onnx"],
 		blobs["model_int8.onnx_data"],
@@ -732,7 +758,15 @@ func (m *ModelManager) EnsureLoaded(dir string) error {
 	if err != nil {
 		return err
 	}
+
 	m.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		if loaded != nil {
+			loaded.Close()
+		}
+		return err
+	}
 	old := m.loadedModel
 	m.loadedModel = loaded
 	m.loadedDir = target
@@ -1046,10 +1080,17 @@ func (m *ModelManager) executeClaimedDownload(p *preparedDownload) (ModelStatus,
 		return m.Status(p.target), protoErr(CodeCancelled, "model download cancelled")
 	}
 	if p.autoLoad {
-		if err := m.EnsureLoaded(p.target); err != nil {
+		if err := m.loadVerifiedModel(p.dlCtx, p.target); err != nil {
 			m.mu.Lock()
-			m.dlError = err.Error()
+			if errors.Is(err, context.Canceled) || p.dlCtx.Err() != nil {
+				m.dlError = "download cancelled"
+			} else {
+				m.dlError = err.Error()
+			}
 			m.mu.Unlock()
+			if errors.Is(err, context.Canceled) || p.dlCtx.Err() != nil {
+				return m.Status(p.target), protoErr(CodeCancelled, "model download cancelled")
+			}
 			return m.Status(p.target), protoErr(CodeModelError, "load model after download: %v", err)
 		}
 	}
