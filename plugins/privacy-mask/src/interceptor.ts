@@ -8,7 +8,7 @@
 
 import { createHmac, randomBytes } from 'node:crypto'
 import type { MaskAction, PrivacyMaskConfig, PrivacyMaskConfigStore } from './config.ts'
-import { scanText, type DetectionMatch, type DetectionSource } from './detector.ts'
+import { scanText, type DetectionMatch, type DetectionSource, type ScanTextOptions } from './detector.ts'
 import { escapeJsonStringContent, wrapRestoringStream, type StreamChunkLike } from './stream-restorer.ts'
 import {
   buildSafeHeadPreview,
@@ -81,6 +81,7 @@ interface HitAccumulatorEntry {
 
 interface RedactionContext {
   readonly config: PrivacyMaskConfig
+  readonly scanOptions?: ScanTextOptions
   readonly intern: (kind: string, raw: string) => string
   readonly hitMap: Map<string, HitAccumulatorEntry>
   readonly rawByPlaceholder: Record<string, string>
@@ -99,7 +100,7 @@ function actionSeverity(a: MaskAction): number {
 
 function redactPlainText(text: string, rctx: RedactionContext, captureSnippet: boolean = true): string {
   if (!text) return text
-  const matches = scanText(text, rctx.config)
+  const matches = scanText(text, rctx.config, rctx.scanOptions)
   if (matches.length === 0) return text
 
   let cursor = 0
@@ -186,7 +187,7 @@ function redactToolCallArguments(rawArgs: string, rctx: RedactionContext): strin
     return res.changed ? JSON.stringify(res.value) : rawArgs
   } catch {
     // Malformed JSON fallback: escape placeholders safely
-    const matches = scanText(rawArgs, rctx.config)
+    const matches = scanText(rawArgs, rctx.config, rctx.scanOptions)
     if (matches.length === 0) return rawArgs
     let cursor = 0
     let out = ''
@@ -365,8 +366,12 @@ export function isMaskingEffective(
  * Pure in-memory preview calculation for the Settings Try-It sandbox.
  * Zero mutation to `SessionVault`, zero disk writes, zero side effects.
  */
-export function previewText(text: string, config: PrivacyMaskConfig): PreviewResult {
-  const matches: DetectionMatch[] = scanText(text, config)
+export function previewText(
+  text: string,
+  config: PrivacyMaskConfig,
+  options?: ScanTextOptions,
+): PreviewResult {
+  const matches: DetectionMatch[] = scanText(text, config, options)
   if (matches.length === 0) {
     return {
       original: text,
@@ -487,6 +492,7 @@ export function createLlmStreamInterceptor(opts: PrivacyMaskInterceptorOptions):
 
     const rctx: RedactionContext = {
       config,
+      scanOptions: { computeAllowHash: (raw) => configStore.computeAllowHash(raw) },
       intern: (kind, raw) => vault.intern(sessionId, kind, raw),
       hitMap: new Map<string, HitAccumulatorEntry>(),
       rawByPlaceholder: Object.create(null) as Record<string, string>,

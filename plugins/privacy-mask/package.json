@@ -8,6 +8,7 @@
   "exports": {
     ".": "./lib/index.js",
     "./src": "./src/index.ts",
+    "./secret-store": "./lib/secret-store.js",
     "./config": "./lib/config.js",
     "./detector": "./lib/detector.js",
     "./vault": "./lib/vault.js",

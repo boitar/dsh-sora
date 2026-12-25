@@ -74,6 +74,7 @@ function buildPortableExportJson(cfg: ClientPrivacyMaskConfig): string {
       rules: cfg.rules.map((r) => ({ kind: r.kind, mode: r.mode, pattern: r.pattern })),
       actions: { ...cfg.actions },
       allowList: [...cfg.allowList],
+      allowHashes: (cfg.allowHashes ?? []).map((h) => (h.kind ? { hash: h.hash, preview: h.preview, kind: h.kind } : { hash: h.hash, preview: h.preview })),
       unmaskedProviders: [...cfg.unmaskedProviders],
     },
     null,
@@ -453,7 +454,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
           { className: 'dsh-pm-card-head' },
           h(
             'div',
-            null,
+            { className: 'dsh-pm-row-text' },
             h('div', { className: 'dsh-pm-card-title' }, tr('section.globalTitle')),
             h('div', { className: 'dsh-pm-card-desc' }, tr('section.globalDesc')),
           ),
@@ -476,7 +477,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
           { className: 'dsh-pm-row' },
           h(
             'div',
-            null,
+            { className: 'dsh-pm-row-text' },
             h('div', { className: 'dsh-pm-card-title' }, tr('content.secretsTitle')),
             h('div', { className: 'dsh-pm-card-desc' }, tr('content.secretsDesc')),
           ),
@@ -492,7 +493,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
           { className: 'dsh-pm-row' },
           h(
             'div',
-            null,
+            { className: 'dsh-pm-row-text' },
             h('div', { className: 'dsh-pm-card-title' }, tr('content.personalTitle')),
             h('div', { className: 'dsh-pm-card-desc' }, tr('content.personalDesc')),
           ),
@@ -589,7 +590,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
           { className: 'dsh-pm-card-head' },
           h(
             'div',
-            null,
+            { className: 'dsh-pm-row-text' },
             h('div', { className: 'dsh-pm-card-title' }, tr('words.heading')),
             h('div', { className: 'dsh-pm-card-desc' }, tr('words.desc')),
           ),
@@ -852,7 +853,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
             return h(
               'div',
               { key: kind, className: 'dsh-pm-action-row' },
-              h('span', { style: { fontSize: '12px' } }, kindLabel(locale, kind)),
+              h('span', { className: 'dsh-pm-action-label' }, kindLabel(locale, kind)),
               h(
                 'div',
                 { className: 'dsh-pm-seg dsh-pm-action-seg' },
@@ -933,7 +934,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
             tr('allow.add'),
           ),
         ),
-        config.allowList.length === 0
+        config.allowList.length === 0 && (config.allowHashes ?? []).length === 0
           ? h('div', { className: 'dsh-pm-notice' }, tr('allow.empty'))
           : h(
               'div',
@@ -941,7 +942,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
               ...config.allowList.map((val) =>
                 h(
                   'span',
-                  { key: val, className: 'dsh-pm-chip' },
+                  { key: `raw:${val}`, className: 'dsh-pm-chip' },
                   h('code', null, val),
                   h(
                     'button',
@@ -957,18 +958,48 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
                   ),
                 ),
               ),
+              ...(config.allowHashes ?? []).map((entry) =>
+                h(
+                  'span',
+                  { key: `hash:${entry.hash}`, className: 'dsh-pm-chip', 'data-pm-allow-hash': entry.hash },
+                  h('span', { className: 'dsh-pm-badge-ext', style: { marginLeft: 0 } }, tr('allow.hashedBadge')),
+                  entry.kind ? h('span', { className: 'dsh-pm-notice' }, kindLabel(locale, entry.kind)) : null,
+                  h('code', null, entry.preview),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsh-pm-icon-btn',
+                      'aria-label': tr('allow.removeHashAria'),
+                      onClick: () => {
+                        void commitUpdate({
+                          allowHashes: (config.allowHashes ?? []).filter((item) => item.hash !== entry.hash),
+                        })
+                      },
+                    },
+                    CloseIcon(React, 12),
+                  ),
+                ),
+              ),
             ),
 
         h(
           'div',
-          { style: { borderTop: '1px solid var(--dsh-line,#e6e4df)', paddingTop: '12px' } },
-          h('div', { className: 'dsh-pm-card-title' }, tr('providers.heading')),
-          h('div', { className: 'dsh-pm-card-desc' }, tr('providers.desc')),
+          {
+            className: 'dsh-pm-providers-block',
+            'data-single': allProviderIds.size === 1 ? 'true' : 'false',
+          },
+          h(
+            'div',
+            { className: 'dsh-pm-row-text' },
+            h('div', { className: 'dsh-pm-card-title' }, tr('providers.heading')),
+            h('div', { className: 'dsh-pm-card-desc' }, tr('providers.desc')),
+          ),
           allProviderIds.size === 0
-            ? h('div', { className: 'dsh-pm-notice', style: { marginTop: '6px' } }, tr('providers.empty'))
+            ? h('div', { className: 'dsh-pm-notice' }, tr('providers.empty'))
             : h(
                 'div',
-                { className: 'dsh-pm-chips', style: { marginTop: '8px' } },
+                { className: 'dsh-pm-chips' },
                 ...[...allProviderIds.entries()].map(([pid, pname]) => {
                   const isExempt = config.unmaskedProviders.includes(pid)
                   return h(

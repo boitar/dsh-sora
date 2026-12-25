@@ -1,10 +1,15 @@
 /**
- * Policy configuration schema, linear-time regex ReDoS safety validator,
- * 8-char policy fingerprint, JSON import/export, and atomic 0600 disk I/O
- * for `@dsh-sora/dsh-privacy-mask`.
+ * Policy configuration schema, hardened AST linear-time regex ReDoS safety
+ * validator, 8-char policy fingerprint, JSON import/export, AES-256-GCM at-rest
+ * encryption for `words`/`allowList`, one-way HMAC `allowHashes`, and atomic
+ * 0600 disk I/O for `@dsh-sora/dsh-privacy-mask`.
  *
- * Strictly stores ONLY policy/rules on disk (`$DSH_HOME/privacy-mask-config.json`).
- * Raw sensitive values and request bodies are NEVER persisted.
+ * Security guarantees on `$DSH_HOME/privacy-mask-config.json`:
+ * - Plaintext `words` and `allowList` are NEVER written to disk — encrypted at
+ *   rest with AES-256-GCM via `LocalSecretKeyStore` (`sensitiveEncrypted`).
+ * - Allow-listed sensitive values from `POST /allow` are stored ONLY as
+ *   one-way irreversible HMAC-SHA256 digests (`allowHashes`) + safe truncated
+ *   previews; raw values NEVER enter `allowList` or disk.
  *
  * @module @dsh-sora/dsh-privacy-mask/config
  */
@@ -13,6 +18,11 @@ import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
+import {
+  LocalSecretKeyStore,
+  type EncryptedSensitiveBlob,
+  type SecretKeyStoreOptions,
+} from './secret-store.ts'
 
 export const CONFIG_VERSION = 1 as const
 export const CURRENT_ONBOARD_VERSION = 'v1'
@@ -24,9 +34,11 @@ export const MAX_CUSTOM_WORD_LENGTH = 200
 export const MAX_CUSTOM_RULES = 128
 export const MAX_RULE_PATTERN_LENGTH = 256
 export const MAX_ALLOW_LIST = 512
+export const MAX_ALLOW_HASHES = 512
 export const MAX_ALLOW_ITEM_LENGTH = 512
 export const MAX_UNMASKED_PROVIDERS = 128
 export const MAX_QUANTIFIER_BOUND = 128
+export const MAX_UNBOUNDED_QUANTIFIERS = 3
 
 export type MaskAction = 'mask' | 'warn' | 'block'
 export type CustomRuleMode = 'prefix' | 'regex'
@@ -78,6 +90,12 @@ export interface CustomMaskRule {
   readonly pattern: string
 }
 
+export interface AllowHashEntry {
+  readonly hash: string
+  readonly preview: string
+  readonly kind?: string
+}
+
 export interface PrivacyMaskConfig {
   readonly version: 1
   readonly revision: number
@@ -92,6 +110,7 @@ export interface PrivacyMaskConfig {
   readonly rules: readonly CustomMaskRule[]
   readonly actions: Readonly<Record<string, MaskAction>>
   readonly allowList: readonly string[]
+  readonly allowHashes: readonly AllowHashEntry[]
   readonly unmaskedProviders: readonly string[]
 }
 
@@ -134,6 +153,7 @@ export function createDefaultConfig(defaultEnabled: boolean = false): PrivacyMas
     rules: [],
     actions: {},
     allowList: [],
+    allowHashes: [],
     unmaskedProviders: [],
   }
 }
@@ -151,12 +171,118 @@ export function resolveKindAction(config: PrivacyMaskConfig, kind: string): Mask
   return 'mask'
 }
 
-// ── Linear-time Regex ReDoS Safety Validator ────────────────────────────────
+// ── Exact 128-bit ASCII + Non-ASCII Character Set Model for ReDoS AST Check ─
+
+interface CharSet {
+  // 4 x 32-bit bitmask covering ASCII 0..127
+  readonly w0: number
+  readonly w1: number
+  readonly w2: number
+  readonly w3: number
+  readonly nonAscii: boolean
+}
+
+function csEmpty(): CharSet {
+  return { w0: 0, w1: 0, w2: 0, w3: 0, nonAscii: false }
+}
+
+function csAll(): CharSet {
+  return { w0: 0xffffffff, w1: 0xffffffff, w2: 0xffffffff, w3: 0xffffffff, nonAscii: true }
+}
+
+function csDot(): CharSet {
+  // Everything except \n (10) and \r (13)
+  return {
+    w0: (0xffffffff ^ (1 << 10) ^ (1 << 13)) >>> 0,
+    w1: 0xffffffff,
+    w2: 0xffffffff,
+    w3: 0xffffffff,
+    nonAscii: true,
+  }
+}
+
+function csSingle(cp: number): CharSet {
+  if (cp < 0 || cp > 127) {
+    return { w0: 0, w1: 0, w2: 0, w3: 0, nonAscii: true }
+  }
+  const idx = cp >> 5
+  const bit = (1 << (cp & 31)) >>> 0
+  return {
+    w0: idx === 0 ? bit : 0,
+    w1: idx === 1 ? bit : 0,
+    w2: idx === 2 ? bit : 0,
+    w3: idx === 3 ? bit : 0,
+    nonAscii: false,
+  }
+}
+
+function csRange(lo: number, hi: number): CharSet {
+  let w0 = 0
+  let w1 = 0
+  let w2 = 0
+  let w3 = 0
+  let nonAscii = false
+  const asciiHi = Math.min(127, hi)
+  for (let c = Math.max(0, lo); c <= asciiHi; c += 1) {
+    const idx = c >> 5
+    const bit = (1 << (c & 31)) >>> 0
+    if (idx === 0) w0 = (w0 | bit) >>> 0
+    else if (idx === 1) w1 = (w1 | bit) >>> 0
+    else if (idx === 2) w2 = (w2 | bit) >>> 0
+    else w3 = (w3 | bit) >>> 0
+  }
+  if (hi > 127) nonAscii = true
+  return { w0, w1, w2, w3, nonAscii }
+}
+
+function csUnion(a: CharSet, b: CharSet): CharSet {
+  return {
+    w0: (a.w0 | b.w0) >>> 0,
+    w1: (a.w1 | b.w1) >>> 0,
+    w2: (a.w2 | b.w2) >>> 0,
+    w3: (a.w3 | b.w3) >>> 0,
+    nonAscii: a.nonAscii || b.nonAscii,
+  }
+}
+
+function csNegate(a: CharSet): CharSet {
+  return {
+    w0: (~a.w0) >>> 0,
+    w1: (~a.w1) >>> 0,
+    w2: (~a.w2) >>> 0,
+    w3: (~a.w3) >>> 0,
+    nonAscii: !a.nonAscii,
+  }
+}
+
+function csIntersects(a: CharSet, b: CharSet): boolean {
+  return (
+    ((a.w0 & b.w0) !== 0) ||
+    ((a.w1 & b.w1) !== 0) ||
+    ((a.w2 & b.w2) !== 0) ||
+    ((a.w3 & b.w3) !== 0) ||
+    (a.nonAscii && b.nonAscii)
+  )
+}
+
+const CS_DIGIT = csRange(48, 57) // 0-9
+const CS_WORD = csUnion(csUnion(CS_DIGIT, csRange(65, 90)), csUnion(csRange(97, 122), csSingle(95))) // [0-9A-Za-z_]
+const CS_SPACE = csUnion(
+  csUnion(csSingle(32), csSingle(9)),
+  csUnion(csUnion(csSingle(10), csSingle(13)), csUnion(csSingle(11), csSingle(12))),
+)
+
+// ── Hardened Linear-time Regex ReDoS Safety Validator ───────────────────────
 
 interface RegexAstAnalysis {
   readonly hasQuantifier: boolean
+  readonly hasUnboundedQuantifier: boolean
+  readonly unboundedCount: number
   readonly canMatchEmpty: boolean
   readonly hasAmbiguousBranch: boolean
+  readonly charSet: CharSet
+  readonly isMandatoryLiteralSep: boolean
+  readonly firstCharSet: CharSet
 }
 
 const VALID_SIMPLE_ESCAPES = new Set<string>([
@@ -164,25 +290,31 @@ const VALID_SIMPLE_ESCAPES = new Set<string>([
 ])
 
 /**
- * Validate a custom regex pattern to strictly prevent catastrophic backtracking (ReDoS):
+ * Validate a custom regex pattern to strictly prevent catastrophic or
+ * polynomial backtracking (ReDoS):
  * - Rejects empty patterns or patterns longer than `MAX_RULE_PATTERN_LENGTH` (256)
  * - Rejects backreferences (`\1..\9`, `\k<...>`)
  * - Rejects lookbehinds (`(?<=`, `(?<!`) and lookaheads (`(?=`, `(?!`)
  * - Rejects nested quantifiers (e.g. `(a+)+`, `(a*)*`, `([a-z]+){2,}`, `(\w+\s*)+$`)
  * - Rejects stacked quantifiers (`a++`, `a+*`) and overly large bounds (`> 128`)
- * - Rejects quantified alternations with overlapping/empty branches (e.g. `(a|a)+`, `(a|ab)+`, `(a?)+`)
- * - Rejects patterns that match the empty string `""` (prevents zero-width infinite matches)
+ * - Rejects quantified alternations (e.g. `(a|a)+`, `(a|ab)+`, `(a?)+`)
+ * - Rejects ANY adjacent unbounded quantifiers (e.g. `a*a*`, `\w+\w+`, `.*.*`, `[a-z]+[a-z0-9]+`)
+ * - Rejects ANY two unbounded quantifiers in the same concatenation unless separated
+ *   by at least one mandatory non-empty literal separator whose character set is strictly
+ *   disjoint from BOTH adjacent unbounded quantifiers (blocks `a+b?a+`, `.*-.*`, `\w+_\w+`)
+ * - Caps total unbounded quantifiers per rule to `MAX_UNBOUNDED_QUANTIFIERS` (3)
+ * - Rejects patterns that match the empty string `""`
  * - Verifies JavaScript `RegExp` syntax compiles cleanly
  */
 export function validateSafeLinearRegex(pattern: string): RegexSafetyCheck {
   if (typeof pattern !== 'string' || pattern.length === 0) {
-    return { ok: false, code: 'EMPTY_PATTERN', error: 'Regex pattern must not be empty' }
+    return { ok: false, code: 'EMPTY_PATTERN', error: '正则表达式不能为空 / Regex pattern must not be empty' }
   }
   if (pattern.length > MAX_RULE_PATTERN_LENGTH) {
     return {
       ok: false,
       code: 'PATTERN_TOO_LONG',
-      error: `Regex pattern exceeds maximum length of ${MAX_RULE_PATTERN_LENGTH} characters`,
+      error: `正则表达式长度超过上限（${MAX_RULE_PATTERN_LENGTH} 字符）`,
     }
   }
 
@@ -204,92 +336,247 @@ export function validateSafeLinearRegex(pattern: string): RegexSafetyCheck {
     return out
   }
 
-  const skipCharClass = (): void => {
-    pos += 1 // skip '['
-    if (pos < n && pattern[pos] === '^') pos += 1
-    let first = true
-    while (pos < n) {
-      const ch = pattern[pos]!
-      if (!first && ch === ']') {
-        pos += 1
-        return
+  const parseHex = (digits: number, label: string): number => {
+    if (pos + digits > n || !/^[0-9a-fA-F]+$/.test(pattern.slice(pos, pos + digits))) {
+      fail('SYNTAX_ERROR', `无效的 ${label} 转义序列`)
+    }
+    const val = parseInt(pattern.slice(pos, pos + digits), 16)
+    pos += digits
+    return val
+  }
+
+  const parseClassUnit = (): { readonly singleCp?: number; readonly set: CharSet } => {
+    const ch = pattern[pos]!
+    if (ch !== '\\') {
+      pos += 1
+      const cp = ch.charCodeAt(0)
+      return { singleCp: cp, set: csSingle(cp) }
+    }
+    pos += 1 // skip '\'
+    if (pos >= n) fail('SYNTAX_ERROR', '字符类内部存在未闭合的反斜杠')
+    const esc = pattern[pos]!
+    if (esc >= '1' && esc <= '9') {
+      fail('BACKREFERENCE_FORBIDDEN', `禁止使用反向引用 \\${esc}`)
+    }
+    if (esc === 'k') {
+      fail('BACKREFERENCE_FORBIDDEN', '禁止使用命名反向引用 \\k<...>')
+    }
+    pos += 1
+    switch (esc) {
+      case 'd': return { set: CS_DIGIT }
+      case 'D': return { set: csNegate(CS_DIGIT) }
+      case 'w': return { set: CS_WORD }
+      case 'W': return { set: csNegate(CS_WORD) }
+      case 's': return { set: CS_SPACE }
+      case 'S': return { set: csNegate(CS_SPACE) }
+      case 'n': return { singleCp: 10, set: csSingle(10) }
+      case 'r': return { singleCp: 13, set: csSingle(13) }
+      case 't': return { singleCp: 9, set: csSingle(9) }
+      case 'f': return { singleCp: 12, set: csSingle(12) }
+      case 'v': return { singleCp: 11, set: csSingle(11) }
+      case '0': return { singleCp: 0, set: csSingle(0) }
+      case 'x': {
+        const cp = parseHex(2, '\\xHH')
+        return { singleCp: cp, set: csSingle(cp) }
       }
-      first = false
-      if (ch === '\\') {
-        pos += 1
-        if (pos >= n) fail('SYNTAX_ERROR', 'Trailing backslash inside character class')
-        const esc = pattern[pos]!
-        if (esc >= '1' && esc <= '9') {
-          fail('BACKREFERENCE_FORBIDDEN', `Backreference \\${esc} is forbidden`)
+      case 'u': {
+        if (pos < n && pattern[pos] === '{') {
+          const end = pattern.indexOf('}', pos + 1)
+          if (end < 0 || !/^[0-9a-fA-F]{1,6}$/.test(pattern.slice(pos + 1, end))) {
+            fail('SYNTAX_ERROR', '无效的 \\u{...} 转义序列')
+          }
+          const cp = parseInt(pattern.slice(pos + 1, end), 16)
+          pos = end + 1
+          return { singleCp: cp, set: csSingle(cp) }
         }
-        pos += 1
-        continue
+        const cp = parseHex(4, '\\uHHHH')
+        return { singleCp: cp, set: csSingle(cp) }
       }
+      default: {
+        if ((esc >= 'A' && esc <= 'Z') || (esc >= 'a' && esc <= 'z')) {
+          fail('UNSUPPORTED_ESCAPE', `字符类中不支持的转义 \\${esc}`)
+        }
+        const cp = esc.charCodeAt(0)
+        return { singleCp: cp, set: csSingle(cp) }
+      }
+    }
+  }
+
+  const parseCharClass = (): CharSet => {
+    pos += 1 // skip '['
+    let negated = false
+    if (pos < n && pattern[pos] === '^') {
+      negated = true
       pos += 1
     }
-    fail('SYNTAX_ERROR', 'Unclosed "[" character class')
+    let set = csEmpty()
+    let first = true
+    while (pos < n) {
+      if (!first && pattern[pos] === ']') {
+        pos += 1
+        return negated ? csNegate(set) : set
+      }
+      first = false
+      const left = parseClassUnit()
+      if (
+        left.singleCp !== undefined &&
+        pos + 1 < n &&
+        pattern[pos] === '-' &&
+        pattern[pos + 1] !== ']'
+      ) {
+        pos += 1 // skip '-'
+        const right = parseClassUnit()
+        if (right.singleCp === undefined || right.singleCp < left.singleCp) {
+          throw Object.assign(new Error('无效的字符类范围'), { code: 'SYNTAX_ERROR' })
+        }
+        set = csUnion(set, csRange(left.singleCp, right.singleCp))
+      } else {
+        set = csUnion(set, left.set)
+      }
+    }
+    fail('SYNTAX_ERROR', '存在未闭合的 "[" 字符类')
+    return csAll()
   }
 
   const parseEscape = (): RegexAstAnalysis => {
     pos += 1 // skip '\'
-    if (pos >= n) fail('SYNTAX_ERROR', 'Trailing backslash in regex')
+    if (pos >= n) fail('SYNTAX_ERROR', '正则表达式末尾存在孤立的反斜杠')
     const ch = pattern[pos]!
     if (ch >= '1' && ch <= '9') {
-      fail('BACKREFERENCE_FORBIDDEN', `Backreference \\${ch} is forbidden`)
+      fail('BACKREFERENCE_FORBIDDEN', `禁止使用反向引用 \\${ch}`)
     }
     if (ch === 'k') {
-      fail('BACKREFERENCE_FORBIDDEN', 'Named backreference \\k<...> is forbidden')
-    }
-    if (ch === 'x') {
-      pos += 1
-      if (pos + 2 > n || !/^[0-9a-fA-F]{2}$/.test(pattern.slice(pos, pos + 2))) {
-        fail('SYNTAX_ERROR', 'Invalid \\xHH escape')
-      }
-      pos += 2
-      return { hasQuantifier: false, canMatchEmpty: false, hasAmbiguousBranch: false }
-    }
-    if (ch === 'u') {
-      pos += 1
-      if (pos < n && pattern[pos] === '{') {
-        const end = pattern.indexOf('}', pos + 1)
-        if (end < 0 || !/^[0-9a-fA-F]{1,6}$/.test(pattern.slice(pos + 1, end))) {
-          fail('SYNTAX_ERROR', 'Invalid \\u{...} escape')
-        }
-        pos = end + 1
-      } else {
-        if (pos + 4 > n || !/^[0-9a-fA-F]{4}$/.test(pattern.slice(pos, pos + 4))) {
-          fail('SYNTAX_ERROR', 'Invalid \\uHHHH escape')
-        }
-        pos += 4
-      }
-      return { hasQuantifier: false, canMatchEmpty: false, hasAmbiguousBranch: false }
+      fail('BACKREFERENCE_FORBIDDEN', '禁止使用命名反向引用 \\k<...>')
     }
     if (ch === 'b' || ch === 'B') {
       pos += 1
-      return { hasQuantifier: false, canMatchEmpty: true, hasAmbiguousBranch: false }
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: true,
+        hasAmbiguousBranch: false,
+        charSet: csEmpty(),
+        isMandatoryLiteralSep: false,
+        firstCharSet: csEmpty(),
+      }
+    }
+    if (ch === 'x') {
+      pos += 1
+      const cp = parseHex(2, '\\xHH')
+      const cs = csSingle(cp)
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: false,
+        hasAmbiguousBranch: false,
+        charSet: cs,
+        isMandatoryLiteralSep: true,
+        firstCharSet: cs,
+      }
+    }
+    if (ch === 'u') {
+      pos += 1
+      let cp: number
+      if (pos < n && pattern[pos] === '{') {
+        const end = pattern.indexOf('}', pos + 1)
+        if (end < 0 || !/^[0-9a-fA-F]{1,6}$/.test(pattern.slice(pos + 1, end))) {
+          fail('SYNTAX_ERROR', '无效的 \\u{...} 转义序列')
+        }
+        cp = parseInt(pattern.slice(pos + 1, end), 16)
+        pos = end + 1
+      } else {
+        cp = parseHex(4, '\\uHHHH')
+      }
+      const cs = csSingle(cp)
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: false,
+        hasAmbiguousBranch: false,
+        charSet: cs,
+        isMandatoryLiteralSep: true,
+        firstCharSet: cs,
+      }
     }
     if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
       if (!VALID_SIMPLE_ESCAPES.has(ch)) {
-        fail('UNSUPPORTED_ESCAPE', `Unsupported escape \\${ch} in regex`)
+        fail('UNSUPPORTED_ESCAPE', `不支持的正则转义 \\${ch}`)
       }
     }
     pos += 1
-    return { hasQuantifier: false, canMatchEmpty: false, hasAmbiguousBranch: false }
+    let cs: CharSet
+    let isLiteral = true
+    switch (ch) {
+      case 'd': cs = CS_DIGIT; isLiteral = false; break
+      case 'D': cs = csNegate(CS_DIGIT); isLiteral = false; break
+      case 'w': cs = CS_WORD; isLiteral = false; break
+      case 'W': cs = csNegate(CS_WORD); isLiteral = false; break
+      case 's': cs = CS_SPACE; isLiteral = false; break
+      case 'S': cs = csNegate(CS_SPACE); isLiteral = false; break
+      case 'n': cs = csSingle(10); break
+      case 'r': cs = csSingle(13); break
+      case 't': cs = csSingle(9); break
+      case 'f': cs = csSingle(12); break
+      case 'v': cs = csSingle(11); break
+      case '0': cs = csSingle(0); break
+      default: cs = csSingle(ch.charCodeAt(0)); break
+    }
+    return {
+      hasQuantifier: false,
+      hasUnboundedQuantifier: false,
+      unboundedCount: 0,
+      canMatchEmpty: false,
+      hasAmbiguousBranch: false,
+      charSet: cs,
+      isMandatoryLiteralSep: isLiteral,
+      firstCharSet: cs,
+    }
   }
 
   const parseAtom = (): RegexAstAnalysis => {
     const ch = pattern[pos]!
     if (ch === '^' || ch === '$') {
       pos += 1
-      return { hasQuantifier: false, canMatchEmpty: true, hasAmbiguousBranch: false }
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: true,
+        hasAmbiguousBranch: false,
+        charSet: csEmpty(),
+        isMandatoryLiteralSep: false,
+        firstCharSet: csEmpty(),
+      }
     }
     if (ch === '.') {
       pos += 1
-      return { hasQuantifier: false, canMatchEmpty: false, hasAmbiguousBranch: false }
+      const cs = csDot()
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: false,
+        hasAmbiguousBranch: false,
+        charSet: cs,
+        isMandatoryLiteralSep: false,
+        firstCharSet: cs,
+      }
     }
     if (ch === '[') {
-      skipCharClass()
-      return { hasQuantifier: false, canMatchEmpty: false, hasAmbiguousBranch: false }
+      const cs = parseCharClass()
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: false,
+        hasAmbiguousBranch: false,
+        charSet: cs,
+        isMandatoryLiteralSep: false,
+        firstCharSet: cs,
+      }
     }
     if (ch === '\\') {
       return parseEscape()
@@ -302,30 +589,39 @@ export function validateSafeLinearRegex(pattern: string): RegexSafetyCheck {
         if (next1 === ':') {
           pos += 2
         } else if (next1 === '<' && (next2 === '=' || next2 === '!')) {
-          fail('LOOKAROUND_FORBIDDEN', 'Lookbehind assertions (?<= / ?<!) are forbidden')
+          fail('LOOKAROUND_FORBIDDEN', '禁止使用后行断言 (?<= / ?<!)')
         } else if (next1 === '=' || next1 === '!') {
-          fail('LOOKAROUND_FORBIDDEN', 'Lookahead assertions (?= / ?!) are forbidden')
+          fail('LOOKAROUND_FORBIDDEN', '禁止使用先行断言 (?= / ?!)')
         } else if (next1 === '<') {
-          // Named capture group (?<name>...)
           const closeAngle = pattern.indexOf('>', pos + 2)
-          if (closeAngle < 0) fail('SYNTAX_ERROR', 'Unclosed named capture group')
+          if (closeAngle < 0) fail('SYNTAX_ERROR', '命名捕获组未闭合')
           pos = closeAngle + 1
         } else {
-          fail('UNSUPPORTED_GROUP', `Unsupported group modifier (?${next1 ?? ''})`)
+          fail('UNSUPPORTED_GROUP', `不支持的分组修饰符 (?${next1 ?? ''})`)
         }
       }
       const inner = parseAlt()
       if (pos >= n || pattern[pos] !== ')') {
-        fail('SYNTAX_ERROR', 'Unclosed "(" group in regex')
+        fail('SYNTAX_ERROR', '存在未闭合的 "(" 分组')
       }
       pos += 1
       return inner
     }
     if (ch === '*' || ch === '+' || ch === '?') {
-      fail('SYNTAX_ERROR', `Nothing to repeat before "${ch}"`)
+      fail('SYNTAX_ERROR', `量词 "${ch}" 前缺少可重复的目标`)
     }
     pos += 1
-    return { hasQuantifier: false, canMatchEmpty: false, hasAmbiguousBranch: false }
+    const cs = csSingle(ch.charCodeAt(0))
+    return {
+      hasQuantifier: false,
+      hasUnboundedQuantifier: false,
+      unboundedCount: 0,
+      canMatchEmpty: false,
+      hasAmbiguousBranch: false,
+      charSet: cs,
+      isMandatoryLiteralSep: true,
+      firstCharSet: cs,
+    }
   }
 
   const tryParseBrace = (): { readonly min: number; readonly max: number | null } | null => {
@@ -349,10 +645,10 @@ export function validateSafeLinearRegex(pattern: string): RegexSafetyCheck {
     }
     pos += 1
     if (max !== null && max < min) {
-      fail('SYNTAX_ERROR', `Invalid quantifier {${min},${max}}`)
+      fail('SYNTAX_ERROR', `无效的量词范围 {${min},${max}}`)
     }
     if (min > MAX_QUANTIFIER_BOUND || (max !== null && max > MAX_QUANTIFIER_BOUND)) {
-      fail('QUANTIFIER_TOO_LARGE', `Quantifier bound exceeds ${MAX_QUANTIFIER_BOUND}`)
+      fail('QUANTIFIER_TOO_LARGE', `量词上界超过允许最大值 ${MAX_QUANTIFIER_BOUND}`)
     }
     return { min, max }
   }
@@ -388,44 +684,121 @@ export function validateSafeLinearRegex(pattern: string): RegexSafetyCheck {
     if (pos < n && pattern[pos] === '?') pos += 1
     // Stacked quantifiers like ++, *+, +*
     if (pos < n && (pattern[pos] === '*' || pattern[pos] === '+' || pattern[pos] === '?')) {
-      fail('NESTED_QUANTIFIER', 'Stacked quantifiers are forbidden')
+      fail('NESTED_QUANTIFIER', '禁止叠加量词（如 ++ / *+）以防止 ReDoS')
     }
 
     const repeatsMoreThanOnce = max === null || max > 1
     if (repeatsMoreThanOnce) {
       if (atom.hasQuantifier) {
-        fail('NESTED_QUANTIFIER', 'Nested quantifiers (potential ReDoS) are forbidden')
+        fail('NESTED_QUANTIFIER', '禁止嵌套量词（潜在 ReDoS 风险）')
       }
       if (atom.canMatchEmpty) {
-        fail('EMPTY_REPEAT', 'Quantifying a subexpression that can match empty string is forbidden')
+        fail('EMPTY_REPEAT', '禁止对可匹配空串的子表达式使用重复量词')
       }
       if (atom.hasAmbiguousBranch) {
-        fail('AMBIGUOUS_REPEAT', 'Quantifying an alternation group is forbidden to prevent ReDoS')
+        fail('AMBIGUOUS_REPEAT', '禁止对包含分支选择（|）的分组使用重复量词以防止 ReDoS')
       }
     }
+    const isUnbounded = max === null
     return {
       hasQuantifier: true,
+      hasUnboundedQuantifier: isUnbounded || atom.hasUnboundedQuantifier,
+      unboundedCount: atom.unboundedCount + (isUnbounded ? 1 : 0),
       canMatchEmpty: min === 0 || atom.canMatchEmpty,
       hasAmbiguousBranch: atom.hasAmbiguousBranch,
+      charSet: atom.charSet,
+      isMandatoryLiteralSep: false,
+      firstCharSet: atom.firstCharSet,
     }
   }
 
   const parseConcat = (): RegexAstAnalysis => {
-    let count = 0
+    const items: RegexAstAnalysis[] = []
+    while (pos < n && pattern[pos] !== '|' && pattern[pos] !== ')') {
+      items.push(parseQuantified())
+    }
+    if (items.length === 0) {
+      return {
+        hasQuantifier: false,
+        hasUnboundedQuantifier: false,
+        unboundedCount: 0,
+        canMatchEmpty: true,
+        hasAmbiguousBranch: false,
+        charSet: csEmpty(),
+        isMandatoryLiteralSep: false,
+        firstCharSet: csEmpty(),
+      }
+    }
+
+    // Detect adjacent or overlapping unbounded quantifiers within the same concatenation
+    let prevUnbounded: RegexAstAnalysis | null = null
+    let betweenItems: RegexAstAnalysis[] = []
+
+    for (const item of items) {
+      if (item.hasUnboundedQuantifier) {
+        if (prevUnbounded !== null) {
+          if (betweenItems.length === 0) {
+            fail(
+              'ADJACENT_UNBOUNDED_QUANTIFIER',
+              '禁止相邻无界量词（如 a*a*、\\w+\\w+、.*.*，存在 ReDoS 回溯风险），请改用有界量词 {m,n} 或添加互斥分隔符',
+            )
+          }
+          // Must have at least one mandatory non-empty literal separator strictly disjoint from BOTH unbounded sets
+          const hasDisjointMandatorySep = betweenItems.some(
+            (sep) =>
+              !sep.canMatchEmpty &&
+              sep.isMandatoryLiteralSep &&
+              !csIntersects(sep.firstCharSet, prevUnbounded!.charSet) &&
+              !csIntersects(sep.firstCharSet, item.charSet),
+          )
+          if (!hasDisjointMandatorySep) {
+            fail(
+              'OVERLAPPING_UNBOUNDED_QUANTIFIER',
+              '连续无界量词之间缺少与前后字符集互斥的强制字面分隔符（存在 ReDoS 回溯风险），请改用有界量词 {m,n} 或明确分隔符',
+            )
+          }
+        }
+        prevUnbounded = item
+        betweenItems = []
+      } else if (prevUnbounded !== null) {
+        betweenItems.push(item)
+      }
+    }
+
     let hasQuantifier = false
+    let hasUnboundedQuantifier = false
+    let unboundedCount = 0
     let allCanMatchEmpty = true
     let hasAmbiguousBranch = false
-    while (pos < n && pattern[pos] !== '|' && pattern[pos] !== ')') {
-      const item = parseQuantified()
-      count += 1
+    let unionSet = csEmpty()
+    let isMandatoryLiteralSep = true
+    let firstCharSet = csEmpty()
+    let foundFirstNonEmpty = false
+
+    for (const item of items) {
       if (item.hasQuantifier) hasQuantifier = true
+      if (item.hasUnboundedQuantifier) hasUnboundedQuantifier = true
+      unboundedCount += item.unboundedCount
       if (!item.canMatchEmpty) allCanMatchEmpty = false
       if (item.hasAmbiguousBranch) hasAmbiguousBranch = true
+      unionSet = csUnion(unionSet, item.charSet)
+      if (!item.isMandatoryLiteralSep) isMandatoryLiteralSep = false
+      if (!foundFirstNonEmpty) {
+        firstCharSet = csUnion(firstCharSet, item.firstCharSet)
+        if (!item.canMatchEmpty) foundFirstNonEmpty = true
+      }
     }
-    if (count === 0) {
-      return { hasQuantifier: false, canMatchEmpty: true, hasAmbiguousBranch: false }
+
+    return {
+      hasQuantifier,
+      hasUnboundedQuantifier,
+      unboundedCount,
+      canMatchEmpty: allCanMatchEmpty,
+      hasAmbiguousBranch,
+      charSet: unionSet,
+      isMandatoryLiteralSep: !allCanMatchEmpty && isMandatoryLiteralSep,
+      firstCharSet,
     }
-    return { hasQuantifier, canMatchEmpty: allCanMatchEmpty, hasAmbiguousBranch }
   }
 
   const parseAlt = (): RegexAstAnalysis => {
@@ -435,45 +808,68 @@ export function validateSafeLinearRegex(pattern: string): RegexSafetyCheck {
       branches.push(parseConcat())
     }
     if (branches.length === 1) return branches[0]!
+    let unionSet = csEmpty()
+    let firstSet = csEmpty()
+    let totalUnbounded = 0
+    for (const b of branches) {
+      unionSet = csUnion(unionSet, b.charSet)
+      firstSet = csUnion(firstSet, b.firstCharSet)
+      totalUnbounded += b.unboundedCount
+    }
     return {
       hasQuantifier: branches.some((b) => b.hasQuantifier),
+      hasUnboundedQuantifier: branches.some((b) => b.hasUnboundedQuantifier),
+      unboundedCount: totalUnbounded,
       canMatchEmpty: branches.some((b) => b.canMatchEmpty),
       hasAmbiguousBranch: true,
+      charSet: unionSet,
+      isMandatoryLiteralSep: false,
+      firstCharSet: firstSet,
     }
   }
 
   try {
     const root = parseAlt()
     if (pos < n) {
-      return { ok: false, code: 'SYNTAX_ERROR', error: `Unexpected token "${pattern[pos]}" at offset ${pos}` }
+      return { ok: false, code: 'SYNTAX_ERROR', error: `偏移 ${pos} 处存在意外符号 "${pattern[pos]}"` }
+    }
+    if (root.unboundedCount > MAX_UNBOUNDED_QUANTIFIERS) {
+      return {
+        ok: false,
+        code: 'TOO_MANY_UNBOUNDED_QUANTIFIERS',
+        error: `单条规则无界量词（* / + / {m,}）数量超过安全上限（最多 ${MAX_UNBOUNDED_QUANTIFIERS} 个）`,
+      }
     }
     if (root.canMatchEmpty) {
-      return { ok: false, code: 'EMPTY_MATCH', error: 'Regex pattern must not match an empty string' }
+      return { ok: false, code: 'EMPTY_MATCH', error: '正则表达式不能匹配空字符串' }
     }
   } catch (err) {
     const typed = err as Error & { code?: string }
     return {
       ok: false,
       code: typed.code ?? 'INVALID_REGEX',
-      error: typed.message || 'Invalid regex pattern',
+      error: typed.message || '无效的正则表达式',
     }
   }
 
   try {
     const compiled = new RegExp(pattern, 'g')
     if (compiled.test('')) {
-      return { ok: false, code: 'EMPTY_MATCH', error: 'Regex pattern must not match an empty string' }
+      return { ok: false, code: 'EMPTY_MATCH', error: '正则表达式不能匹配空字符串' }
     }
   } catch (err) {
     return {
       ok: false,
       code: 'SYNTAX_ERROR',
-      error: err instanceof Error ? err.message : 'Invalid regex syntax',
+      error: err instanceof Error ? err.message : '正则表达式语法错误',
     }
   }
 
   return { ok: true }
 }
+
+/** Alias exported for clarity & caller ergonomics. */
+export const validateLinearRegex = validateSafeLinearRegex
 
 // ── Config Validation, Normalization & Fingerprinting ───────────────────────
 
@@ -491,6 +887,38 @@ function dedupeStrings(raw: unknown, maxItems: number, maxLen: number): string[]
     if (out.length >= maxItems) break
   }
   return out
+}
+
+const VALID_HEX64_RE = /^[0-9a-f]{64}$/
+
+function normalizeAllowHashes(raw: unknown, strict: boolean): { readonly ok: true; readonly items: AllowHashEntry[] } | { readonly ok: false; readonly code: string; readonly error: string } {
+  if (raw === undefined) return { ok: true, items: [] }
+  if (!Array.isArray(raw)) {
+    if (strict) return { ok: false, code: 'INVALID_ALLOW_HASHES', error: '`allowHashes` must be an array' }
+    return { ok: true, items: [] }
+  }
+  const seen = new Set<string>()
+  const out: AllowHashEntry[] = []
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      if (strict) return { ok: false, code: 'INVALID_ALLOW_HASH', error: `allowHashes[${i}] must be an object` }
+      continue
+    }
+    const rec = item as Record<string, unknown>
+    const hash = typeof rec.hash === 'string' ? rec.hash.trim().toLowerCase() : ''
+    const preview = typeof rec.preview === 'string' ? rec.preview.trim().slice(0, 64) : ''
+    if (!VALID_HEX64_RE.test(hash) || !preview) {
+      if (strict) return { ok: false, code: 'INVALID_ALLOW_HASH', error: `allowHashes[${i}] has invalid hash or preview` }
+      continue
+    }
+    if (seen.has(hash)) continue
+    seen.add(hash)
+    const kind = typeof rec.kind === 'string' && rec.kind.trim() ? normalizeKindName(rec.kind) : undefined
+    out.push(kind ? { hash, preview, kind } : { hash, preview })
+    if (out.length >= MAX_ALLOW_HASHES) break
+  }
+  return { ok: true, items: out }
 }
 
 export interface ConfigValidationSuccess {
@@ -561,6 +989,11 @@ export function validateAndNormalizeConfig(
     return { ok: false, code: 'INVALID_ALLOW_LIST', error: '`allowList` must be an array of strings' }
   }
   const allowList = dedupeStrings(obj.allowList, MAX_ALLOW_LIST, MAX_ALLOW_ITEM_LENGTH)
+
+  // Allow hashes
+  const hashesChecked = normalizeAllowHashes(obj.allowHashes, Boolean(options.strict))
+  if (!hashesChecked.ok) return hashesChecked
+  const allowHashes = hashesChecked.items
 
   // Unmasked providers
   if (options.strict && obj.unmaskedProviders !== undefined && !Array.isArray(obj.unmaskedProviders)) {
@@ -651,15 +1084,14 @@ export function validateAndNormalizeConfig(
       rules,
       actions,
       allowList,
+      allowHashes,
       unmaskedProviders,
     },
   }
 }
 
 /**
- * Deterministic 8-char hex SHA-256 fingerprint over policy-relevant fields
- * (excludes `revision` and `onboardDismissedVersion` so identical policies share
- * the exact same fingerprint across machines during import/export verification).
+ * Deterministic 8-char hex SHA-256 fingerprint over policy-relevant fields.
  */
 export function computeConfigFingerprint(config: PrivacyMaskConfig): string {
   const sortedKinds = Object.keys(config.kinds)
@@ -681,6 +1113,7 @@ export function computeConfigFingerprint(config: PrivacyMaskConfig): string {
     rules: config.rules.map((r) => [r.kind, r.mode, r.pattern]),
     actions: sortedActions,
     allowList: config.allowList,
+    allowHashes: config.allowHashes.map((h) => h.hash).sort(),
     unmaskedProviders: [...config.unmaskedProviders].sort(),
   })
   return createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 8)
@@ -700,11 +1133,12 @@ export function exportPortableConfig(config: PrivacyMaskConfig): Record<string, 
     rules: config.rules.map((r) => ({ kind: r.kind, mode: r.mode, pattern: r.pattern })),
     actions: { ...config.actions },
     allowList: [...config.allowList],
+    allowHashes: config.allowHashes.map((h) => (h.kind ? { hash: h.hash, preview: h.preview, kind: h.kind } : { hash: h.hash, preview: h.preview })),
     unmaskedProviders: [...config.unmaskedProviders],
   }
 }
 
-// ── Atomic 0600 Disk Persistence ────────────────────────────────────────────
+// ── Atomic 0600 Encrypted Disk Persistence ──────────────────────────────────
 
 export function resolveDshHome(configuredDshHome?: string): string {
   if (typeof configuredDshHome === 'string' && configuredDshHome.trim().length > 0) {
@@ -731,15 +1165,46 @@ export function atomicWriteFile0600(filePath: string, content: string): void {
   }
 }
 
+interface DiskConfigEnvelope {
+  readonly version: 1
+  readonly revision: number
+  readonly enabled: boolean
+  readonly onboardDismissedVersion: string
+  readonly maskSecrets: boolean
+  readonly maskPersonal: boolean
+  readonly kinds: Readonly<Record<string, boolean>>
+  readonly wordsAnyCase: boolean
+  readonly wordsWhole: boolean
+  readonly rules: readonly CustomMaskRule[]
+  readonly actions: Readonly<Record<string, MaskAction>>
+  readonly allowHashes: readonly AllowHashEntry[]
+  readonly unmaskedProviders: readonly string[]
+  readonly sensitiveEncrypted?: EncryptedSensitiveBlob
+}
+
+export interface PrivacyMaskConfigStoreOptions {
+  readonly dshHome: string
+  readonly defaultEnabled?: boolean
+  readonly secretStore?: LocalSecretKeyStore
+  readonly secretStoreOptions?: Omit<SecretKeyStoreOptions, 'dshHome'>
+}
+
 export class PrivacyMaskConfigStore {
   private readonly configPath: string
   private readonly defaultEnabled: boolean
+  private readonly secretStore: LocalSecretKeyStore
   private current: PrivacyMaskConfig
   private persisted: boolean
 
-  constructor(options: { readonly dshHome: string; readonly defaultEnabled?: boolean }) {
+  constructor(options: PrivacyMaskConfigStoreOptions) {
     this.configPath = join(options.dshHome, CONFIG_FILENAME)
     this.defaultEnabled = Boolean(options.defaultEnabled)
+    this.secretStore =
+      options.secretStore ??
+      new LocalSecretKeyStore({
+        dshHome: options.dshHome,
+        ...(options.secretStoreOptions ?? {}),
+      })
     this.persisted = false
     this.current = createDefaultConfig(this.defaultEnabled)
     this.loadFromDisk()
@@ -747,6 +1212,14 @@ export class PrivacyMaskConfigStore {
 
   getPath(): string {
     return this.configPath
+  }
+
+  getSecretStore(): LocalSecretKeyStore {
+    return this.secretStore
+  }
+
+  computeAllowHash(rawValue: string): string {
+    return this.secretStore.computeAllowHash(rawValue)
   }
 
   getDefaultEnabled(): boolean {
@@ -765,6 +1238,41 @@ export class PrivacyMaskConfigStore {
     return computeConfigFingerprint(this.current)
   }
 
+  private serializeForDisk(cfg: PrivacyMaskConfig): string {
+    const hasSensitive = cfg.words.length > 0 || cfg.allowList.length > 0
+    const envelope: DiskConfigEnvelope = {
+      version: cfg.version,
+      revision: cfg.revision,
+      enabled: cfg.enabled,
+      onboardDismissedVersion: cfg.onboardDismissedVersion,
+      maskSecrets: cfg.maskSecrets,
+      maskPersonal: cfg.maskPersonal,
+      kinds: { ...cfg.kinds },
+      wordsAnyCase: cfg.wordsAnyCase,
+      wordsWhole: cfg.wordsWhole,
+      rules: cfg.rules.map((r) => ({ kind: r.kind, mode: r.mode, pattern: r.pattern })),
+      actions: { ...cfg.actions },
+      allowHashes: cfg.allowHashes.map((h) =>
+        h.kind ? { hash: h.hash, preview: h.preview, kind: h.kind } : { hash: h.hash, preview: h.preview },
+      ),
+      unmaskedProviders: [...cfg.unmaskedProviders],
+      ...(hasSensitive
+        ? {
+            sensitiveEncrypted: this.secretStore.encryptSensitive({
+              words: cfg.words,
+              allowList: cfg.allowList,
+            }),
+          }
+        : {}),
+    }
+    return `${JSON.stringify(envelope, null, 2)}\n`
+  }
+
+  private persistCurrent(): void {
+    atomicWriteFile0600(this.configPath, this.serializeForDisk(this.current))
+    this.persisted = true
+  }
+
   private loadFromDisk(): void {
     if (!existsSync(this.configPath)) {
       this.persisted = false
@@ -774,13 +1282,46 @@ export class PrivacyMaskConfigStore {
     try {
       const raw = readFileSync(this.configPath, 'utf8')
       const parsed = JSON.parse(raw) as unknown
-      const checked = validateAndNormalizeConfig(parsed, {
-        defaultEnabled: this.defaultEnabled,
-        strict: false,
-      })
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        this.current = createDefaultConfig(this.defaultEnabled)
+        this.persisted = false
+        return
+      }
+      const obj = parsed as Record<string, unknown>
+      const hadLegacyPlaintext =
+        Object.prototype.hasOwnProperty.call(obj, 'words') ||
+        Object.prototype.hasOwnProperty.call(obj, 'allowList')
+
+      let words: readonly string[] | unknown = obj.words
+      let allowList: readonly string[] | unknown = obj.allowList
+      if (obj.sensitiveEncrypted !== undefined) {
+        const decrypted = this.secretStore.decryptSensitive(obj.sensitiveEncrypted)
+        if (decrypted) {
+          words = decrypted.words
+          allowList = decrypted.allowList
+        }
+      }
+
+      const checked = validateAndNormalizeConfig(
+        {
+          ...obj,
+          words: words ?? [],
+          allowList: allowList ?? [],
+        },
+        {
+          defaultEnabled: this.defaultEnabled,
+          strict: false,
+        },
+      )
       if (checked.ok) {
         this.current = checked.config
         this.persisted = true
+        // Auto-migrate legacy plaintext config files to encrypted at rest immediately
+        if (hadLegacyPlaintext) {
+          try {
+            this.persistCurrent()
+          } catch { /* ignore migration write error on read-only FS */ }
+        }
       } else {
         this.current = createDefaultConfig(this.defaultEnabled)
         this.persisted = false
@@ -793,7 +1334,6 @@ export class PrivacyMaskConfigStore {
 
   /**
    * Optimistic-lock (CAS) config update.
-   * When `expectedRevision` is provided and mismatches `current.revision`, returns `{ ok: false, status: 409, current }`.
    */
   updateCas(
     candidate: unknown,
@@ -835,9 +1375,8 @@ export class PrivacyMaskConfigStore {
       }
     }
 
-    atomicWriteFile0600(this.configPath, `${JSON.stringify(checked.config, null, 2)}\n`)
     this.current = checked.config
-    this.persisted = true
+    this.persistCurrent()
     return {
       ok: true,
       config: this.current,
@@ -847,7 +1386,7 @@ export class PrivacyMaskConfigStore {
 
   /**
    * Import a full portable config JSON (atomic validation + regex safety check).
-   * Preserves local `onboardDismissedVersion` unless explicitly set in import payload.
+   * Encrypted on disk immediately (zero plaintext `words`/`allowList`).
    */
   importConfig(
     raw: unknown,
@@ -886,9 +1425,8 @@ export class PrivacyMaskConfigStore {
     if (!checked.ok) {
       return { ok: false, status: 400, code: checked.code, error: checked.error }
     }
-    atomicWriteFile0600(this.configPath, `${JSON.stringify(checked.config, null, 2)}\n`)
     this.current = checked.config
-    this.persisted = true
+    this.persistCurrent()
     return {
       ok: true,
       config: this.current,
@@ -900,15 +1438,60 @@ export class PrivacyMaskConfigStore {
     if (this.current.onboardDismissedVersion === version && this.persisted) {
       return this.current
     }
-    const next: PrivacyMaskConfig = {
+    this.current = {
       ...this.current,
       revision: this.current.revision + 1,
       onboardDismissedVersion: version,
     }
-    atomicWriteFile0600(this.configPath, `${JSON.stringify(next, null, 2)}\n`)
-    this.current = next
-    this.persisted = true
+    this.persistCurrent()
     return this.current
+  }
+
+  /**
+   * Add a one-way irreversible HMAC hash entry for an allow-listed sensitive value.
+   * Raw value NEVER enters `allowList` and NEVER touches disk.
+   */
+  addAllowHash(
+    rawValue: string,
+    preview: string,
+    kind?: string,
+  ):
+    | { readonly ok: true; readonly added: boolean; readonly entry: AllowHashEntry; readonly config: PrivacyMaskConfig; readonly fingerprint: string }
+    | { readonly ok: false; readonly code: string; readonly error: string } {
+    const trimmed = rawValue.trim()
+    if (!trimmed || trimmed.length > MAX_ALLOW_ITEM_LENGTH) {
+      return { ok: false, code: 'INVALID_ALLOW_VALUE', error: 'Allowlist value must be 1..512 characters' }
+    }
+    const hash = this.secretStore.computeAllowHash(trimmed)
+    const existing = this.current.allowHashes.find((item) => item.hash === hash)
+    if (existing) {
+      return {
+        ok: true,
+        added: false,
+        entry: existing,
+        config: this.current,
+        fingerprint: computeConfigFingerprint(this.current),
+      }
+    }
+    if (this.current.allowHashes.length >= MAX_ALLOW_HASHES) {
+      return { ok: false, code: 'ALLOW_HASHES_FULL', error: `Hashed allowlist limit (${MAX_ALLOW_HASHES}) reached` }
+    }
+    const safePreview = preview.trim().slice(0, 64) || `*** (${trimmed.length})`
+    const normKind = typeof kind === 'string' && kind.trim() ? normalizeKindName(kind) : undefined
+    const entry: AllowHashEntry = normKind ? { hash, preview: safePreview, kind: normKind } : { hash, preview: safePreview }
+    this.current = {
+      ...this.current,
+      revision: this.current.revision + 1,
+      allowHashes: [...this.current.allowHashes, entry],
+    }
+    this.persistCurrent()
+    return {
+      ok: true,
+      added: true,
+      entry,
+      config: this.current,
+      fingerprint: computeConfigFingerprint(this.current),
+    }
   }
 
   addAllowListValue(
@@ -932,14 +1515,12 @@ export class PrivacyMaskConfigStore {
     if (this.current.allowList.length >= MAX_ALLOW_LIST) {
       return { ok: false, code: 'ALLOW_LIST_FULL', error: `Allowlist limit (${MAX_ALLOW_LIST}) reached` }
     }
-    const next: PrivacyMaskConfig = {
+    this.current = {
       ...this.current,
       revision: this.current.revision + 1,
       allowList: [...this.current.allowList, trimmed],
     }
-    atomicWriteFile0600(this.configPath, `${JSON.stringify(next, null, 2)}\n`)
-    this.current = next
-    this.persisted = true
+    this.persistCurrent()
     return {
       ok: true,
       added: true,

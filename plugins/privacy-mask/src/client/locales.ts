@@ -103,6 +103,8 @@ export const PRIVACY_MASK_MESSAGES = {
     'allow.add': '加入白名单',
     'allow.empty': '当前白名单为空',
     'allow.removeAria': '移出白名单',
+    'allow.hashedBadge': '哈希豁免',
+    'allow.removeHashAria': '移除哈希豁免项',
 
     'providers.heading': '免脱敏供应商',
     'providers.desc': '对内网私有或受信任模型供应商可跳过全局脱敏（单会话手动开启时仍优先）。',
@@ -282,6 +284,8 @@ export const PRIVACY_MASK_MESSAGES = {
     'allow.add': 'Add to allowlist',
     'allow.empty': 'Allowlist is empty',
     'allow.removeAria': 'Remove from allowlist',
+    'allow.hashedBadge': 'Hashed',
+    'allow.removeHashAria': 'Remove hashed allowlist entry',
 
     'providers.heading': 'Unmasked Providers',
     'providers.desc': 'Bypass global masking for trusted internal or local providers (session force-on still takes precedence).',

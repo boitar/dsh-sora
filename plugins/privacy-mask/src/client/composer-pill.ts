@@ -1,14 +1,14 @@
 /**
  * Composer left-side Shield Pill (`conversation.input.left`, `order: 55`)
- * positioned directly adjacent to `session-grants` (`order: 50`).
+ * positioned adjacent to `session-grants` (`order: 50`) with 6px breathing gap.
  *
- * Features:
- * - Linear shield SVG + session hit count / warn-or-block indicator dot
- * - One-time post-update onboarding bubble (`onboardDismissedVersion !== 'v1'`),
- *   adapting copy to whether masking is currently off or enabled by default
- * - Hover quick-glance card (native light white / dark deep gray surface)
- * - Click control popover: per-session override (`inherit`/`on`/`off`),
- *   3-cell live stats, and shortcuts to Mask Audit & Privacy Mask Settings
+ * Floating layers (onboarding bubble, hover quick-glance card, click control
+ * popover) are rendered via `createPortal(..., document.body)` with real-time
+ * `position: fixed` viewport-clamped coordinates derived from
+ * `triggerRef.current.getBoundingClientRect()` (+ `ResizeObserver`, `resize`,
+ * `scroll`, and `requestAnimationFrame` guard against pre-layout `rect.width === 0`),
+ * guaranteeing zero clipping by composer `overflow: hidden` ancestors and pixel-accurate
+ * alignment above the shield trigger.
  *
  * @module @dsh-sora/dsh-privacy-mask/client/composer-pill
  */
@@ -23,9 +23,47 @@ import { AuditIcon, CloseIcon, ShieldCheckIcon, ShieldIcon, ShieldOffIcon, Slide
 import { t, type PrivacyMaskLocaleKey, type SupportedLocale } from './locales.ts'
 import type { ReactHooksLike } from './settings-section.ts'
 
+export interface ReactDomPortalLike {
+  createPortal?(children: unknown, container: Element): unknown
+}
+
+export interface AnchorGeometry {
+  readonly left: number
+  readonly bottom: number
+  readonly width: number
+  readonly arrowOffset: number
+}
+
+const FLOATING_GAP_PX = 10
+const VIEWPORT_MARGIN_PX = 12
+const ONBOARD_WIDTH_PX = 296
+const POPOVER_WIDTH_PX = 320
+const GLANCE_WIDTH_PX = 248
+
+export function computeAnchoredBox(
+  rect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number },
+  viewport: { readonly width: number; readonly height: number },
+  preferredWidth: number,
+): AnchorGeometry | null {
+  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+    return null
+  }
+  if (!Number.isFinite(viewport.width) || !Number.isFinite(viewport.height) || viewport.width <= 0 || viewport.height <= 0) {
+    return null
+  }
+  const width = Math.min(preferredWidth, Math.max(180, viewport.width - VIEWPORT_MARGIN_PX * 2))
+  const maxLeft = Math.max(VIEWPORT_MARGIN_PX, viewport.width - width - VIEWPORT_MARGIN_PX)
+  const left = Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(rect.left, maxLeft)))
+  const bottom = Math.round(Math.max(VIEWPORT_MARGIN_PX, viewport.height - rect.top + FLOATING_GAP_PX))
+  const shieldCenterX = rect.left + rect.width / 2
+  const arrowOffset = Math.round(Math.max(16, Math.min(width - 16, shieldCenterX - left)))
+  return { left, bottom, width: Math.round(width), arrowOffset }
+}
+
 export interface ComposerPillProps {
   readonly sessionId?: string
   readonly getReact: () => ReactHooksLike
+  readonly getReactDom?: () => ReactDomPortalLike | undefined
   readonly readLocale: () => SupportedLocale
   readonly subscribeLocale: (listener: () => void) => () => void
   readonly hub: PrivacyMaskSyncHub
@@ -45,9 +83,16 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
   const [onboardDismissed, setOnboardDismissed] = React.useState<string>(CURRENT_ONBOARD_VERSION)
   const [summary, setSummary] = React.useState<AuditSummaryData | null>(null)
   const [busy, setBusy] = React.useState<boolean>(false)
+  const [triggerRect, setTriggerRect] = React.useState<{
+    readonly left: number
+    readonly top: number
+    readonly width: number
+    readonly height: number
+  } | null>(null)
 
   const wrapRef = React.useRef<HTMLElement | null>(null)
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
+  const popoverRef = React.useRef<HTMLElement | null>(null)
   const mountedRef = React.useRef<boolean>(true)
   const tr = (key: PrivacyMaskLocaleKey, params?: Readonly<Record<string, string | number>>): string =>
     t(locale, key, params)
@@ -76,29 +121,6 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
     }
   }, [loadState, hub])
 
-  // Escape & outside-click dismissal for popover
-  React.useEffect(() => {
-    if (!open || typeof document === 'undefined') return
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        setOpen(false)
-        triggerRef.current?.focus?.()
-      }
-    }
-    const onPointerDown = (e: MouseEvent): void => {
-      const root = wrapRef.current
-      if (root && e.target instanceof Node && !root.contains(e.target)) {
-        setOpen(false)
-      }
-    }
-    document.addEventListener('keydown', onKeyDown)
-    document.addEventListener('mousedown', onPointerDown)
-    return () => {
-      document.removeEventListener('keydown', onKeyDown)
-      document.removeEventListener('mousedown', onPointerDown)
-    }
-  }, [open])
-
   const override: SessionOverrideMode = summary?.session?.override ?? 'inherit'
   const effectiveActive = override === 'on' ? true : override === 'off' ? false : enabled
   const sessionMasked = summary?.session?.maskedCount ?? 0
@@ -109,6 +131,97 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
 
   const showOnboard = onboardDismissed !== CURRENT_ONBOARD_VERSION && !open
   const showGlance = hovering && !open && !showOnboard
+  const anyFloatingVisible = showOnboard || showGlance || open
+
+  // Measure trigger button rect live whenever any floating surface is active.
+  // Defends against initial layout frame where `rect.width === 0` via rAF + ResizeObserver.
+  React.useEffect(() => {
+    if (!anyFloatingVisible || typeof window === 'undefined') {
+      return
+    }
+    let rafId = 0
+    let settleRafId = 0
+    let attempts = 0
+
+    const measure = (): void => {
+      if (!mountedRef.current) return
+      const el = triggerRef.current
+      if (!el || typeof el.getBoundingClientRect !== 'function') return
+      const r = el.getBoundingClientRect()
+      if (r.width <= 0 || r.height <= 0) {
+        setTriggerRect(null)
+        if (attempts < 20) {
+          attempts += 1
+          rafId = window.requestAnimationFrame(measure)
+        }
+        return
+      }
+      setTriggerRect((prev) => {
+        if (
+          prev &&
+          Math.abs(prev.left - r.left) < 0.5 &&
+          Math.abs(prev.top - r.top) < 0.5 &&
+          Math.abs(prev.width - r.width) < 0.5 &&
+          Math.abs(prev.height - r.height) < 0.5
+        ) {
+          return prev
+        }
+        return { left: r.left, top: r.top, width: r.width, height: r.height }
+      })
+    }
+
+    const scheduleMeasure = (): void => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+      rafId = window.requestAnimationFrame(measure)
+    }
+
+    measure()
+    // Re-measure one frame later after adjacent composer pills finish hydrating
+    settleRafId = window.requestAnimationFrame(() => {
+      settleRafId = window.requestAnimationFrame(measure)
+    })
+
+    window.addEventListener('resize', scheduleMeasure)
+    window.addEventListener('scroll', scheduleMeasure, true)
+
+    let ro: ResizeObserver | null = null
+    if (typeof ResizeObserver === 'function') {
+      ro = new ResizeObserver(scheduleMeasure)
+      if (triggerRef.current) ro.observe(triggerRef.current)
+      if (wrapRef.current?.parentElement) ro.observe(wrapRef.current.parentElement)
+    }
+
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId)
+      if (settleRafId) window.cancelAnimationFrame(settleRafId)
+      window.removeEventListener('resize', scheduleMeasure)
+      window.removeEventListener('scroll', scheduleMeasure, true)
+      if (ro) ro.disconnect()
+    }
+  }, [anyFloatingVisible, sessionId, enabled, sessionMasked])
+
+  // Escape & outside-click dismissal for portaled popover
+  React.useEffect(() => {
+    if (!open || typeof document === 'undefined') return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        setOpen(false)
+        triggerRef.current?.focus?.()
+      }
+    }
+    const onPointerDown = (e: MouseEvent): void => {
+      const target = e.target
+      if (!(target instanceof Node)) return
+      if (wrapRef.current?.contains(target) || popoverRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('mousedown', onPointerDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('mousedown', onPointerDown)
+    }
+  }, [open])
 
   const stateAttr = override === 'off' ? 'paused' : effectiveActive ? 'active' : 'off'
   const dotTone =
@@ -162,6 +275,23 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
     if (mountedRef.current) setBusy(false)
   }
 
+  const portalToBody = (node: unknown): unknown => {
+    const reactDom = props.getReactDom?.()
+    if (reactDom?.createPortal && typeof document !== 'undefined' && document.body) {
+      return reactDom.createPortal(node, document.body)
+    }
+    return node
+  }
+
+  const viewport =
+    typeof window !== 'undefined'
+      ? { width: window.innerWidth, height: window.innerHeight }
+      : { width: 1280, height: 800 }
+
+  const onboardBox = showOnboard && triggerRect ? computeAnchoredBox(triggerRect, viewport, ONBOARD_WIDTH_PX) : null
+  const glanceBox = showGlance && triggerRect ? computeAnchoredBox(triggerRect, viewport, GLANCE_WIDTH_PX) : null
+  const popoverBox = open && triggerRect ? computeAnchoredBox(triggerRect, viewport, POPOVER_WIDTH_PX) : null
+
   return h(
     'div',
     {
@@ -195,183 +325,225 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
       h('span', { className: 'dsh-pm-pill-dot', 'data-tone': dotTone }),
     ),
 
-    // One-time post-update onboarding bubble
-    showOnboard
-      ? h(
-          'div',
-          { className: 'dsh-pm-onboard', role: 'dialog', 'data-pm-onboard-bubble': 'true' },
+    // One-time post-update onboarding bubble (portaled to body, fixed above shield pill)
+    onboardBox
+      ? portalToBody(
           h(
             'div',
-            { className: 'dsh-pm-onboard-head' },
-            ShieldCheckIcon(React, 16),
-            h('span', null, enabled ? tr('onboard.onTitle') : tr('onboard.offTitle')),
-          ),
-          h(
-            'div',
-            { className: 'dsh-pm-onboard-desc' },
-            enabled ? tr('onboard.onDesc') : tr('onboard.offDesc'),
-          ),
-          h(
-            'div',
-            { className: 'dsh-pm-onboard-actions' },
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-pm-btn dsh-pm-btn-sm',
-                disabled: busy,
-                'data-pm-onboard-dismiss': 'true',
-                onClick: () => { void handleDismissOnboard() },
+            {
+              className: 'dsh-pm-onboard',
+              role: 'dialog',
+              'data-pm-onboard-bubble': 'true',
+              style: {
+                position: 'fixed',
+                left: `${onboardBox.left}px`,
+                bottom: `${onboardBox.bottom}px`,
+                width: `${onboardBox.width}px`,
               },
-              enabled ? tr('onboard.onGotIt') : tr('onboard.offLater'),
+            },
+            h(
+              'div',
+              { className: 'dsh-pm-onboard-head' },
+              ShieldCheckIcon(React, 16),
+              h('span', null, enabled ? tr('onboard.onTitle') : tr('onboard.offTitle')),
             ),
             h(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-pm-btn dsh-pm-btn-primary dsh-pm-btn-sm',
-                disabled: busy,
-                'data-pm-onboard-primary': 'true',
-                onClick: () => {
-                  if (enabled) {
-                    void handleDismissOnboard()
-                    props.onOpenSettings()
-                  } else {
-                    void handleEnableFromOnboard()
-                  }
+              'div',
+              { className: 'dsh-pm-onboard-desc' },
+              enabled ? tr('onboard.onDesc') : tr('onboard.offDesc'),
+            ),
+            h(
+              'div',
+              { className: 'dsh-pm-onboard-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-pm-btn dsh-pm-btn-sm',
+                  disabled: busy,
+                  'data-pm-onboard-dismiss': 'true',
+                  onClick: () => { void handleDismissOnboard() },
                 },
+                enabled ? tr('onboard.onGotIt') : tr('onboard.offLater'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-pm-btn dsh-pm-btn-primary dsh-pm-btn-sm',
+                  disabled: busy,
+                  'data-pm-onboard-primary': 'true',
+                  onClick: () => {
+                    if (enabled) {
+                      void handleDismissOnboard()
+                      props.onOpenSettings()
+                    } else {
+                      void handleEnableFromOnboard()
+                    }
+                  },
+                },
+                enabled ? tr('onboard.onAdjust') : tr('onboard.offEnable'),
+              ),
+            ),
+            h('span', {
+              className: 'dsh-pm-onboard-arrow',
+              'data-pm-onboard-arrow': 'true',
+              'aria-hidden': 'true',
+              style: { left: `${onboardBox.arrowOffset}px` },
+            }),
+          ),
+        )
+      : null,
+
+    // Hover quick-glance card (portaled to body, fixed above shield pill)
+    glanceBox
+      ? portalToBody(
+          h(
+            'div',
+            {
+              className: 'dsh-pm-glance',
+              'data-pm-glance': 'true',
+              style: {
+                position: 'fixed',
+                left: `${glanceBox.left}px`,
+                bottom: `${glanceBox.bottom}px`,
+                width: `${glanceBox.width}px`,
               },
-              enabled ? tr('onboard.onAdjust') : tr('onboard.offEnable'),
+            },
+            h('div', { className: 'dsh-pm-glance-title' }, glanceTitle),
+            h(
+              'div',
+              { className: 'dsh-pm-glance-sub' },
+              tr('pill.glanceStats', { masked: sessionMasked, putBack: sessionPutBack }),
             ),
           ),
         )
       : null,
 
-    // Hover quick-glance card
-    showGlance
-      ? h(
-          'div',
-          { className: 'dsh-pm-glance', 'data-pm-glance': 'true' },
-          h('div', { className: 'dsh-pm-glance-title' }, glanceTitle),
+    // Click control popover (portaled to body, fixed above shield pill with 10px gap)
+    popoverBox
+      ? portalToBody(
           h(
             'div',
-            { className: 'dsh-pm-glance-sub' },
-            tr('pill.glanceStats', { masked: sessionMasked, putBack: sessionPutBack }),
-          ),
-        )
-      : null,
-
-    // Click control popover
-    open
-      ? h(
-          'div',
-          { className: 'dsh-pm-popover', role: 'dialog', 'data-pm-popover': 'true' },
-          h(
-            'div',
-            { className: 'dsh-pm-pop-head' },
-            h(
-              'div',
-              { className: 'dsh-pm-pop-title' },
-              ShieldCheckIcon(React, 15),
-              h('span', null, tr('pill.popoverTitle')),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-pm-icon-btn',
-                'aria-label': tr('pill.popoverClose'),
-                onClick: () => setOpen(false),
+            {
+              ref: (el: HTMLElement | null) => { popoverRef.current = el },
+              className: 'dsh-pm-popover',
+              role: 'dialog',
+              'data-pm-popover': 'true',
+              style: {
+                position: 'fixed',
+                left: `${popoverBox.left}px`,
+                bottom: `${popoverBox.bottom}px`,
+                width: `${popoverBox.width}px`,
               },
-              CloseIcon(React, 14),
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dsh-pm-pop-body' },
+            },
             h(
               'div',
-              null,
-              h('div', { className: 'dsh-pm-pop-label' }, tr('pill.overrideLabel')),
+              { className: 'dsh-pm-pop-head' },
               h(
                 'div',
-                { className: 'dsh-pm-seg' },
-                ...(['inherit', 'on', 'off'] as const).map((mode) =>
-                  h(
-                    'button',
-                    {
-                      key: mode,
-                      type: 'button',
-                      className: 'dsh-pm-seg-btn',
-                      'data-active': override === mode ? 'true' : 'false',
-                      'data-pm-override': mode,
-                      disabled: busy || !sessionId,
-                      onClick: () => { void handleOverrideChange(mode) },
-                    },
-                    mode === 'inherit'
-                      ? tr('pill.overrideInherit')
-                      : mode === 'on'
-                        ? tr('pill.overrideOn')
-                        : tr('pill.overrideOff'),
+                { className: 'dsh-pm-pop-title' },
+                ShieldCheckIcon(React, 15),
+                h('span', null, tr('pill.popoverTitle')),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-pm-icon-btn',
+                  'aria-label': tr('pill.popoverClose'),
+                  onClick: () => setOpen(false),
+                },
+                CloseIcon(React, 14),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'dsh-pm-pop-body' },
+              h(
+                'div',
+                null,
+                h('div', { className: 'dsh-pm-pop-label' }, tr('pill.overrideLabel')),
+                h(
+                  'div',
+                  { className: 'dsh-pm-seg' },
+                  ...(['inherit', 'on', 'off'] as const).map((mode) =>
+                    h(
+                      'button',
+                      {
+                        key: mode,
+                        type: 'button',
+                        className: 'dsh-pm-seg-btn',
+                        'data-active': override === mode ? 'true' : 'false',
+                        'data-pm-override': mode,
+                        disabled: busy || !sessionId,
+                        onClick: () => { void handleOverrideChange(mode) },
+                      },
+                      mode === 'inherit'
+                        ? tr('pill.overrideInherit')
+                        : mode === 'on'
+                          ? tr('pill.overrideOn')
+                          : tr('pill.overrideOff'),
+                    ),
                   ),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'dsh-pm-stats-grid' },
+                h(
+                  'div',
+                  { className: 'dsh-pm-stat-card' },
+                  h('span', { className: 'dsh-pm-stat-val' }, String(sessionMasked)),
+                  h('span', { className: 'dsh-pm-stat-lbl' }, tr('pill.statMasked')),
+                ),
+                h(
+                  'div',
+                  { className: 'dsh-pm-stat-card' },
+                  h('span', { className: 'dsh-pm-stat-val' }, String(sessionPutBack)),
+                  h('span', { className: 'dsh-pm-stat-lbl' }, tr('pill.statPutBack')),
+                ),
+                h(
+                  'div',
+                  { className: 'dsh-pm-stat-card' },
+                  h('span', { className: 'dsh-pm-stat-val' }, String(alertTotal)),
+                  h('span', { className: 'dsh-pm-stat-lbl' }, tr('pill.statAlert')),
                 ),
               ),
             ),
             h(
               'div',
-              { className: 'dsh-pm-stats-grid' },
+              { className: 'dsh-pm-pop-links' },
               h(
-                'div',
-                { className: 'dsh-pm-stat-card' },
-                h('span', { className: 'dsh-pm-stat-val' }, String(sessionMasked)),
-                h('span', { className: 'dsh-pm-stat-lbl' }, tr('pill.statMasked')),
-              ),
-              h(
-                'div',
-                { className: 'dsh-pm-stat-card' },
-                h('span', { className: 'dsh-pm-stat-val' }, String(sessionPutBack)),
-                h('span', { className: 'dsh-pm-stat-lbl' }, tr('pill.statPutBack')),
-              ),
-              h(
-                'div',
-                { className: 'dsh-pm-stat-card' },
-                h('span', { className: 'dsh-pm-stat-val' }, String(alertTotal)),
-                h('span', { className: 'dsh-pm-stat-lbl' }, tr('pill.statAlert')),
-              ),
-            ),
-          ),
-          h(
-            'div',
-            { className: 'dsh-pm-pop-links' },
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-pm-btn dsh-pm-btn-sm',
-                style: { flex: '1' },
-                'data-pm-popover-audit': 'true',
-                onClick: () => {
-                  setOpen(false)
-                  props.onOpenAudit()
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-pm-btn dsh-pm-btn-sm',
+                  style: { flex: '1' },
+                  'data-pm-popover-audit': 'true',
+                  onClick: () => {
+                    setOpen(false)
+                    props.onOpenAudit()
+                  },
                 },
-              },
-              AuditIcon(React, 13),
-              tr('pill.linkAudit'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'dsh-pm-btn dsh-pm-btn-sm',
-                style: { flex: '1' },
-                'data-pm-popover-settings': 'true',
-                onClick: () => {
-                  setOpen(false)
-                  props.onOpenSettings()
+                AuditIcon(React, 13),
+                tr('pill.linkAudit'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-pm-btn dsh-pm-btn-sm',
+                  style: { flex: '1' },
+                  'data-pm-popover-settings': 'true',
+                  onClick: () => {
+                    setOpen(false)
+                    props.onOpenSettings()
+                  },
                 },
-              },
-              SlidersIcon(React, 13),
-              tr('pill.linkSettings'),
+                SlidersIcon(React, 13),
+                tr('pill.linkSettings'),
+              ),
             ),
           ),
         )

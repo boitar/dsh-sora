@@ -41,7 +41,13 @@ interface SpanRange {
   readonly end: number
 }
 
+export interface ScanTextOptions {
+  readonly computeAllowHash?: (raw: string) => string
+}
+
 const MAX_MATCHES_PER_SCAN = 2000
+const MAX_CUSTOM_REGEX_MATCHES = 200
+const MAX_CUSTOM_REGEX_MS = 25
 
 const PLACEHOLDER_SKIP_RE = /\{\{[A-Za-z0-9_]+\}\}/g
 
@@ -329,11 +335,19 @@ function overlapsAny(start: number, end: number, ranges: readonly SpanRange[]): 
  * Scan one text string against `config` and return non-overlapping, disambiguated
  * `DetectionMatch[]` ordered by `start` ascending.
  */
-export function scanText(text: string, config: PrivacyMaskConfig): DetectionMatch[] {
+export function scanText(
+  text: string,
+  config: PrivacyMaskConfig,
+  options?: ScanTextOptions,
+): DetectionMatch[] {
   if (!text || text.length === 0) return []
 
   const skipRanges = collectSkipRanges(text, config.allowList)
   const allowSet = new Set<string>(config.allowList.map((s) => s.trim().toLowerCase()).filter(Boolean))
+  const allowHashSet = new Set<string>(
+    Array.isArray(config.allowHashes) ? config.allowHashes.map((e) => e.hash) : [],
+  )
+  const computeAllowHash = allowHashSet.size > 0 ? options?.computeAllowHash : undefined
   const candidates: DetectionMatch[] = []
 
   const pushCandidate = (
@@ -347,6 +361,7 @@ export function scanText(text: string, config: PrivacyMaskConfig): DetectionMatc
     if (candidates.length >= MAX_MATCHES_PER_SCAN) return
     if (end <= start || !raw) return
     if (allowSet.has(raw.toLowerCase())) return
+    if (computeAllowHash && allowHashSet.has(computeAllowHash(raw))) return
     if (overlapsAny(start, end, skipRanges)) return
     candidates.push({
       start,
@@ -424,7 +439,18 @@ export function scanText(text: string, config: PrivacyMaskConfig): DetectionMatc
       if (!check.ok) continue
       try {
         const re = new RegExp(rule.pattern, 'g')
-        runRegex(re, kind, 85, 'rule', 0)
+        const deadline = Date.now() + MAX_CUSTOM_REGEX_MS
+        let m: RegExpExecArray | null
+        let guard = 0
+        while ((m = re.exec(text)) !== null && guard < MAX_CUSTOM_REGEX_MATCHES) {
+          guard += 1
+          if (m[0].length === 0) {
+            re.lastIndex += 1
+            continue
+          }
+          pushCandidate(m.index, m.index + m[0].length, m[0], kind, 85, 'rule')
+          if ((guard & 15) === 0 && Date.now() > deadline) break
+        }
       } catch {
         continue
       }

@@ -36,7 +36,7 @@ import {
   type PrivacyMaskConfigStore,
 } from './config.ts'
 import { previewText } from './interceptor.ts'
-import type { SessionOverrideMode, SessionVault } from './vault.ts'
+import { buildSafeHeadPreview, type SessionOverrideMode, type SessionVault } from './vault.ts'
 
 export const API_PREFIX_PATH = '/api/dsh-sora/privacy-mask'
 export const PRIVACY_MASK_CUSTOM_HEADER = 'x-dsh-sora-privacy-mask'
@@ -575,7 +575,9 @@ export function createPrivacyMaskHttpHandler(
           }
           effectiveConfig = checked.config
         }
-        const preview = previewText(text, effectiveConfig)
+        const preview = previewText(text, effectiveConfig, {
+          computeAllowHash: (raw) => opts.configStore.computeAllowHash(raw),
+        })
         sendJson(res, 200, { ok: true, preview, csrfToken })
         return
       }
@@ -694,6 +696,7 @@ export function createPrivacyMaskHttpHandler(
           return
         }
         let valueToAllow = typeof parsed.body.value === 'string' ? parsed.body.value.trim() : ''
+        let kindHint = typeof parsed.body.kind === 'string' ? parsed.body.kind.trim() : undefined
         if (!valueToAllow && typeof parsed.body.placeholder === 'string') {
           const ph = parsed.body.placeholder.trim()
           const sid = typeof parsed.body.sessionId === 'string' ? parsed.body.sessionId.trim() : undefined
@@ -703,12 +706,18 @@ export function createPrivacyMaskHttpHandler(
             return
           }
           valueToAllow = resolved
+          if (!kindHint) {
+            const m = /^\{\{([A-Z][A-Z0-9_]*)_[0-9a-f]{8}\}\}$/.exec(ph)
+            if (m) kindHint = m[1]
+          }
         }
         if (!valueToAllow) {
           sendJson(res, 400, { ok: false, error: 'invalid_allow_value' })
           return
         }
-        const added = opts.configStore.addAllowListValue(valueToAllow)
+        // Never write raw sensitive values into plaintext allowList; store one-way HMAC hash + safe preview only.
+        const safePreview = buildSafeHeadPreview(valueToAllow)
+        const added = opts.configStore.addAllowHash(valueToAllow, safePreview, kindHint)
         if (!added.ok) {
           sendJson(res, 400, { ok: false, code: added.code, error: added.error })
           return
@@ -717,6 +726,7 @@ export function createPrivacyMaskHttpHandler(
         sendJson(res, 200, {
           ok: true,
           added: added.added,
+          entry: added.entry,
           config: added.config,
           fingerprint: added.fingerprint,
           csrfToken,

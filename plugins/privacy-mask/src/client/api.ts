@@ -33,6 +33,12 @@ export interface CustomMaskRule {
   readonly pattern: string
 }
 
+export interface AllowHashItem {
+  readonly hash: string
+  readonly preview: string
+  readonly kind?: string
+}
+
 export interface ClientPrivacyMaskConfig {
   readonly version: 1
   readonly revision: number
@@ -47,6 +53,7 @@ export interface ClientPrivacyMaskConfig {
   readonly rules: readonly CustomMaskRule[]
   readonly actions: Readonly<Record<string, MaskAction>>
   readonly allowList: readonly string[]
+  readonly allowHashes: readonly AllowHashItem[]
   readonly unmaskedProviders: readonly string[]
 }
 

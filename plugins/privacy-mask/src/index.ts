@@ -30,6 +30,7 @@ import {
 import type { StreamChunkLike } from './stream-restorer.ts'
 import { SessionVault } from './vault.ts'
 
+export * from './secret-store.ts'
 export * from './config.ts'
 export * from './detector.ts'
 export * from './vault.ts'

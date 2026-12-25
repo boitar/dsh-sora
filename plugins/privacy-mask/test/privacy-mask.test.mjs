@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
+import { writeFileSync } from 'node:fs'
 import {
   apply as applyHostPlugin,
   computeConfigFingerprint,
@@ -16,6 +17,7 @@ import {
   isValidIban,
   isValidLuhn,
   isValidUscc,
+  LocalSecretKeyStore,
   previewText,
   PRIVACY_MASK_BLOCKED_CODE,
   PRIVACY_MASK_CSRF_HEADER,
@@ -24,6 +26,7 @@ import {
   PrivacyMaskCsrfStore,
   scanText,
   SessionVault,
+  validateLinearRegex,
   validateSafeLinearRegex,
   wrapRestoringStream,
 } from '../src/index.ts'
@@ -33,6 +36,7 @@ import {
   COMPOSER_LEFT_SLOT,
   COMPOSER_PILL_ORDER,
   COMPOSER_PILL_SLOT_ID,
+  computeAnchoredBox,
   PRIVACY_MASK_CSS,
   PRIVACY_MASK_MESSAGES,
   RIGHTBAR_TAB_SLOT,
@@ -309,7 +313,7 @@ describe('@dsh-sora/dsh-privacy-mask: detectors & mathematical validators', () =
     assert.deepEqual(byKind('SERIAL'), ['SN-9988776655'])
   })
 
-  it('rejects ReDoS & unsafe regexes while allowing safe linear patterns', () => {
+  it('rejects ReDoS & unsafe regexes (including adjacent/overlapping unbounded quantifiers) while allowing safe linear patterns', () => {
     const unsafeCases = [
       '(a+)+$',
       '([a-z]+)*b',
@@ -324,16 +328,37 @@ describe('@dsh-sora/dsh-privacy-mask: detectors & mathematical validators', () =
       'a*',
       '[unclosed',
       'a'.repeat(260),
+      // Consecutive / overlapping unbounded quantifiers (ReDoS bypass regression)
+      'a*a*a*a*a*a*a*a*b',
+      '\\w+\\w+\\w+!',
+      '.*.*z',
+      '.*.*.*z',
+      'a+b?a+',
+      '[a-z]+[a-z0-9]+',
+      '\\w+_\\w+',
+      '.*-.*',
+      'a+-b+-c+-d+',
     ]
     for (const pat of unsafeCases) {
-      const check = validateSafeLinearRegex(pat)
+      const check = validateLinearRegex(pat)
       assert.equal(check.ok, false, `Expected unsafe regex to be rejected: ${pat}`)
+      assert.equal(validateSafeLinearRegex(pat).ok, false)
     }
 
-    const safeCases = ['EMP-[0-9]{6}', 'PROJ_[A-Z0-9]{4,12}', 'ALPHA|BETA', 'tok_[a-z0-9_-]{8,32}']
+    const safeCases = [
+      'ACCT-[0-9]{8}',
+      'tf_live_[A-Za-z0-9]{16,32}',
+      '[A-Z]{2,4}-[0-9]{4,8}',
+      'EMP-[0-9]{6}',
+      'PROJ_[A-Z0-9]{4,12}',
+      'ALPHA|BETA',
+      'tok_[a-z0-9_-]{8,32}',
+      '[a-z]+-[0-9]+',
+      '\\w+-\\w+',
+    ]
     for (const pat of safeCases) {
-      const check = validateSafeLinearRegex(pat)
-      assert.equal(check.ok, true, `Expected safe linear regex to pass: ${pat}`)
+      const check = validateLinearRegex(pat)
+      assert.equal(check.ok, true, `Expected safe linear regex to pass: ${pat} (${check.ok ? '' : check.error})`)
     }
   })
 })
@@ -881,7 +906,25 @@ describe('@dsh-sora/dsh-privacy-mask: Fail-Closed HTTP API & CAS/CSRF contract',
       })
       assert.equal(rAllow.status, 200)
       assert.equal(rAllow.json.added, true)
-      assert.ok(configStore.getConfig().allowList.includes(FAKE_OPENAI_KEY))
+      // Raw value MUST NOT enter allowList or disk; stored as one-way HMAC hash in allowHashes
+      assert.equal(configStore.getConfig().allowList.includes(FAKE_OPENAI_KEY), false)
+      assert.equal(configStore.getConfig().allowHashes.length, 1)
+      assert.match(configStore.getConfig().allowHashes[0].hash, /^[0-9a-f]{64}$/)
+      assert.equal(configStore.getConfig().allowHashes[0].kind, 'API_KEY')
+      const diskAfterAllow = readFileSync(configStore.getPath(), 'utf8')
+      assert.equal(diskAfterAllow.includes(FAKE_OPENAI_KEY), false)
+
+      // Reloading config after simulated restart still exempts the hashed secret in L0 while masking other secrets
+      const reloadedStore = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: false })
+      const hitsAfterRestart = scanText(
+        `exempt=${FAKE_OPENAI_KEY} other=${FAKE_ANTHROPIC_KEY}`,
+        reloadedStore.getConfig(),
+        { computeAllowHash: (raw) => reloadedStore.computeAllowHash(raw) },
+      )
+      assert.deepEqual(
+        hitsAfterRestart.map((h) => [h.kind, h.raw]),
+        [['API_KEY', FAKE_ANTHROPIC_KEY]],
+      )
 
       const rOv = await invokeHttp(handler, {
         method: 'PUT',
@@ -943,6 +986,141 @@ describe('@dsh-sora/dsh-privacy-mask: Fail-Closed HTTP API & CAS/CSRF contract',
       rmSync(home, { recursive: true, force: true })
     }
   })
+
+  it('encrypts words and allowList with AES-256-GCM on disk across PUT /config, POST /config/import, legacy migration, and restart', async () => {
+    const home = makeTempHome()
+    try {
+      const configStore = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: false })
+      const vault = new SessionVault({ dshHome: home })
+      const csrf = new PrivacyMaskCsrfStore()
+      const ownerPeer = { id: 'owner-enc', principal: { kind: 'owner' } }
+      const handler = createPrivacyMaskHttpHandler({
+        configStore,
+        vault,
+        csrf,
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+      })
+
+      const baseHeaders = {
+        [PRIVACY_MASK_CUSTOM_HEADER]: '1',
+        origin: 'http://127.0.0.1:3080',
+        'sec-fetch-site': 'same-origin',
+      }
+      const cfgRes = await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/config', headers: baseHeaders })
+      const writeHeaders = {
+        ...baseHeaders,
+        'content-type': 'application/json',
+        [PRIVACY_MASK_CSRF_HEADER]: cfgRes.json.csrfToken,
+      }
+
+      const secretWord1 = 'ProjectAuroraCodename'
+      const secretWord2 = 'InternalLedgerSecret'
+      const allowVal1 = 'safe-vendor-token.local'
+      const allowVal2 = 'demo-non-sensitive-ref'
+
+      // 1. PUT /config saves words + allowList encrypted on disk
+      const rPut = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: {
+          expectedRevision: 0,
+          config: { enabled: true, words: [secretWord1], allowList: [allowVal1] },
+        },
+      })
+      assert.equal(rPut.status, 200)
+      assert.deepEqual(rPut.json.config.words, [secretWord1])
+      assert.deepEqual(rPut.json.config.allowList, [allowVal1])
+
+      const diskAfterPut = readFileSync(configStore.getPath(), 'utf8')
+      const diskObjPut = JSON.parse(diskAfterPut)
+      assert.equal(diskAfterPut.includes(secretWord1), false)
+      assert.equal(diskAfterPut.includes(allowVal1), false)
+      assert.equal('words' in diskObjPut, false)
+      assert.equal('allowList' in diskObjPut, false)
+      assert.equal(diskObjPut.sensitiveEncrypted.alg, 'aes-256-gcm')
+
+      // 2. POST /config/import also writes zero plaintext words / allowList to disk
+      const portable = exportPortableConfig(configStore.getConfig())
+      const rImp = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/config/import',
+        headers: writeHeaders,
+        body: {
+          config: {
+            ...portable,
+            words: [secretWord1, secretWord2],
+            allowList: [allowVal1, allowVal2],
+          },
+        },
+      })
+      assert.equal(rImp.status, 200)
+
+      const diskAfterImport = readFileSync(configStore.getPath(), 'utf8')
+      assert.equal(diskAfterImport.includes(secretWord1), false)
+      assert.equal(diskAfterImport.includes(secretWord2), false)
+      assert.equal(diskAfterImport.includes(allowVal1), false)
+      assert.equal(diskAfterImport.includes(allowVal2), false)
+
+      // 3. Simulated restart: new PrivacyMaskConfigStore decrypts words & allowList 100% faithfully
+      const restarted = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: false })
+      assert.deepEqual(restarted.getConfig().words, [secretWord1, secretWord2])
+      assert.deepEqual(restarted.getConfig().allowList, [allowVal1, allowVal2])
+      const hits = scanText(
+        `Discuss ${secretWord2} with ${allowVal1}`,
+        restarted.getConfig(),
+        { computeAllowHash: (raw) => restarted.computeAllowHash(raw) },
+      )
+      assert.deepEqual(hits.map((h) => [h.kind, h.raw]), [['CUSTOM_WORD', secretWord2]])
+
+      // 4. Legacy plaintext config on disk auto-migrates to encrypted format on load
+      const legacyHome = makeTempHome()
+      try {
+        const legacyWord = 'LegacyPlaintextSecretWord'
+        const legacyAllow = 'legacy-allow-entry'
+        const legacyPath = join(legacyHome, 'privacy-mask-config.json')
+        writeFileSync(
+          legacyPath,
+          JSON.stringify({ version: 1, revision: 3, enabled: true, words: [legacyWord], allowList: [legacyAllow] }, null, 2),
+          'utf8',
+        )
+        const migrated = new PrivacyMaskConfigStore({ dshHome: legacyHome })
+        assert.deepEqual(migrated.getConfig().words, [legacyWord])
+        assert.deepEqual(migrated.getConfig().allowList, [legacyAllow])
+        const migratedDisk = readFileSync(legacyPath, 'utf8')
+        assert.equal(migratedDisk.includes(legacyWord), false)
+        assert.equal(migratedDisk.includes(legacyAllow), false)
+        assert.equal(JSON.parse(migratedDisk).sensitiveEncrypted.alg, 'aes-256-gcm')
+      } finally {
+        rmSync(legacyHome, { recursive: true, force: true })
+      }
+
+      // 5. Keychain hook backend stores/reads key without touching host keychain or creating key file
+      const hookHome = makeTempHome()
+      try {
+        const memKeychain = new Map()
+        const keyStore = new LocalSecretKeyStore({
+          dshHome: hookHome,
+          keyBackend: 'auto',
+          macKeychainHook: {
+            get: (svc, acct) => memKeychain.get(`${svc}:${acct}`) ?? null,
+            set: (svc, acct, val) => { memKeychain.set(`${svc}:${acct}`, val); return true },
+          },
+        })
+        assert.equal(keyStore.getActiveBackend(), 'keychain')
+        const blob = keyStore.encryptSensitive({ words: ['kc-secret'], allowList: ['kc-allow'] })
+        const dec = keyStore.decryptSensitive(blob)
+        assert.deepEqual(dec, { words: ['kc-secret'], allowList: ['kc-allow'] })
+      } finally {
+        rmSync(hookHome, { recursive: true, force: true })
+      }
+
+      csrf.dispose()
+      vault.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registration contracts', () => {
@@ -961,6 +1139,18 @@ describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registrati
     assert.ok(PRIVACY_MASK_CSS.includes('html[data-motion="off"]'))
     assert.ok(PRIVACY_MASK_CSS.includes('body[data-ds-dark-theme]'))
     assert.ok(PRIVACY_MASK_CSS.includes('-webkit-text-security:disc'))
+
+    // Anchored portal box guards against zero pre-layout rect and centers arrow on shield pill
+    assert.equal(computeAnchoredBox({ left: 0, top: 0, width: 0, height: 0 }, { width: 1280, height: 800 }, 296), null)
+    const box = computeAnchoredBox({ left: 320, top: 720, width: 72, height: 28 }, { width: 1280, height: 800 }, 296)
+    assert.ok(box)
+    assert.equal(box.left, 320)
+    assert.equal(box.bottom, 90) // 800 - 720 + 10
+    assert.equal(Math.abs((box.left + box.arrowOffset) - (320 + 36)), 0)
+    // Clamps horizontally near right edge without overflowing viewport
+    const clamped = computeAnchoredBox({ left: 1180, top: 720, width: 72, height: 28 }, { width: 1280, height: 800 }, 296)
+    assert.ok(clamped)
+    assert.ok(clamped.left + clamped.width <= 1280 - 12)
   })
 
   it('registers all 3 frontend surfaces (settings.section 215, conversation.input.left 55, rightbar audit tab)', () => {

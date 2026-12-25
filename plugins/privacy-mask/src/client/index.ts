@@ -57,6 +57,20 @@ function getReact(): ReactHooksLike {
   throw new Error('React runtime unavailable outside DSH client bundle')
 }
 
+function getReactDom(): { createPortal?(children: unknown, container: Element): unknown } | undefined {
+  if (typeof __dshRequire === 'function') {
+    try {
+      const dom = __dshRequire('react-dom') as { createPortal?(children: unknown, container: Element): unknown } | undefined
+      if (dom && typeof dom.createPortal === 'function') return dom
+    } catch { /* fall through */ }
+  }
+  const g = globalThis as { __DSH_TEST_REACT_DOM__?: { createPortal?(children: unknown, container: Element): unknown } }
+  if (g.__DSH_TEST_REACT_DOM__ && typeof g.__DSH_TEST_REACT_DOM__.createPortal === 'function') {
+    return g.__DSH_TEST_REACT_DOM__
+  }
+  return undefined
+}
+
 interface LocaleServiceLike {
   register?(ns: string, langOrDict: string | Record<string, Record<string, string>>, dict?: Record<string, string>): (() => void) | void
   current?: (() => string) | string
@@ -271,6 +285,7 @@ export function apply(ctx: PrivacyMaskClientContext): () => void {
           inject: (sessionId: string | undefined) => ({
             sessionId,
             getReact,
+            getReactDom,
             readLocale,
             subscribeLocale,
             hub,
