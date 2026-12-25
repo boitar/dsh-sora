@@ -292,6 +292,10 @@ func TestBuildChildEnvRootFSHelper(t *testing.T) {
 	if !binOK || binVal != wantExe {
 		t.Fatalf("DSH_SORA_ROOTFS_HELPER = %q (ok=%v), want %q", binVal, binOK, wantExe)
 	}
+	redactVal, redactOK := envValue(env, "DSH_SORA_REDACT_HELPER")
+	if !redactOK || redactVal != wantExe {
+		t.Fatalf("DSH_SORA_REDACT_HELPER = %q (ok=%v), want %q", redactVal, redactOK, wantExe)
+	}
 }
 
 func TestStopRequiresConfirmedExit(t *testing.T) {

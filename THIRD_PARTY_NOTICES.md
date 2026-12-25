@@ -32,10 +32,22 @@ All dependencies, bundled skills, and referenced designs are used in strict acco
 - License: MIT
 - Usage: Inspiration for curated pure CSS-token color schemes in `@dsh-sora/dsh-offline-skins`; authored cleanly with zero dependency on removed `@deepseek-ai/dsh-client-runtime`.
 
+### yetone/magpie
+- Repository: https://github.com/yetone/magpie
+- License: MIT (Copyright (c) 2026 yetone)
+- Usage: Pure-Go (`CGO_ENABLED=0`) privacy masking core (`internal/lazyre`, `internal/steady`, `internal/redact`) and CPU SIMD INT8 ONNX inference runtime (`internal/pii/guard`, stripped of CGO CoreML/Level Zero backends), ported and extended with enterprise `PRIVATE_IP`, one-way HMAC `AllowHashes`, and per-session isolation.
+
+### QuantumNous/astrlink-guard
+- Repository: https://huggingface.co/QuantumNous/astrlink-guard
+- License: Apache-2.0
+- Usage: Optional local INT8 ONNX token-classification model (`model_int8.onnx`, `model_int8.onnx_data`, `tokenizer.json`) for free-text PII/secret detection. **Never bundled** in the source repository or installers; downloaded or offline-imported on demand by the user with pinned SHA-256 verification.
+
 ## Go Dependencies
 
 - `gopkg.in/yaml.v3` — MIT / Apache-2.0 (YAML v3 parsing and serialization for `.credentials.yaml` and profile patch files)
 - `golang.org/x/sys` — BSD-3-Clause (Windows Job Object, RDP/DXGI probes, and POSIX `flock` system calls)
+- `golang.org/x/net` — BSD-3-Clause (`publicsuffix` ICANN domain validation for email masking)
+- `github.com/clipperhouse/uax29/v2` — MIT (Unicode UAX #29 grapheme segmentation for the pure-Go SentencePiece/Unigram tokenizer)
 - `github.com/gorilla/websocket` — BSD-2-Clause (Full-duplex WebSocket upgrade and proxy tunneling)
 
 ## Node.js Runtime & Optional Community Plugins

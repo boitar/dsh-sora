@@ -17,6 +17,7 @@ import (
 	"github.com/boitar/dsh-sora/internal/credentials"
 	"github.com/boitar/dsh-sora/internal/harness"
 	"github.com/boitar/dsh-sora/internal/proxy"
+	"github.com/boitar/dsh-sora/internal/redacthelper"
 	"github.com/boitar/dsh-sora/internal/rootfs"
 	"github.com/boitar/dsh-sora/internal/singleinstance"
 	"github.com/boitar/dsh-sora/internal/turbo"
@@ -225,6 +226,9 @@ func main() {
 	}
 	if len(os.Args) >= 2 && os.Args[1] == "--internal-turbo-helper" {
 		os.Exit(turbo.RunHelper(os.Args[2:], os.Stdin, os.Stdout))
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "--internal-redact-helper" {
+		os.Exit(redacthelper.RunHelper(os.Args[2:], os.Stdin, os.Stdout))
 	}
 	if len(os.Args) >= 2 && os.Args[1] == turbo.ExecTrampolineFlag {
 		os.Exit(turbo.RunExecTrampoline(os.Args[2:]))

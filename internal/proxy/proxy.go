@@ -38,8 +38,10 @@ const (
 	// BridgeHeaderName is a non-simple custom header required by same-origin DSH
 	// frontend plugins when bootstrapping the desktop shell CSRF token.
 	BridgeHeaderName = "X-DSH-Sora-Bridge"
-	// PickFilePurposeMCPJSON is the sole allowlisted purpose for /__dsh_sora/api/pick-file.
+	// PickFilePurposeMCPJSON is an allowlisted purpose for /__dsh_sora/api/pick-file.
 	PickFilePurposeMCPJSON = "mcp-json"
+	// PickFilePurposeModelZip is an allowlisted purpose for offline local model .zip import.
+	PickFilePurposeModelZip = "model-zip"
 
 	maxPickerRequestBodyBytes = 4 * 1024
 	maxPickerTitleRunes       = 256
@@ -68,6 +70,13 @@ func ResolvePickFileSpec(purpose string) (PickFileSpec, bool) {
 			Title:      "选择 MCP 配置文件 (.json)",
 			FilterName: "JSON 配置文件",
 			Extensions: []string{"json"},
+		}, true
+	case PickFilePurposeModelZip:
+		return PickFileSpec{
+			Purpose:    PickFilePurposeModelZip,
+			Title:      "选择本地模型压缩包 (.zip)",
+			FilterName: "ZIP 压缩包",
+			Extensions: []string{"zip"},
 		}, true
 	default:
 		return PickFileSpec{}, false

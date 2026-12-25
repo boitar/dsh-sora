@@ -456,6 +456,7 @@ func buildChildEnv(opts Options, runtimeDir string) []string {
 	if exePath, err := resolveExecutableFunc(); err == nil {
 		if trimmed := strings.TrimSpace(exePath); trimmed != "" {
 			env = setEnvVar(env, "DSH_SORA_ROOTFS_HELPER", trimmed)
+			env = setEnvVar(env, "DSH_SORA_REDACT_HELPER", trimmed)
 		}
 	}
 	if skillsDir := resolveBundledSkillDir(runtimeDir); skillsDir != "" && !hasNonEmptyEnvVar(env, "DSH_BUNDLED_SKILL_DIR") {
