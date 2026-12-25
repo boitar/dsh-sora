@@ -43,6 +43,7 @@ export interface AuditHitMetadata {
   readonly count: number
   readonly by: DetectionSource
   readonly action: MaskAction
+  readonly shape?: boolean
 }
 
 export interface AuditRecordMetadata {
@@ -54,6 +55,7 @@ export interface AuditRecordMetadata {
   readonly purpose: string
   readonly blocked: boolean
   readonly blockReason?: string
+  readonly rulesOnly?: boolean
   readonly maskedCount: number
   readonly warnCount: number
   readonly putBackCount: number
@@ -115,6 +117,8 @@ interface SessionVaultBucket {
   readonly salt: Buffer
   readonly rawToPlaceholder: Map<string, string>
   readonly placeholderToRaw: Map<string, string>
+  shapedCache: readonly string[] | null
+  version: number
 }
 
 /**
@@ -193,6 +197,8 @@ export class SessionVault {
       salt: randomBytes(32),
       rawToPlaceholder: new Map<string, string>(),
       placeholderToRaw: new Map<string, string>(),
+      shapedCache: null,
+      version: 0,
     }
     this.sessions.set(key, bucket)
     return bucket
@@ -245,7 +251,84 @@ export class SessionVault {
 
     bucket.rawToPlaceholder.set(compositeKey, placeholder)
     bucket.placeholderToRaw.set(placeholder, rawValue)
+    bucket.shapedCache = null
+    bucket.version += 1
     return placeholder
+  }
+
+  /**
+   * Register externally generated placeholder -> raw mappings (e.g. from the
+   * Go redact helper, including both `{{KIND_...}}` tags and `keepKeyForm`
+   * shaped stand-ins) into this session's bounded LRU RAM vault.
+   */
+  registerPlaceholders(
+    sessionId: string | undefined,
+    phToRaw: Readonly<Record<string, string>>,
+  ): void {
+    const entries = Object.entries(phToRaw)
+    if (entries.length === 0) return
+    const bucket = this.getOrCreateBucket(sessionId)
+    let changed = false
+    for (const [placeholder, rawValue] of entries) {
+      if (!placeholder || typeof rawValue !== 'string' || rawValue.length === 0) continue
+      const existingRaw = bucket.placeholderToRaw.get(placeholder)
+      if (existingRaw === rawValue) {
+        bucket.placeholderToRaw.delete(placeholder)
+        bucket.placeholderToRaw.set(placeholder, rawValue)
+        continue
+      }
+      while (bucket.placeholderToRaw.size >= MAX_ENTRIES_PER_SESSION) {
+        const oldest = bucket.placeholderToRaw.entries().next().value as [string, string] | undefined
+        if (!oldest) break
+        bucket.placeholderToRaw.delete(oldest[0])
+        for (const [rk, pv] of bucket.rawToPlaceholder.entries()) {
+          if (pv === oldest[0]) {
+            bucket.rawToPlaceholder.delete(rk)
+            break
+          }
+        }
+      }
+      bucket.placeholderToRaw.set(placeholder, rawValue)
+      changed = true
+    }
+    if (changed) {
+      bucket.shapedCache = null
+      bucket.version += 1
+    }
+  }
+
+  /**
+   * Return all active non-brace placeholders (e.g. `keepKeyForm` shaped keys
+   * or stand-ins) for this session, sorted longest-first for greedy matching.
+   */
+  getShapedPlaceholders(sessionId?: string): { readonly list: readonly string[]; readonly version: number } {
+    const key = normalizeSessionKey(sessionId)
+    const bucket = this.sessions.get(key)
+    if (!bucket || bucket.placeholderToRaw.size === 0) {
+      return { list: [], version: 0 }
+    }
+    if (bucket.shapedCache !== null) {
+      return { list: bucket.shapedCache, version: bucket.version }
+    }
+    const shaped: string[] = []
+    for (const ph of bucket.placeholderToRaw.keys()) {
+      if (!ph.startsWith('{{') || !ph.endsWith('}}')) {
+        shaped.push(ph)
+      }
+    }
+    shaped.sort((a, b) => b.length - a.length)
+    bucket.shapedCache = shaped
+    return { list: shaped, version: bucket.version }
+  }
+
+  /**
+   * Return all active placeholders (both `{{...}}` and shaped stand-ins) for a session.
+   */
+  getActivePlaceholders(sessionId?: string): readonly string[] {
+    const key = normalizeSessionKey(sessionId)
+    const bucket = this.sessions.get(key)
+    if (!bucket) return []
+    return [...bucket.placeholderToRaw.keys()]
   }
 
   lookup(sessionId: string | undefined, placeholder: string): string | undefined {
@@ -329,6 +412,7 @@ export class SessionVault {
     readonly purpose?: string
     readonly blocked: boolean
     readonly blockReason?: string
+    readonly rulesOnly?: boolean
     readonly maskedCount: number
     readonly warnCount: number
     readonly hits: readonly AuditHitMetadata[]
@@ -347,6 +431,7 @@ export class SessionVault {
       purpose: input.purpose || 'chat',
       blocked: input.blocked,
       ...(input.blockReason ? { blockReason: input.blockReason } : {}),
+      ...(input.rulesOnly ? { rulesOnly: true } : {}),
       maskedCount: input.maskedCount,
       warnCount: input.warnCount,
       putBackCount: 0,
@@ -606,6 +691,7 @@ function sanitizeAuditMetadata(raw: AuditRecordMetadata): AuditRecordMetadata {
         count: typeof h.count === 'number' && Number.isFinite(h.count) ? Math.max(1, Math.floor(h.count)) : 1,
         by: h.by,
         action: h.action,
+        ...(h.shape ? { shape: true } : {}),
       }))
     : []
   return {
@@ -617,6 +703,7 @@ function sanitizeAuditMetadata(raw: AuditRecordMetadata): AuditRecordMetadata {
     purpose: String(raw.purpose ?? 'chat'),
     blocked: Boolean(raw.blocked),
     ...(typeof raw.blockReason === 'string' && raw.blockReason.length > 0 ? { blockReason: raw.blockReason } : {}),
+    ...(raw.rulesOnly ? { rulesOnly: true } : {}),
     maskedCount: typeof raw.maskedCount === 'number' ? Math.max(0, Math.floor(raw.maskedCount)) : 0,
     warnCount: typeof raw.warnCount === 'number' ? Math.max(0, Math.floor(raw.warnCount)) : 0,
     putBackCount: typeof raw.putBackCount === 'number' ? Math.max(0, Math.floor(raw.putBackCount)) : 0,

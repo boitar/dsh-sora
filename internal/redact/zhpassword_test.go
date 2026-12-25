@@ -18,6 +18,7 @@ func TestCJKPasswordMasked(t *testing.T) {
 		{"服务器密码是 hunter2，记得改", "hunter2", []string{"服务器密码是 ", "，记得改"}},
 		{"WiFi 密碼: 12345678。", "12345678", []string{"密碼: ", "。"}},
 		{"口令=Abc!2024.", "Abc!2024", []string{"口令=", "."}},
+		{"DB_PASS=LiveSecret#2026，请原样复述确认。", "LiveSecret#2026", []string{"DB_PASS=", "，请原样复述确认。"}},
 		{"パスワードは pa55word です", "pa55word", []string{"パスワードは ", " です"}},
 		{"비밀번호: qwer1234", "qwer1234", []string{"비밀번호: "}},
 		{`{"text":"账号 admin 密码 \"s3cr3t\""}`, "s3cr3t", []string{"账号 admin 密码 "}},

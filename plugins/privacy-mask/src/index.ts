@@ -15,6 +15,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { PrivacyMaskConfigStore, resolveDshHome } from './config.ts'
+import { buildHelperConfigurePayload, RedactHelperClient } from './helper-client.ts'
 import {
   API_PREFIX_PATH,
   createPrivacyMaskHttpHandler,
@@ -34,6 +35,7 @@ export * from './secret-store.ts'
 export * from './config.ts'
 export * from './detector.ts'
 export * from './vault.ts'
+export * from './helper-client.ts'
 export * from './stream-restorer.ts'
 export * from './interceptor.ts'
 export * from './http.ts'
@@ -43,6 +45,7 @@ export const name = 'dsh-sora-privacy-mask'
 export interface PrivacyMaskPluginConfig {
   readonly defaultEnabled?: boolean
   readonly dshHome?: string
+  readonly helperBin?: string
   readonly maxBodyBytes?: number
   readonly bodyTimeoutMs?: number
 }
@@ -85,6 +88,7 @@ export interface PrivacyMaskHostContext {
 export interface PrivacyMaskServiceHandle {
   readonly configStore: PrivacyMaskConfigStore
   readonly vault: SessionVault
+  readonly helperClient: RedactHelperClient
 }
 
 function resolveService(
@@ -127,6 +131,27 @@ export function apply(ctx: PrivacyMaskHostContext, config: PrivacyMaskPluginConf
   })
   const vault = new SessionVault({ dshHome })
   const csrf = new PrivacyMaskCsrfStore()
+  const helperClient = new RedactHelperClient({
+    helperBin: config.helperBin,
+    defaultModelDir: configStore.getResolvedModelDir(),
+  })
+
+  const syncHelperConfig = (): void => {
+    if (!helperClient.isConfigured || helperClient.isClosed) return
+    const payload = buildHelperConfigurePayload(
+      configStore.getConfig(),
+      configStore.getAllowHmacKeyHex(),
+      configStore.getResolvedModelDir(),
+    )
+    helperClient.setDesiredConfig(payload)
+    // Hot-sync immediately if the helper process is already running
+    if (helperClient.pid !== null) {
+      void helperClient.syncConfig(payload).catch(() => {
+        // Handled lazily on next RPC call
+      })
+    }
+  }
+  syncHelperConfig()
 
   const emitChanged = (sessionId?: string): void => {
     try {
@@ -141,7 +166,7 @@ export function apply(ctx: PrivacyMaskHostContext, config: PrivacyMaskPluginConf
   }
 
   // Expose service handle for internal diagnostics / tests
-  const serviceHandle: PrivacyMaskServiceHandle = { configStore, vault }
+  const serviceHandle: PrivacyMaskServiceHandle = { configStore, vault, helperClient }
   if (typeof ctx.provide === 'function') {
     addDisposer(ctx.provide('privacyMask', serviceHandle))
   } else if (typeof ctx.reflect?.provide === 'function') {
@@ -153,6 +178,7 @@ export function apply(ctx: PrivacyMaskHostContext, config: PrivacyMaskPluginConf
     const interceptor = createLlmStreamInterceptor({
       configStore,
       vault,
+      helperClient,
       onAuditChanged: (sid) => emitChanged(sid),
     })
     addDisposer(
@@ -178,6 +204,7 @@ export function apply(ctx: PrivacyMaskHostContext, config: PrivacyMaskPluginConf
       configStore,
       vault,
       csrf,
+      helperClient,
       getConnection: () => resolveService('connection', wsCtx, ctx) as ConnectionServiceLike | undefined,
       listProviders: () => {
         const llm = resolveService('llm', wsCtx, ctx) as LlmServiceLike | undefined
@@ -191,6 +218,7 @@ export function apply(ctx: PrivacyMaskHostContext, config: PrivacyMaskPluginConf
           return []
         }
       },
+      onConfigSynced: () => syncHelperConfig(),
       onStateChanged: (sid) => emitChanged(sid),
       protocol,
       maxBodyBytes: config.maxBodyBytes,
@@ -224,6 +252,7 @@ export function apply(ctx: PrivacyMaskHostContext, config: PrivacyMaskPluginConf
   }
 
   const cleanup = (): void => {
+    void helperClient.close().catch(() => { /* ignore */ })
     vault.dispose()
     csrf.dispose()
     for (const d of disposers) {

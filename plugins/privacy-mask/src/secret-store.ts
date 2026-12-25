@@ -270,6 +270,15 @@ export class LocalSecretKeyStore {
   }
 
   /**
+   * Return the derived HMAC-SHA256 subkey as lowercase hex for in-memory
+   * IPC synchronization with the Go redact helper (NEVER written to disk
+   * or returned over HTTP).
+   */
+  getAllowHmacKeyHex(): string {
+    return this.getAllowHmacKey().toString('hex')
+  }
+
+  /**
    * Compute deterministic, one-way irreversible HMAC-SHA256 hex digest for an
    * allow-listed sensitive value (case-insensitive trimmed).
    */

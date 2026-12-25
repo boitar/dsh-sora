@@ -164,3 +164,27 @@ export function SlidersIcon(React: IconReactLike, size: number = 14): unknown {
     React.createElement('circle', { key: 'c2', cx: 15, cy: 17, r: 2 }),
   ])
 }
+
+export function FolderIcon(React: IconReactLike, size: number = 14): unknown {
+  return svg(React, size, [
+    React.createElement('path', {
+      key: 'p1',
+      d: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z',
+    }),
+  ])
+}
+
+export function DownloadIcon(React: IconReactLike, size: number = 14): unknown {
+  return svg(React, size, [
+    React.createElement('path', { key: 'p1', d: 'M12 4v11' }),
+    React.createElement('path', { key: 'p2', d: 'M7 10l5 5 5-5' }),
+    React.createElement('path', { key: 'p3', d: 'M4 18v1a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-1' }),
+  ])
+}
+
+export function CpuIcon(React: IconReactLike, size: number = 14): unknown {
+  return svg(React, size, [
+    React.createElement('rect', { key: 'r1', x: 7, y: 7, width: 10, height: 10, rx: 1.5 }),
+    React.createElement('path', { key: 'p1', d: 'M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4' }),
+  ])
+}

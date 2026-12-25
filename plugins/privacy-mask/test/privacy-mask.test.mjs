@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
-
-import { writeFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import {
   apply as applyHostPlugin,
+  buildHelperConfigurePayload,
+  buildShapedMatcher,
   computeConfigFingerprint,
   createDefaultConfig,
   createLlmStreamInterceptor,
@@ -19,13 +22,17 @@ import {
   isValidUscc,
   LocalSecretKeyStore,
   previewText,
+  previewTextAsync,
   PRIVACY_MASK_BLOCKED_CODE,
   PRIVACY_MASK_CSRF_HEADER,
   PRIVACY_MASK_CUSTOM_HEADER,
   PrivacyMaskConfigStore,
   PrivacyMaskCsrfStore,
+  RedactHelperClient,
+  restoreToolCallArgumentsJson,
   scanText,
   SessionVault,
+  splitSafeStreamingPrefix,
   validateLinearRegex,
   validateSafeLinearRegex,
   wrapRestoringStream,
@@ -39,6 +46,7 @@ import {
   computeAnchoredBox,
   PRIVACY_MASK_CSS,
   PRIVACY_MASK_MESSAGES,
+  renderHighlightedTokens,
   RIGHTBAR_TAB_SLOT,
   RIGHTBAR_TAB_TITLE_SLOT,
   SETTINGS_SECTION_ID,
@@ -311,6 +319,14 @@ describe('@dsh-sora/dsh-privacy-mask: detectors & mathematical validators', () =
     assert.deepEqual(byKind('PASSPORT'), ['E12345678'])
     assert.deepEqual(byKind('BIRTHDAY'), ['1992-08-15'])
     assert.deepEqual(byKind('SERIAL'), ['SN-9988776655'])
+
+    // Fullwidth CJK punctuation (，。；、！？（）【】) MUST NOT be swallowed into password/secret values
+    const cjkPwText = 'DB_PASS=LiveSecret#2026，请原样复述确认。'
+    const cjkPwHits = scanText(cjkPwText, cfg)
+    assert.deepEqual(
+      cjkPwHits.map((h) => [h.kind, h.raw]),
+      [['PASSWORD', 'LiveSecret#2026']],
+    )
   })
 
   it('rejects ReDoS & unsafe regexes (including adjacent/overlapping unbounded quantifiers) while allowing safe linear patterns', () => {
@@ -1139,6 +1155,10 @@ describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registrati
     assert.ok(PRIVACY_MASK_CSS.includes('html[data-motion="off"]'))
     assert.ok(PRIVACY_MASK_CSS.includes('body[data-ds-dark-theme]'))
     assert.ok(PRIVACY_MASK_CSS.includes('-webkit-text-security:disc'))
+    assert.ok(PRIVACY_MASK_CSS.includes('max-height:220px;overflow-y:auto'))
+    assert.ok(PRIVACY_MASK_CSS.includes('.dsh-pm-glance{z-index:120;'))
+    assert.equal(t('zh', 'audit.tabShortTitle'), '脱敏')
+    assert.equal(t('en', 'audit.tabShortTitle'), 'Mask')
 
     // Anchored portal box guards against zero pre-layout rect and centers arrow on shield pill
     assert.equal(computeAnchoredBox({ left: 0, top: 0, width: 0, height: 0 }, { width: 1280, height: 800 }, 296), null)
@@ -1219,5 +1239,694 @@ describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registrati
     )
     const disposeProxy = applyClientPlugin(throwingProxyCtx)
     disposeProxy()
+  })
+
+  it('highlights both brace placeholders and keepKeyForm shaped placeholders in UI token renderer', () => {
+    const shaped = ['sk', 'proj', 'ZzYyXxWwVvUuTtSsRrQqPpOo998877665544'].join('-')
+    const brace = '{{PRIVATE_IP_abcd2345}}'
+    const text = `key=${shaped} host=${brace} tail`
+    const nodes = renderHighlightedTokens(
+      text,
+      { [shaped]: 'warn', [brace]: 'mask' },
+      (kind, content, action) => ({ kind, content, action }),
+    )
+    assert.deepEqual(nodes, [
+      { kind: 'text', content: 'key=', action: undefined },
+      { kind: 'token', content: shaped, action: 'warn' },
+      { kind: 'text', content: ' host=', action: undefined },
+      { kind: 'token', content: brace, action: 'mask' },
+      { kind: 'text', content: ' tail', action: undefined },
+    ])
+  })
+})
+
+/** Build a minimal uncompressed (stored) ZIP archive buffer with arbitrary entry names (for Zip Slip tests). */
+function buildStoredZipBuffer(entries) {
+  const crcTable = new Uint32Array(256)
+  for (let i = 0; i < 256; i += 1) {
+    let c = i
+    for (let k = 0; k < 8; k += 1) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1)
+    crcTable[i] = c >>> 0
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff
+    for (let i = 0; i < buf.length; i += 1) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8)
+    return (c ^ 0xffffffff) >>> 0
+  }
+
+  const localParts = []
+  const centralParts = []
+  let offset = 0
+  for (const { name, data } of entries) {
+    const nameBuf = Buffer.from(name, 'utf8')
+    const dataBuf = Buffer.isBuffer(data) ? data : Buffer.from(data, 'utf8')
+    const crc = crc32(dataBuf)
+
+    const lh = Buffer.alloc(30)
+    lh.writeUInt32LE(0x04034b50, 0)
+    lh.writeUInt16LE(20, 4)
+    lh.writeUInt16LE(0, 6)
+    lh.writeUInt16LE(0, 8)
+    lh.writeUInt16LE(0, 10)
+    lh.writeUInt16LE(0, 12)
+    lh.writeUInt32LE(crc, 14)
+    lh.writeUInt32LE(dataBuf.length, 18)
+    lh.writeUInt32LE(dataBuf.length, 22)
+    lh.writeUInt16LE(nameBuf.length, 26)
+    lh.writeUInt16LE(0, 28)
+    localParts.push(lh, nameBuf, dataBuf)
+
+    const ch = Buffer.alloc(46)
+    ch.writeUInt32LE(0x02014b50, 0)
+    ch.writeUInt16LE(20, 4)
+    ch.writeUInt16LE(20, 6)
+    ch.writeUInt16LE(0, 8)
+    ch.writeUInt16LE(0, 10)
+    ch.writeUInt16LE(0, 12)
+    ch.writeUInt16LE(0, 14)
+    ch.writeUInt32LE(crc, 16)
+    ch.writeUInt32LE(dataBuf.length, 20)
+    ch.writeUInt32LE(dataBuf.length, 24)
+    ch.writeUInt16LE(nameBuf.length, 28)
+    ch.writeUInt16LE(0, 30)
+    ch.writeUInt16LE(0, 32)
+    ch.writeUInt16LE(0, 34)
+    ch.writeUInt16LE(0, 36)
+    ch.writeUInt32LE(0, 38)
+    ch.writeUInt32LE(offset, 42)
+    centralParts.push(ch, nameBuf)
+
+    offset += lh.length + nameBuf.length + dataBuf.length
+  }
+
+  const centralBuf = Buffer.concat(centralParts)
+  const eocd = Buffer.alloc(22)
+  eocd.writeUInt32LE(0x06054b50, 0)
+  eocd.writeUInt16LE(0, 4)
+  eocd.writeUInt16LE(0, 6)
+  eocd.writeUInt16LE(entries.length, 8)
+  eocd.writeUInt16LE(entries.length, 10)
+  eocd.writeUInt32LE(centralBuf.length, 12)
+  eocd.writeUInt32LE(offset, 16)
+  eocd.writeUInt16LE(0, 20)
+
+  return Buffer.concat([...localParts, centralBuf, eocd])
+}
+
+describe('@dsh-sora/dsh-privacy-mask: Step 2 shaped restorer, /model/* fail-closed HTTP, and live Go helper E2E', () => {
+  it('restores keepKeyForm shaped placeholders across 1-2 byte chunks and ToolCall JSON AST with zero latency on normal text', async () => {
+    const home = makeTempHome()
+    try {
+      const vault = new SessionVault({ dshHome: home })
+      const shapedKey = ['sk', 'proj', 'ZzYyXxWwVvUuTtSsRrQqPpOo998877665544'].join('-')
+      const bracePh = '{{PRIVATE_IP_ab23cd45}}'
+      const rawIp = '10.88.12.34'
+      vault.registerPlaceholders('s-shape', {
+        [shapedKey]: FAKE_OPENAI_KEY,
+        [bracePh]: rawIp,
+      })
+
+      const { list } = vault.getShapedPlaceholders('s-shape')
+      const matcher = buildShapedMatcher(list)
+      assert.ok(matcher)
+
+      // Zero extra latency for normal text without any active placeholder prefix
+      const normalSplit = splitSafeStreamingPrefix('Hello world, normal streaming tokens!', matcher)
+      assert.equal(normalSplit.safePrefix, 'Hello world, normal streaming tokens!')
+      assert.equal(normalSplit.pendingTail, '')
+
+      // Holds minimal prefix when trailing bytes could complete the shaped key
+      const partialSplit = splitSafeStreamingPrefix('use key sk-pro', matcher)
+      assert.equal(partialSplit.safePrefix, 'use key ')
+      assert.equal(partialSplit.pendingTail, 'sk-pro')
+
+      // ToolCall JSON AST restores ONLY string leaf values, never object keys
+      const rawToolJson = JSON.stringify({ [shapedKey]: `Bearer ${shapedKey}`, host: bracePh })
+      const astRes = restoreToolCallArgumentsJson(rawToolJson, (ph) => vault.lookup('s-shape', ph), { matcher })
+      const parsedAst = JSON.parse(astRes.arguments)
+      assert.equal(Object.keys(parsedAst)[0], shapedKey)
+      assert.equal(parsedAst[shapedKey], `Bearer ${FAKE_OPENAI_KEY}`)
+      assert.equal(parsedAst.host, rawIp)
+      assert.equal(astRes.putBackCount, 2)
+
+      // Extreme 2-byte chunked SSE stream restores shaped key + brace tag cleanly
+      const fullText = `Export ${shapedKey} on ${bracePh} done.`
+      const chunks = []
+      for (let i = 0; i < fullText.length; i += 2) {
+        chunks.push({ type: 'text-delta', index: 0, text: fullText.slice(i, i + 2) })
+      }
+      chunks.push({ type: 'block-end', index: 0, block: { type: 'text', text: fullText } })
+      chunks.push({
+        type: 'block-end',
+        index: 1,
+        block: { type: 'tool-call', id: 'tc1', name: 'curl', arguments: JSON.stringify({ token: shapedKey, ip: bracePh }) },
+      })
+      chunks.push({ type: 'finish', reason: { kind: 'stop' } })
+
+      async function* gen() {
+        for (const c of chunks) yield c
+      }
+      let stats = null
+      let deltaAcc = ''
+      let endText = ''
+      let endToolArgs = ''
+      for await (const out of wrapRestoringStream(gen(), vault, 's-shape', (s) => { stats = s })) {
+        if (out.type === 'text-delta') deltaAcc += out.text
+        if (out.type === 'block-end' && out.block?.type === 'text') endText = out.block.text
+        if (out.type === 'block-end' && out.block?.type === 'tool-call') endToolArgs = out.block.arguments
+      }
+      assert.equal(deltaAcc, `Export ${FAKE_OPENAI_KEY} on ${rawIp} done.`)
+      assert.equal(endText, `Export ${FAKE_OPENAI_KEY} on ${rawIp} done.`)
+      assert.deepEqual(JSON.parse(endToolArgs), { token: FAKE_OPENAI_KEY, ip: rawIp })
+      assert.equal(stats.putBackCount, 4)
+      assert.equal(stats.unresolvedCount, 0)
+
+      vault.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces Fail-Closed auth, CSRF, URL scheme, and score/timeout bounds on /model/* and localModel config', async () => {
+    const home = makeTempHome()
+    try {
+      const configStore = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: false })
+      const vault = new SessionVault({ dshHome: home })
+      const csrf = new PrivacyMaskCsrfStore()
+      const ownerPeer = { id: 'owner-m', principal: { kind: 'owner' } }
+      const guestPeer = { id: 'guest-m', principal: { kind: 'guest' } }
+      let activeConn = undefined
+
+      const handler = createPrivacyMaskHttpHandler({
+        configStore,
+        vault,
+        csrf,
+        getConnection: () => activeConn,
+      })
+
+      const baseHeaders = {
+        [PRIVACY_MASK_CUSTOM_HEADER]: '1',
+        origin: 'http://127.0.0.1:3080',
+        'sec-fetch-site': 'same-origin',
+      }
+
+      // 1. Missing connection -> 503
+      assert.equal((await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/model/status', headers: baseHeaders })).status, 503)
+
+      // 2. Non-owner -> 403
+      activeConn = { admit: () => ({ peer: guestPeer }) }
+      assert.equal((await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/model/status', headers: baseHeaders })).status, 403)
+
+      // 3. Owner without custom header -> 403
+      activeConn = { admit: () => ({ peer: ownerPeer }) }
+      assert.equal((await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/model/status', headers: {} })).status, 403)
+
+      // 4. Owner gets CSRF token via GET /config
+      const cfgRes = await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/config', headers: baseHeaders })
+      assert.equal(cfgRes.status, 200)
+      assert.equal(cfgRes.json.helperAvailable, false)
+      const token = cfgRes.json.csrfToken
+      const writeHeaders = { ...baseHeaders, 'content-type': 'application/json', [PRIVACY_MASK_CSRF_HEADER]: token }
+
+      // 5. POST /model/* without CSRF -> 403
+      for (const ep of ['/model/download', '/model/cancel', '/model/import', '/model/delete']) {
+        const r = await invokeHttp(handler, {
+          method: 'POST',
+          url: `/api/dsh-sora/privacy-mask${ep}`,
+          headers: { ...baseHeaders, 'content-type': 'application/json' },
+          body: {},
+        })
+        assert.equal(r.status, 403, `expected 403 without CSRF on ${ep}`)
+      }
+
+      // 6. Without helperClient configured -> 503 HELPER_UNAVAILABLE on all /model/* endpoints
+      const rNoHelper = await invokeHttp(handler, {
+        url: '/api/dsh-sora/privacy-mask/model/status',
+        headers: baseHeaders,
+      })
+      assert.equal(rNoHelper.status, 503)
+      assert.equal(rNoHelper.json.code, 'HELPER_UNAVAILABLE')
+
+      // 7. PUT /config rejects unsafe URL schemes (file://, javascript:, ftp://) and out-of-range score/timeout
+      for (const badUrl of ['file:///etc/passwd', 'javascript:alert(1)', 'ftp://example.com/model.zip', 'not-a-url']) {
+        const rBad = await invokeHttp(handler, {
+          method: 'PUT',
+          url: '/api/dsh-sora/privacy-mask/config',
+          headers: writeHeaders,
+          body: {
+            expectedRevision: 0,
+            config: { localModel: { sourceMode: 'custom_url', customBaseUrl: badUrl } },
+          },
+        })
+        assert.equal(rBad.status, 400, `expected 400 for bad URL ${badUrl}`)
+      }
+
+      const rBadScore = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: { expectedRevision: 0, config: { localModel: { minScore: 0.2 } } },
+      })
+      assert.equal(rBadScore.status, 400)
+
+      const rBadTimeout = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: { expectedRevision: 0, config: { localModel: { timeoutMs: 99_000 } } },
+      })
+      assert.equal(rBadTimeout.status, 400)
+
+      // 8. Valid keepKeyForm + localModel saves cleanly
+      const rValid = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: {
+          expectedRevision: 0,
+          config: {
+            keepKeyForm: true,
+            localModel: {
+              enabled: false,
+              sourceMode: 'custom_url',
+              customBaseUrl: 'https://hf-mirror.com/QuantumNous/astrlink-guard/resolve/main/int8',
+              minScore: 0.85,
+              timeoutMs: 3000,
+            },
+          },
+        },
+      })
+      assert.equal(rValid.status, 200)
+      assert.equal(rValid.json.config.keepKeyForm, true)
+      assert.equal(rValid.json.config.localModel.minScore, 0.85)
+      assert.equal(rValid.json.config.localModel.timeoutMs, 3000)
+
+      csrf.dispose()
+      vault.dispose()
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('runs real Go --internal-redact-helper end-to-end (PRIVATE_IP, known, keepKeyForm streaming + ToolCall AST, allowHashes, mock HTTP download/cancel/tamper, dir/zip import & delete)', async () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
+    const home = makeTempHome()
+    const binName = process.platform === 'win32' ? 'dsh-sora-redact-e2e.exe' : 'dsh-sora-redact-e2e'
+    const tmpBin = join(home, binName)
+    const modelDir = join(home, 'models', 'astrlink-guard')
+
+    // Build real CGO_ENABLED=0 Go binary to temp dir (cleaned up in finally)
+    execFileSync('go', ['build', '-o', tmpBin, './cmd/dsh-sora'], {
+      cwd: repoRoot,
+      env: { ...process.env, CGO_ENABLED: '0' },
+      stdio: 'pipe',
+    })
+
+    // Local Mock HTTP server for download cancel & tampered-payload rejection tests
+    let slowStreamRes = null
+    const mockServer = createServer((req, res) => {
+      if (req.url?.startsWith('/slow/')) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.write(Buffer.alloc(1024, 0x41))
+        slowStreamRes = res
+        return
+      }
+      if (req.url?.startsWith('/tampered/')) {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.end(Buffer.from('corrupted-model-bytes'))
+        return
+      }
+      res.writeHead(404)
+      res.end('not found')
+    })
+
+    await new Promise((res) => mockServer.listen(0, '127.0.0.1', res))
+    const mockPort = mockServer.address().port
+    const mockBase = `http://127.0.0.1:${mockPort}`
+
+    const helperClient = new RedactHelperClient({
+      helperBin: tmpBin,
+      defaultModelDir: modelDir,
+    })
+
+    try {
+      // 1. Ping live Go helper
+      const pong = await helperClient.ping()
+      assert.equal(pong.pong, true)
+      assert.equal(pong.version, '1.0.0')
+
+      // 2. Wire configStore, vault, HTTP handler & llm/stream interceptor with real Go helper
+      const configStore = new PrivacyMaskConfigStore({ dshHome: home, defaultEnabled: true })
+      const vault = new SessionVault({ dshHome: home })
+      const csrf = new PrivacyMaskCsrfStore()
+      const ownerPeer = { id: 'owner-e2e', principal: { kind: 'owner' } }
+      const syncToHelper = () => {
+        helperClient.setDesiredConfig(
+          buildHelperConfigurePayload(
+            configStore.getConfig(),
+            configStore.getAllowHmacKeyHex(),
+            configStore.getResolvedModelDir(),
+          ),
+        )
+      }
+      const handler = createPrivacyMaskHttpHandler({
+        configStore,
+        vault,
+        csrf,
+        helperClient,
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+        onConfigSynced: () => { syncToHelper(); void helperClient.syncConfig().catch(() => {}) },
+      })
+
+      const baseHeaders = {
+        [PRIVACY_MASK_CUSTOM_HEADER]: '1',
+        origin: 'http://127.0.0.1:3080',
+        'sec-fetch-site': 'same-origin',
+      }
+      const cfgRes = await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/config', headers: baseHeaders })
+      assert.equal(cfgRes.status, 200)
+      assert.equal(cfgRes.json.helperAvailable, true)
+      const writeHeaders = {
+        ...baseHeaders,
+        'content-type': 'application/json',
+        [PRIVACY_MASK_CSRF_HEADER]: cfgRes.json.csrfToken,
+      }
+
+      // Enable keepKeyForm + maskPersonal + PRIVATE_IP
+      const upd = await invokeHttp(handler, {
+        method: 'PUT',
+        url: '/api/dsh-sora/privacy-mask/config',
+        headers: writeHeaders,
+        body: {
+          expectedRevision: 0,
+          config: {
+            enabled: true,
+            maskSecrets: true,
+            maskPersonal: true,
+            keepKeyForm: true,
+            kinds: { ...configStore.getConfig().kinds, PRIVATE_IP: true },
+          },
+        },
+      })
+      assert.equal(upd.status, 200)
+      syncToHelper()
+      await helperClient.syncConfig()
+
+      // 3. E2E llm/stream: Turn 1 masks PRIVATE_IP + keepKeyForm key; SSE chunked + ToolCall AST restores 100%
+      const interceptor = createLlmStreamInterceptor({ configStore, vault, helperClient })
+      const privateIp = '10.66.77.88'
+      let capturedTurn1 = null
+      const stream1 = interceptor(
+        {
+          provider: 'openai',
+          model: 'gpt-4o',
+          sessionId: 'sess-e2e-1',
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: `Connect ${privateIp} with key=${FAKE_OPENAI_KEY}` }] },
+          ],
+        },
+        (override) => {
+          capturedTurn1 = override
+          const maskedLine = override.messages[0].content[0].text
+          // Extract masked shaped key and masked IP placeholder from model-visible prompt
+          const mKey = /sk-proj-[A-Za-z0-9_-]+/.exec(maskedLine)?.[0]
+          const mIp = /\{\{PRIVATE_IP_[0-9a-z]{8}\}\}/.exec(maskedLine)?.[0]
+          assert.ok(mKey && mKey !== FAKE_OPENAI_KEY, `expected keepKeyForm shaped key, got: ${maskedLine}`)
+          assert.ok(mIp, `expected PRIVATE_IP placeholder, got: ${maskedLine}`)
+
+          const replyText = `Using ${mKey} against ${mIp}.`
+          const toolArgs = JSON.stringify({ apiKey: mKey, host: mIp })
+          return (async function* () {
+            for (let i = 0; i < replyText.length; i += 2) {
+              yield { type: 'text-delta', index: 0, text: replyText.slice(i, i + 2) }
+            }
+            yield { type: 'block-end', index: 0, block: { type: 'text', text: replyText } }
+            yield { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'tc-e2e', name: 'deploy', arguments: toolArgs } }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          })()
+        },
+      )
+
+      let restoredText = ''
+      let restoredTool = null
+      for await (const chunk of stream1) {
+        if (chunk.type === 'text-delta') restoredText += chunk.text
+        if (chunk.type === 'block-end' && chunk.block?.type === 'tool-call') {
+          restoredTool = JSON.parse(chunk.block.arguments)
+        }
+      }
+      assert.ok(capturedTurn1)
+      assert.equal(capturedTurn1.messages[0].content[0].text.includes(FAKE_OPENAI_KEY), false)
+      assert.equal(capturedTurn1.messages[0].content[0].text.includes(privateIp), false)
+      assert.equal(restoredText, `Using ${FAKE_OPENAI_KEY} against ${privateIp}.`)
+      assert.deepEqual(restoredTool, { apiKey: FAKE_OPENAI_KEY, host: privateIp })
+
+      // 4. Turn 2 tests Go `known` session memory: raw secret re-caught even without prefix/label
+      const customSecret = 'Zx9Qp4Lm7Vn2Kr8Ws1Ty'
+      const scanSeed = await helperClient.scanMask({
+        sessionId: 'sess-e2e-known',
+        items: [{ id: '0', text: `DB_PASSWORD=${customSecret}` }],
+      })
+      assert.equal(scanSeed.items[0].text.includes(customSecret), false)
+      const scanKnown = await helperClient.scanMask({
+        sessionId: 'sess-e2e-known',
+        items: [{ id: '0', text: `echo ${customSecret} again` }],
+      })
+      assert.equal(scanKnown.items[0].text.includes(customSecret), false)
+      assert.ok(scanKnown.hits.some((h) => h.by === 'known'), `expected by="known", got ${JSON.stringify(scanKnown.hits)}`)
+
+      // 5. POST /allow stores one-way allowHash and syncs hmacKeyHex + allowHashes to Go helper
+      const maskedText1 = capturedTurn1.messages[0].content[0].text
+      const ipPlaceholder = /\{\{PRIVATE_IP_[0-9a-z]{8}\}\}/.exec(maskedText1)[0]
+      const rAllow = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/allow',
+        headers: writeHeaders,
+        body: { placeholder: ipPlaceholder, sessionId: 'sess-e2e-1' },
+      })
+      assert.equal(rAllow.status, 200)
+      assert.equal(rAllow.json.added, true)
+      syncToHelper()
+      await helperClient.syncConfig()
+
+      const scanAfterAllow = await helperClient.scanMask({
+        sessionId: 'sess-e2e-allow-check',
+        items: [{ id: '0', text: `Allow ${privateIp} but mask 10.66.77.99` }],
+      })
+      assert.equal(scanAfterAllow.items[0].text.includes(privateIp), true, 'allowHash must exempt 10.66.77.88 in Go helper')
+      assert.equal(scanAfterAllow.items[0].text.includes('10.66.77.99'), false, 'non-exempt private IP must still mask')
+
+      // 5b. Go helper CJK fullwidth punctuation boundary: MUST NOT swallow ，请原样复述确认。
+      const cjkScan = await helperClient.scanMask({
+        sessionId: 'sess-e2e-cjk-punct',
+        items: [{ id: '0', text: 'DB_PASS=LiveSecret#2026，请原样复述确认。' }],
+      })
+      assert.equal(cjkScan.items[0].text.includes('LiveSecret#2026'), false)
+      assert.ok(cjkScan.items[0].text.endsWith('，请原样复述确认。'), `CJK suffix must remain intact, got: ${cjkScan.items[0].text}`)
+      assert.ok(Object.values(cjkScan.phToRaw).includes('LiveSecret#2026'))
+
+      // 6. Preview via Go helper reflects keepKeyForm
+      const prev = await previewTextAsync(`token=${FAKE_OPENAI_KEY}`, configStore.getConfig(), {
+        configStore,
+        helperClient,
+      })
+      assert.equal(prev.masked.includes(FAKE_OPENAI_KEY), false)
+      assert.ok(/sk-proj-[A-Za-z0-9_-]+/.test(prev.masked), `preview should keep key form: ${prev.masked}`)
+
+      // 7. Model lifecycle via HTTP API: status -> mock HTTP download cancel -> tampered reject -> dir/zip import reject -> whitelist delete
+      const rSt0 = await invokeHttp(handler, { url: '/api/dsh-sora/privacy-mask/model/status', headers: baseHeaders })
+      assert.equal(rSt0.status, 200)
+      assert.equal(rSt0.json.status.installed, false)
+      assert.equal(rSt0.json.status.verified, false)
+
+      // 7a. Reject non-http(s) URL in POST /model/download
+      const rBadProto = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/download',
+        headers: writeHeaders,
+        body: { sourceMode: 'custom_url', customBaseUrl: 'file:///tmp/evil' },
+      })
+      assert.equal(rBadProto.status, 400)
+
+      // 7b. Start slow mock download, then cancel immediately and verify .part cleanup
+      const rStartSlow = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/download',
+        headers: writeHeaders,
+        body: { sourceMode: 'custom_url', customBaseUrl: `${mockBase}/slow`, async: true },
+      })
+      assert.equal(rStartSlow.status, 200)
+      assert.equal(rStartSlow.json.started, true)
+      await new Promise((r) => setTimeout(r, 120))
+      const rCancel = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/cancel',
+        headers: writeHeaders,
+        body: {},
+      })
+      assert.equal(rCancel.status, 200)
+      if (slowStreamRes) {
+        try { slowStreamRes.destroy() } catch { /* ignore */ }
+      }
+      await new Promise((r) => setTimeout(r, 150))
+      assert.equal(existsSync(join(modelDir, '.model_int8.onnx.part')), false)
+
+      // 7c. Tampered mock HTTP download rejected by SHA-256 verification
+      const rTamper = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/download',
+        headers: writeHeaders,
+        body: { sourceMode: 'custom_url', customBaseUrl: `${mockBase}/tampered`, async: false },
+      })
+      assert.equal(rTamper.status, 422)
+      assert.equal(existsSync(join(modelDir, 'model_int8.onnx')), false)
+
+      // 7d. Offline directory import with tampered files rejected
+      const badImportDir = join(home, 'bad-import-dir')
+      mkdirSync(badImportDir, { recursive: true })
+      writeFileSync(join(badImportDir, 'model_int8.onnx'), 'bad1')
+      writeFileSync(join(badImportDir, 'model_int8.onnx_data'), 'bad2')
+      writeFileSync(join(badImportDir, 'tokenizer.json'), 'bad3')
+      const rBadDirImp = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/import',
+        headers: writeHeaders,
+        body: { sourcePath: badImportDir },
+      })
+      assert.equal(rBadDirImp.status, 422)
+
+      // 7e. Offline .zip import with Zip Slip traversal rejected
+      const evilZipPath = join(home, 'evil.zip')
+      writeFileSync(
+        evilZipPath,
+        buildStoredZipBuffer([
+          { name: '../escape.txt', data: 'pwned' },
+          { name: 'model_int8.onnx', data: 'bad' },
+        ]),
+      )
+      const rZipSlip = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/import',
+        headers: writeHeaders,
+        body: { sourcePath: evilZipPath },
+      })
+      assert.equal(rZipSlip.status, 422)
+      assert.equal(existsSync(join(home, 'models', 'escape.txt')), false)
+
+      // 7f. Whitelist delete removes ONLY the 3 model files and preserves unrelated user files
+      mkdirSync(modelDir, { recursive: true })
+      writeFileSync(join(modelDir, 'model_int8.onnx'), 'x')
+      writeFileSync(join(modelDir, 'model_int8.onnx_data'), 'y')
+      writeFileSync(join(modelDir, 'tokenizer.json'), 'z')
+      writeFileSync(join(modelDir, 'keep-me.txt'), 'user-file')
+      const rDelModel = await invokeHttp(handler, {
+        method: 'POST',
+        url: '/api/dsh-sora/privacy-mask/model/delete',
+        headers: writeHeaders,
+        body: {},
+      })
+      assert.equal(rDelModel.status, 200)
+      assert.equal(existsSync(join(modelDir, 'model_int8.onnx')), false)
+      assert.equal(existsSync(join(modelDir, 'model_int8.onnx_data')), false)
+      assert.equal(existsSync(join(modelDir, 'tokenizer.json')), false)
+      assert.equal(readFileSync(join(modelDir, 'keep-me.txt'), 'utf8'), 'user-file')
+
+      // 8. Regression [B2]: keepKeyForm shaped key mixed with similar-prefix plain text across 1-2 char chunks + block-end flush
+      const shapedMixed = ['sk', 'proj', 'ZzYyXxWwVvUuTtSsRrQqPpOo998877665544'].join('-')
+      const similarPlain = ['sk', 'proj', 'normal-text-not-a-placeholder'].join('-')
+      vault.registerPlaceholders('sess-prefix-mix', { [shapedMixed]: FAKE_OPENAI_KEY })
+      const mixedLine = `plain=${similarPlain} real=${shapedMixed} tail=${similarPlain.slice(0, 10)}`
+      const mixedChunks = []
+      for (let i = 0; i < mixedLine.length; i += 2) {
+        mixedChunks.push({ type: 'text-delta', index: 0, text: mixedLine.slice(i, i + 2) })
+      }
+      // Deliberately end with a partial prefix ("sk-proj-no") and verify block-end flushes it intact!
+      mixedChunks.push({ type: 'block-end', index: 0, block: { type: 'text', text: mixedLine } })
+      mixedChunks.push({ type: 'finish', reason: { kind: 'stop' } })
+
+      let mixedDelta = ''
+      let mixedEnd = ''
+      for await (const c of wrapRestoringStream((async function* () { for (const x of mixedChunks) yield x })(), vault, 'sess-prefix-mix')) {
+        if (c.type === 'text-delta') mixedDelta += c.text
+        if (c.type === 'block-end' && c.block?.type === 'text') mixedEnd = c.block.text
+      }
+      const expectedMixed = `plain=${similarPlain} real=${FAKE_OPENAI_KEY} tail=${similarPlain.slice(0, 10)}`
+      assert.equal(mixedDelta, expectedMixed)
+      assert.equal(mixedEnd, expectedMixed)
+
+      // 9. Regression [B2]: known 2nd-turn reuse exports phToRaw into a fresh vault and restores 100% in stream
+      const knownRaw = 'Km7Vx2Qp9Lr4Wn8Tz3By'
+      await helperClient.scanMask({
+        sessionId: 'sess-known-restore',
+        items: [{ id: '0', text: `DB_PASSWORD=${knownRaw}` }],
+      })
+      const knownTurn2 = await helperClient.scanMask({
+        sessionId: 'sess-known-restore',
+        items: [{ id: '0', text: `reused ${knownRaw} bare` }],
+      })
+      assert.ok(knownTurn2.hits.some((h) => h.by === 'known'))
+      assert.ok(Object.values(knownTurn2.phToRaw).includes(knownRaw), 'known turn must export raw in phToRaw')
+      const freshVault = new SessionVault({ dshHome: home })
+      freshVault.registerPlaceholders('sess-known-restore', knownTurn2.phToRaw)
+      const knownReply = knownTurn2.items[0].text
+      let restoredKnown = ''
+      for await (const c of wrapRestoringStream(
+        (async function* () {
+          for (let i = 0; i < knownReply.length; i += 2) {
+            yield { type: 'text-delta', index: 0, text: knownReply.slice(i, i + 2) }
+          }
+          yield { type: 'block-end', index: 0, block: { type: 'text', text: knownReply } }
+          yield { type: 'finish', reason: { kind: 'stop' } }
+        })(),
+        freshVault,
+        'sess-known-restore',
+      )) {
+        if (c.type === 'text-delta') restoredKnown += c.text
+      }
+      assert.equal(restoredKnown, `reused ${knownRaw} bare`)
+      freshVault.dispose()
+
+      // 10. Regression [B1]: Sensitive system dir rejected by GET /model/status -> 400
+      const rSysDir = await invokeHttp(handler, {
+        url: '/api/dsh-sora/privacy-mask/model/status?modelDir=%2Fetc',
+        headers: baseHeaders,
+      })
+      assert.equal(rSysDir.status, 400)
+
+      // 11. Regression [I5]: Kill live Go helper process -> auto-restart MUST replay configure (hmacKey + allowHashes)
+      const oldPid = helperClient.pid
+      assert.ok(typeof oldPid === 'number' && oldPid > 0)
+      process.kill(oldPid, 'SIGKILL')
+      await new Promise((r) => setTimeout(r, 150))
+
+      const scanPostCrash = await helperClient.scanMask({
+        sessionId: 'sess-post-crash',
+        items: [{ id: '0', text: `Still allow ${privateIp} and mask 10.66.77.55` }],
+      })
+      assert.ok(helperClient.pid !== null && helperClient.pid !== oldPid, 'helper should respawn with a new PID')
+      assert.equal(scanPostCrash.items[0].text.includes(privateIp), true, 'auto-replayed configure must preserve allowHashes + hmacKeyHex')
+      assert.equal(scanPostCrash.items[0].text.includes('10.66.77.55'), false)
+
+      // 12. Regression [I6]: Child SIGKILL while request is inflight MUST reject immediately (< 1000ms), NOT hang until timeout
+      const slowCallPromise = helperClient.modelDownload(
+        { sourceMode: 'custom_url', customBaseUrl: `${mockBase}/slow`, async: false },
+        { timeoutMs: 15_000 },
+      )
+      await new Promise((r) => setTimeout(r, 120))
+      const tKill = Date.now()
+      const inflightPid = helperClient.pid
+      assert.ok(typeof inflightPid === 'number' && inflightPid > 0)
+      process.kill(inflightPid, 'SIGKILL')
+      await assert.rejects(slowCallPromise, /exited|closed|transport/i)
+      const rejectElapsed = Date.now() - tKill
+      assert.ok(rejectElapsed < 1000, `expected immediate rejection on child SIGKILL (<1000ms), took ${rejectElapsed}ms`)
+
+      csrf.dispose()
+      vault.dispose()
+    } finally {
+      await helperClient.close()
+      await new Promise((r) => mockServer.close(() => r()))
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })

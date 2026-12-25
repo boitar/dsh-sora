@@ -46,6 +46,10 @@ FORBIDDEN_PRIVACY_NAMES = {
     ".env",
     "installation-id",
 }
+FORBIDDEN_BUNDLED_MODEL_NAMES = {
+    "model_int8.onnx",
+    "model_int8.onnx_data",
+}
 FORBIDDEN_PRIVACY_DIRS = {
     "sessions",
     "logs",
@@ -219,9 +223,18 @@ def audit_directory(
             file_count += 1
             total_bytes += st.st_size
 
-            # Privacy artifacts
+            # Privacy artifacts & forbidden bundled ML model weights
             if fname in FORBIDDEN_PRIVACY_NAMES or fname.startswith(".env."):
                 errors.append(f"[PRIVACY_FILE] Forbidden sensitive file in package: {rel}")
+            fname_lower = fname.lower()
+            if (
+                fname_lower in FORBIDDEN_BUNDLED_MODEL_NAMES
+                or fname_lower.endswith(".onnx")
+                or fname_lower.endswith(".onnx_data")
+            ):
+                errors.append(
+                    f"[BUNDLED_MODEL_WEIGHT] Forbidden ONNX model weight bundled in release package: {rel}"
+                )
 
             # Required open-source compliance files
             if fname == "LICENSE" and "node_modules" not in Path(rel).parts:

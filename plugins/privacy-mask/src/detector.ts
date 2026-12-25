@@ -24,7 +24,7 @@ import {
   type PrivacyMaskConfig,
 } from './config.ts'
 
-export type DetectionSource = 'secret' | 'personal' | 'env' | 'word' | 'rule'
+export type DetectionSource = 'secret' | 'personal' | 'env' | 'word' | 'rule' | 'yours' | 'model' | 'known'
 
 export interface DetectionMatch {
   readonly start: number
@@ -82,10 +82,10 @@ const API_KEY_RE = new RegExp(`(?<![A-Za-z0-9_-])(${API_KEY_PREFIXES.join('|')})
 const JWT_RE = /(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])/g
 const BEARER_RE = /\bBearer\s+([A-Za-z0-9._~+/=-]{16,})/gi
 const URL_CRED_RE = /\b(?:https?|postgres(?:ql)?|mysql|redis|rediss|mongodb(?:\+srv)?|amqp|amqps|ftp|sftp):\/\/([^/\s:@]{1,64}:[^/\s@]{3,128})@/gi
-const QUERY_TOKEN_RE = /([?&](?:access_token|token|api_key|apikey|auth_token|id_token|refresh_token|client_secret|sig|signature)=)([^&#\s]{8,256})/gi
+const QUERY_TOKEN_RE = /([?&](?:access_token|token|api_key|apikey|auth_token|id_token|refresh_token|client_secret|sig|signature)=)([^&#\s\u3000-\u303F\uFF00-\uFFEF\u2018-\u201F\u4E00-\u9FFF]{8,256})/gi
 
-const SECRET_FIELD_RE = /\b(?:client_secret|app_secret|signing_secret|webhook_secret|secret_key|aws_secret_access_key|private_token|access_secret)\s*[:=]\s*(['"]?)([^\s'",;}{)\]]{6,256})\1/gi
-const PASSWORD_FIELD_RE = /(?:(?<![A-Za-z0-9_])(?:password|passwd|pwd|db_pass|db_password|smtp_pass|redis_pass)|密码)\s*[:=：]\s*(['"]?)([^\s'",;}{)\]]{4,256})\1/gi
+const SECRET_FIELD_RE = /\b(?:client_secret|app_secret|signing_secret|webhook_secret|secret_key|aws_secret_access_key|private_token|access_secret)\s*[:=]\s*(['"]?)([^\s'",;}{)\]\u3000-\u303F\uFF00-\uFFEF\u2018-\u201F\u4E00-\u9FFF]{6,256})\1/gi
+const PASSWORD_FIELD_RE = /(?:(?<![A-Za-z0-9_])(?:password|passwd|pwd|db_pass|db_password|smtp_pass|redis_pass)|密码)\s*[:=：]\s*(['"]?)([^\s'",;}{)\]\u3000-\u303F\uFF00-\uFFEF\u2018-\u201F\u4E00-\u9FFF]{4,256})\1/gi
 
 const DUMMY_SECRET_VALUES = new Set<string>([
   'password',

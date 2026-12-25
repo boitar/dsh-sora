@@ -51,9 +51,12 @@ export function createPrivacyAuditPaneTitle(deps: AuditPaneDeps): () => unknown 
     React.useEffect(() => deps.subscribeLocale(() => setLocale(deps.readLocale())), [])
     return React.createElement(
       'span',
-      { style: { display: 'inline-flex', alignItems: 'center', gap: '5px' } },
+      {
+        title: t(locale, 'audit.tabTitle'),
+        style: { display: 'inline-flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap', flexShrink: 0 },
+      },
       AuditIcon(React, 14),
-      React.createElement('span', null, t(locale, 'audit.tabTitle')),
+      React.createElement('span', null, t(locale, 'audit.tabShortTitle')),
     )
   }
 }
@@ -186,6 +189,10 @@ export function createPrivacyAuditPane(deps: AuditPaneDeps): () => unknown {
           h('span', { className: 'dsh-pm-notice' }, `${selectedDetail.provider} / ${selectedDetail.model}`),
         ),
 
+        selectedDetail.rulesOnly
+          ? h('div', { className: 'dsh-pm-rules-only-badge', 'data-pm-rules-only': 'true' }, tr('audit.rulesOnlyNotice'))
+          : null,
+
         !selectedDetail.inMemory
           ? h('div', { className: 'dsh-pm-notice', 'data-pm-evicted-notice': 'true' }, tr('audit.evictedNotice'))
           : h(
@@ -257,6 +264,7 @@ export function createPrivacyAuditPane(deps: AuditPaneDeps): () => unknown {
                 { className: 'dsh-pm-hit-top' },
                 h('span', { className: `dsh-pm-tok dsh-pm-tok-${hit.action}` }, hit.placeholder),
                 h('span', { className: 'dsh-pm-notice' }, kindLabel(locale, hit.kind)),
+                h('span', { className: 'dsh-pm-badge-ext', style: { marginLeft: 0 } }, tr(`sandbox.source.${hit.by}` as PrivacyMaskLocaleKey)),
                 h('code', { style: { fontSize: '11px' } }, hit.headPreview),
               ),
               h(
@@ -456,6 +464,7 @@ export function createPrivacyAuditPane(deps: AuditPaneDeps): () => unknown {
                     { className: 'dsh-pm-hit-top' },
                     h('span', { className: `dsh-pm-tok dsh-pm-tok-${val.action}` }, val.placeholder),
                     h('span', { className: 'dsh-pm-notice' }, kindLabel(locale, val.kind)),
+                    h('span', { className: 'dsh-pm-badge-ext', style: { marginLeft: 0 } }, tr(`sandbox.source.${val.by}` as PrivacyMaskLocaleKey)),
                   ),
                   h(
                     'div',

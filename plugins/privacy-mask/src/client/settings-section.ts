@@ -24,9 +24,12 @@ import {
   CORE_PERSONAL_EXTRA,
   CORE_PERSONAL_PRIMARY,
   ENGINEERING_ENV_KINDS,
+  LOCAL_MODEL_SCORE_OPTIONS,
   renderHighlightedTokens,
+  type ClientLocalModelStatus,
   type ClientPrivacyMaskConfig,
   type CustomRuleMode,
+  type LocalModelSourceMode,
   type MaskAction,
   type PreviewPayload,
   type PrivacyMaskSyncHub,
@@ -36,10 +39,14 @@ import {
   AuditIcon,
   CloseIcon,
   CopyIcon,
+  CpuIcon,
+  DownloadIcon,
   EyeIcon,
   EyeOffIcon,
   FlaskIcon,
+  FolderIcon,
   ShieldCheckIcon,
+  TrashIcon,
   UploadIcon,
 } from './icons.ts'
 import { kindLabel, t, type PrivacyMaskLocaleKey, type SupportedLocale } from './locales.ts'
@@ -67,6 +74,17 @@ function buildPortableExportJson(cfg: ClientPrivacyMaskConfig): string {
       enabled: cfg.enabled,
       maskSecrets: cfg.maskSecrets,
       maskPersonal: cfg.maskPersonal,
+      keepKeyForm: Boolean(cfg.keepKeyForm),
+      localModel: cfg.localModel
+        ? {
+            enabled: Boolean(cfg.localModel.enabled),
+            modelDir: cfg.localModel.modelDir ?? '',
+            sourceMode: cfg.localModel.sourceMode ?? 'huggingface',
+            customBaseUrl: cfg.localModel.customBaseUrl ?? '',
+            minScore: cfg.localModel.minScore ?? 0.8,
+            timeoutMs: cfg.localModel.timeoutMs ?? 2500,
+          }
+        : undefined,
       kinds: { ...cfg.kinds },
       words: [...cfg.words],
       wordsAnyCase: cfg.wordsAnyCase,
@@ -80,6 +98,11 @@ function buildPortableExportJson(cfg: ClientPrivacyMaskConfig): string {
     null,
     2,
   )
+}
+
+function formatMegabytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0.0'
+  return (bytes / (1024 * 1024)).toFixed(1)
 }
 
 export function createPrivacyMaskSectionIcon(getReact: () => ReactHooksLike): () => unknown {
@@ -133,6 +156,25 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
     const [sandboxPreview, setSandboxPreview] = React.useState<PreviewPayload | null>(null)
     const [sandboxError, setSandboxError] = React.useState<string>('')
 
+    // Local Recognition Model (AstrLink Guard) state
+    const [resolvedModelDir, setResolvedModelDir] = React.useState<string>(
+      () => deps.hub.getConfigSnapshot()?.resolvedModelDir ?? '',
+    )
+    const [modelDirDraft, setModelDirDraft] = React.useState<string>(
+      () => deps.hub.getConfigSnapshot()?.config.localModel?.modelDir ?? '',
+    )
+    const [customUrlDraft, setCustomUrlDraft] = React.useState<string>(
+      () => deps.hub.getConfigSnapshot()?.config.localModel?.customBaseUrl ?? '',
+    )
+    const [modelStatus, setModelStatus] = React.useState<ClientLocalModelStatus | null>(null)
+    const [modelLoading, setModelLoading] = React.useState<boolean>(false)
+    const [modelUnavailable, setModelUnavailable] = React.useState<boolean>(false)
+    const [modelBusy, setModelBusy] = React.useState<boolean>(false)
+    const [modelError, setModelError] = React.useState<string>('')
+    const [modelNotice, setModelNotice] = React.useState<string>('')
+    const [importPathDraft, setImportPathDraft] = React.useState<string>('')
+    const [confirmDeleteModel, setConfirmDeleteModel] = React.useState<boolean>(false)
+
     const sandboxRef = React.useRef<HTMLElement | null>(null)
     const mountedRef = React.useRef<boolean>(true)
     const tr = (key: PrivacyMaskLocaleKey, params?: Readonly<Record<string, string | number>>): string =>
@@ -151,6 +193,25 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
       setConfig(res.data.config)
       setFingerprint(res.data.fingerprint)
       setProviders(res.data.providers)
+      setResolvedModelDir(res.data.resolvedModelDir)
+      setModelDirDraft(res.data.config.localModel?.modelDir ?? '')
+      setCustomUrlDraft(res.data.config.localModel?.customBaseUrl ?? '')
+    }, [])
+
+    const refreshModelStatus = React.useCallback(async (dirOverride?: string) => {
+      setModelLoading(true)
+      const res = await deps.hub.getModelStatus(dirOverride)
+      if (!mountedRef.current) return
+      setModelLoading(false)
+      if (!res.ok) {
+        setModelUnavailable(Boolean(res.unavailable))
+        if (!res.unavailable) setModelError(res.error)
+        return
+      }
+      setModelUnavailable(false)
+      setModelStatus(res.status)
+      if (res.status.modelDir) setResolvedModelDir(res.status.modelDir)
+      if (res.status.error) setModelError(res.status.error)
     }, [])
 
     React.useEffect(() => {
@@ -167,6 +228,7 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
             setConfig(snap.config)
             setFingerprint(snap.fingerprint)
             setProviders(snap.providers)
+            setResolvedModelDir(snap.resolvedModelDir)
           }
         }
       })
@@ -176,6 +238,41 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
         unsubHub()
       }
     }, [refresh])
+
+    // Auto-query /model/status when localModel is enabled (or directory changes)
+    const localModelEnabled = Boolean(config?.localModel?.enabled)
+    const localModelDir = config?.localModel?.modelDir ?? ''
+    React.useEffect(() => {
+      if (!localModelEnabled) {
+        setConfirmDeleteModel(false)
+        return
+      }
+      void refreshModelStatus(localModelDir || undefined)
+    }, [localModelEnabled, localModelDir, refreshModelStatus])
+
+    // Poll /model/status every 1s ONLY while downloading; stop immediately when idle
+    const isModelDownloading = Boolean(modelStatus?.downloading)
+    React.useEffect(() => {
+      if (!localModelEnabled || !isModelDownloading) return
+      const timer = setInterval(() => {
+        void deps.hub.getModelStatus(localModelDir || undefined).then((res) => {
+          if (!mountedRef.current) return
+          if (!res.ok) return
+          setModelStatus(res.status)
+          if (!res.status.downloading) {
+            if (res.status.installed && res.status.verified) {
+              setModelError('')
+              setModelNotice(tr('model.downloadDone'))
+            } else if (res.status.error) {
+              setModelError(res.status.error)
+            }
+          }
+        })
+      }, 1000)
+      return () => {
+        clearInterval(timer)
+      }
+    }, [localModelEnabled, isModelDownloading, localModelDir])
 
     const commitUpdate = async (
       patch: Partial<ClientPrivacyMaskConfig>,
@@ -205,8 +302,160 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
       }
       setConfig(res.data.config)
       setFingerprint(res.data.fingerprint)
+      setResolvedModelDir(res.data.resolvedModelDir)
       setNoticeMsg(tr('section.saved'))
       return true
+    }
+
+    const handlePickModelDir = async (): Promise<void> => {
+      if (!config) return
+      setModelError('')
+      setModelNotice('')
+      const res = await deps.hub.pickDesktopDirectory(tr('model.dirPickTitle'))
+      if (!mountedRef.current) return
+      if (!res.supported) {
+        setModelNotice(tr('model.pickerUnsupported'))
+        return
+      }
+      if (res.error) {
+        setModelError(res.error)
+        return
+      }
+      if (res.canceled || !res.path) return
+      setModelDirDraft(res.path)
+      const saved = await commitUpdate({
+        localModel: { ...config.localModel, modelDir: res.path },
+      })
+      if (saved && mountedRef.current && config.localModel.enabled) {
+        void refreshModelStatus(res.path)
+      }
+    }
+
+    const handleSaveModelDir = async (): Promise<void> => {
+      if (!config) return
+      const trimmed = modelDirDraft.trim()
+      const saved = await commitUpdate({
+        localModel: { ...config.localModel, modelDir: trimmed },
+      })
+      if (saved && mountedRef.current && config.localModel.enabled) {
+        void refreshModelStatus(trimmed || undefined)
+      }
+    }
+
+    const handleStartDownload = async (): Promise<void> => {
+      if (!config) return
+      setModelError('')
+      setModelNotice('')
+      setModelBusy(true)
+      const srcMode: LocalModelSourceMode = config.localModel.sourceMode
+      const customUrl = customUrlDraft.trim()
+      if (srcMode === 'custom_url' && customUrl !== config.localModel.customBaseUrl) {
+        const saved = await commitUpdate({
+          localModel: { ...config.localModel, customBaseUrl: customUrl },
+        })
+        if (!saved) {
+          if (mountedRef.current) setModelBusy(false)
+          return
+        }
+      }
+      const res = await deps.hub.startModelDownload({
+        sourceMode: srcMode,
+        customBaseUrl: srcMode === 'custom_url' ? customUrl : '',
+        modelDir: config.localModel.modelDir || undefined,
+      })
+      if (!mountedRef.current) return
+      setModelBusy(false)
+      if (!res.ok) {
+        setModelError(res.error)
+        return
+      }
+      setModelStatus(res.status)
+    }
+
+    const handleCancelDownload = async (): Promise<void> => {
+      setModelError('')
+      const res = await deps.hub.cancelModelDownload()
+      if (!mountedRef.current) return
+      if (!res.ok) {
+        setModelError(res.error)
+        return
+      }
+      setModelStatus(res.status)
+    }
+
+    const runImportFromPath = async (sourcePath: string): Promise<void> => {
+      if (!config || !sourcePath.trim()) return
+      setModelError('')
+      setModelNotice('')
+      setModelBusy(true)
+      const res = await deps.hub.importModel({
+        sourcePath: sourcePath.trim(),
+        modelDir: config.localModel.modelDir || undefined,
+      })
+      if (!mountedRef.current) return
+      setModelBusy(false)
+      if (!res.ok) {
+        setModelError(res.error)
+        return
+      }
+      setModelStatus(res.status)
+      setImportPathDraft('')
+      setModelNotice(tr('model.importDone'))
+    }
+
+    const handleImportDir = async (): Promise<void> => {
+      setModelError('')
+      setModelNotice('')
+      const res = await deps.hub.pickDesktopDirectory(tr('model.importDirTitle'))
+      if (!mountedRef.current) return
+      if (!res.supported) {
+        setModelNotice(tr('model.pickerUnsupported'))
+        return
+      }
+      if (res.error) {
+        setModelError(res.error)
+        return
+      }
+      if (res.canceled || !res.path) return
+      await runImportFromPath(res.path)
+    }
+
+    const handleImportZip = async (): Promise<void> => {
+      setModelError('')
+      setModelNotice('')
+      const res = await deps.hub.pickDesktopModelZip()
+      if (!mountedRef.current) return
+      if (!res.supported) {
+        setModelNotice(tr('model.pickerUnsupported'))
+        return
+      }
+      if (res.error) {
+        setModelError(res.error)
+        return
+      }
+      if (res.canceled || !res.path) return
+      await runImportFromPath(res.path)
+    }
+
+    const handleDeleteModel = async (): Promise<void> => {
+      if (!config) return
+      if (!confirmDeleteModel) {
+        setConfirmDeleteModel(true)
+        return
+      }
+      setConfirmDeleteModel(false)
+      setModelError('')
+      setModelNotice('')
+      setModelBusy(true)
+      const res = await deps.hub.deleteModel(config.localModel.modelDir || undefined)
+      if (!mountedRef.current) return
+      setModelBusy(false)
+      if (!res.ok) {
+        setModelError(res.error)
+        return
+      }
+      setModelStatus(res.status)
+      setModelNotice(tr('model.deletedNotice'))
     }
 
     // 250ms debounced Try-It preview
@@ -488,6 +737,24 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
             'data-pm-secrets-toggle',
           ),
         ),
+        config.maskSecrets
+          ? h(
+              'div',
+              { className: 'dsh-pm-subrow', 'data-pm-keep-key-form-row': 'true' },
+              h(
+                'div',
+                { className: 'dsh-pm-row-text' },
+                h('div', { className: 'dsh-pm-card-title' }, tr('content.keepKeyFormTitle')),
+                h('div', { className: 'dsh-pm-card-desc' }, tr('content.keepKeyFormDesc')),
+              ),
+              renderSwitch(
+                Boolean(config.keepKeyForm),
+                tr('content.keepKeyFormTitle'),
+                () => { void commitUpdate({ keepKeyForm: !config.keepKeyForm }) },
+                'data-pm-keep-key-form-toggle',
+              ),
+            )
+          : null,
         h(
           'div',
           { className: 'dsh-pm-row' },
@@ -579,6 +846,350 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
             ),
           ),
         ),
+      ),
+
+      // Card 2.5: Local Recognition Model (AstrLink Guard · Optional, default off)
+      h(
+        'div',
+        { className: 'dsh-pm-card', 'data-pm-local-model-card': 'true' },
+        h(
+          'div',
+          { className: 'dsh-pm-card-head' },
+          h(
+            'div',
+            { className: 'dsh-pm-row-text' },
+            h(
+              'div',
+              { className: 'dsh-pm-card-title', style: { display: 'inline-flex', alignItems: 'center', gap: '6px' } },
+              CpuIcon(React, 15),
+              h('span', null, tr('model.heading')),
+            ),
+            h('div', { className: 'dsh-pm-card-desc' }, tr('model.desc')),
+          ),
+          renderSwitch(
+            Boolean(config.localModel?.enabled),
+            tr('model.heading'),
+            () => {
+              void commitUpdate({
+                localModel: { ...config.localModel, enabled: !config.localModel.enabled },
+              })
+            },
+            'data-pm-local-model-toggle',
+          ),
+        ),
+
+        // Model storage directory row (editable + native folder picker)
+        h(
+          'div',
+          { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+          h('div', { className: 'dsh-pm-pop-label' }, tr('model.dirLabel')),
+          h(
+            'div',
+            { className: 'dsh-pm-inline-form' },
+            h('input', {
+              type: 'text',
+              className: 'dsh-pm-input',
+              style: { flex: '1', minWidth: '220px' },
+              value: modelDirDraft,
+              placeholder: resolvedModelDir || tr('model.dirPlaceholder'),
+              'data-pm-model-dir-input': 'true',
+              onChange: (e: { target: { value: string } }) => setModelDirDraft(e.target.value),
+            }),
+            modelDirDraft.trim() !== (config.localModel?.modelDir ?? '').trim()
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-pm-btn dsh-pm-btn-primary dsh-pm-btn-sm',
+                    disabled: saving,
+                    'data-pm-model-dir-save': 'true',
+                    onClick: () => { void handleSaveModelDir() },
+                  },
+                  tr('model.dirSave'),
+                )
+              : null,
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-pm-btn dsh-pm-btn-sm',
+                disabled: saving,
+                'data-pm-model-pick-dir': 'true',
+                onClick: () => { void handlePickModelDir() },
+              },
+              FolderIcon(React, 13),
+              tr('model.dirPick'),
+            ),
+          ),
+        ),
+
+        modelError ? h('div', { className: 'dsh-pm-error', 'data-pm-model-error': 'true' }, modelError) : null,
+        modelNotice ? h('div', { className: 'dsh-pm-notice', 'data-pm-model-notice': 'true' }, modelNotice) : null,
+
+        config.localModel?.enabled
+          ? modelUnavailable
+            ? h('div', { className: 'dsh-pm-notice' }, tr('model.statusHelperUnavailable'))
+            : modelLoading && !modelStatus
+              ? h('div', { className: 'dsh-pm-notice' }, tr('model.statusLoading'))
+              : modelStatus && modelStatus.installed && modelStatus.verified
+                ? h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '10px' }, 'data-pm-model-ready': 'true' },
+                    h(
+                      'div',
+                      { className: 'dsh-pm-model-ready' },
+                      h(
+                        'span',
+                        { style: { fontSize: '12px', fontWeight: 600 } },
+                        tr('model.statusReady', {
+                          size: formatMegabytes(modelStatus.totalBytes || modelStatus.expectedBytes),
+                        }),
+                      ),
+                      h(
+                        'div',
+                        { className: 'dsh-pm-toolbar' },
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'dsh-pm-btn dsh-pm-btn-sm dsh-pm-btn-danger',
+                            disabled: modelBusy,
+                            'data-pm-model-delete': 'true',
+                            onClick: () => { void handleDeleteModel() },
+                          },
+                          TrashIcon(React, 12),
+                          confirmDeleteModel ? tr('model.deleteConfirm') : tr('model.deleteBtn'),
+                        ),
+                        confirmDeleteModel
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'dsh-pm-btn dsh-pm-btn-sm',
+                                onClick: () => setConfirmDeleteModel(false),
+                              },
+                              tr('model.deleteCancel'),
+                            )
+                          : null,
+                      ),
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsh-pm-row' },
+                      h(
+                        'div',
+                        { className: 'dsh-pm-row-text' },
+                        h('div', { className: 'dsh-pm-card-title' }, tr('model.minScoreLabel')),
+                        h('div', { className: 'dsh-pm-card-desc' }, tr('model.minScoreDesc')),
+                      ),
+                      h(
+                        'select',
+                        {
+                          className: 'dsh-pm-select',
+                          value: String(config.localModel.minScore),
+                          disabled: saving,
+                          'data-pm-model-min-score': 'true',
+                          onChange: (e: { target: { value: string } }) => {
+                            const nextScore = Number(e.target.value)
+                            if (!Number.isFinite(nextScore)) return
+                            void commitUpdate({
+                              localModel: { ...config.localModel, minScore: nextScore },
+                            })
+                          },
+                        },
+                        ...LOCAL_MODEL_SCORE_OPTIONS.map((score) =>
+                          h('option', { key: String(score), value: String(score) }, String(score)),
+                        ),
+                      ),
+                    ),
+                  )
+                : h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: '10px' }, 'data-pm-model-missing': 'true' },
+                    h('div', { className: 'dsh-pm-notice' }, tr('model.statusMissing')),
+                    h(
+                      'div',
+                      { className: 'dsh-pm-model-grid' },
+                      // Path 1: Online download
+                      h(
+                        'div',
+                        { className: 'dsh-pm-model-card' },
+                        h('div', { className: 'dsh-pm-card-title' }, tr('model.onlineHeading')),
+                        h(
+                          'div',
+                          { className: 'dsh-pm-seg' },
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dsh-pm-seg-btn',
+                              'data-active': config.localModel.sourceMode === 'huggingface' ? 'true' : 'false',
+                              disabled: Boolean(modelStatus?.downloading),
+                              onClick: () => {
+                                void commitUpdate({
+                                  localModel: { ...config.localModel, sourceMode: 'huggingface' },
+                                })
+                              },
+                            },
+                            tr('model.sourceHf'),
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dsh-pm-seg-btn',
+                              'data-active': config.localModel.sourceMode === 'custom_url' ? 'true' : 'false',
+                              disabled: Boolean(modelStatus?.downloading),
+                              onClick: () => {
+                                void commitUpdate({
+                                  localModel: { ...config.localModel, sourceMode: 'custom_url' },
+                                })
+                              },
+                            },
+                            tr('model.sourceCustom'),
+                          ),
+                        ),
+                        config.localModel.sourceMode === 'custom_url'
+                          ? h('input', {
+                              type: 'url',
+                              className: 'dsh-pm-input',
+                              value: customUrlDraft,
+                              placeholder: tr('model.customUrlPlaceholder'),
+                              disabled: Boolean(modelStatus?.downloading),
+                              'data-pm-model-custom-url': 'true',
+                              onChange: (e: { target: { value: string } }) => setCustomUrlDraft(e.target.value),
+                            })
+                          : null,
+                        modelStatus?.downloading
+                          ? h(
+                              'div',
+                              { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                              h(
+                                'div',
+                                { className: 'dsh-pm-notice' },
+                                tr('model.downloading', {
+                                  file: modelStatus.progress.currentFile || 'model',
+                                  done: formatMegabytes(modelStatus.progress.doneBytes),
+                                  total: formatMegabytes(modelStatus.progress.totalBytes || modelStatus.expectedBytes),
+                                }),
+                              ),
+                              h(
+                                'div',
+                                { className: 'dsh-pm-progress-track' },
+                                h('div', {
+                                  className: 'dsh-pm-progress-fill',
+                                  style: {
+                                    width: `${Math.min(
+                                      100,
+                                      Math.max(
+                                        0,
+                                        Math.round(
+                                          ((modelStatus.progress.doneBytes || 0) /
+                                            Math.max(1, modelStatus.progress.totalBytes || modelStatus.expectedBytes || 1)) *
+                                            100,
+                                        ),
+                                      ),
+                                    )}%`,
+                                  },
+                                }),
+                              ),
+                              h(
+                                'div',
+                                { className: 'dsh-pm-toolbar' },
+                                h(
+                                  'button',
+                                  {
+                                    type: 'button',
+                                    className: 'dsh-pm-btn dsh-pm-btn-sm dsh-pm-btn-danger',
+                                    'data-pm-model-cancel': 'true',
+                                    onClick: () => { void handleCancelDownload() },
+                                  },
+                                  tr('model.downloadCancel'),
+                                ),
+                              ),
+                            )
+                          : h(
+                              'div',
+                              { className: 'dsh-pm-toolbar' },
+                              h(
+                                'button',
+                                {
+                                  type: 'button',
+                                  className: 'dsh-pm-btn dsh-pm-btn-primary dsh-pm-btn-sm',
+                                  disabled:
+                                    modelBusy ||
+                                    (config.localModel.sourceMode === 'custom_url' && !customUrlDraft.trim()),
+                                  'data-pm-model-download': 'true',
+                                  onClick: () => { void handleStartDownload() },
+                                },
+                                DownloadIcon(React, 13),
+                                tr('model.downloadStart'),
+                              ),
+                            ),
+                      ),
+
+                      // Path 2: Offline import (folder or .zip)
+                      h(
+                        'div',
+                        { className: 'dsh-pm-model-card' },
+                        h('div', { className: 'dsh-pm-card-title' }, tr('model.offlineHeading')),
+                        h('div', { className: 'dsh-pm-card-desc' }, tr('model.offlineHint')),
+                        h(
+                          'div',
+                          { className: 'dsh-pm-toolbar' },
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dsh-pm-btn dsh-pm-btn-sm',
+                              disabled: modelBusy || Boolean(modelStatus?.downloading),
+                              'data-pm-model-import-dir': 'true',
+                              onClick: () => { void handleImportDir() },
+                            },
+                            FolderIcon(React, 13),
+                            tr('model.importDirBtn'),
+                          ),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dsh-pm-btn dsh-pm-btn-sm',
+                              disabled: modelBusy || Boolean(modelStatus?.downloading),
+                              'data-pm-model-import-zip': 'true',
+                              onClick: () => { void handleImportZip() },
+                            },
+                            UploadIcon(React, 13),
+                            tr('model.importZipBtn'),
+                          ),
+                        ),
+                        h(
+                          'div',
+                          { className: 'dsh-pm-inline-form' },
+                          h('input', {
+                            type: 'text',
+                            className: 'dsh-pm-input',
+                            style: { flex: '1', minWidth: '140px' },
+                            value: importPathDraft,
+                            placeholder: tr('model.importPathPlaceholder'),
+                            disabled: modelBusy || Boolean(modelStatus?.downloading),
+                            'data-pm-model-import-path': 'true',
+                            onChange: (e: { target: { value: string } }) => setImportPathDraft(e.target.value),
+                          }),
+                          h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dsh-pm-btn dsh-pm-btn-sm',
+                              disabled: modelBusy || !importPathDraft.trim() || Boolean(modelStatus?.downloading),
+                              onClick: () => { void runImportFromPath(importPathDraft) },
+                            },
+                            modelBusy ? tr('model.importing') : tr('model.importPathBtn'),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+          : null,
       ),
 
       // Card 3: Custom sensitive words (veiled by default via -webkit-text-security: disc)
@@ -1049,6 +1660,9 @@ export function createPrivacyMaskSettingsSection(deps: SettingsSectionDeps): () 
               { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
               sandboxPreview.blocked
                 ? h('div', { className: 'dsh-pm-error' }, tr('sandbox.blockedBanner'))
+                : null,
+              config.localModel?.enabled && sandboxPreview.rulesOnly
+                ? h('div', { className: 'dsh-pm-rules-only-badge' }, tr('sandbox.rulesOnlyNotice'))
                 : null,
               h('div', { className: 'dsh-pm-pop-label' }, tr('sandbox.modelView')),
               h(

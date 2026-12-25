@@ -269,6 +269,12 @@ func (s *Server) applyConfigure(p ConfigurePayload) error {
 		s.cfgMu.Unlock()
 		return err
 	}
+	if strings.TrimSpace(next.localModel.ModelDir) != "" {
+		if _, dirErr := s.models.CleanTargetDir(next.localModel.ModelDir); dirErr != nil {
+			s.cfgMu.Unlock()
+			return dirErr
+		}
+	}
 	prevLM := s.cfg.localModel
 	s.cfg = next
 	s.cfgMu.Unlock()
@@ -499,6 +505,9 @@ func (s *Server) Handle(ctx context.Context, req Request) Response {
 		if dir == "" {
 			dir = s.snapshotConfig().localModel.ModelDir
 		}
+		if _, err := s.models.CleanTargetDir(dir); err != nil {
+			return errorResponse(req.ID, err)
+		}
 		return Response{ID: req.ID, OK: true, Data: s.models.Status(dir)}
 
 	case "model_download":
@@ -512,6 +521,9 @@ func (s *Server) Handle(ctx context.Context, req Request) Response {
 		dir := p.ModelDir
 		if dir == "" {
 			dir = cfg.localModel.ModelDir
+		}
+		if _, err := s.models.CleanTargetDir(dir); err != nil {
+			return errorResponse(req.ID, err)
 		}
 		srcMode := p.SourceMode
 		if srcMode == "" {

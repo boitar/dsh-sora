@@ -661,6 +661,15 @@ func (s *Session) MaskTexts(texts []string, o Options) ([]string, []SessionHit, 
 		o.Seen = func(h Hit) {
 			isShape := !strings.HasPrefix(h.Placeholder, "{{")
 			hits = append(hits, SessionHit{Hit: h, ItemIndex: i, Shape: isShape})
+			// Ensure every placeholder seen in this turn (new, keepKeyForm shape, stand-in,
+			// or ByKnown historical reuse) is always exported in phToRaw for StreamRestorer.
+			if raw, ok := s.Value(h.Placeholder); ok && raw != "" {
+				added[h.Placeholder] = raw
+			} else if _, bare := splitName(h.Placeholder); bare != "" && bare != h.Placeholder {
+				if raw, ok := s.Value(bare); ok && raw != "" {
+					added[bare] = raw
+				}
+			}
 			if prevSeen != nil {
 				prevSeen(h)
 			}
@@ -668,6 +677,40 @@ func (s *Session) MaskTexts(texts []string, o Options) ([]string, []SessionHit, 
 		masked, _ := mask(text, o, put, false)
 		out[i] = masked
 	}
+
+	// Also export any existing session placeholder (brace tag or shaped stand-in)
+	// that appears verbatim in the masked texts (e.g. echoed across turns) so
+	// Node's StreamRestorer is guaranteed 100% synchronized even after vault churn.
+	s.mu.RLock()
+	for _, text := range out {
+		if text == "" || len(s.values) == 0 {
+			continue
+		}
+		if strings.Contains(text, "{{") {
+			for p, raw := range s.values {
+				if strings.HasPrefix(p, "{{") && strings.Contains(text, p) {
+					added[p] = raw
+				}
+			}
+		}
+		if len(s.shapes) > 0 {
+			for _, sp := range s.exactShapes.in(text, false) {
+				if raw, ok := s.values[sp.f]; ok {
+					added[sp.f] = raw
+				}
+			}
+			if s.foldShapes.all != nil {
+				low := lowerASCII(text)
+				for _, sp := range s.foldShapes.in(low, false) {
+					if raw, ok := s.values[sp.f]; ok {
+						added[sp.f] = raw
+					}
+				}
+			}
+		}
+	}
+	s.mu.RUnlock()
+
 	return out, hits, added
 }
 

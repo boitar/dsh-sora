@@ -13,10 +13,64 @@ export const CUSTOM_HEADER = 'X-DSH-Sora-Privacy-Mask'
 export const CSRF_HEADER = 'X-DSH-Sora-Privacy-Mask-CSRF'
 export const CURRENT_ONBOARD_VERSION = 'v1'
 
+const BRIDGE_CONFIG_PATH = '/__dsh_sora/api/bridge-config'
+const BRIDGE_PICK_DIR_PATH = '/__dsh_sora/api/pick-directory'
+const BRIDGE_PICK_FILE_PATH = '/__dsh_sora/api/pick-file'
+const BRIDGE_HEADER = 'X-DSH-Sora-Bridge'
+const BRIDGE_CSRF_HEADER = 'X-DSH-Sora-CSRF'
+const BRIDGE_PURPOSE_MODEL_ZIP = 'model-zip'
+
 export type MaskAction = 'mask' | 'warn' | 'block'
 export type CustomRuleMode = 'prefix' | 'regex'
 export type SessionOverrideMode = 'inherit' | 'on' | 'off'
-export type DetectionSource = 'secret' | 'personal' | 'env' | 'word' | 'rule'
+export type DetectionSource = 'secret' | 'personal' | 'env' | 'word' | 'rule' | 'yours' | 'model' | 'known'
+export type LocalModelSourceMode = 'huggingface' | 'custom_url'
+
+export const LOCAL_MODEL_SCORE_OPTIONS = [0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95] as const
+
+export interface ClientLocalModelConfig {
+  readonly enabled: boolean
+  readonly modelDir: string
+  readonly sourceMode: LocalModelSourceMode
+  readonly customBaseUrl: string
+  readonly minScore: number
+  readonly timeoutMs: number
+}
+
+export interface ClientLocalModelFileStatus {
+  readonly name: string
+  readonly exists: boolean
+  readonly size: number
+  readonly expectedSize: number
+  readonly sha256Ok: boolean
+}
+
+export interface ClientLocalModelDownloadProgress {
+  readonly doneBytes: number
+  readonly totalBytes: number
+  readonly currentFile: string
+}
+
+export interface ClientLocalModelStatus {
+  readonly modelDir: string
+  readonly installed: boolean
+  readonly verified: boolean
+  readonly loaded: boolean
+  readonly backend: string
+  readonly totalBytes: number
+  readonly expectedBytes: number
+  readonly files: readonly ClientLocalModelFileStatus[]
+  readonly downloading: boolean
+  readonly progress: ClientLocalModelDownloadProgress
+  readonly error?: string
+}
+
+export interface DesktopPickerOutcome {
+  readonly supported: boolean
+  readonly canceled: boolean
+  readonly path?: string
+  readonly error?: string
+}
 
 export const CORE_PERSONAL_PRIMARY = ['EMAIL', 'PHONE', 'ID_CARD', 'BANK_CARD'] as const
 export const CORE_PERSONAL_EXTRA = ['PASSPORT', 'SSN', 'IBAN', 'BIRTHDAY', 'MAC', 'SERIAL'] as const
@@ -46,6 +100,8 @@ export interface ClientPrivacyMaskConfig {
   readonly onboardDismissedVersion: string
   readonly maskSecrets: boolean
   readonly maskPersonal: boolean
+  readonly keepKeyForm: boolean
+  readonly localModel: ClientLocalModelConfig
   readonly kinds: Readonly<Record<string, boolean>>
   readonly words: readonly string[]
   readonly wordsAnyCase: boolean
@@ -65,6 +121,7 @@ export interface ProviderSummary {
 export interface AuditHitMeta {
   readonly kind: string
   readonly placeholder: string
+  readonly shape?: boolean
   readonly headPreview: string
   readonly length: number
   readonly count: number
@@ -81,6 +138,7 @@ export interface AuditRecordItem {
   readonly purpose: string
   readonly blocked: boolean
   readonly blockReason?: string
+  readonly rulesOnly?: boolean
   readonly maskedCount: number
   readonly warnCount: number
   readonly putBackCount: number
@@ -132,6 +190,7 @@ export interface PreviewHit {
   readonly end: number
   readonly kind: string
   readonly placeholder: string
+  readonly shape?: boolean
   readonly headPreview: string
   readonly length: number
   readonly by: DetectionSource
@@ -142,6 +201,7 @@ export interface PreviewPayload {
   readonly original: string
   readonly masked: string
   readonly blocked: boolean
+  readonly rulesOnly?: boolean
   readonly maskedCount: number
   readonly warnCount: number
   readonly blockCount: number
@@ -155,6 +215,8 @@ export interface ConfigApiSnapshot {
   readonly fingerprint: string
   readonly defaultEnabled: boolean
   readonly persisted: boolean
+  readonly resolvedModelDir: string
+  readonly helperAvailable: boolean
   readonly providers: readonly ProviderSummary[]
 }
 
@@ -217,6 +279,32 @@ export interface PrivacyMaskSyncHub {
   >
   setSessionOverride(sessionId: string, mode: SessionOverrideMode): Promise<boolean>
   clearRecords(): Promise<boolean>
+  getModelStatus(modelDir?: string): Promise<
+    | { readonly ok: true; readonly status: ClientLocalModelStatus }
+    | { readonly ok: false; readonly unavailable?: boolean; readonly error: string }
+  >
+  startModelDownload(input: {
+    readonly sourceMode?: LocalModelSourceMode
+    readonly customBaseUrl?: string
+    readonly modelDir?: string
+  }): Promise<
+    | { readonly ok: true; readonly started: boolean; readonly status: ClientLocalModelStatus }
+    | { readonly ok: false; readonly error: string }
+  >
+  cancelModelDownload(): Promise<
+    | { readonly ok: true; readonly cancelled: boolean; readonly status: ClientLocalModelStatus }
+    | { readonly ok: false; readonly error: string }
+  >
+  importModel(input: { readonly sourcePath: string; readonly modelDir?: string }): Promise<
+    | { readonly ok: true; readonly status: ClientLocalModelStatus }
+    | { readonly ok: false; readonly error: string }
+  >
+  deleteModel(modelDir?: string): Promise<
+    | { readonly ok: true; readonly status: ClientLocalModelStatus }
+    | { readonly ok: false; readonly error: string }
+  >
+  pickDesktopDirectory(title: string): Promise<DesktopPickerOutcome>
+  pickDesktopModelZip(): Promise<DesktopPickerOutcome>
 }
 
 export function createPrivacyMaskSyncHub(
@@ -264,6 +352,8 @@ export function createPrivacyMaskSyncHub(
         fingerprint: String(json.fingerprint ?? ''),
         defaultEnabled: Boolean(json.defaultEnabled),
         persisted: Boolean(json.persisted),
+        resolvedModelDir: typeof json.resolvedModelDir === 'string' ? json.resolvedModelDir : '',
+        helperAvailable: Boolean(json.helperAvailable),
         providers: Array.isArray(json.providers) ? (json.providers as ProviderSummary[]) : [],
       }
       return { ok: true, data: configSnap }
@@ -306,6 +396,11 @@ export function createPrivacyMaskSyncHub(
         fingerprint: String(json.fingerprint ?? ''),
         defaultEnabled: configSnap?.defaultEnabled ?? false,
         persisted: true,
+        resolvedModelDir:
+          typeof json.resolvedModelDir === 'string'
+            ? json.resolvedModelDir
+            : (configSnap?.resolvedModelDir ?? ''),
+        helperAvailable: configSnap?.helperAvailable ?? false,
         providers: configSnap?.providers ?? [],
       }
       notify({ kind: 'config' })
@@ -340,6 +435,11 @@ export function createPrivacyMaskSyncHub(
         fingerprint: String(json.fingerprint ?? ''),
         defaultEnabled: configSnap?.defaultEnabled ?? false,
         persisted: true,
+        resolvedModelDir:
+          typeof json.resolvedModelDir === 'string'
+            ? json.resolvedModelDir
+            : (configSnap?.resolvedModelDir ?? ''),
+        helperAvailable: configSnap?.helperAvailable ?? false,
         providers: configSnap?.providers ?? [],
       }
       notify({ kind: 'config' })
@@ -577,6 +677,235 @@ export function createPrivacyMaskSyncHub(
     }
   }
 
+  const getModelStatus = async (modelDir?: string) => {
+    try {
+      const qs = modelDir ? `?modelDir=${encodeURIComponent(modelDir)}` : ''
+      const res = await fetchFn(`${API_BASE}/model/status${qs}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: readHeaders(false, false),
+      })
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+      if (!res.ok || json.ok !== true) {
+        return {
+          ok: false as const,
+          unavailable: res.status === 503 || json.code === 'HELPER_UNAVAILABLE',
+          error: String(json.error ?? `HTTP ${res.status}`),
+        }
+      }
+      if (typeof json.csrfToken === 'string') csrfToken = json.csrfToken
+      return { ok: true as const, status: json.status as ClientLocalModelStatus }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : 'Network error' }
+    }
+  }
+
+  const startModelDownload = async (input: {
+    readonly sourceMode?: LocalModelSourceMode
+    readonly customBaseUrl?: string
+    readonly modelDir?: string
+  }) => {
+    try {
+      await ensureCsrf()
+      const res = await fetchFn(`${API_BASE}/model/download`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: readHeaders(true, true),
+        body: JSON.stringify({ ...input, async: true }),
+      })
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+      if (!res.ok || json.ok !== true) {
+        return { ok: false as const, error: String(json.error ?? `HTTP ${res.status}`) }
+      }
+      if (typeof json.csrfToken === 'string') csrfToken = json.csrfToken
+      return {
+        ok: true as const,
+        started: Boolean(json.started),
+        status: json.status as ClientLocalModelStatus,
+      }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : 'Network error' }
+    }
+  }
+
+  const cancelModelDownload = async () => {
+    try {
+      await ensureCsrf()
+      const res = await fetchFn(`${API_BASE}/model/cancel`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: readHeaders(true, false),
+      })
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+      if (!res.ok || json.ok !== true) {
+        return { ok: false as const, error: String(json.error ?? `HTTP ${res.status}`) }
+      }
+      if (typeof json.csrfToken === 'string') csrfToken = json.csrfToken
+      return {
+        ok: true as const,
+        cancelled: Boolean(json.cancelled),
+        status: json.status as ClientLocalModelStatus,
+      }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : 'Network error' }
+    }
+  }
+
+  const importModel = async (input: { readonly sourcePath: string; readonly modelDir?: string }) => {
+    try {
+      await ensureCsrf()
+      const res = await fetchFn(`${API_BASE}/model/import`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: readHeaders(true, true),
+        body: JSON.stringify(input),
+      })
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+      if (!res.ok || json.ok !== true) {
+        return { ok: false as const, error: String(json.error ?? `HTTP ${res.status}`) }
+      }
+      if (typeof json.csrfToken === 'string') csrfToken = json.csrfToken
+      return { ok: true as const, status: json.status as ClientLocalModelStatus }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : 'Network error' }
+    }
+  }
+
+  const deleteModel = async (modelDir?: string) => {
+    try {
+      await ensureCsrf()
+      const res = await fetchFn(`${API_BASE}/model/delete`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: readHeaders(true, true),
+        body: JSON.stringify(modelDir ? { modelDir } : {}),
+      })
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+      if (!res.ok || json.ok !== true) {
+        return { ok: false as const, error: String(json.error ?? `HTTP ${res.status}`) }
+      }
+      if (typeof json.csrfToken === 'string') csrfToken = json.csrfToken
+      return { ok: true as const, status: json.status as ClientLocalModelStatus }
+    } catch (err) {
+      return { ok: false as const, error: err instanceof Error ? err.message : 'Network error' }
+    }
+  }
+
+  // Reuse the Go desktop shell bridge (`/__dsh_sora/api/bridge-config`, `pick-directory`, `pick-file`)
+  let cachedBridgeCsrf = ''
+  const probeBridge = async (): Promise<{
+    readonly available: boolean
+    readonly pickDirectory: boolean
+    readonly pickFile: boolean
+    readonly csrfToken: string
+  }> => {
+    try {
+      const resp = await fetchFn(BRIDGE_CONFIG_PATH, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { [BRIDGE_HEADER]: '1' },
+      })
+      if (!resp.ok) return { available: false, pickDirectory: false, pickFile: false, csrfToken: '' }
+      const data = (await resp.json()) as {
+        ok?: boolean
+        csrfToken?: string
+        capabilities?: { pickDirectory?: boolean; pickFile?: boolean }
+      }
+      const token = typeof data?.csrfToken === 'string' ? data.csrfToken : ''
+      const available = Boolean(data?.ok && token)
+      if (available) cachedBridgeCsrf = token
+      return {
+        available,
+        pickDirectory: Boolean(available && data?.capabilities?.pickDirectory),
+        pickFile: Boolean(available && data?.capabilities?.pickFile),
+        csrfToken: token || cachedBridgeCsrf,
+      }
+    } catch {
+      return { available: false, pickDirectory: false, pickFile: false, csrfToken: '' }
+    }
+  }
+
+  const pickDesktopDirectory = async (title: string): Promise<DesktopPickerOutcome> => {
+    const bridge = await probeBridge()
+    if (!bridge.available || !bridge.pickDirectory || !bridge.csrfToken) {
+      return { supported: false, canceled: false }
+    }
+    try {
+      const resp = await fetchFn(BRIDGE_PICK_DIR_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          [BRIDGE_HEADER]: '1',
+          [BRIDGE_CSRF_HEADER]: bridge.csrfToken,
+        },
+        body: JSON.stringify({ title }),
+      })
+      if (resp.status === 404 || resp.status === 501) return { supported: false, canceled: false }
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean
+        canceled?: boolean
+        cancelled?: boolean
+        path?: string
+        error?: string
+      }
+      if (!resp.ok || !data?.ok) {
+        return { supported: true, canceled: false, error: data?.error ?? `HTTP ${resp.status}` }
+      }
+      const rawPath = typeof data.path === 'string' ? data.path.trim() : ''
+      return {
+        supported: true,
+        canceled: Boolean(data.cancelled || data.canceled || !rawPath),
+        ...(rawPath ? { path: rawPath } : {}),
+      }
+    } catch (err) {
+      return { supported: false, canceled: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
+  const pickDesktopModelZip = async (): Promise<DesktopPickerOutcome> => {
+    const bridge = await probeBridge()
+    if (!bridge.available || !bridge.pickFile || !bridge.csrfToken) {
+      return { supported: false, canceled: false }
+    }
+    try {
+      const resp = await fetchFn(BRIDGE_PICK_FILE_PATH, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          [BRIDGE_HEADER]: '1',
+          [BRIDGE_CSRF_HEADER]: bridge.csrfToken,
+        },
+        body: JSON.stringify({ purpose: BRIDGE_PURPOSE_MODEL_ZIP }),
+      })
+      if (resp.status === 404 || resp.status === 501) return { supported: false, canceled: false }
+      const data = (await resp.json().catch(() => ({}))) as {
+        ok?: boolean
+        canceled?: boolean
+        cancelled?: boolean
+        path?: string
+        error?: string
+      }
+      if (!resp.ok || !data?.ok) {
+        return { supported: true, canceled: false, error: data?.error ?? `HTTP ${resp.status}` }
+      }
+      const rawPath = typeof data.path === 'string' ? data.path.trim() : ''
+      return {
+        supported: true,
+        canceled: Boolean(data.cancelled || data.canceled || !rawPath),
+        ...(rawPath ? { path: rawPath } : {}),
+      }
+    } catch (err) {
+      return { supported: false, canceled: false, error: err instanceof Error ? err.message : String(err) }
+    }
+  }
+
   return {
     getCsrfToken: () => csrfToken,
     setCsrfToken: (token) => { if (typeof token === 'string') csrfToken = token },
@@ -598,7 +927,18 @@ export function createPrivacyMaskSyncHub(
     allowValue,
     setSessionOverride,
     clearRecords,
+    getModelStatus,
+    startModelDownload,
+    cancelModelDownload,
+    importModel,
+    deleteModel,
+    pickDesktopDirectory,
+    pickDesktopModelZip,
   }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
 
 export function renderHighlightedTokens<TElement>(
@@ -606,7 +946,15 @@ export function renderHighlightedTokens<TElement>(
   actionByPlaceholder: Readonly<Record<string, MaskAction>>,
   createNode: (kind: 'text' | 'token', content: string, action?: MaskAction, idx?: number) => TElement,
 ): TElement[] {
-  const re = /\{\{[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{8}\}\}/g
+  const braceSrc = '\\{\\{[A-Z][A-Z0-9_]{0,31}_[0-9a-z]{8}\\}\\}'
+  const extraTokens = Object.keys(actionByPlaceholder)
+    .filter((k) => k.length > 0 && !(k.startsWith('{{') && k.endsWith('}}')))
+    .sort((a, b) => b.length - a.length)
+  const re =
+    extraTokens.length > 0
+      ? new RegExp([braceSrc, ...extraTokens.map(escapeRegExp)].join('|'), 'g')
+      : new RegExp(braceSrc, 'g')
+
   const out: TElement[] = []
   let last = 0
   let keyIdx = 0

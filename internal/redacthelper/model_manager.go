@@ -18,8 +18,9 @@ import (
 
 	"github.com/boitar/dsh-sora/internal/pii/guard"
 	"github.com/boitar/dsh-sora/internal/redact"
-	"github.com/boitar/dsh-sora/internal/steady"
 )
+
+const maxDownloadRedirects = 5
 
 // guardLabels translates AstrLink Guard BIO labels to redact's Model labels.
 var guardLabels = map[string]string{
@@ -56,12 +57,13 @@ type verifyCacheEntry struct {
 
 // ModelManager manages the optional local AstrLink Guard model on disk and in RAM.
 type ModelManager struct {
-	mu           sync.Mutex
-	defaultDir   string
-	specs        []guard.ModelFileSpec
-	httpClient   *http.Client
-	loadFn       func(dir string) (guardRunner, error)
-	maxZipBytes  int64
+	mu          sync.Mutex
+	defaultDir  string
+	specs       []guard.ModelFileSpec
+	httpClient  *http.Client
+	loadFn      func(dir string) (guardRunner, error)
+	maxZipBytes int64
+	inferSem    chan struct{}
 
 	loadedDir   string
 	loadedModel guardRunner
@@ -75,13 +77,34 @@ type ModelManager struct {
 	dlError     string
 }
 
+func downloadCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxDownloadRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxDownloadRedirects)
+	}
+	if req == nil || req.URL == nil {
+		return errors.New("redirect target URL is missing")
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return fmt.Errorf("redirect to disallowed URL scheme %q (only http and https are allowed)", req.URL.Scheme)
+	}
+	if req.URL.Host == "" {
+		return errors.New("redirect target URL must include a host")
+	}
+	return nil
+}
+
 // NewModelManager constructs a ModelManager with official pinned AstrLink Guard specs.
 func NewModelManager(defaultDir string) *ModelManager {
 	return &ModelManager{
-		defaultDir:  defaultDir,
-		specs:       append([]guard.ModelFileSpec(nil), guard.AstrLinkGuardFiles...),
-		httpClient:  &http.Client{Timeout: 0}, // governed by request context
+		defaultDir: defaultDir,
+		specs:      append([]guard.ModelFileSpec(nil), guard.AstrLinkGuardFiles...),
+		httpClient: &http.Client{
+			Timeout:       0, // governed by request context
+			CheckRedirect: downloadCheckRedirect,
+		},
 		maxZipBytes: MaxZipExtractBytes,
+		inferSem:    make(chan struct{}, 1),
 		loadFn: func(dir string) (guardRunner, error) {
 			return guard.Load(dir)
 		},
@@ -109,6 +132,163 @@ func (m *ModelManager) resolveDir(dir string) string {
 	return filepath.Join(os.TempDir(), "dsh-sora-models", "astrlink-guard")
 }
 
+func hasControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// isSensitiveSystemDir reports whether p is a filesystem root or a sensitive
+// OS system directory (or any subdirectory underneath it).
+// macOS per-user temporary folders (/var/folders/... and /private/var/folders/...)
+// are explicitly allowed so ephemeral test directories work cleanly.
+func isSensitiveSystemDir(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	slash := strings.ReplaceAll(s, `\`, "/")
+	for strings.HasSuffix(slash, "/") && len(slash) > 1 {
+		// Keep Windows drive root "C:/" intact
+		if len(slash) == 3 && slash[1] == ':' {
+			break
+		}
+		slash = strings.TrimSuffix(slash, "/")
+	}
+
+	// Reject POSIX root "/"
+	if slash == "/" {
+		return true
+	}
+
+	// Check Windows drive-letter paths (case-insensitive, cross-platform safe)
+	if len(slash) >= 2 && ((slash[0] >= 'A' && slash[0] <= 'Z') || (slash[0] >= 'a' && slash[0] <= 'z')) && slash[1] == ':' {
+		rest := strings.ToLower(slash[2:])
+		if rest == "" || rest == "/" {
+			return true
+		}
+		winBlocked := []string{
+			"/windows",
+			"/program files",
+			"/program files (x86)",
+			"/programdata",
+			"/system volume information",
+		}
+		for _, b := range winBlocked {
+			if rest == b || strings.HasPrefix(rest, b+"/") {
+				return true
+			}
+		}
+		return false
+	}
+
+	low := strings.ToLower(slash)
+
+	// Allow macOS per-user temp dirs under /var/folders/... and /private/var/folders/...
+	if strings.HasPrefix(low, "/var/folders/") || strings.HasPrefix(low, "/private/var/folders/") {
+		return false
+	}
+
+	unixBlocked := []string{
+		"/system",
+		"/library",
+		"/usr",
+		"/bin",
+		"/sbin",
+		"/etc",
+		"/var",
+		"/private/etc",
+		"/private/var",
+		"/dev",
+		"/proc",
+		"/sys",
+		"/applications",
+	}
+	for _, b := range unixBlocked {
+		if low == b || strings.HasPrefix(low, b+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveRealPathForCheck resolves symlinks on p if it exists, or on its
+// nearest existing ancestor directory and reattaches the remaining segments.
+func resolveRealPathForCheck(absPath string) (string, error) {
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		realCur, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, realCur)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// CleanTargetDir resolves, canonicalizes, and security-checks a target model
+// directory. Rejects empty paths, control characters, filesystem roots,
+// sensitive OS system directories, and symlinks pointing into sensitive areas.
+func (m *ModelManager) CleanTargetDir(rawDir string) (string, error) {
+	if hasControlChars(rawDir) {
+		return "", protoErr(CodeInvalidRequest, "modelDir contains control characters")
+	}
+	resolved := m.resolveDir(rawDir)
+	if strings.TrimSpace(resolved) == "" || hasControlChars(resolved) {
+		return "", protoErr(CodeInvalidRequest, "modelDir is empty or invalid")
+	}
+
+	// Check raw Windows-style paths even when running on Unix (and vice versa).
+	if isSensitiveSystemDir(resolved) {
+		return "", protoErr(CodeInvalidRequest, "modelDir %q points to a protected system directory", resolved)
+	}
+
+	absPath, err := filepath.Abs(resolved)
+	if err != nil {
+		return "", protoErr(CodeInvalidRequest, "resolve modelDir: %v", err)
+	}
+	absPath = filepath.Clean(absPath)
+	if isSensitiveSystemDir(absPath) {
+		return "", protoErr(CodeInvalidRequest, "modelDir %q points to a protected system directory", absPath)
+	}
+
+	realPath, err := resolveRealPathForCheck(absPath)
+	if err != nil {
+		return "", protoErr(CodeInvalidRequest, "resolve real modelDir: %v", err)
+	}
+	if isSensitiveSystemDir(realPath) {
+		return "", protoErr(CodeInvalidRequest, "modelDir real path %q points to a protected system directory", realPath)
+	}
+
+	// Reject a target leaf that is itself a symlink.
+	if fi, err := os.Lstat(absPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", protoErr(CodeInvalidRequest, "modelDir %q must not be a symbolic link", absPath)
+		}
+		if !fi.IsDir() {
+			return "", protoErr(CodeInvalidRequest, "modelDir %q is not a directory", absPath)
+		}
+	}
+
+	return realPath, nil
+}
+
 func (m *ModelManager) expectedTotalBytes() int64 {
 	var total int64
 	for _, s := range m.specs {
@@ -125,26 +305,58 @@ func (m *ModelManager) specMap() map[string]guard.ModelFileSpec {
 	return out
 }
 
-func (m *ModelManager) verifyFileCached(path string, spec guard.ModelFileSpec) (exists bool, size int64, ok bool) {
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return false, 0, false
+func verifyFileInRoot(root *os.Root, name string, spec guard.ModelFileSpec) (exists bool, size int64, mtime int64, ok bool, isSymlink bool) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return false, 0, 0, false, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return true, 0, 0, false, true
+	}
+	if !info.Mode().IsRegular() {
+		return true, 0, 0, false, false
 	}
 	size = info.Size()
+	mtime = info.ModTime().UnixNano()
 	if size != spec.Size {
-		return true, size, false
+		return true, size, mtime, false, false
 	}
-	mtime := info.ModTime().UnixNano()
+	return true, size, mtime, true, false
+}
+
+func hashFileInRoot(root *os.Root, name string, spec guard.ModelFileSpec) bool {
+	f, err := root.Open(name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, spec.Size+1))
+	if err != nil || n != spec.Size {
+		return false
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+	return strings.EqualFold(got, spec.SHA256)
+}
+
+func (m *ModelManager) verifyFileCachedRoot(root *os.Root, dir string, spec guard.ModelFileSpec) (exists bool, size int64, ok bool) {
+	if root == nil {
+		return false, 0, false
+	}
+	exists, size, mtime, sizeOK, isSymlink := verifyFileInRoot(root, spec.Name, spec)
+	if !exists || isSymlink || !sizeOK {
+		return exists && !isSymlink, size, false
+	}
+	cacheKey := filepath.Join(dir, spec.Name)
 	m.mu.Lock()
-	cached, hit := m.verifyCache[path]
+	cached, hit := m.verifyCache[cacheKey]
 	m.mu.Unlock()
 	if hit && cached.size == size && cached.mtimeNano == mtime {
 		return true, size, cached.ok
 	}
-	err = guard.VerifyFile(path, spec)
-	passed := err == nil
+	passed := hashFileInRoot(root, spec.Name, spec)
 	m.mu.Lock()
-	m.verifyCache[path] = verifyCacheEntry{size: size, mtimeNano: mtime, ok: passed}
+	m.verifyCache[cacheKey] = verifyCacheEntry{size: size, mtimeNano: mtime, ok: passed}
 	m.mu.Unlock()
 	return true, size, passed
 }
@@ -157,17 +369,46 @@ func (m *ModelManager) invalidateCache(dir string) {
 	m.mu.Unlock()
 }
 
-// Status inspects disk files (with cached SHA-256 verification), RAM load state,
-// and active download progress.
+// rejectSymlinkTarget ensures name inside root is NOT a symbolic link (or non-regular file).
+func rejectSymlinkInRoot(root *os.Root, name string) error {
+	info, err := root.Lstat(name)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to touch symbolic link %q inside model directory", name)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to overwrite non-regular entry %q inside model directory", name)
+	}
+	return nil
+}
+
+// Status inspects disk files (via os.OpenRoot + cached SHA-256 verification),
+// RAM load state, and active download progress.
 func (m *ModelManager) Status(dir string) ModelStatus {
-	target := m.resolveDir(dir)
+	target, err := m.CleanTargetDir(dir)
+	if err != nil {
+		target = m.resolveDir(dir)
+	}
+
+	var root *os.Root
+	if err == nil {
+		if r, rerr := os.OpenRoot(target); rerr == nil {
+			root = r
+			defer root.Close()
+		}
+	}
+
 	files := make([]ModelFileStatus, 0, len(m.specs))
 	allExist := true
 	allVerified := true
 	var totalDisk int64
 	for _, spec := range m.specs {
-		p := filepath.Join(target, spec.Name)
-		exists, size, ok := m.verifyFileCached(p, spec)
+		exists, size, ok := m.verifyFileCachedRoot(root, target, spec)
 		if !exists {
 			allExist = false
 			allVerified = false
@@ -230,9 +471,13 @@ func (m *ModelManager) Unload() {
 	}
 }
 
-// EnsureLoaded loads the model from dir into RAM if verified and not already loaded.
+// EnsureLoaded loads the model from dir into RAM if verified (via os.OpenRoot)
+// and not already loaded.
 func (m *ModelManager) EnsureLoaded(dir string) error {
-	target := m.resolveDir(dir)
+	target, err := m.CleanTargetDir(dir)
+	if err != nil {
+		return err
+	}
 	m.mu.Lock()
 	if m.loadedModel != nil && filepath.Clean(m.loadedDir) == filepath.Clean(target) {
 		m.mu.Unlock()
@@ -240,8 +485,14 @@ func (m *ModelManager) EnsureLoaded(dir string) error {
 	}
 	m.mu.Unlock()
 
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		return fmt.Errorf("open model dir: %w", err)
+	}
+	defer root.Close()
+
 	for _, spec := range m.specs {
-		_, _, ok := m.verifyFileCached(filepath.Join(target, spec.Name), spec)
+		_, _, ok := m.verifyFileCachedRoot(root, target, spec)
 		if !ok {
 			return fmt.Errorf("model file %s missing or failed checksum verification", spec.Name)
 		}
@@ -261,9 +512,10 @@ func (m *ModelManager) EnsureLoaded(dir string) error {
 	return nil
 }
 
-// FindWithTimeout runs AstrLink Guard over texts with a hard timeoutMs deadline.
-// If the model is not loaded, disabled, panics, or exceeds timeoutMs, it returns
-// (nil, true) so callers fall back cleanly to rules-only masking.
+// FindWithTimeout runs AstrLink Guard over texts with a hard timeoutMs deadline
+// and a non-blocking single-slot concurrency semaphore (inferSem). If another
+// inference is already in flight (e.g. a previously timed-out call still finishing),
+// this call degrades immediately to rules-only (nil, true) without queuing up CPU work.
 func (m *ModelManager) FindWithTimeout(ctx context.Context, texts []string, minScore float64, timeoutMs int) ([][]redact.Found, bool) {
 	if len(texts) == 0 {
 		return nil, false
@@ -274,6 +526,14 @@ func (m *ModelManager) FindWithTimeout(ctx context.Context, texts []string, minS
 	if mdl == nil {
 		return nil, true
 	}
+
+	// Non-blocking concurrency guard: never pile up background inference goroutines.
+	select {
+	case m.inferSem <- struct{}{}:
+	default:
+		return nil, true
+	}
+
 	if minScore < guard.Floor {
 		minScore = guard.Floor
 	}
@@ -290,6 +550,9 @@ func (m *ModelManager) FindWithTimeout(ctx context.Context, texts []string, minS
 	}
 	ch := make(chan inferResult, 1)
 	go func() {
+		defer func() {
+			<-m.inferSem
+		}()
 		defer func() {
 			if recover() != nil {
 				ch <- inferResult{err: true}
@@ -357,10 +620,21 @@ func validateHTTPURL(raw string) (*url.URL, error) {
 }
 
 func (m *ModelManager) cleanupPartFiles(dir string) {
-	for _, spec := range m.specs {
-		_ = os.Remove(filepath.Join(dir, "."+spec.Name+".part"))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return
 	}
-	_ = os.Remove(filepath.Join(dir, ".astrlink-guard-download.zip.part"))
+	defer root.Close()
+	for _, spec := range m.specs {
+		partName := "." + spec.Name + ".part"
+		if info, err := root.Lstat(partName); err == nil && info.Mode()&os.ModeSymlink == 0 {
+			_ = root.Remove(partName)
+		}
+	}
+	zipPart := ".astrlink-guard-download.zip.part"
+	if info, err := root.Lstat(zipPart); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		_ = root.Remove(zipPart)
+	}
 }
 
 // CancelDownload aborts an active download and cleans up temporary .part files.
@@ -380,10 +654,14 @@ func (m *ModelManager) CancelDownload() bool {
 }
 
 // Download fetches the 3 pinned AstrLink Guard files (either directly from base URL
-// or from a single .zip URL), enforces strict SHA-256 verification, atomically
-// renames them into targetDir, and hot-loads the model when autoLoad is true.
+// or from a single .zip URL), enforces strict redirect + size + SHA-256 verification,
+// writes and renames strictly inside an os.OpenRoot handle, and hot-loads the model
+// when autoLoad is true.
 func (m *ModelManager) Download(parentCtx context.Context, targetDir, sourceMode, customBaseURL string, autoLoad bool) (ModelStatus, error) {
-	target := m.resolveDir(targetDir)
+	target, err := m.CleanTargetDir(targetDir)
+	if err != nil {
+		return m.Status(targetDir), err
+	}
 
 	var baseURL string
 	switch strings.TrimSpace(sourceMode) {
@@ -405,6 +683,26 @@ func (m *ModelManager) Download(parentCtx context.Context, targetDir, sourceMode
 
 	if err := os.MkdirAll(target, 0o700); err != nil {
 		return m.Status(target), protoErr(CodeIOError, "create model dir: %v", err)
+	}
+	// Re-verify real path after MkdirAll and pin via os.OpenRoot.
+	target, err = m.CleanTargetDir(target)
+	if err != nil {
+		return m.Status(target), err
+	}
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		return m.Status(target), protoErr(CodeIOError, "open model root: %v", err)
+	}
+	defer root.Close()
+
+	// Reject existing symlinks for any target file before starting network I/O.
+	for _, spec := range m.specs {
+		if err := rejectSymlinkInRoot(root, spec.Name); err != nil {
+			return m.Status(target), protoErr(CodeInvalidRequest, "%v", err)
+		}
+		if err := rejectSymlinkInRoot(root, "."+spec.Name+".part"); err != nil {
+			return m.Status(target), protoErr(CodeInvalidRequest, "%v", err)
+		}
 	}
 
 	dlCtx, cancel := context.WithCancel(parentCtx)
@@ -437,9 +735,9 @@ func (m *ModelManager) Download(parentCtx context.Context, targetDir, sourceMode
 	isZipURL := strings.HasSuffix(strings.ToLower(parsedBase.Path), ".zip")
 	var dlErr error
 	if isZipURL {
-		dlErr = m.downloadZipURL(dlCtx, target, parsedBase.String())
+		dlErr = m.downloadZipURL(dlCtx, root, target, parsedBase.String())
 	} else {
-		dlErr = m.downloadBaseDirURL(dlCtx, target, parsedBase.String())
+		dlErr = m.downloadBaseDirURL(dlCtx, root, target, parsedBase.String())
 	}
 	if dlErr != nil {
 		m.cleanupPartFiles(target)
@@ -468,16 +766,16 @@ func (m *ModelManager) Download(parentCtx context.Context, targetDir, sourceMode
 	return m.Status(target), nil
 }
 
-func (m *ModelManager) downloadBaseDirURL(ctx context.Context, target, baseURL string) error {
+func (m *ModelManager) downloadBaseDirURL(ctx context.Context, root *os.Root, target, baseURL string) error {
 	if !strings.HasSuffix(baseURL, "/") {
 		baseURL += "/"
 	}
 	var baseDone int64
-	partPaths := make([]string, len(m.specs))
+	partNames := make([]string, len(m.specs))
 	for idx, spec := range m.specs {
 		fileURL := baseURL + spec.Name
-		partPath := filepath.Join(target, "."+spec.Name+".part")
-		partPaths[idx] = partPath
+		partName := "." + spec.Name + ".part"
+		partNames[idx] = partName
 
 		m.mu.Lock()
 		m.dlProgress.CurrentFile = spec.Name
@@ -496,14 +794,15 @@ func (m *ModelManager) downloadBaseDirURL(ctx context.Context, target, baseURL s
 			return fmt.Errorf("download %s: HTTP %d", spec.Name, resp.StatusCode)
 		}
 
-		// If the server returned a zip archive even without a .zip extension on first file, handle cleanly.
 		ct := strings.ToLower(resp.Header.Get("Content-Type"))
 		if idx == 0 && strings.Contains(ct, "application/zip") {
 			_ = resp.Body.Close()
-			return m.downloadZipURL(ctx, target, strings.TrimSuffix(baseURL, "/"))
+			return m.downloadZipURL(ctx, root, target, strings.TrimSuffix(baseURL, "/"))
 		}
 
-		err = m.streamVerifyToFile(ctx, resp.Body, partPath, spec, baseDone)
+		// Hard byte ceiling: read at most spec.Size + 1 bytes so oversized responses fail immediately.
+		limitedBody := io.LimitReader(resp.Body, spec.Size+1)
+		err = m.streamVerifyToRoot(ctx, limitedBody, root, partName, spec, baseDone)
 		_ = resp.Body.Close()
 		if err != nil {
 			return err
@@ -511,19 +810,28 @@ func (m *ModelManager) downloadBaseDirURL(ctx context.Context, target, baseURL s
 		baseDone += spec.Size
 	}
 
-	// All 3 files downloaded and SHA-256 verified: atomically rename into place.
+	// All 3 files downloaded and SHA-256 verified: rename atomically inside os.Root.
 	for idx, spec := range m.specs {
-		dst := filepath.Join(target, spec.Name)
-		if err := steady.Rename(partPaths[idx], dst); err != nil {
+		if err := rejectSymlinkInRoot(root, spec.Name); err != nil {
+			return err
+		}
+		if err := root.Rename(partNames[idx], spec.Name); err != nil {
 			return fmt.Errorf("install %s: %w", spec.Name, err)
 		}
 	}
 	return nil
 }
 
-func (m *ModelManager) downloadZipURL(ctx context.Context, target, zipURL string) error {
-	zipPart := filepath.Join(target, ".astrlink-guard-download.zip.part")
-	defer os.Remove(zipPart)
+func (m *ModelManager) downloadZipURL(ctx context.Context, root *os.Root, target, zipURL string) error {
+	zipPartName := ".astrlink-guard-download.zip.part"
+	if err := rejectSymlinkInRoot(root, zipPartName); err != nil {
+		return err
+	}
+	defer func() {
+		if info, err := root.Lstat(zipPartName); err == nil && info.Mode()&os.ModeSymlink == 0 {
+			_ = root.Remove(zipPartName)
+		}
+	}()
 
 	m.mu.Lock()
 	m.dlProgress.CurrentFile = filepath.Base(zipURL)
@@ -541,16 +849,20 @@ func (m *ModelManager) downloadZipURL(ctx context.Context, target, zipURL string
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download zip: HTTP %d", resp.StatusCode)
 	}
+	if resp.ContentLength > m.maxZipBytes {
+		return fmt.Errorf("zip archive exceeds maximum size limit (%d bytes)", m.maxZipBytes)
+	}
 	if resp.ContentLength > 0 {
 		m.mu.Lock()
 		m.dlProgress.TotalBytes = resp.ContentLength
 		m.mu.Unlock()
 	}
 
-	f, err := os.OpenFile(zipPart, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	f, err := root.OpenFile(zipPartName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create zip temp file: %w", err)
 	}
+	limitedBody := io.LimitReader(resp.Body, m.maxZipBytes+1)
 	buf := make([]byte, 64*1024)
 	var written int64
 	for {
@@ -558,7 +870,7 @@ func (m *ModelManager) downloadZipURL(ctx context.Context, target, zipURL string
 			_ = f.Close()
 			return ctx.Err()
 		}
-		n, rerr := resp.Body.Read(buf)
+		n, rerr := limitedBody.Read(buf)
 		if n > 0 {
 			written += int64(n)
 			if written > m.maxZipBytes {
@@ -588,11 +900,14 @@ func (m *ModelManager) downloadZipURL(ctx context.Context, target, zipURL string
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return m.extractZipVerified(zipPart, target)
+	return m.extractZipVerified(filepath.Join(target, zipPartName), root)
 }
 
-func (m *ModelManager) streamVerifyToFile(ctx context.Context, body io.Reader, partPath string, spec guard.ModelFileSpec, baseDone int64) error {
-	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+func (m *ModelManager) streamVerifyToRoot(ctx context.Context, body io.Reader, root *os.Root, partName string, spec guard.ModelFileSpec, baseDone int64) error {
+	if err := rejectSymlinkInRoot(root, partName); err != nil {
+		return err
+	}
+	f, err := root.OpenFile(partName, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create %s: %w", spec.Name, err)
 	}
@@ -646,13 +961,16 @@ func (m *ModelManager) streamVerifyToFile(ctx context.Context, body io.Reader, p
 }
 
 // Import verifies and installs the 3 pinned AstrLink Guard files from either a
-// local directory (direct or int8/ subdir) or a local .zip archive.
+// local directory (direct or int8/ subdir) or a local .zip archive using os.OpenRoot.
 func (m *ModelManager) Import(sourcePath, targetDir string, autoLoad bool) (ModelStatus, error) {
 	sourcePath = strings.TrimSpace(sourcePath)
-	if sourcePath == "" {
+	if sourcePath == "" || hasControlChars(sourcePath) {
 		return m.Status(targetDir), protoErr(CodeInvalidRequest, "sourcePath is required")
 	}
-	target := m.resolveDir(targetDir)
+	target, err := m.CleanTargetDir(targetDir)
+	if err != nil {
+		return m.Status(targetDir), err
+	}
 	info, err := os.Stat(sourcePath)
 	if err != nil {
 		return m.Status(target), protoErr(CodeIOError, "stat sourcePath: %v", err)
@@ -660,14 +978,32 @@ func (m *ModelManager) Import(sourcePath, targetDir string, autoLoad bool) (Mode
 	if err := os.MkdirAll(target, 0o700); err != nil {
 		return m.Status(target), protoErr(CodeIOError, "create model dir: %v", err)
 	}
+	target, err = m.CleanTargetDir(target)
+	if err != nil {
+		return m.Status(target), err
+	}
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		return m.Status(target), protoErr(CodeIOError, "open model root: %v", err)
+	}
+	defer root.Close()
+
+	for _, spec := range m.specs {
+		if err := rejectSymlinkInRoot(root, spec.Name); err != nil {
+			return m.Status(target), protoErr(CodeInvalidRequest, "%v", err)
+		}
+		if err := rejectSymlinkInRoot(root, "."+spec.Name+".part"); err != nil {
+			return m.Status(target), protoErr(CodeInvalidRequest, "%v", err)
+		}
+	}
 
 	if info.IsDir() {
-		if err := m.importFromDir(sourcePath, target); err != nil {
+		if err := m.importFromDir(sourcePath, target, root); err != nil {
 			m.cleanupPartFiles(target)
 			return m.Status(target), protoErr(CodeModelError, "%v", err)
 		}
 	} else if strings.HasSuffix(strings.ToLower(sourcePath), ".zip") {
-		if err := m.extractZipVerified(sourcePath, target); err != nil {
+		if err := m.extractZipVerified(sourcePath, root); err != nil {
 			m.cleanupPartFiles(target)
 			return m.Status(target), protoErr(CodeModelError, "%v", err)
 		}
@@ -687,8 +1023,7 @@ func (m *ModelManager) Import(sourcePath, targetDir string, autoLoad bool) (Mode
 	return m.Status(target), nil
 }
 
-func (m *ModelManager) importFromDir(srcDir, target string) error {
-	// Support both direct <srcDir>/model_int8.onnx and <srcDir>/int8/model_int8.onnx.
+func (m *ModelManager) importFromDir(srcDir, target string, dstRoot *os.Root) error {
 	candidateDir := srcDir
 	if _, err := os.Stat(filepath.Join(srcDir, m.specs[0].Name)); err != nil {
 		sub := filepath.Join(srcDir, "int8")
@@ -697,43 +1032,50 @@ func (m *ModelManager) importFromDir(srcDir, target string) error {
 		}
 	}
 
-	// Verify all 3 source files BEFORE copying anything.
+	srcRoot, err := os.OpenRoot(candidateDir)
+	if err != nil {
+		return fmt.Errorf("open source directory: %w", err)
+	}
+	defer srcRoot.Close()
+
+	// Verify all 3 source files (rejecting symlinks) BEFORE copying anything.
 	for _, spec := range m.specs {
-		srcFile := filepath.Join(candidateDir, spec.Name)
-		if err := guard.VerifyFile(srcFile, spec); err != nil {
-			return fmt.Errorf("verify %s: %w", spec.Name, err)
+		exists, _, _, sizeOK, isSymlink := verifyFileInRoot(srcRoot, spec.Name, spec)
+		if isSymlink {
+			return fmt.Errorf("source file %s must not be a symbolic link", spec.Name)
+		}
+		if !exists || !sizeOK || !hashFileInRoot(srcRoot, spec.Name, spec) {
+			return fmt.Errorf("verify %s: missing or checksum mismatch", spec.Name)
 		}
 	}
 
-	// If source directory IS target directory, in-place verification succeeded!
-	sameDir := false
+	// If source directory IS target directory, in-place verification succeeded.
 	if srcAbs, err1 := filepath.EvalSymlinks(candidateDir); err1 == nil {
 		if dstAbs, err2 := filepath.EvalSymlinks(target); err2 == nil && filepath.Clean(srcAbs) == filepath.Clean(dstAbs) {
-			sameDir = true
+			return nil
 		}
 	}
-	if sameDir {
-		return nil
-	}
 
-	partPaths := make([]string, len(m.specs))
+	partNames := make([]string, len(m.specs))
 	for idx, spec := range m.specs {
-		srcFile := filepath.Join(candidateDir, spec.Name)
-		partPath := filepath.Join(target, "."+spec.Name+".part")
-		partPaths[idx] = partPath
+		partName := "." + spec.Name + ".part"
+		partNames[idx] = partName
 
-		in, err := os.Open(srcFile)
+		in, err := srcRoot.Open(spec.Name)
 		if err != nil {
 			return err
 		}
-		err = m.streamVerifyToFile(context.Background(), in, partPath, spec, 0)
+		err = m.streamVerifyToRoot(context.Background(), io.LimitReader(in, spec.Size+1), dstRoot, partName, spec, 0)
 		_ = in.Close()
 		if err != nil {
 			return err
 		}
 	}
 	for idx, spec := range m.specs {
-		if err := steady.Rename(partPaths[idx], filepath.Join(target, spec.Name)); err != nil {
+		if err := rejectSymlinkInRoot(dstRoot, spec.Name); err != nil {
+			return err
+		}
+		if err := dstRoot.Rename(partNames[idx], spec.Name); err != nil {
 			return fmt.Errorf("install %s: %w", spec.Name, err)
 		}
 	}
@@ -741,13 +1083,13 @@ func (m *ModelManager) importFromDir(srcDir, target string) error {
 }
 
 func isUnsafeZipEntryPath(name string) bool {
-	if name == "" {
+	if name == "" || hasControlChars(name) {
 		return true
 	}
 	if strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
 		return true
 	}
-	// Check Windows drive prefix (e.g. C:\...)
+	// Reject Windows drive prefix (e.g. C:\...)
 	if len(name) >= 2 && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':' {
 		return true
 	}
@@ -760,7 +1102,32 @@ func isUnsafeZipEntryPath(name string) bool {
 	return false
 }
 
-func (m *ModelManager) extractZipVerified(zipPath, target string) error {
+// isAllowedModelZipLayout accepts ONLY:
+//   - <file>
+//   - int8/<file>
+//   - <pkg>/<file>
+//   - <pkg>/int8/<file>
+func isAllowedModelZipLayout(normalizedPath, expectedName string) bool {
+	trimmed := strings.TrimPrefix(normalizedPath, "./")
+	parts := strings.Split(trimmed, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return false
+		}
+	}
+	switch len(parts) {
+	case 1:
+		return parts[0] == expectedName
+	case 2:
+		return parts[1] == expectedName
+	case 3:
+		return strings.EqualFold(parts[1], "int8") && parts[2] == expectedName
+	default:
+		return false
+	}
+}
+
+func (m *ModelManager) extractZipVerified(zipPath string, dstRoot *os.Root) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("open zip archive: %w", err)
@@ -776,11 +1143,17 @@ func (m *ModelManager) extractZipVerified(zipPath, target string) error {
 		if isUnsafeZipEntryPath(zf.Name) {
 			return fmt.Errorf("unsafe path traversal entry in zip: %q", zf.Name)
 		}
+		mode := zf.Mode()
+		if mode&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink entry is not allowed in zip: %q", zf.Name)
+		}
 		if zf.FileInfo().IsDir() {
 			continue
 		}
-		if zf.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink entry is not allowed in zip: %q", zf.Name)
+		// Reject non-regular special file modes (devices, named pipes, sockets, etc.).
+		// Note: mode == 0 occurs in Windows/DOS-created zips for regular files.
+		if mode != 0 && !mode.IsRegular() {
+			return fmt.Errorf("non-regular file entry is not allowed in zip: %q", zf.Name)
 		}
 		totalUncompressed += zf.UncompressedSize64
 		if totalUncompressed > uint64(m.maxZipBytes) {
@@ -789,6 +1162,9 @@ func (m *ModelManager) extractZipVerified(zipPath, target string) error {
 		normalized := strings.ReplaceAll(zf.Name, `\`, "/")
 		base := filepath.Base(normalized)
 		if _, wanted := specs[base]; wanted {
+			if !isAllowedModelZipLayout(normalized, base) {
+				return fmt.Errorf("model file %q is in disallowed zip path layout %q", base, zf.Name)
+			}
 			if _, dup := found[base]; dup {
 				return fmt.Errorf("duplicate model file %q in zip archive", base)
 			}
@@ -802,7 +1178,7 @@ func (m *ModelManager) extractZipVerified(zipPath, target string) error {
 		}
 	}
 
-	partPaths := make([]string, len(m.specs))
+	partNames := make([]string, len(m.specs))
 	var totalExtracted int64
 	for idx, spec := range m.specs {
 		zf := found[spec.Name]
@@ -816,9 +1192,9 @@ func (m *ModelManager) extractZipVerified(zipPath, target string) error {
 			return fmt.Errorf("zip decompressed size exceeds %d bytes limit", m.maxZipBytes)
 		}
 		limited := io.LimitReader(rc, spec.Size+1)
-		partPath := filepath.Join(target, "."+spec.Name+".part")
-		partPaths[idx] = partPath
-		err = m.streamVerifyToFile(context.Background(), limited, partPath, spec, totalExtracted)
+		partName := "." + spec.Name + ".part"
+		partNames[idx] = partName
+		err = m.streamVerifyToRoot(context.Background(), limited, dstRoot, partName, spec, totalExtracted)
 		_ = rc.Close()
 		if err != nil {
 			return err
@@ -827,7 +1203,10 @@ func (m *ModelManager) extractZipVerified(zipPath, target string) error {
 	}
 
 	for idx, spec := range m.specs {
-		if err := steady.Rename(partPaths[idx], filepath.Join(target, spec.Name)); err != nil {
+		if err := rejectSymlinkInRoot(dstRoot, spec.Name); err != nil {
+			return err
+		}
+		if err := dstRoot.Rename(partNames[idx], spec.Name); err != nil {
 			return fmt.Errorf("install %s: %w", spec.Name, err)
 		}
 	}
@@ -835,12 +1214,25 @@ func (m *ModelManager) extractZipVerified(zipPath, target string) error {
 }
 
 // Delete removes ONLY the allowlisted AstrLink Guard files (and their .part /
-// .prep caches) inside modelDir, never deleting unrelated user files, and
-// unloads the model from RAM.
+// .prep caches) inside modelDir via os.OpenRoot, strictly refusing any symlink
+// target, never deleting unrelated user files, and unloads the model from RAM.
 func (m *ModelManager) Delete(targetDir string) (ModelStatus, error) {
-	target := m.resolveDir(targetDir)
+	target, err := m.CleanTargetDir(targetDir)
+	if err != nil {
+		return m.Status(targetDir), err
+	}
 	m.CancelDownload()
 	m.Unload()
+
+	root, err := os.OpenRoot(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			m.invalidateCache(target)
+			return m.Status(target), nil
+		}
+		return m.Status(target), protoErr(CodeIOError, "open model root: %v", err)
+	}
+	defer root.Close()
 
 	allowNames := make([]string, 0, len(m.specs)*2+2)
 	for _, spec := range m.specs {
@@ -848,9 +1240,22 @@ func (m *ModelManager) Delete(targetDir string) (ModelStatus, error) {
 	}
 	allowNames = append(allowNames, "model_int8.onnx.prep", ".astrlink-guard-download.zip.part")
 
+	// Pre-flight check: reject deleting any symlink entry before touching disk.
 	for _, name := range allowNames {
-		p := filepath.Join(target, name)
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		if info, lerr := root.Lstat(name); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return m.Status(target), protoErr(CodeInvalidRequest, "refusing to delete symbolic link %q inside model directory", name)
+			}
+			if !info.Mode().IsRegular() {
+				return m.Status(target), protoErr(CodeInvalidRequest, "refusing to delete non-regular entry %q inside model directory", name)
+			}
+		} else if !os.IsNotExist(lerr) {
+			return m.Status(target), protoErr(CodeIOError, "stat %s: %v", name, lerr)
+		}
+	}
+
+	for _, name := range allowNames {
+		if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
 			return m.Status(target), protoErr(CodeIOError, "remove %s: %v", name, err)
 		}
 	}

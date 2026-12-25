@@ -42,6 +42,52 @@ export const MAX_UNBOUNDED_QUANTIFIERS = 3
 
 export type MaskAction = 'mask' | 'warn' | 'block'
 export type CustomRuleMode = 'prefix' | 'regex'
+export type LocalModelSourceMode = 'huggingface' | 'custom_url'
+
+export const MIN_LOCAL_MODEL_SCORE = 0.5
+export const MAX_LOCAL_MODEL_SCORE = 0.95
+export const DEFAULT_LOCAL_MODEL_SCORE = 0.8
+export const MIN_LOCAL_MODEL_TIMEOUT_MS = 500
+export const MAX_LOCAL_MODEL_TIMEOUT_MS = 15_000
+export const DEFAULT_LOCAL_MODEL_TIMEOUT_MS = 2_500
+export const MAX_MODEL_DIR_LENGTH = 512
+export const MAX_MODEL_URL_LENGTH = 1024
+
+export interface LocalModelConfig {
+  readonly enabled: boolean
+  readonly modelDir: string
+  readonly sourceMode: LocalModelSourceMode
+  readonly customBaseUrl: string
+  readonly minScore: number
+  readonly timeoutMs: number
+}
+
+export function createDefaultLocalModelConfig(): LocalModelConfig {
+  return {
+    enabled: false,
+    modelDir: '',
+    sourceMode: 'huggingface',
+    customBaseUrl: '',
+    minScore: DEFAULT_LOCAL_MODEL_SCORE,
+    timeoutMs: DEFAULT_LOCAL_MODEL_TIMEOUT_MS,
+  }
+}
+
+export function resolveDefaultModelDir(dshHome: string): string {
+  return join(resolve(dshHome), 'models', 'astrlink-guard')
+}
+
+export function validateHttpUrlOrEmpty(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return true
+  if (trimmed.length > MAX_MODEL_URL_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) return false
+  try {
+    const parsed = new URL(trimmed)
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.host.length > 0
+  } catch {
+    return false
+  }
+}
 
 export const SECRET_KINDS = [
   'PRIVATE_KEY',
@@ -103,6 +149,8 @@ export interface PrivacyMaskConfig {
   readonly onboardDismissedVersion: string
   readonly maskSecrets: boolean
   readonly maskPersonal: boolean
+  readonly keepKeyForm: boolean
+  readonly localModel: LocalModelConfig
   readonly kinds: Readonly<Record<string, boolean>>
   readonly words: readonly string[]
   readonly wordsAnyCase: boolean
@@ -146,6 +194,8 @@ export function createDefaultConfig(defaultEnabled: boolean = false): PrivacyMas
     onboardDismissedVersion: '',
     maskSecrets: true,
     maskPersonal: false,
+    keepKeyForm: false,
+    localModel: createDefaultLocalModelConfig(),
     kinds: createDefaultKinds(),
     words: [],
     wordsAnyCase: true,
@@ -959,8 +1009,123 @@ export function validateAndNormalizeConfig(
       : ''
   const maskSecrets = typeof obj.maskSecrets === 'boolean' ? obj.maskSecrets : defaults.maskSecrets
   const maskPersonal = typeof obj.maskPersonal === 'boolean' ? obj.maskPersonal : defaults.maskPersonal
+  const keepKeyForm = typeof obj.keepKeyForm === 'boolean' ? obj.keepKeyForm : defaults.keepKeyForm
   const wordsAnyCase = typeof obj.wordsAnyCase === 'boolean' ? obj.wordsAnyCase : defaults.wordsAnyCase
   const wordsWhole = typeof obj.wordsWhole === 'boolean' ? obj.wordsWhole : defaults.wordsWhole
+
+  // Local model config (AstrLink Guard optional CPU INT8 ONNX model)
+  let localModel: LocalModelConfig = createDefaultLocalModelConfig()
+  if (obj.localModel !== undefined) {
+    if (!obj.localModel || typeof obj.localModel !== 'object' || Array.isArray(obj.localModel)) {
+      if (options.strict) {
+        return { ok: false, code: 'INVALID_LOCAL_MODEL', error: '`localModel` must be an object' }
+      }
+    } else {
+      const lm = obj.localModel as Record<string, unknown>
+      const lmEnabled = typeof lm.enabled === 'boolean' ? lm.enabled : false
+      let modelDir = ''
+      if (lm.modelDir !== undefined) {
+        if (typeof lm.modelDir !== 'string') {
+          if (options.strict) {
+            return { ok: false, code: 'INVALID_LOCAL_MODEL_DIR', error: '`localModel.modelDir` must be a string' }
+          }
+        } else {
+          const trimmedDir = lm.modelDir.trim()
+          if (trimmedDir.length > MAX_MODEL_DIR_LENGTH || /[\x00-\x1f\x7f]/.test(trimmedDir)) {
+            if (options.strict) {
+              return { ok: false, code: 'INVALID_LOCAL_MODEL_DIR', error: '`localModel.modelDir` contains invalid characters or exceeds limit' }
+            }
+          } else {
+            modelDir = trimmedDir
+          }
+        }
+      }
+
+      let sourceMode: LocalModelSourceMode = 'huggingface'
+      if (lm.sourceMode !== undefined) {
+        if (lm.sourceMode === 'huggingface' || lm.sourceMode === 'custom_url') {
+          sourceMode = lm.sourceMode
+        } else if (options.strict) {
+          return {
+            ok: false,
+            code: 'INVALID_LOCAL_MODEL_SOURCE',
+            error: '`localModel.sourceMode` must be "huggingface" or "custom_url"',
+          }
+        }
+      }
+
+      let customBaseUrl = ''
+      if (lm.customBaseUrl !== undefined) {
+        if (typeof lm.customBaseUrl !== 'string') {
+          if (options.strict) {
+            return { ok: false, code: 'INVALID_LOCAL_MODEL_URL', error: '`localModel.customBaseUrl` must be a string' }
+          }
+        } else {
+          const trimmedUrl = lm.customBaseUrl.trim()
+          if (!validateHttpUrlOrEmpty(trimmedUrl)) {
+            if (options.strict) {
+              return {
+                ok: false,
+                code: 'INVALID_LOCAL_MODEL_URL',
+                error: '`localModel.customBaseUrl` must be empty or a valid http:// / https:// URL',
+              }
+            }
+          } else {
+            customBaseUrl = trimmedUrl
+          }
+        }
+      }
+
+      let minScore = DEFAULT_LOCAL_MODEL_SCORE
+      if (lm.minScore !== undefined) {
+        if (typeof lm.minScore !== 'number' || !Number.isFinite(lm.minScore)) {
+          if (options.strict) {
+            return { ok: false, code: 'INVALID_LOCAL_MODEL_SCORE', error: '`localModel.minScore` must be a finite number' }
+          }
+        } else if (lm.minScore < MIN_LOCAL_MODEL_SCORE || lm.minScore > MAX_LOCAL_MODEL_SCORE) {
+          if (options.strict) {
+            return {
+              ok: false,
+              code: 'INVALID_LOCAL_MODEL_SCORE',
+              error: `localModel.minScore must be within ${MIN_LOCAL_MODEL_SCORE}..${MAX_LOCAL_MODEL_SCORE}`,
+            }
+          }
+          minScore = Math.max(MIN_LOCAL_MODEL_SCORE, Math.min(MAX_LOCAL_MODEL_SCORE, lm.minScore))
+        } else {
+          minScore = Math.round(lm.minScore * 100) / 100
+        }
+      }
+
+      let timeoutMs = DEFAULT_LOCAL_MODEL_TIMEOUT_MS
+      if (lm.timeoutMs !== undefined) {
+        if (typeof lm.timeoutMs !== 'number' || !Number.isFinite(lm.timeoutMs)) {
+          if (options.strict) {
+            return { ok: false, code: 'INVALID_LOCAL_MODEL_TIMEOUT', error: '`localModel.timeoutMs` must be a finite number' }
+          }
+        } else if (lm.timeoutMs < MIN_LOCAL_MODEL_TIMEOUT_MS || lm.timeoutMs > MAX_LOCAL_MODEL_TIMEOUT_MS) {
+          if (options.strict) {
+            return {
+              ok: false,
+              code: 'INVALID_LOCAL_MODEL_TIMEOUT',
+              error: `localModel.timeoutMs must be within ${MIN_LOCAL_MODEL_TIMEOUT_MS}..${MAX_LOCAL_MODEL_TIMEOUT_MS}`,
+            }
+          }
+          timeoutMs = Math.max(MIN_LOCAL_MODEL_TIMEOUT_MS, Math.min(MAX_LOCAL_MODEL_TIMEOUT_MS, Math.round(lm.timeoutMs)))
+        } else {
+          timeoutMs = Math.round(lm.timeoutMs)
+        }
+      }
+
+      localModel = {
+        enabled: lmEnabled,
+        modelDir,
+        sourceMode,
+        customBaseUrl,
+        minScore,
+        timeoutMs,
+      }
+    }
+  }
 
   // Kinds
   const kinds = createDefaultKinds()
@@ -1077,6 +1242,8 @@ export function validateAndNormalizeConfig(
       onboardDismissedVersion,
       maskSecrets,
       maskPersonal,
+      keepKeyForm,
+      localModel,
       kinds,
       words,
       wordsAnyCase,
@@ -1106,6 +1273,13 @@ export function computeConfigFingerprint(config: PrivacyMaskConfig): string {
     enabled: config.enabled,
     maskSecrets: config.maskSecrets,
     maskPersonal: config.maskPersonal,
+    keepKeyForm: config.keepKeyForm,
+    localModel: {
+      enabled: config.localModel.enabled,
+      sourceMode: config.localModel.sourceMode,
+      minScore: config.localModel.minScore,
+      timeoutMs: config.localModel.timeoutMs,
+    },
     kinds: sortedKinds,
     words: config.words,
     wordsAnyCase: config.wordsAnyCase,
@@ -1126,6 +1300,15 @@ export function exportPortableConfig(config: PrivacyMaskConfig): Record<string, 
     enabled: config.enabled,
     maskSecrets: config.maskSecrets,
     maskPersonal: config.maskPersonal,
+    keepKeyForm: config.keepKeyForm,
+    localModel: {
+      enabled: config.localModel.enabled,
+      modelDir: config.localModel.modelDir,
+      sourceMode: config.localModel.sourceMode,
+      customBaseUrl: config.localModel.customBaseUrl,
+      minScore: config.localModel.minScore,
+      timeoutMs: config.localModel.timeoutMs,
+    },
     kinds: { ...config.kinds },
     words: [...config.words],
     wordsAnyCase: config.wordsAnyCase,
@@ -1172,6 +1355,8 @@ interface DiskConfigEnvelope {
   readonly onboardDismissedVersion: string
   readonly maskSecrets: boolean
   readonly maskPersonal: boolean
+  readonly keepKeyForm: boolean
+  readonly localModel: LocalModelConfig
   readonly kinds: Readonly<Record<string, boolean>>
   readonly wordsAnyCase: boolean
   readonly wordsWhole: boolean
@@ -1190,6 +1375,7 @@ export interface PrivacyMaskConfigStoreOptions {
 }
 
 export class PrivacyMaskConfigStore {
+  private readonly dshHome: string
   private readonly configPath: string
   private readonly defaultEnabled: boolean
   private readonly secretStore: LocalSecretKeyStore
@@ -1197,17 +1383,30 @@ export class PrivacyMaskConfigStore {
   private persisted: boolean
 
   constructor(options: PrivacyMaskConfigStoreOptions) {
-    this.configPath = join(options.dshHome, CONFIG_FILENAME)
+    this.dshHome = resolve(options.dshHome)
+    this.configPath = join(this.dshHome, CONFIG_FILENAME)
     this.defaultEnabled = Boolean(options.defaultEnabled)
     this.secretStore =
       options.secretStore ??
       new LocalSecretKeyStore({
-        dshHome: options.dshHome,
+        dshHome: this.dshHome,
         ...(options.secretStoreOptions ?? {}),
       })
     this.persisted = false
     this.current = createDefaultConfig(this.defaultEnabled)
     this.loadFromDisk()
+  }
+
+  getDshHome(): string {
+    return this.dshHome
+  }
+
+  getResolvedModelDir(overrideDir?: string): string {
+    const candidate =
+      typeof overrideDir === 'string' && overrideDir.trim().length > 0
+        ? overrideDir.trim()
+        : this.current.localModel.modelDir.trim()
+    return candidate.length > 0 ? resolve(candidate) : resolveDefaultModelDir(this.dshHome)
   }
 
   getPath(): string {
@@ -1216,6 +1415,10 @@ export class PrivacyMaskConfigStore {
 
   getSecretStore(): LocalSecretKeyStore {
     return this.secretStore
+  }
+
+  getAllowHmacKeyHex(): string {
+    return this.secretStore.getAllowHmacKeyHex()
   }
 
   computeAllowHash(rawValue: string): string {
@@ -1247,6 +1450,15 @@ export class PrivacyMaskConfigStore {
       onboardDismissedVersion: cfg.onboardDismissedVersion,
       maskSecrets: cfg.maskSecrets,
       maskPersonal: cfg.maskPersonal,
+      keepKeyForm: cfg.keepKeyForm,
+      localModel: {
+        enabled: cfg.localModel.enabled,
+        modelDir: cfg.localModel.modelDir,
+        sourceMode: cfg.localModel.sourceMode,
+        customBaseUrl: cfg.localModel.customBaseUrl,
+        minScore: cfg.localModel.minScore,
+        timeoutMs: cfg.localModel.timeoutMs,
+      },
       kinds: { ...cfg.kinds },
       wordsAnyCase: cfg.wordsAnyCase,
       wordsWhole: cfg.wordsWhole,
@@ -1352,14 +1564,28 @@ export class PrivacyMaskConfigStore {
     }
 
     const nextRevision = this.current.revision + 1
-    const mergedCandidate =
-      candidate && typeof candidate === 'object' && !Array.isArray(candidate)
-        ? {
-            ...this.current,
-            ...(candidate as Record<string, unknown>),
-            version: CONFIG_VERSION,
-          }
-        : candidate
+    let mergedCandidate: unknown = candidate
+    if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      const candObj = candidate as Record<string, unknown>
+      const mergedLocalModel =
+        candObj.localModel !== undefined &&
+        candObj.localModel !== null &&
+        typeof candObj.localModel === 'object' &&
+        !Array.isArray(candObj.localModel)
+          ? {
+              ...this.current.localModel,
+              ...(candObj.localModel as Record<string, unknown>),
+            }
+          : candObj.localModel !== undefined
+            ? candObj.localModel
+            : this.current.localModel
+      mergedCandidate = {
+        ...this.current,
+        ...candObj,
+        localModel: mergedLocalModel,
+        version: CONFIG_VERSION,
+      }
+    }
 
     const checked = validateAndNormalizeConfig(mergedCandidate, {
       defaultEnabled: this.defaultEnabled,

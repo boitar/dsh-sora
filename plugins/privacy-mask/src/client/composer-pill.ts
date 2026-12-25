@@ -40,6 +40,32 @@ const ONBOARD_WIDTH_PX = 296
 const POPOVER_WIDTH_PX = 320
 const GLANCE_WIDTH_PX = 248
 
+const TURBO_GUIDE_SELECTOR = '.dsh-ump-guide, [data-dsh-onboard-guide="true"]'
+const TURBO_GUIDE_DISMISS_EVENT = 'dsh-sora:model-popover-guide-dismissed'
+const MODAL_OPEN_SELECTOR = '[role="dialog"][aria-modal="true"], .dsw-modal-mask, .ds-modal-backdrop'
+
+function isOtherOnboardGuideVisible(): boolean {
+  if (typeof document === 'undefined') return false
+  try {
+    const el = document.querySelector<HTMLElement>(TURBO_GUIDE_SELECTOR)
+    if (!el) return false
+    const style = typeof window !== 'undefined' && window.getComputedStyle ? window.getComputedStyle(el) : null
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isBlockingModalOpen(): boolean {
+  if (typeof document === 'undefined') return false
+  try {
+    return Boolean(document.querySelector(MODAL_OPEN_SELECTOR))
+  } catch {
+    return false
+  }
+}
+
 export function computeAnchoredBox(
   rect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number },
   viewport: { readonly width: number; readonly height: number },
@@ -79,6 +105,7 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
   const [locale, setLocale] = React.useState<SupportedLocale>(() => props.readLocale())
   const [open, setOpen] = React.useState<boolean>(false)
   const [hovering, setHovering] = React.useState<boolean>(false)
+  const [otherGuideActive, setOtherGuideActive] = React.useState<boolean>(() => isOtherOnboardGuideVisible())
   const [enabled, setEnabled] = React.useState<boolean>(false)
   const [onboardDismissed, setOnboardDismissed] = React.useState<string>(CURRENT_ONBOARD_VERSION)
   const [summary, setSummary] = React.useState<AuditSummaryData | null>(null)
@@ -93,6 +120,7 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
   const wrapRef = React.useRef<HTMLElement | null>(null)
   const triggerRef = React.useRef<HTMLButtonElement | null>(null)
   const popoverRef = React.useRef<HTMLElement | null>(null)
+  const prevSessionIdRef = React.useRef<string | undefined>(sessionId)
   const mountedRef = React.useRef<boolean>(true)
   const tr = (key: PrivacyMaskLocaleKey, params?: Readonly<Record<string, string | number>>): string =>
     t(locale, key, params)
@@ -114,12 +142,99 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
     const unsubHub = hub.subscribe(() => {
       if (mountedRef.current) void loadState()
     })
+
+    // When transitioning from Hero (no sessionId) to a brand-new real sessionId,
+    // schedule two short one-shot follow-up refreshes so first-turn mask/restore
+    // counts appear immediately without showing a stale 0/0/0 flash.
+    const prevSid = prevSessionIdRef.current
+    prevSessionIdRef.current = sessionId
+    const followUps: Array<ReturnType<typeof setTimeout>> = []
+    if (sessionId && sessionId !== prevSid) {
+      followUps.push(
+        setTimeout(() => {
+          if (mountedRef.current) void loadState()
+        }, 600),
+      )
+      followUps.push(
+        setTimeout(() => {
+          if (mountedRef.current) void loadState()
+        }, 2000),
+      )
+    }
+
     return () => {
       mountedRef.current = false
+      for (const timer of followUps) clearTimeout(timer)
       unsubLocale()
       unsubHub()
     }
-  }, [loadState, hub])
+  }, [loadState, hub, sessionId])
+
+  // Defer privacy-mask onboarding bubble whenever turbo-mode's first-run guide
+  // is currently visible so the two coachmarks never overlap horizontally.
+  const wantsOnboard = onboardDismissed !== CURRENT_ONBOARD_VERSION && !open
+  React.useEffect(() => {
+    if (!wantsOnboard || typeof document === 'undefined') {
+      setOtherGuideActive(false)
+      return
+    }
+    let delayTimer: ReturnType<typeof setTimeout> | null = null
+    const recheck = (): void => {
+      if (!mountedRef.current) return
+      const visible = isOtherOnboardGuideVisible()
+      if (visible) {
+        if (delayTimer !== null) {
+          clearTimeout(delayTimer)
+          delayTimer = null
+        }
+        setOtherGuideActive(true)
+      } else {
+        if (delayTimer !== null) clearTimeout(delayTimer)
+        delayTimer = setTimeout(() => {
+          if (mountedRef.current) setOtherGuideActive(isOtherOnboardGuideVisible())
+        }, 200)
+      }
+    }
+    // Check immediately and once after next frame in case turbo-mode mounts right after us
+    setOtherGuideActive(isOtherOnboardGuideVisible())
+    const mountCheck = setTimeout(recheck, 120)
+
+    const onTurboDismiss = (): void => recheck()
+    window.addEventListener(TURBO_GUIDE_DISMISS_EVENT, onTurboDismiss)
+
+    let mo: MutationObserver | null = null
+    if (typeof MutationObserver === 'function' && document.body) {
+      mo = new MutationObserver(() => recheck())
+      mo.observe(document.body, { childList: true, subtree: true })
+    }
+    return () => {
+      clearTimeout(mountCheck)
+      if (delayTimer !== null) clearTimeout(delayTimer)
+      window.removeEventListener(TURBO_GUIDE_DISMISS_EVENT, onTurboDismiss)
+      if (mo) mo.disconnect()
+    }
+  }, [wantsOnboard])
+
+  // Guarantee hover quick-glance card NEVER lingers when clicking anywhere,
+  // opening modals/popovers, pressing Escape/shortcuts, or losing window focus.
+  React.useEffect(() => {
+    if (!hovering || typeof window === 'undefined' || typeof document === 'undefined') return
+    const clearHover = (): void => {
+      if (mountedRef.current) setHovering(false)
+    }
+    window.addEventListener('blur', clearHover)
+    document.addEventListener('visibilitychange', clearHover)
+    document.addEventListener('pointerdown', clearHover, true)
+    document.addEventListener('mousedown', clearHover, true)
+    document.addEventListener('keydown', clearHover, true)
+    return () => {
+      window.removeEventListener('blur', clearHover)
+      document.removeEventListener('visibilitychange', clearHover)
+      document.removeEventListener('pointerdown', clearHover, true)
+      document.removeEventListener('mousedown', clearHover, true)
+      document.removeEventListener('keydown', clearHover, true)
+    }
+  }, [hovering])
 
   const override: SessionOverrideMode = summary?.session?.override ?? 'inherit'
   const effectiveActive = override === 'on' ? true : override === 'off' ? false : enabled
@@ -129,8 +244,8 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
   const sessionBlocked = summary?.session?.blockedCount ?? 0
   const alertTotal = sessionWarn + sessionBlocked
 
-  const showOnboard = onboardDismissed !== CURRENT_ONBOARD_VERSION && !open
-  const showGlance = hovering && !open && !showOnboard
+  const showOnboard = wantsOnboard && !otherGuideActive && !isBlockingModalOpen()
+  const showGlance = hovering && !open && !showOnboard && !isBlockingModalOpen()
   const anyFloatingVisible = showOnboard || showGlance || open
 
   // Measure trigger button rect live whenever any floating surface is active.
@@ -297,8 +412,15 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
     {
       className: 'dsh-pm-wrap',
       ref: (el: HTMLElement | null) => { wrapRef.current = el },
-      onMouseEnter: () => setHovering(true),
+      onMouseEnter: () => {
+        if (!open && !isBlockingModalOpen()) {
+          setHovering(true)
+          void loadState()
+        }
+      },
       onMouseLeave: () => setHovering(false),
+      onPointerLeave: () => setHovering(false),
+      onBlur: () => setHovering(false),
     },
     h(
       'button',
@@ -313,7 +435,11 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
         'data-has-hits': sessionMasked > 0 ? 'true' : 'false',
         onClick: () => {
           setHovering(false)
-          setOpen((v) => !v)
+          setOpen((v) => {
+            const next = !v
+            if (next) void loadState()
+            return next
+          })
         },
       },
       effectiveActive

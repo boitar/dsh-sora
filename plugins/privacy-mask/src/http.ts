@@ -32,10 +32,13 @@ import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
   CURRENT_ONBOARD_VERSION,
+  MAX_MODEL_DIR_LENGTH,
   validateAndNormalizeConfig,
+  validateHttpUrlOrEmpty,
   type PrivacyMaskConfigStore,
 } from './config.ts'
-import { previewText } from './interceptor.ts'
+import { RedactHelperError, type RedactHelperClient } from './helper-client.ts'
+import { previewTextAsync } from './interceptor.ts'
 import { buildSafeHeadPreview, type SessionOverrideMode, type SessionVault } from './vault.ts'
 
 export const API_PREFIX_PATH = '/api/dsh-sora/privacy-mask'
@@ -71,9 +74,11 @@ export interface PrivacyMaskHttpOptions {
   readonly configStore: PrivacyMaskConfigStore
   readonly vault: SessionVault
   readonly csrf: PrivacyMaskCsrfStore
+  readonly helperClient?: RedactHelperClient
   readonly getConnection: () => ConnectionServiceLike | undefined
   readonly listProviders?: () => readonly ProviderSummaryLike[]
   readonly onStateChanged?: (sessionId?: string) => void
+  readonly onConfigSynced?: () => void
   readonly protocol?: 'http:' | 'https:'
   readonly maxBodyBytes?: number
   readonly bodyTimeoutMs?: number
@@ -437,6 +442,8 @@ export function createPrivacyMaskHttpHandler(
           fingerprint: opts.configStore.getFingerprint(),
           defaultEnabled: opts.configStore.getDefaultEnabled(),
           persisted: opts.configStore.isPersisted(),
+          resolvedModelDir: opts.configStore.getResolvedModelDir(),
+          helperAvailable: Boolean(opts.helperClient?.isConfigured && !opts.helperClient?.isClosed),
           providers,
           csrfToken,
         })
@@ -473,11 +480,13 @@ export function createPrivacyMaskHttpHandler(
           })
           return
         }
+        opts.onConfigSynced?.()
         opts.onStateChanged?.(undefined)
         sendJson(res, 200, {
           ok: true,
           config: updated.config,
           fingerprint: updated.fingerprint,
+          resolvedModelDir: opts.configStore.getResolvedModelDir(),
           csrfToken,
         })
         return
@@ -513,11 +522,13 @@ export function createPrivacyMaskHttpHandler(
           })
           return
         }
+        opts.onConfigSynced?.()
         opts.onStateChanged?.(undefined)
         sendJson(res, 200, {
           ok: true,
           config: imported.config,
           fingerprint: imported.fingerprint,
+          resolvedModelDir: opts.configStore.getResolvedModelDir(),
           csrfToken,
         })
         return
@@ -575,8 +586,9 @@ export function createPrivacyMaskHttpHandler(
           }
           effectiveConfig = checked.config
         }
-        const preview = previewText(text, effectiveConfig, {
-          computeAllowHash: (raw) => opts.configStore.computeAllowHash(raw),
+        const preview = await previewTextAsync(text, effectiveConfig, {
+          configStore: opts.configStore,
+          helperClient: opts.helperClient,
         })
         sendJson(res, 200, { ok: true, preview, csrfToken })
         return
@@ -707,7 +719,7 @@ export function createPrivacyMaskHttpHandler(
           }
           valueToAllow = resolved
           if (!kindHint) {
-            const m = /^\{\{([A-Z][A-Z0-9_]*)_[0-9a-f]{8}\}\}$/.exec(ph)
+            const m = /^\{\{([A-Z][A-Z0-9_]*)_[0-9a-z]{8}\}\}$/.exec(ph)
             if (m) kindHint = m[1]
           }
         }
@@ -722,6 +734,7 @@ export function createPrivacyMaskHttpHandler(
           sendJson(res, 400, { ok: false, code: added.code, error: added.error })
           return
         }
+        opts.onConfigSynced?.()
         opts.onStateChanged?.(undefined)
         sendJson(res, 200, {
           ok: true,
@@ -759,6 +772,258 @@ export function createPrivacyMaskHttpHandler(
           mode: applied,
           csrfToken,
         })
+        return
+      }
+
+      // ── GET /model/status ─────────────────────────────────────────────────
+      if (subPath === '/model/status' && method === 'GET') {
+        const helper = opts.helperClient
+        if (!helper || !helper.isConfigured || helper.isClosed) {
+          sendJson(res, 503, {
+            ok: false,
+            code: 'HELPER_UNAVAILABLE',
+            error: 'Local model helper is not available in this runtime',
+          })
+          return
+        }
+        const rawDir = searchParams.get('modelDir') ?? undefined
+        if (rawDir !== undefined && (rawDir.length > MAX_MODEL_DIR_LENGTH || /[\x00-\x1f\x7f]/.test(rawDir))) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_DIR', error: 'Invalid modelDir' })
+          return
+        }
+        const resolvedDir = opts.configStore.getResolvedModelDir(rawDir)
+        try {
+          const status = await helper.modelStatus(resolvedDir)
+          sendJson(res, 200, { ok: true, status, csrfToken })
+        } catch (err) {
+          const code = err instanceof RedactHelperError ? err.code : 'MODEL_STATUS_FAILED'
+          const httpStatus =
+            code === 'INVALID_REQUEST'
+              ? 400
+              : code === 'REDACT_HELPER_UNAVAILABLE' || code === 'REDACT_HELPER_CLOSED'
+                ? 503
+                : 500
+          sendJson(res, httpStatus, {
+            ok: false,
+            code,
+            error: err instanceof Error ? err.message : 'Failed to inspect model status',
+          })
+        }
+        return
+      }
+
+      // ── POST /model/download ──────────────────────────────────────────────
+      if (subPath === '/model/download' && method === 'POST') {
+        if (!isJsonContentType(req.headers['content-type'])) {
+          sendJson(res, 415, { ok: false, error: 'unsupported_media_type' })
+          return
+        }
+        const helper = opts.helperClient
+        if (!helper || !helper.isConfigured || helper.isClosed) {
+          sendJson(res, 503, {
+            ok: false,
+            code: 'HELPER_UNAVAILABLE',
+            error: 'Local model helper is not available in this runtime',
+          })
+          return
+        }
+        const parsed = await readBoundedJsonObject(req, maxBodyBytes, bodyTimeoutMs, true)
+        if (!parsed.ok) {
+          sendJson(res, parsed.status, { ok: false, error: parsed.error })
+          return
+        }
+        const cfg = opts.configStore.getConfig()
+        const rawSourceMode = parsed.body.sourceMode !== undefined ? parsed.body.sourceMode : cfg.localModel.sourceMode
+        if (rawSourceMode !== 'huggingface' && rawSourceMode !== 'custom_url') {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_SOURCE_MODE',
+            error: 'sourceMode must be "huggingface" or "custom_url"',
+          })
+          return
+        }
+        const rawCustomUrl =
+          parsed.body.customBaseUrl !== undefined
+            ? (typeof parsed.body.customBaseUrl === 'string' ? parsed.body.customBaseUrl.trim() : null)
+            : cfg.localModel.customBaseUrl
+        if (rawCustomUrl === null || !validateHttpUrlOrEmpty(rawCustomUrl)) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'INVALID_CUSTOM_URL',
+            error: 'customBaseUrl must be a valid http:// or https:// URL',
+          })
+          return
+        }
+        if (rawSourceMode === 'custom_url' && rawCustomUrl.length === 0) {
+          sendJson(res, 400, {
+            ok: false,
+            code: 'CUSTOM_URL_REQUIRED',
+            error: 'customBaseUrl is required when sourceMode is "custom_url"',
+          })
+          return
+        }
+        const rawDir =
+          parsed.body.modelDir !== undefined
+            ? (typeof parsed.body.modelDir === 'string' ? parsed.body.modelDir.trim() : null)
+            : undefined
+        if (rawDir === null || (rawDir !== undefined && (rawDir.length > MAX_MODEL_DIR_LENGTH || /[\x00-\x1f\x7f]/.test(rawDir)))) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_DIR', error: 'Invalid modelDir' })
+          return
+        }
+        const resolvedDir = opts.configStore.getResolvedModelDir(rawDir)
+        const asyncFlag = parsed.body.async !== false
+        try {
+          const result = await helper.modelDownload({
+            modelDir: resolvedDir,
+            sourceMode: rawSourceMode,
+            customBaseUrl: rawCustomUrl,
+            async: asyncFlag,
+          })
+          opts.onStateChanged?.(undefined)
+          if ('started' in result) {
+            sendJson(res, 200, { ok: true, started: result.started, status: result.status, csrfToken })
+          } else {
+            sendJson(res, 200, { ok: true, started: false, status: result, csrfToken })
+          }
+        } catch (err) {
+          const code = err instanceof RedactHelperError ? err.code : 'MODEL_DOWNLOAD_FAILED'
+          const httpStatus =
+            code === 'INVALID_REQUEST' ? 400 : code === 'BUSY' ? 409 : code === 'MODEL_ERROR' ? 422 : 500
+          sendJson(res, httpStatus, {
+            ok: false,
+            code,
+            error: err instanceof Error ? err.message : 'Model download failed',
+          })
+        }
+        return
+      }
+
+      // ── POST /model/cancel ────────────────────────────────────────────────
+      if (subPath === '/model/cancel' && method === 'POST') {
+        const helper = opts.helperClient
+        if (!helper || !helper.isConfigured || helper.isClosed) {
+          sendJson(res, 503, {
+            ok: false,
+            code: 'HELPER_UNAVAILABLE',
+            error: 'Local model helper is not available in this runtime',
+          })
+          return
+        }
+        try {
+          const resCancel = await helper.modelCancel()
+          opts.onStateChanged?.(undefined)
+          sendJson(res, 200, {
+            ok: true,
+            cancelled: resCancel.cancelled,
+            status: resCancel.status,
+            csrfToken,
+          })
+        } catch (err) {
+          const code = err instanceof RedactHelperError ? err.code : 'MODEL_CANCEL_FAILED'
+          sendJson(res, 500, {
+            ok: false,
+            code,
+            error: err instanceof Error ? err.message : 'Failed to cancel model download',
+          })
+        }
+        return
+      }
+
+      // ── POST /model/import ────────────────────────────────────────────────
+      if (subPath === '/model/import' && method === 'POST') {
+        if (!isJsonContentType(req.headers['content-type'])) {
+          sendJson(res, 415, { ok: false, error: 'unsupported_media_type' })
+          return
+        }
+        const helper = opts.helperClient
+        if (!helper || !helper.isConfigured || helper.isClosed) {
+          sendJson(res, 503, {
+            ok: false,
+            code: 'HELPER_UNAVAILABLE',
+            error: 'Local model helper is not available in this runtime',
+          })
+          return
+        }
+        const parsed = await readBoundedJsonObject(req, maxBodyBytes, bodyTimeoutMs)
+        if (!parsed.ok) {
+          sendJson(res, parsed.status, { ok: false, error: parsed.error })
+          return
+        }
+        const sourcePath = typeof parsed.body.sourcePath === 'string' ? parsed.body.sourcePath.trim() : ''
+        if (!sourcePath || sourcePath.length > 1024 || /[\x00-\x1f\x7f]/.test(sourcePath)) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_SOURCE_PATH', error: 'Invalid sourcePath' })
+          return
+        }
+        const rawDir =
+          parsed.body.modelDir !== undefined
+            ? (typeof parsed.body.modelDir === 'string' ? parsed.body.modelDir.trim() : null)
+            : undefined
+        if (rawDir === null || (rawDir !== undefined && (rawDir.length > MAX_MODEL_DIR_LENGTH || /[\x00-\x1f\x7f]/.test(rawDir)))) {
+          sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_DIR', error: 'Invalid modelDir' })
+          return
+        }
+        const resolvedDir = opts.configStore.getResolvedModelDir(rawDir)
+        try {
+          const status = await helper.modelImport({ sourcePath, modelDir: resolvedDir })
+          opts.onStateChanged?.(undefined)
+          sendJson(res, 200, { ok: true, status, csrfToken })
+        } catch (err) {
+          const code = err instanceof RedactHelperError ? err.code : 'MODEL_IMPORT_FAILED'
+          const httpStatus = code === 'INVALID_REQUEST' ? 400 : code === 'MODEL_ERROR' ? 422 : 500
+          sendJson(res, httpStatus, {
+            ok: false,
+            code,
+            error: err instanceof Error ? err.message : 'Model import failed',
+          })
+        }
+        return
+      }
+
+      // ── POST /model/delete ────────────────────────────────────────────────
+      if (subPath === '/model/delete' && method === 'POST') {
+        const helper = opts.helperClient
+        if (!helper || !helper.isConfigured || helper.isClosed) {
+          sendJson(res, 503, {
+            ok: false,
+            code: 'HELPER_UNAVAILABLE',
+            error: 'Local model helper is not available in this runtime',
+          })
+          return
+        }
+        let rawDir: string | undefined
+        if (isJsonContentType(req.headers['content-type'])) {
+          const parsed = await readBoundedJsonObject(req, maxBodyBytes, bodyTimeoutMs, true)
+          if (!parsed.ok) {
+            sendJson(res, parsed.status, { ok: false, error: parsed.error })
+            return
+          }
+          if (parsed.body.modelDir !== undefined) {
+            if (typeof parsed.body.modelDir !== 'string') {
+              sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_DIR', error: 'Invalid modelDir' })
+              return
+            }
+            const trimmed = parsed.body.modelDir.trim()
+            if (trimmed.length > MAX_MODEL_DIR_LENGTH || /[\x00-\x1f\x7f]/.test(trimmed)) {
+              sendJson(res, 400, { ok: false, code: 'INVALID_MODEL_DIR', error: 'Invalid modelDir' })
+              return
+            }
+            rawDir = trimmed
+          }
+        }
+        const resolvedDir = opts.configStore.getResolvedModelDir(rawDir)
+        try {
+          const status = await helper.modelDelete(resolvedDir)
+          opts.onStateChanged?.(undefined)
+          sendJson(res, 200, { ok: true, status, csrfToken })
+        } catch (err) {
+          const code = err instanceof RedactHelperError ? err.code : 'MODEL_DELETE_FAILED'
+          const httpStatus = code === 'INVALID_REQUEST' ? 400 : 500
+          sendJson(res, httpStatus, {
+            ok: false,
+            code,
+            error: err instanceof Error ? err.message : 'Model delete failed',
+          })
+        }
         return
       }
 

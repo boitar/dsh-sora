@@ -3191,6 +3191,58 @@ async function run() {
             with self.assertRaises(RuntimeError):
                 bc.patch_llm_stream_override(pkg_dir)
 
+    def test_audit_package_rejects_bundled_astrlink_guard_model_weights(self) -> None:
+        import zipfile
+        from audit_package import audit_directory, audit_zip_archive
+
+        repo_root = Path(__file__).resolve().parent.parent
+        cordis_src = (repo_root / "runtime" / "cordis.base-clean.yml").read_text(encoding="utf-8")
+
+        def make_clean_stage(stage: Path) -> None:
+            stage.mkdir(parents=True, exist_ok=True)
+            (stage / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (stage / "THIRD_PARTY_NOTICES.md").write_text("# Notices\n" + ("x" * 60) + "\n", encoding="utf-8")
+            rt = stage / "runtime"
+            rt.mkdir(parents=True, exist_ok=True)
+            (rt / "cordis.base-clean.yml").write_text(cordis_src, encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. Clean bundle passes
+            clean_dir = tmp_path / "clean"
+            make_clean_stage(clean_dir)
+            ok_rep = audit_directory(clean_dir, "darwin-arm64")
+            self.assertTrue(ok_rep["ok"], ok_rep["errors"])
+
+            # 2. Bundle containing model_int8.onnx or model_int8.onnx_data MUST fail
+            for bad_name in ("model_int8.onnx", "model_int8.onnx_data"):
+                bad_dir = tmp_path / f"bad-{bad_name}"
+                make_clean_stage(bad_dir)
+                model_dir = bad_dir / "runtime" / "models" / "astrlink-guard"
+                model_dir.mkdir(parents=True, exist_ok=True)
+                (model_dir / bad_name).write_bytes(b"fake-onnx-bytes")
+                rep = audit_directory(bad_dir, "darwin-arm64")
+                self.assertFalse(rep["ok"])
+                self.assertTrue(
+                    any("[BUNDLED_MODEL_WEIGHT]" in e and bad_name in e for e in rep["errors"]),
+                    rep["errors"],
+                )
+
+            # 3. ZIP archive containing model_int8.onnx MUST also fail
+            zip_path = tmp_path / "bundle-with-model.zip"
+            with zipfile.ZipFile(zip_path, "w") as zf:
+                zf.writestr("LICENSE", "MIT License\n")
+                zf.writestr("THIRD_PARTY_NOTICES.md", "# Notices\n" + ("x" * 60) + "\n")
+                zf.writestr("runtime/cordis.base-clean.yml", cordis_src)
+                zf.writestr("runtime/models/astrlink-guard/model_int8.onnx", b"fake-onnx-bytes")
+            zrep = audit_zip_archive(zip_path, "win32-x64")
+            self.assertFalse(zrep["ok"])
+            self.assertTrue(
+                any("[BUNDLED_MODEL_WEIGHT]" in e and "model_int8.onnx" in e for e in zrep["errors"]),
+                zrep["errors"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

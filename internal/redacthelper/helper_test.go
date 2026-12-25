@@ -495,3 +495,305 @@ func TestServeLoopStdioRoundTrip(t *testing.T) {
 		t.Fatalf("expected ping and model_status to succeed: %+v", got)
 	}
 }
+
+func TestCleanTargetDirRejectsSensitiveSystemDirsAndSymlinks(t *testing.T) {
+	mm := NewModelManager(t.TempDir())
+
+	blocked := []string{
+		"/",
+		"/etc",
+		"/etc/dsh-model",
+		"/System/Library/Models",
+		"/Library/Application Support/test",
+		"/usr/local/models",
+		"/bin",
+		"/sbin",
+		"/private/etc",
+		"/private/var/log",
+		"/var/db",
+		"/Applications/Foo.app",
+		`C:\`,
+		`C:\Windows`,
+		`C:\Windows\System32`,
+		`C:\Program Files\Model`,
+		`C:\Program Files (x86)\Model`,
+		`C:\ProgramData\Model`,
+	}
+	for _, p := range blocked {
+		if _, err := mm.CleanTargetDir(p); err == nil {
+			t.Errorf("CleanTargetDir(%q) succeeded, expected rejection of protected system directory", p)
+		}
+	}
+
+	// Symlink inside temp dir pointing to /etc MUST be rejected after EvalSymlinks.
+	linkDir := filepath.Join(t.TempDir(), "etc-alias")
+	if err := os.Symlink("/etc", linkDir); err == nil {
+		if _, err := mm.CleanTargetDir(linkDir); err == nil {
+			t.Errorf("CleanTargetDir(%q -> /etc) succeeded, expected symlink-to-system-dir rejection", linkDir)
+		}
+		if _, err := mm.CleanTargetDir(filepath.Join(linkDir, "sub")); err == nil {
+			t.Errorf("CleanTargetDir(%q/sub -> /etc/sub) succeeded, expected rejection", linkDir)
+		}
+	}
+
+	// Valid user temp directory is accepted.
+	okDir := filepath.Join(t.TempDir(), "models", "astrlink-guard")
+	if got, err := mm.CleanTargetDir(okDir); err != nil || got == "" {
+		t.Fatalf("CleanTargetDir(%q) unexpectedly failed: err=%v", okDir, err)
+	}
+}
+
+func TestOpenRootRefusesSymlinkWriteAndDelete(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+	srcDir := t.TempDir()
+	for name, data := range payloads {
+		if err := os.WriteFile(filepath.Join(srcDir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "precious.txt")
+	if err := os.WriteFile(outsideFile, []byte("DO-NOT-TOUCH"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	targetDir := t.TempDir()
+	linkPath := filepath.Join(targetDir, "model_int8.onnx")
+	if err := os.Symlink(outsideFile, linkPath); err != nil {
+		t.Skipf("symlink not supported in this environment: %v", err)
+	}
+
+	mm := NewModelManager(targetDir)
+	mm.specs = specs
+
+	// Import MUST refuse overwriting symlink target inside modelDir.
+	if _, err := mm.Import(srcDir, targetDir, false); err == nil {
+		t.Fatalf("expected Import to reject existing symlink target inside modelDir")
+	}
+	// Delete MUST refuse deleting symlink entry inside modelDir.
+	if _, err := mm.Delete(targetDir); err == nil {
+		t.Fatalf("expected Delete to reject symlink entry inside modelDir")
+	}
+
+	got, err := os.ReadFile(outsideFile)
+	if err != nil || string(got) != "DO-NOT-TOUCH" {
+		t.Fatalf("outside file was modified or deleted! err=%v got=%q", err, string(got))
+	}
+}
+
+func TestImportFromZipRejectsSymlinkAndDisallowedLayout(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+	mm := NewModelManager(t.TempDir())
+	mm.specs = specs
+
+	// 1. Zip archive containing a symlink entry MUST be rejected.
+	symZip := filepath.Join(t.TempDir(), "symlink.zip")
+	f, err := os.Create(symZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	hdr := &zip.FileHeader{Name: "model_int8.onnx", Method: zip.Store}
+	hdr.SetMode(os.ModeSymlink | 0o777)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("/etc/passwd"))
+	_ = zw.Close()
+	_ = f.Close()
+
+	if _, err := mm.Import(symZip, t.TempDir(), false); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("expected symlink zip entry rejection, got err=%v", err)
+	}
+
+	// 2. Deeply nested disallowed zip path layout (a/b/c/model_int8.onnx) MUST be rejected.
+	badLayoutZip := filepath.Join(t.TempDir(), "bad-layout.zip")
+	badEntries := map[string][]byte{}
+	for name, data := range payloads {
+		badEntries["a/b/c/"+name] = data
+	}
+	writeZipFile(t, badLayoutZip, badEntries)
+	if _, err := mm.Import(badLayoutZip, t.TempDir(), false); err == nil || !strings.Contains(err.Error(), "disallowed zip path layout") {
+		t.Fatalf("expected disallowed zip layout rejection, got err=%v", err)
+	}
+}
+
+func TestDownloadCheckRedirectAndOversizeLimit(t *testing.T) {
+	specs, payloads := makeSyntheticSpecs(t)
+
+	// 1. Redirect to disallowed scheme (file://) MUST be rejected.
+	tsBadScheme := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "file:///etc/passwd")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer tsBadScheme.Close()
+
+	mm1 := NewModelManager(t.TempDir())
+	mm1.specs = specs
+	if _, err := mm1.Download(context.Background(), t.TempDir(), "custom_url", tsBadScheme.URL, false); err == nil || !strings.Contains(err.Error(), "disallowed URL scheme") {
+		t.Fatalf("expected redirect to file:// to fail, got err=%v", err)
+	}
+
+	// 2. Redirect loop (> 5 hops) MUST be rejected.
+	tsLoop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, r.URL.Path, http.StatusFound)
+	}))
+	defer tsLoop.Close()
+
+	mm2 := NewModelManager(t.TempDir())
+	mm2.specs = specs
+	if _, err := mm2.Download(context.Background(), t.TempDir(), "custom_url", tsLoop.URL, false); err == nil || !strings.Contains(err.Error(), "5 redirects") {
+		t.Fatalf("expected >5 redirect rejection, got err=%v", err)
+	}
+
+	// 3. Oversized response body (> expectedSize) MUST abort and clean .part files.
+	tsOversize := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		if data, ok := payloads[name]; ok {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(data)
+			_, _ = w.Write(bytes.Repeat([]byte("X"), 4096))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tsOversize.Close()
+
+	targetDir := t.TempDir()
+	mm3 := NewModelManager(targetDir)
+	mm3.specs = specs
+	if _, err := mm3.Download(context.Background(), targetDir, "custom_url", tsOversize.URL, false); err == nil || !strings.Contains(err.Error(), "exceeds expected size") {
+		t.Fatalf("expected oversize body rejection, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(targetDir, ".model_int8.onnx.part")); !os.IsNotExist(err) {
+		t.Fatalf("expected .part file cleanup after oversize failure")
+	}
+}
+
+type blockingGuardRunner struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingGuardRunner) Find(text string) []guard.Span {
+	select {
+	case b.started <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return nil
+}
+
+func (b *blockingGuardRunner) Close() {}
+
+func TestModelConcurrencySemaphoreDegradesToRulesOnly(t *testing.T) {
+	srv := NewServer(t.TempDir())
+	blocker := &blockingGuardRunner{
+		started: make(chan struct{}, 1),
+		release: make(chan struct{}),
+	}
+	srv.models.mu.Lock()
+	srv.models.loadedModel = blocker
+	srv.models.loadedDir = t.TempDir()
+	srv.models.mu.Unlock()
+
+	en := true
+	if err := srv.applyConfigure(ConfigurePayload{
+		Enabled:      &en,
+		MaskSecrets:  &en,
+		MaskPersonal: &en,
+		LocalModel: &LocalModelConfig{
+			Enabled:   true,
+			MinScore:  0.8,
+			TimeoutMs: 500,
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start request 1 which occupies the single model semaphore slot.
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		_, _ = srv.handleScanMask(context.Background(), ScanMaskPayload{
+			SessionID: "sem-1",
+			Items:     []ScanItem{{ID: "0", Text: "hello Alice"}},
+		})
+	}()
+
+	<-blocker.started
+
+	// Request 2 arrives while slot is busy -> MUST immediately degrade to rulesOnly=true without blocking.
+	start2 := time.Now()
+	res2, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "sem-2",
+		Items:     []ScanItem{{ID: "0", Text: "hello Bob"}},
+	})
+	elapsed2 := time.Since(start2)
+	if err != nil {
+		t.Fatalf("req 2 failed: %v", err)
+	}
+	if !res2.RulesOnly {
+		t.Fatalf("expected busy semaphore to degrade immediately to rulesOnly=true")
+	}
+	if elapsed2 > 200*time.Millisecond {
+		t.Fatalf("expected non-blocking fallback (<200ms), took %v", elapsed2)
+	}
+
+	// Release slot and confirm clean exit.
+	close(blocker.release)
+	<-done1
+}
+
+func TestScanMaskKnownAndKeepKeyFormExportsPhToRaw(t *testing.T) {
+	srv := NewServer(t.TempDir())
+	en := true
+	if err := srv.applyConfigure(ConfigurePayload{
+		Enabled:     &en,
+		MaskSecrets: &en,
+		KeepKeyForm: &en,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rawKey := strings.Join([]string{"sk", "proj", "AaBbCcDdEeFfGgHhIiJjKkLlMmNn01234567"}, "-")
+	r1, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "s-ph",
+		Items:     []ScanItem{{ID: "0", Text: "key=" + rawKey}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r1.PhToRaw) == 0 {
+		t.Fatalf("expected non-empty phToRaw on turn 1")
+	}
+
+	// Turn 2: seed a labeled secret, then re-send bare secret (known) and verify phToRaw exports it!
+	rawPass := "Zx9Qp4Lm7Vn2Kr8Ws1Ty"
+	_, err = srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "s-ph",
+		Items:     []ScanItem{{ID: "0", Text: "DB_PASSWORD=" + rawPass}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rKnown, err := srv.handleScanMask(context.Background(), ScanMaskPayload{
+		SessionID: "s-ph",
+		Items:     []ScanItem{{ID: "0", Text: "repeat " + rawPass + " here"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRaw := false
+	for ph, raw := range rKnown.PhToRaw {
+		if raw == rawPass && strings.Contains(rKnown.Items[0].Text, ph) {
+			foundRaw = true
+			break
+		}
+	}
+	if !foundRaw {
+		t.Fatalf("expected known turn to export placeholder->raw in phToRaw! masked=%q phToRaw=%+v", rKnown.Items[0].Text, rKnown.PhToRaw)
+	}
+}

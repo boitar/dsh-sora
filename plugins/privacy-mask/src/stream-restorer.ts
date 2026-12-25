@@ -1,14 +1,17 @@
 /**
  * Dual-track streaming placeholder restorer for `@dsh-sora/dsh-privacy-mask`.
  *
- * Restores `{{KIND_hmac8}}` placeholders emitted by the upstream LLM back to
- * original values in real time:
+ * Restores BOTH `{{KIND_xxxxxxxx}}` tags (Node hex8 & Go base32-8) AND
+ * non-brace shaped placeholders (`keepKeyForm` keys like `sk-proj-xxxx...`
+ * or IP/username stand-ins) emitted by the upstream LLM back to original
+ * values in real time:
  * - Tracks an independent `pendingTail` state machine per `chunk.index` so
  *   interleaved reasoning / text / tool-call blocks never cross-contaminate.
  * - Buffers ONLY the minimal trailing prefix that could still complete a valid
- *   placeholder (`{` or `{{...`), giving zero extra latency for normal tokens.
- * - NEVER re-scans already-restored raw text (immune to raw values containing
- *   braces or placeholder-like substrings).
+ *   `{{...}}` tag OR an active shaped placeholder in this session's vault,
+ *   giving zero extra latency for normal tokens.
+ * - Longest-match-first single-pass scanning NEVER re-scans already-restored
+ *   raw text (immune to raw values containing braces or placeholder substrings).
  * - `tool-call-delta` escapes restored raw values at JSON-string content level
  *   (`JSON.stringify(raw).slice(1, -1)`) so incremental JSON deltas stay valid.
  * - `block-end` performs authoritative full restoration:
@@ -24,9 +27,11 @@
 
 import type { SessionVault } from './vault.ts'
 
-export const FULL_PLACEHOLDER_RE = /\{\{[A-Z][A-Z0-9_]{0,31}_[0-9a-f]{8}\}\}/g
-const PARTIAL_PLACEHOLDER_TAIL_RE = /^\{\{[A-Z0-9_a-f]{0,41}\}?$/
-const MAX_PLACEHOLDER_LEN = 46
+// Matches both Node hex8 (`[0-9a-f]{8}`) and Go Magpie base32-8 (`[a-z2-7]{8}`).
+const FULL_PLACEHOLDER_SOURCE = '\\{\\{[A-Z][A-Z0-9_]{0,31}_[0-9a-z]{8}\\}\\}'
+export const FULL_PLACEHOLDER_RE = new RegExp(FULL_PLACEHOLDER_SOURCE, 'g')
+const PARTIAL_PLACEHOLDER_TAIL_RE = /^\{\{[A-Z0-9_a-z]{0,41}\}?$/
+const MAX_BRACE_PLACEHOLDER_LEN = 46
 
 export interface StreamChunkLike {
   readonly type: string
@@ -72,6 +77,37 @@ interface BlockStreamState {
   blockEndUnresolved: number
 }
 
+export interface ShapedMatcher {
+  readonly list: readonly string[]
+  readonly firstChars: ReadonlySet<string>
+  readonly maxLen: number
+  readonly combinedRe: RegExp
+}
+
+function escapeRegExpLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function buildShapedMatcher(shapedPlaceholders: readonly string[]): ShapedMatcher | null {
+  if (!shapedPlaceholders || shapedPlaceholders.length === 0) return null
+  const unique = [...new Set(shapedPlaceholders.filter((s) => s.length > 0))]
+  if (unique.length === 0) return null
+  unique.sort((a, b) => b.length - a.length)
+  const firstChars = new Set<string>()
+  let maxLen = 0
+  for (const ph of unique) {
+    firstChars.add(ph[0]!)
+    if (ph.length > maxLen) maxLen = ph.length
+  }
+  const alts = [FULL_PLACEHOLDER_SOURCE, ...unique.map(escapeRegExpLiteral)]
+  return {
+    list: unique,
+    firstChars,
+    maxLen,
+    combinedRe: new RegExp(alts.join('|'), 'g'),
+  }
+}
+
 export function escapeJsonStringContent(raw: string): string {
   return JSON.stringify(raw).slice(1, -1)
 }
@@ -79,57 +115,105 @@ export function escapeJsonStringContent(raw: string): string {
 /**
  * Split raw model output into `(safePrefix, pendingTail)` where `pendingTail`
  * is strictly empty unless the end of `input` could still complete a valid
- * `{{KIND_xxxxxxxx}}` placeholder on subsequent chunks.
+ * `{{KIND_xxxxxxxx}}` placeholder OR any active shaped placeholder in `matcher`
+ * on subsequent chunks.
  */
-export function splitSafeStreamingPrefix(input: string): {
+export function splitSafeStreamingPrefix(
+  input: string,
+  matcher: ShapedMatcher | readonly string[] | null = null,
+): {
   readonly safePrefix: string
   readonly pendingTail: string
 } {
   if (!input) return { safePrefix: '', pendingTail: '' }
 
-  const windowStart = Math.max(0, input.length - MAX_PLACEHOLDER_LEN)
+  let cut = input.length
+
+  // 1. Check trailing partial `{{...` or `{`
+  const windowStart = Math.max(0, input.length - MAX_BRACE_PLACEHOLDER_LEN)
   const lastDouble = input.lastIndexOf('{{')
   if (lastDouble >= windowStart) {
     const tail = input.slice(lastDouble)
     if (PARTIAL_PLACEHOLDER_TAIL_RE.test(tail)) {
-      return {
-        safePrefix: input.slice(0, lastDouble),
-        pendingTail: tail,
+      cut = Math.min(cut, lastDouble)
+    }
+  } else if (input.endsWith('{')) {
+    cut = Math.min(cut, input.length - 1)
+  }
+
+  // 2. Check trailing partial prefix of any active shaped placeholder (longest-first safe)
+  const compiled = Array.isArray(matcher) ? buildShapedMatcher(matcher) : (matcher as ShapedMatcher | null)
+  if (compiled && compiled.maxLen > 1) {
+    const earliest = Math.max(0, input.length - (compiled.maxLen - 1))
+    for (let pos = earliest; pos < cut; pos += 1) {
+      if (!compiled.firstChars.has(input[pos]!)) continue
+      const tail = input.slice(pos)
+      let isPrefix = false
+      for (const ph of compiled.list) {
+        if (ph.length <= tail.length) break // sorted longest-first
+        if (ph.startsWith(tail)) {
+          isPrefix = true
+          break
+        }
+      }
+      if (isPrefix) {
+        cut = pos
+        break
       }
     }
   }
 
-  // Single trailing `{` could be the first byte of `{{...}}`
-  if (input.endsWith('{')) {
-    return {
-      safePrefix: input.slice(0, input.length - 1),
-      pendingTail: '{',
-    }
+  if (cut >= input.length) {
+    return { safePrefix: input, pendingTail: '' }
   }
+  return {
+    safePrefix: input.slice(0, cut),
+    pendingTail: input.slice(cut),
+  }
+}
 
-  return { safePrefix: input, pendingTail: '' }
+export interface RestoreTextOptions {
+  readonly jsonStringEscape?: boolean
+  readonly shapedPlaceholders?: readonly string[]
+  readonly matcher?: ShapedMatcher | null
 }
 
 export function restorePlaceholdersInText(
   text: string,
   lookup: (placeholder: string) => string | undefined,
-  options: { readonly jsonStringEscape?: boolean } = {},
+  options: RestoreTextOptions = {},
 ): {
   readonly text: string
   readonly putBackCount: number
   readonly unresolvedCount: number
 } {
-  if (!text || !text.includes('{{')) {
+  if (!text) return { text, putBackCount: 0, unresolvedCount: 0 }
+
+  const matcher =
+    options.matcher !== undefined
+      ? options.matcher
+      : options.shapedPlaceholders && options.shapedPlaceholders.length > 0
+        ? buildShapedMatcher(options.shapedPlaceholders)
+        : null
+
+  const hasBraces = text.includes('{{')
+  if (!hasBraces && !matcher) {
     return { text, putBackCount: 0, unresolvedCount: 0 }
   }
+
   let putBackCount = 0
   let unresolvedCount = 0
   const jsonEscape = options.jsonStringEscape === true
-  const restored = text.replace(FULL_PLACEHOLDER_RE, (placeholder) => {
-    const raw = lookup(placeholder)
+  const re = matcher ? matcher.combinedRe : FULL_PLACEHOLDER_RE
+  re.lastIndex = 0
+
+  const restored = text.replace(re, (token) => {
+    const raw = lookup(token)
     if (raw === undefined) {
-      unresolvedCount += 1
-      return placeholder
+      if (token.startsWith('{{') && token.endsWith('}}')) {
+        unresolvedCount += 1
+      }
+      return token
     }
     putBackCount += 1
     return jsonEscape ? escapeJsonStringContent(raw) : raw
@@ -144,10 +228,11 @@ export function restorePlaceholdersInText(
 function restoreJsonValueLeaves(
   value: unknown,
   lookup: (placeholder: string) => string | undefined,
+  matcher: ShapedMatcher | null,
   counters: { putBack: number; unresolved: number },
 ): unknown {
   if (typeof value === 'string') {
-    const res = restorePlaceholdersInText(value, lookup)
+    const res = restorePlaceholdersInText(value, lookup, { matcher })
     counters.putBack += res.putBackCount
     counters.unresolved += res.unresolvedCount
     return res.text
@@ -155,7 +240,7 @@ function restoreJsonValueLeaves(
   if (Array.isArray(value)) {
     let changed = false
     const out = value.map((item) => {
-      const next = restoreJsonValueLeaves(item, lookup, counters)
+      const next = restoreJsonValueLeaves(item, lookup, matcher, counters)
       if (next !== item) changed = true
       return next
     })
@@ -166,7 +251,7 @@ function restoreJsonValueLeaves(
     let changed = false
     const out: Record<string, unknown> = {}
     for (const [k, v] of Object.entries(obj)) {
-      const next = restoreJsonValueLeaves(v, lookup, counters)
+      const next = restoreJsonValueLeaves(v, lookup, matcher, counters)
       if (next !== v) changed = true
       out[k] = next
     }
@@ -178,18 +263,29 @@ function restoreJsonValueLeaves(
 export function restoreToolCallArgumentsJson(
   rawArguments: string,
   lookup: (placeholder: string) => string | undefined,
+  options: { readonly shapedPlaceholders?: readonly string[]; readonly matcher?: ShapedMatcher | null } = {},
 ): {
   readonly arguments: string
   readonly putBackCount: number
   readonly unresolvedCount: number
 } {
-  if (!rawArguments || !rawArguments.includes('{{')) {
+  if (!rawArguments) {
+    return { arguments: rawArguments, putBackCount: 0, unresolvedCount: 0 }
+  }
+  const matcher =
+    options.matcher !== undefined
+      ? options.matcher
+      : options.shapedPlaceholders && options.shapedPlaceholders.length > 0
+        ? buildShapedMatcher(options.shapedPlaceholders)
+        : null
+
+  if (!rawArguments.includes('{{') && !matcher) {
     return { arguments: rawArguments, putBackCount: 0, unresolvedCount: 0 }
   }
   try {
     const parsed = JSON.parse(rawArguments) as unknown
     const counters = { putBack: 0, unresolved: 0 }
-    const restored = restoreJsonValueLeaves(parsed, lookup, counters)
+    const restored = restoreJsonValueLeaves(parsed, lookup, matcher, counters)
     if (counters.putBack === 0) {
       return {
         arguments: rawArguments,
@@ -204,7 +300,10 @@ export function restoreToolCallArgumentsJson(
     }
   } catch {
     // Fallback for malformed JSON produced by upstream model
-    const fallback = restorePlaceholdersInText(rawArguments, lookup, { jsonStringEscape: true })
+    const fallback = restorePlaceholdersInText(rawArguments, lookup, {
+      jsonStringEscape: true,
+      matcher,
+    })
     return {
       arguments: fallback.text,
       putBackCount: fallback.putBackCount,
@@ -223,6 +322,18 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
   const blocks = new Map<number, BlockStreamState>()
   let finishPutBack = 0
   let finishUnresolved = 0
+
+  // Cache compiled shaped matcher per vault bucket version
+  let cachedVersion = -1
+  let cachedMatcher: ShapedMatcher | null = null
+  const getMatcher = (): ShapedMatcher | null => {
+    const { list, version } = vault.getShapedPlaceholders(sessionId)
+    if (version !== cachedVersion) {
+      cachedVersion = version
+      cachedMatcher = buildShapedMatcher(list)
+    }
+    return cachedMatcher
+  }
 
   const getOrCreateBlock = (index: number, kind: 'text' | 'reasoning' | 'tool-call'): BlockStreamState => {
     let st = blocks.get(index)
@@ -245,7 +356,10 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
     const tail = st.pendingTail
     st.pendingTail = ''
     const isTool = st.kind === 'tool-call'
-    const res = restorePlaceholdersInText(tail, lookup, { jsonStringEscape: isTool })
+    const res = restorePlaceholdersInText(tail, lookup, {
+      jsonStringEscape: isTool,
+      matcher: getMatcher(),
+    })
     st.deltaPutBack += res.putBackCount
     st.deltaUnresolved += res.unresolvedCount
     if (!res.text) return null
@@ -288,12 +402,13 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
           yield chunk
           continue
         }
+        const matcher = getMatcher()
         const st = getOrCreateBlock(idx, 'text')
         const combined = st.pendingTail + chunk.text
-        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined)
+        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined, matcher)
         st.pendingTail = pendingTail
         if (safePrefix.length > 0) {
-          const res = restorePlaceholdersInText(safePrefix, lookup)
+          const res = restorePlaceholdersInText(safePrefix, lookup, { matcher })
           st.deltaPutBack += res.putBackCount
           st.deltaUnresolved += res.unresolvedCount
           yield { ...chunk, text: res.text }
@@ -306,12 +421,13 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
           yield chunk
           continue
         }
+        const matcher = getMatcher()
         const st = getOrCreateBlock(idx, 'reasoning')
         const combined = st.pendingTail + chunk.text
-        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined)
+        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined, matcher)
         st.pendingTail = pendingTail
         if (safePrefix.length > 0) {
-          const res = restorePlaceholdersInText(safePrefix, lookup)
+          const res = restorePlaceholdersInText(safePrefix, lookup, { matcher })
           st.deltaPutBack += res.putBackCount
           st.deltaUnresolved += res.unresolvedCount
           yield { ...chunk, text: res.text }
@@ -324,19 +440,22 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
           yield chunk
           continue
         }
+        const matcher = getMatcher()
         const st = getOrCreateBlock(idx, 'tool-call')
         if (typeof chunk.id === 'string' && chunk.id) st.toolCallId = chunk.id
         if (typeof chunk.name === 'string' && chunk.name) st.toolCallName = chunk.name
         const combined = st.pendingTail + chunk.argumentsDelta
-        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined)
+        const { safePrefix, pendingTail } = splitSafeStreamingPrefix(combined, matcher)
         st.pendingTail = pendingTail
         if (safePrefix.length > 0) {
-          const res = restorePlaceholdersInText(safePrefix, lookup, { jsonStringEscape: true })
+          const res = restorePlaceholdersInText(safePrefix, lookup, {
+            jsonStringEscape: true,
+            matcher,
+          })
           st.deltaPutBack += res.putBackCount
           st.deltaUnresolved += res.unresolvedCount
           yield { ...chunk, argumentsDelta: res.text }
         } else if (chunk.name !== undefined && chunk.argumentsDelta.length === 0) {
-          // Preserve initial metadata-only tool-call-delta carrying tool name
           yield chunk
         }
         continue
@@ -349,10 +468,11 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
           if (flushed) yield flushed
         }
 
+        const matcher = getMatcher()
         const block = chunk.block
         if ((block.type === 'text' || block.type === 'reasoning') && typeof block.text === 'string') {
           const st = getOrCreateBlock(idx, block.type)
-          const res = restorePlaceholdersInText(block.text, lookup)
+          const res = restorePlaceholdersInText(block.text, lookup, { matcher })
           st.blockEndPutBack = res.putBackCount
           st.blockEndUnresolved = res.unresolvedCount
           if (res.text !== block.text) {
@@ -368,7 +488,7 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
 
         if (block.type === 'tool-call' && typeof block.arguments === 'string') {
           const st = getOrCreateBlock(idx, 'tool-call')
-          const res = restoreToolCallArgumentsJson(block.arguments, lookup)
+          const res = restoreToolCallArgumentsJson(block.arguments, lookup, { matcher })
           st.blockEndPutBack = res.putBackCount
           st.blockEndUnresolved = res.unresolvedCount
           if (res.arguments !== block.arguments) {
@@ -387,16 +507,16 @@ export async function* wrapRestoringStream<TChunk extends StreamChunkLike>(
       }
 
       if (chunk.type === 'finish') {
-        // Flush any unclosed block tails before terminal finish
         for (const [bIdx, st] of blocks.entries()) {
           if (st.pendingTail.length > 0) {
             const flushed = buildFlushChunk(bIdx, st)
             if (flushed) yield flushed
           }
         }
+        const matcher = getMatcher()
         const failure = chunk.reason?.failure
-        if (failure && typeof failure.message === 'string' && failure.message.includes('{{')) {
-          const res = restorePlaceholdersInText(failure.message, lookup)
+        if (failure && typeof failure.message === 'string' && (failure.message.includes('{{') || matcher !== null)) {
+          const res = restorePlaceholdersInText(failure.message, lookup, { matcher })
           finishPutBack += res.putBackCount
           finishUnresolved += res.unresolvedCount
           yield {
