@@ -1164,6 +1164,7 @@ describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registrati
     assert.equal(computeAnchoredBox({ left: 0, top: 0, width: 0, height: 0 }, { width: 1280, height: 800 }, 296), null)
     const box = computeAnchoredBox({ left: 320, top: 720, width: 72, height: 28 }, { width: 1280, height: 800 }, 296)
     assert.ok(box)
+    assert.equal(box.placement, 'top')
     assert.equal(box.left, 320)
     assert.equal(box.bottom, 90) // 800 - 720 + 10
     assert.equal(Math.abs((box.left + box.arrowOffset) - (320 + 36)), 0)
@@ -1171,6 +1172,34 @@ describe('@dsh-sora/dsh-privacy-mask: client UI, i18n, VDI CSS & slot registrati
     const clamped = computeAnchoredBox({ left: 1180, top: 720, width: 72, height: 28 }, { width: 1280, height: 800 }, 296)
     assert.ok(clamped)
     assert.ok(clamped.left + clamped.width <= 1280 - 12)
+
+    // Auto vertical placement for first-run onboarding bubble:
+    // 1) Centered welcome Hero screen (rect.bottom = 520, innerHeight = 900 -> spaceBelow = 380 >= 180) flips DOWN
+    const heroOnboard = computeAnchoredBox(
+      { left: 380, top: 492, bottom: 520, width: 76, height: 28 },
+      { width: 1280, height: 900 },
+      296,
+      { preferBelow: true, estimatedHeight: 164 },
+    )
+    assert.ok(heroOnboard)
+    assert.equal(heroOnboard.placement, 'bottom')
+    assert.equal(heroOnboard.top, 530) // 520 + 10px gap below shield pill
+    assert.ok(heroOnboard.top > 520)
+    assert.equal(heroOnboard.bottom, undefined)
+    assert.equal(Math.abs((heroOnboard.left + heroOnboard.arrowOffset) - (380 + 38)), 0)
+
+    // 2) Bottom-docked conversation composer (rect.bottom = 860, innerHeight = 900 -> spaceBelow = 40 < 180) stays UP
+    const chatOnboard = computeAnchoredBox(
+      { left: 380, top: 832, bottom: 860, width: 76, height: 28 },
+      { width: 1280, height: 900 },
+      296,
+      { preferBelow: true, estimatedHeight: 164 },
+    )
+    assert.ok(chatOnboard)
+    assert.equal(chatOnboard.placement, 'top')
+    assert.equal(chatOnboard.bottom, 78) // 900 - 832 + 10px gap above shield pill
+    assert.equal(chatOnboard.top, undefined)
+    assert.ok(PRIVACY_MASK_CSS.includes('.dsh-pm-onboard[data-placement="bottom"] .dsh-pm-onboard-arrow'))
   })
 
   it('registers all 3 frontend surfaces (settings.section 215, conversation.input.left 55, rightbar audit tab)', () => {

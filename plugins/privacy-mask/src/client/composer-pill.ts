@@ -27,16 +27,31 @@ export interface ReactDomPortalLike {
   createPortal?(children: unknown, container: Element): unknown
 }
 
+export type AnchorPlacement = 'top' | 'bottom'
+
 export interface AnchorGeometry {
+  readonly placement: AnchorPlacement
   readonly left: number
-  readonly bottom: number
+  readonly top?: number
+  readonly bottom?: number
   readonly width: number
   readonly arrowOffset: number
+}
+
+export interface AnchorBoxOptions {
+  /**
+   * When true (used by the first-run onboarding bubble), flip below the anchor
+   * whenever sufficient vertical room exists underneath (e.g. centered Hero
+   * welcome screen) so the bubble never obscures the composer input or hero title.
+   */
+  readonly preferBelow?: boolean
+  readonly estimatedHeight?: number
 }
 
 const FLOATING_GAP_PX = 10
 const VIEWPORT_MARGIN_PX = 12
 const ONBOARD_WIDTH_PX = 296
+const ONBOARD_ESTIMATED_HEIGHT_PX = 164
 const POPOVER_WIDTH_PX = 320
 const GLANCE_WIDTH_PX = 248
 
@@ -67,9 +82,16 @@ function isBlockingModalOpen(): boolean {
 }
 
 export function computeAnchoredBox(
-  rect: { readonly left: number; readonly top: number; readonly width: number; readonly height: number },
+  rect: {
+    readonly left: number
+    readonly top: number
+    readonly width: number
+    readonly height: number
+    readonly bottom?: number
+  },
   viewport: { readonly width: number; readonly height: number },
   preferredWidth: number,
+  options?: AnchorBoxOptions,
 ): AnchorGeometry | null {
   if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
     return null
@@ -80,10 +102,25 @@ export function computeAnchoredBox(
   const width = Math.min(preferredWidth, Math.max(180, viewport.width - VIEWPORT_MARGIN_PX * 2))
   const maxLeft = Math.max(VIEWPORT_MARGIN_PX, viewport.width - width - VIEWPORT_MARGIN_PX)
   const left = Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(rect.left, maxLeft)))
-  const bottom = Math.round(Math.max(VIEWPORT_MARGIN_PX, viewport.height - rect.top + FLOATING_GAP_PX))
   const shieldCenterX = rect.left + rect.width / 2
   const arrowOffset = Math.round(Math.max(16, Math.min(width - 16, shieldCenterX - left)))
-  return { left, bottom, width: Math.round(width), arrowOffset }
+
+  const rectBottom =
+    typeof rect.bottom === 'number' && Number.isFinite(rect.bottom)
+      ? rect.bottom
+      : rect.top + rect.height
+  const spaceBelow = viewport.height - rectBottom
+  const spaceAbove = rect.top
+  const minBelowRoom = (options?.estimatedHeight ?? ONBOARD_ESTIMATED_HEIGHT_PX) + 16
+
+  if (options?.preferBelow === true && (spaceBelow >= minBelowRoom || (spaceBelow > spaceAbove && spaceBelow >= 120))) {
+    const maxTop = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - 40)
+    const top = Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(rectBottom + FLOATING_GAP_PX, maxTop)))
+    return { placement: 'bottom', left, top, width: Math.round(width), arrowOffset }
+  }
+
+  const bottom = Math.round(Math.max(VIEWPORT_MARGIN_PX, viewport.height - rect.top + FLOATING_GAP_PX))
+  return { placement: 'top', left, bottom, width: Math.round(width), arrowOffset }
 }
 
 export interface ComposerPillProps {
@@ -113,8 +150,11 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
   const [triggerRect, setTriggerRect] = React.useState<{
     readonly left: number
     readonly top: number
+    readonly bottom: number
     readonly width: number
     readonly height: number
+    readonly vpWidth: number
+    readonly vpHeight: number
   } | null>(null)
 
   const wrapRef = React.useRef<HTMLElement | null>(null)
@@ -271,17 +311,30 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
         }
         return
       }
+      const vpWidth = window.innerWidth
+      const vpHeight = window.innerHeight
       setTriggerRect((prev) => {
         if (
           prev &&
           Math.abs(prev.left - r.left) < 0.5 &&
           Math.abs(prev.top - r.top) < 0.5 &&
+          Math.abs(prev.bottom - r.bottom) < 0.5 &&
           Math.abs(prev.width - r.width) < 0.5 &&
-          Math.abs(prev.height - r.height) < 0.5
+          Math.abs(prev.height - r.height) < 0.5 &&
+          prev.vpWidth === vpWidth &&
+          prev.vpHeight === vpHeight
         ) {
           return prev
         }
-        return { left: r.left, top: r.top, width: r.width, height: r.height }
+        return {
+          left: r.left,
+          top: r.top,
+          bottom: r.bottom,
+          width: r.width,
+          height: r.height,
+          vpWidth,
+          vpHeight,
+        }
       })
     }
 
@@ -403,7 +456,13 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
       ? { width: window.innerWidth, height: window.innerHeight }
       : { width: 1280, height: 800 }
 
-  const onboardBox = showOnboard && triggerRect ? computeAnchoredBox(triggerRect, viewport, ONBOARD_WIDTH_PX) : null
+  const onboardBox =
+    showOnboard && triggerRect
+      ? computeAnchoredBox(triggerRect, viewport, ONBOARD_WIDTH_PX, {
+          preferBelow: true,
+          estimatedHeight: ONBOARD_ESTIMATED_HEIGHT_PX,
+        })
+      : null
   const glanceBox = showGlance && triggerRect ? computeAnchoredBox(triggerRect, viewport, GLANCE_WIDTH_PX) : null
   const popoverBox = open && triggerRect ? computeAnchoredBox(triggerRect, viewport, POPOVER_WIDTH_PX) : null
 
@@ -454,7 +513,7 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
       h('span', { className: 'dsh-pm-pill-dot', 'data-tone': dotTone }),
     ),
 
-    // One-time post-update onboarding bubble (portaled to body, fixed above shield pill)
+    // One-time post-update onboarding bubble (portaled to body; auto-flips below trigger on centered Hero screen)
     onboardBox
       ? portalToBody(
           h(
@@ -463,10 +522,13 @@ export function PrivacyMaskComposerPill(props: ComposerPillProps): unknown {
               className: 'dsh-pm-onboard',
               role: 'dialog',
               'data-pm-onboard-bubble': 'true',
+              'data-placement': onboardBox.placement,
               style: {
                 position: 'fixed',
                 left: `${onboardBox.left}px`,
-                bottom: `${onboardBox.bottom}px`,
+                ...(onboardBox.placement === 'bottom'
+                  ? { top: `${onboardBox.top}px` }
+                  : { bottom: `${onboardBox.bottom}px` }),
                 width: `${onboardBox.width}px`,
               },
             },
