@@ -33,6 +33,8 @@ import {
   normalizeWindowClosePolicy,
   syncTrayStatus,
   updateTrayPolicy,
+  type RemoteScheduleCatalogLike,
+  type RemoteScheduleSourceOptions,
   type SubscribableStoreLike,
   type TrayActivitySources,
   type TraySettingsState,
@@ -125,14 +127,21 @@ interface SlotRegistryLike {
   register(spec: Record<string, unknown>, component: unknown): unknown
 }
 
+export interface RemoteServiceLike {
+  readonly schedule?: RemoteScheduleCatalogLike
+  $on?(event: string, listener: () => void): (() => void) | void
+}
+
 export interface BrandClientContext {
   readonly slots: SlotRegistryLike
   readonly locale?: LocaleServiceLike
   readonly sessions?: SubscribableStoreLike
   readonly sessionStatus?: SubscribableStoreLike
   readonly schedules?: SubscribableStoreLike
+  readonly remote?: RemoteServiceLike
   readonly get?: (serviceName: string) => unknown
   readonly reflect?: { get?(serviceName: string): unknown }
+  readonly on?: (event: string, listener: () => void) => (() => void) | void
   readonly inject?: (deps: readonly string[], callback: (scoped: BrandClientContext) => unknown) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
 }
@@ -1416,6 +1425,41 @@ export function apply(ctx: BrandClientContext): () => void {
         safeGetClientService<SubscribableStoreLike>(ctx, 'routines'),
     )
 
+    // Wire real upstream DSH schedule catalog (`remote.schedule.catalog()` + `schedule/changed` + `connection/reset`)
+    let scheduleAttached = false
+    const tryAttachRemoteSchedule = (scopeCtx: BrandClientContext): (() => void) | undefined => {
+      if (scheduleAttached) return undefined
+      const remoteSvc =
+        safeGetClientService<RemoteServiceLike>(scopeCtx, 'remote') ??
+        safeGetClientService<RemoteServiceLike>(ctx, 'remote')
+      const schedSvc =
+        safeGetClientService<RemoteScheduleCatalogLike>(scopeCtx, 'remote.schedule') ??
+        safeGetClientService<RemoteScheduleCatalogLike>(ctx, 'remote.schedule') ??
+        remoteSvc?.schedule
+      if (!schedSvc || typeof schedSvc.catalog !== 'function') return undefined
+      scheduleAttached = true
+      const off = reporter.attachRemoteSchedule({
+        catalog: () => schedSvc.catalog!(),
+        subscribeChanged:
+          typeof remoteSvc?.$on === 'function'
+            ? (listener) => remoteSvc.$on!('schedule/changed', listener)
+            : undefined,
+        subscribeReset:
+          typeof scopeCtx.on === 'function'
+            ? (listener) => scopeCtx.on!('connection/reset', listener)
+            : typeof ctx.on === 'function'
+              ? (listener) => ctx.on!('connection/reset', listener)
+              : undefined,
+      })
+      return () => {
+        scheduleAttached = false
+        off()
+      }
+    }
+
+    const immediateSchedOff = tryAttachRemoteSchedule(ctx)
+    if (immediateSchedOff) localUnsubs.push(immediateSchedOff)
+
     if (typeof ctx.inject === 'function') {
       for (const svcName of ['sessions', 'sessionStatus', 'schedules'] as const) {
         try {
@@ -1425,6 +1469,9 @@ export function apply(ctx: BrandClientContext): () => void {
           })
         } catch { /* optional service */ }
       }
+      try {
+        ctx.inject(['remote', 'remote.schedule'], (scoped) => tryAttachRemoteSchedule(scoped))
+      } catch { /* optional schedule service */ }
     }
 
     void reporter.start()

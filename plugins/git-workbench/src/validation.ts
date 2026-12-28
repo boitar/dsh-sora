@@ -258,6 +258,71 @@ const FORBIDDEN_SHELL_META_RE = /[;|&$><`\r\n\u0000(){}*?~!#]/
 const SAFE_SCRIPT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$/
 const SAFE_RELATIVE_ARG_RE = /^[A-Za-z0-9._/@:+-]+$/
 const SAFE_GO_PKG_ARG_RE = /^[A-Za-z0-9._/@+-]+$/
+const SAFE_FILTER_VALUE_RE = /^[A-Za-z0-9._/:@ -]{1,128}$/
+
+/**
+ * Global denylist of flags that can load arbitrary JS/native modules, execute
+ * code inline, spawn external commands, or swap runner config files.
+ * Checked across both separate (`--flag val`) and joined (`--flag=val`) forms.
+ */
+const FORBIDDEN_MODULE_OR_EXEC_FLAGS: ReadonlySet<string> = new Set([
+  '-r',
+  '--require',
+  '--import',
+  '--loader',
+  '--experimental-loader',
+  '--test-reporter',
+  '--test-reporter-destination',
+  '--test-global-setup',
+  '--preload',
+  '--inspect',
+  '--inspect-brk',
+  '--inspect-wait',
+  '--inspect-port',
+  '-e',
+  '--eval',
+  '-p',
+  '--print',
+  '--env-file',
+  '--env-file-if-exists',
+  '--run',
+  '-c',
+  '--config',
+  '--setupfiles',
+  '--setupfilesafterenv',
+  '--globalsetup',
+  '--globalteardown',
+  '--reporter',
+  '--reporters',
+  '--plugin',
+  '--plugins',
+  '--rulesdir',
+  '-exec',
+  '--exec',
+  '-toolexec',
+  '--toolexec',
+  '--script-shell',
+  '--shell',
+  '--prefix',
+  '--cwd',
+  '--dir',
+  '--userconfig',
+  '--globalconfig',
+])
+
+function isForbiddenModuleOrExecArg(arg: string): boolean {
+  if (!arg.startsWith('-')) return false
+  const eqIdx = arg.indexOf('=')
+  const rawFlag = (eqIdx >= 0 ? arg.slice(0, eqIdx) : arg).toLowerCase()
+  if (FORBIDDEN_MODULE_OR_EXEC_FLAGS.has(rawFlag)) return true
+  if (rawFlag.startsWith('--inspect')) return true
+  if (rawFlag.startsWith('--env-file')) return true
+  if (rawFlag.startsWith('--setupfiles')) return true
+  if (rawFlag.startsWith('--test-reporter')) return true
+  // Catch concatenated short flags for eval/print/require/config (e.g. -r./evil.js, -e"...", -c"...")
+  if (/^-[repc].+/.test(arg)) return true
+  return false
+}
 
 function isSafeRelativeArg(arg: string): boolean {
   if (!arg || arg.startsWith('-') || arg.startsWith('/') || arg.includes('\\') || /^[A-Za-z]:/.test(arg)) {
@@ -343,38 +408,84 @@ function validateNodePkgManagerGateArgs(bin: 'npm' | 'pnpm' | 'yarn' | 'bun', ar
     rejectUnsafeGate(`${bin} subcommand '${sub}' is not permitted in gateCmd (exec/dlx/create/install are forbidden)`)
   }
 
+  const allowedPkgFlags = new Set(['--silent', '-s', '--if-present', '--quiet', '-q'])
+  const allowedPassthroughBool = new Set([
+    '--bail',
+    '-b',
+    '--verbose',
+    '-v',
+    '--silent',
+    '--quiet',
+    '-q',
+    '--ci',
+    '--run',
+    '--runInBand',
+    '--passWithNoTests',
+    '--watch=false',
+    '--no-watch',
+    '--test-only',
+    '--test-force-exit',
+    '--failfast',
+    '--noEmit',
+  ])
+  const allowedPassthroughVal = new Set([
+    '-t',
+    '--grep',
+    '--test-name-pattern',
+    '--test-skip-pattern',
+    '--test-concurrency',
+    '--test-timeout',
+    '--test-shard',
+    '--maxWorkers',
+  ])
+
+  let afterDoubleDash = false
   for (let i = idx; i < args.length; i++) {
     const a = args[i]
-    if (a === '--') continue
-    if (a.startsWith('-')) {
-      const lower = a.toLowerCase()
-      if (
-        lower.startsWith('--script-shell') ||
-        lower.startsWith('--shell') ||
-        lower.startsWith('--prefix') ||
-        lower.startsWith('--cwd') ||
-        lower.startsWith('--dir') ||
-        lower.startsWith('--userconfig') ||
-        lower.startsWith('--globalconfig') ||
-        lower.startsWith('--preload') ||
-        lower === '-c' ||
-        lower === '-r' ||
-        lower === '-e' ||
-        lower.startsWith('-e') ||
-        lower.startsWith('-r') ||
-        lower === '-c' ||
-        lower.startsWith('-c') ||
-        a === '-C'
-      ) {
+    if (a === '--') {
+      afterDoubleDash = true
+      continue
+    }
+    if (isForbiddenModuleOrExecArg(a)) {
+      rejectUnsafeGate(`disallowed module-loader or execution flag '${a}' in ${bin} gateCmd`)
+    }
+
+    if (!afterDoubleDash) {
+      if (a.startsWith('-')) {
+        if (allowedPkgFlags.has(a)) continue
+        if (/^(?:--workspace|-w)=[A-Za-z0-9@._/-]+$/.test(a) && !a.includes('..')) continue
         rejectUnsafeGate(`disallowed ${bin} flag '${a}' in gateCmd`)
       }
-      if (!/^--?[A-Za-z0-9][A-Za-z0-9_.-]*(?:=[A-Za-z0-9_.:/-]+)?$/.test(a)) {
-        rejectUnsafeGate(`disallowed ${bin} flag syntax '${a}' in gateCmd`)
+      if (!isSafeRelativeArg(a)) {
+        rejectUnsafeGate(`disallowed ${bin} argument '${a}' in gateCmd`)
       }
       continue
     }
+
+    // Strict allowlist for passthrough args after `--`
+    if (a.startsWith('-')) {
+      if (allowedPassthroughBool.has(a)) continue
+      const eqIdx = a.indexOf('=')
+      if (eqIdx >= 0) {
+        const flagName = a.slice(0, eqIdx)
+        const val = a.slice(eqIdx + 1)
+        if (allowedPassthroughVal.has(flagName) && SAFE_FILTER_VALUE_RE.test(val) && !val.includes('..')) {
+          continue
+        }
+        rejectUnsafeGate(`disallowed passthrough flag '${a}' after '--' in ${bin} gateCmd`)
+      }
+      if (allowedPassthroughVal.has(a)) {
+        const next = args[i + 1]
+        if (!next || next.startsWith('-') || !SAFE_FILTER_VALUE_RE.test(next) || next.includes('..')) {
+          rejectUnsafeGate(`invalid value for passthrough flag '${a}' in ${bin} gateCmd`)
+        }
+        i += 1
+        continue
+      }
+      rejectUnsafeGate(`disallowed passthrough flag '${a}' after '--' in ${bin} gateCmd`)
+    }
     if (!isSafeRelativeArg(a)) {
-      rejectUnsafeGate(`disallowed ${bin} argument '${a}' in gateCmd`)
+      rejectUnsafeGate(`disallowed passthrough argument '${a}' after '--' in ${bin} gateCmd`)
     }
   }
 }
@@ -389,10 +500,11 @@ function validateNodeGateArgs(args: readonly string[]): void {
   if (args[0] !== '--test') {
     rejectUnsafeGate("node gateCmd only allows 'node --test ...' (inline eval/preload/script execution is forbidden)")
   }
+  // Strictly exclude `--test-reporter` / `--test-global-setup` (which load arbitrary JS modules)
   const allowedEqPrefixes = [
     '--test-concurrency=',
     '--test-name-pattern=',
-    '--test-reporter=',
+    '--test-skip-pattern=',
     '--test-timeout=',
     '--test-shard=',
   ]
@@ -400,9 +512,20 @@ function validateNodeGateArgs(args: readonly string[]): void {
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]
+    if (isForbiddenModuleOrExecArg(a)) {
+      rejectUnsafeGate(`node module-loader or execution flag '${a}' is forbidden in gateCmd`)
+    }
     if (a.startsWith('-')) {
       if (allowedBoolFlags.has(a)) continue
-      if (allowedEqPrefixes.some((p) => a.startsWith(p) && a.length > p.length)) continue
+      if (
+        allowedEqPrefixes.some((p) => {
+          if (!a.startsWith(p)) return false
+          const val = a.slice(p.length)
+          return val.length > 0 && SAFE_FILTER_VALUE_RE.test(val) && !val.includes('..')
+        })
+      ) {
+        continue
+      }
       rejectUnsafeGate(`node flag '${a}' is not permitted in gateCmd`)
     }
     if (!isSafeRelativeArg(a)) {
@@ -659,6 +782,11 @@ export function parseSafeGateCommand(raw: unknown): ParsedGateCommand {
   }
 
   const args = tokens.slice(1)
+  for (const a of args) {
+    if (isForbiddenModuleOrExecArg(a)) {
+      rejectUnsafeGate(`module-loader or arbitrary execution flag '${a}' is forbidden in gateCmd`)
+    }
+  }
   switch (bin) {
     case 'go':
       validateGoGateArgs(args)

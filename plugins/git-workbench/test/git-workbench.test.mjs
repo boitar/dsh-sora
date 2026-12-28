@@ -708,20 +708,44 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, trustedRoots bound
         'node -e"process.exit(0)"',
         'node -e "process.exit(0)"',
         'node --require=./evil.js --test',
+        'node --test --test-reporter=./evil-reporter.mjs',
+        'node --test --test-reporter ./evil-reporter.mjs',
+        'node --test --test-global-setup=./evil.mjs',
         'node evil.js',
+        'npm test -- --require=./evil.js',
+        'npm run test -- --import=./evil.mjs',
+        'npm test -- -r ./evil.js',
+        'pnpm test -- --loader=./evil.mjs',
+        'yarn test -- --preload=./evil.mjs',
+        'vitest run --config=./evil.js',
+        'jest --setupFiles=./evil.js',
+        'eslint --rulesdir ./evil',
         '/bin/sh -c true',
         'bash -c true',
       ]) {
         assert.throws(() => parseSafeGateCommand(badGate), `expected gate rejection for: ${badGate}`)
       }
 
-      // Safe per-binary allowlisted gate commands pass cleanly
+      // Safe per-binary allowlisted gate commands & safe `--` passthrough filters pass cleanly
       assert.deepEqual(parseSafeGateCommand('go test ./internal/...').args, ['test', './internal/...'])
       assert.deepEqual(parseSafeGateCommand('go vet ./...').args, ['vet', './...'])
       assert.deepEqual(parseSafeGateCommand('npm test').args, ['test'])
       assert.deepEqual(parseSafeGateCommand('npm run lint').args, ['run', 'lint'])
-      assert.deepEqual(parseSafeGateCommand('node --test plugins/brand/test/brand.test.mjs').args, [
+      assert.deepEqual(parseSafeGateCommand('npm test -- --bail --watch=false').args, [
+        'test',
+        '--',
+        '--bail',
+        '--watch=false',
+      ])
+      assert.deepEqual(parseSafeGateCommand('npm run test -- --grep=tray').args, [
+        'run',
+        'test',
+        '--',
+        '--grep=tray',
+      ])
+      assert.deepEqual(parseSafeGateCommand('node --test --test-concurrency=1 plugins/brand/test/brand.test.mjs').args, [
         '--test',
+        '--test-concurrency=1',
         'plugins/brand/test/brand.test.mjs',
       ])
       assert.deepEqual(parseSafeGateCommand('python3 -m unittest discover -s scripts').args, [

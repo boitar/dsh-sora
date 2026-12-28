@@ -41,6 +41,17 @@ export interface SubscribableStoreLike<T = unknown> {
   list?(): readonly unknown[]
 }
 
+export interface RemoteScheduleCatalogLike {
+  catalog?(): Promise<unknown>
+}
+
+export interface RemoteScheduleSourceOptions {
+  readonly catalog: () => Promise<unknown>
+  readonly subscribeChanged?: (listener: () => void) => (() => void) | void
+  readonly subscribeReset?: (listener: () => void) => (() => void) | void
+  readonly pollIntervalMs?: number
+}
+
 export interface TrayActivitySources {
   readonly sessionsSnapshot?: unknown
   readonly sessionStatusSnapshot?: unknown
@@ -85,6 +96,14 @@ function hasPendingInteraction(raw: unknown): boolean {
   return false
 }
 
+function unwrapScheduleRecords(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw
+  const rec = raw as { readonly ok?: unknown; readonly value?: unknown }
+  if (rec.ok === true && Array.isArray(rec.value)) {
+    return rec.value
+  }
+  return raw
+}
 function isRunningEntry(raw: Record<string, unknown>): boolean {
   if (raw.running === true) return true
   if (typeof raw.status === 'string') {
@@ -137,15 +156,18 @@ export function computeTrayActivityStatus(sources: TrayActivitySources): TraySta
     }
   }
 
-  // 3. Inspect `schedules` / `routines` snapshot (Array, Map, or { items })
+  // 3. Inspect schedules snapshot (`RemoteResult<ScheduleCatalogEntry[]>`, Array, Map, or { items })
   let activeSchedules = 0
-  const rawSched = sources.schedulesSnapshot
-  const schedItems: unknown[] = Array.isArray(rawSched)
-    ? rawSched
-    : rawSched instanceof Map
-      ? [...rawSched.values()]
-      : rawSched && typeof rawSched === 'object' && Array.isArray((rawSched as { readonly items?: unknown }).items)
-        ? ((rawSched as { readonly items: unknown[] }).items)
+  const unwrappedSched = unwrapScheduleRecords(sources.schedulesSnapshot)
+
+  const schedItems: unknown[] = Array.isArray(unwrappedSched)
+    ? unwrappedSched
+    : unwrappedSched instanceof Map
+      ? [...unwrappedSched.values()]
+      : unwrappedSched &&
+          typeof unwrappedSched === 'object' &&
+          Array.isArray((unwrappedSched as { readonly items?: unknown }).items)
+        ? ((unwrappedSched as { readonly items: unknown[] }).items)
         : []
 
   for (const item of schedItems) {
@@ -154,7 +176,8 @@ export function computeTrayActivityStatus(sources: TrayActivitySources): TraySta
     if (rec.enabled === false || rec.paused === true || rec.active === false) continue
     if (typeof rec.status === 'string') {
       const s = rec.status.trim().toLowerCase()
-      if (s === 'disabled' || s === 'paused' || s === 'stopped' || s === 'archived' || s === 'completed') {
+      // Upstream `ScheduleCatalogEntry.status` marks live schedules strictly as `'active'`
+      if (s !== 'active' && s !== 'running' && s !== 'scheduled') {
         continue
       }
     }
@@ -290,6 +313,7 @@ function subscribeStore(svc: SubscribableStoreLike | undefined, listener: () => 
 export interface TrayStatusReporter {
   start(): Promise<void>
   attachStore(kind: 'sessions' | 'sessionStatus' | 'schedules', store: SubscribableStoreLike | undefined): () => void
+  attachRemoteSchedule(source: RemoteScheduleSourceOptions): () => void
   pushSnapshots(partial: TrayActivitySources): void
   flushNow(): Promise<void>
   dispose(): void
@@ -298,6 +322,7 @@ export interface TrayStatusReporter {
 export interface TrayStatusReporterOptions {
   readonly fetchImpl?: FetchLike
   readonly debounceMs?: number
+  readonly retryBaseMs?: number
 }
 
 /**
@@ -305,16 +330,24 @@ export interface TrayStatusReporterOptions {
  * performs an initial `syncTrayStatus`, and streams deduplicated + debounced
  * `{ activeTasks, pendingApprovals, activeSchedules, summary }` updates to
  * `/__dsh_sora/api/tray-status`. Degrades silently in standalone Web mode.
+ *
+ * Only advances `lastSentKey` after `syncTrayStatus` succeeds (`ok === true`)
+ * so transient 503/network failures are NEVER swallowed by deduplication.
  */
 export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}): TrayStatusReporter {
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
   const debounceMs = typeof options.debounceMs === 'number' && options.debounceMs >= 0 ? options.debounceMs : 120
+  const retryBaseMs = typeof options.retryBaseMs === 'number' && options.retryBaseMs >= 0 ? options.retryBaseMs : 1500
+  const maxAutoRetries = 3
 
   let disposed = false
   let supported = false
   let csrfToken = ''
   let lastSentKey = ''
+  let sendSeq = 0
+  let consecutiveFailures = 0
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
 
   const stores: {
     sessions?: SubscribableStoreLike
@@ -339,17 +372,48 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
   const statusKey = (s: TrayStatusSnapshot): string =>
     `${s.activeTasks}|${s.pendingApprovals}|${s.activeSchedules}|${s.summary}`
 
+  const clearRetryTimer = (): void => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer)
+      retryTimer = null
+    }
+  }
+
   const sendIfChanged = async (force: boolean = false): Promise<void> => {
     if (disposed || !supported || !csrfToken) return
     const next = currentStatus()
     const key = statusKey(next)
     if (!force && key === lastSentKey) return
-    lastSentKey = key
-    await syncTrayStatus(csrfToken, next, fetchImpl)
+
+    clearRetryTimer()
+    const mySeq = ++sendSeq
+    const ok = await syncTrayStatus(csrfToken, next, fetchImpl)
+    if (disposed) return
+
+    if (ok) {
+      consecutiveFailures = 0
+      // Commit dedup key ONLY after confirmed 2xx AND only if no newer send superseded us.
+      if (mySeq === sendSeq && statusKey(currentStatus()) === key) {
+        lastSentKey = key
+      }
+      return
+    }
+
+    // Delivery failed (e.g. 503): keep `lastSentKey` unchanged so any subsequent emission
+    // with the same activity counts retries immediately, plus schedule bounded backoff.
+    if (mySeq === sendSeq && retryBaseMs > 0 && consecutiveFailures < maxAutoRetries) {
+      const delay = retryBaseMs * Math.pow(2, consecutiveFailures)
+      consecutiveFailures += 1
+      retryTimer = setTimeout(() => {
+        retryTimer = null
+        void sendIfChanged(false)
+      }, delay)
+    }
   }
 
   const scheduleSend = (): void => {
     if (disposed || !supported || !csrfToken) return
+    clearRetryTimer()
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer)
       debounceTimer = null
@@ -389,7 +453,6 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
       if (disposed || !store) return () => {}
       stores[kind] = store
       const unsub = subscribeStore(store, () => {
-        // Clear any stale React hook override for this kind when store emits directly
         if (kind === 'sessions') pushed.sessionsSnapshot = undefined
         else if (kind === 'sessionStatus') pushed.sessionStatusSnapshot = undefined
         else pushed.schedulesSnapshot = undefined
@@ -404,6 +467,71 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
           try { unsub() } catch { /* ignore */ }
         }
       }
+    },
+
+    attachRemoteSchedule(source): () => void {
+      if (disposed || !source || typeof source.catalog !== 'function') return () => {}
+      let localDisposed = false
+      let catalogEpoch = 0
+
+      const refreshCatalog = async (): Promise<void> => {
+        if (disposed || localDisposed) return
+        const myEpoch = ++catalogEpoch
+        try {
+          const result = await source.catalog()
+          if (disposed || localDisposed || myEpoch !== catalogEpoch) return
+          const unwrapped = unwrapScheduleRecords(result)
+          if (Array.isArray(unwrapped)) {
+            pushed.schedulesSnapshot = unwrapped
+            scheduleSend()
+          }
+        } catch {
+          // Graceful degradation when schedule service is unavailable or unauthorized
+        }
+      }
+
+      const localCleanups: Array<() => void> = []
+      const onTrigger = (): void => {
+        void refreshCatalog()
+      }
+
+      if (typeof source.subscribeChanged === 'function') {
+        try {
+          const off = source.subscribeChanged(onTrigger)
+          if (typeof off === 'function') localCleanups.push(off)
+        } catch { /* ignore */ }
+      }
+      if (typeof source.subscribeReset === 'function') {
+        try {
+          const off = source.subscribeReset(onTrigger)
+          if (typeof off === 'function') localCleanups.push(off)
+        } catch { /* ignore */ }
+      }
+
+      const pollMs = typeof source.pollIntervalMs === 'number' ? source.pollIntervalMs : 60_000
+      let pollTimer: ReturnType<typeof setInterval> | null = null
+      if (pollMs > 0) {
+        pollTimer = setInterval(onTrigger, pollMs)
+      }
+
+      // Immediate initial catalog fetch
+      void refreshCatalog()
+
+      const teardown = (): void => {
+        localDisposed = true
+        catalogEpoch += 1
+        if (pollTimer !== null) {
+          clearInterval(pollTimer)
+          pollTimer = null
+        }
+        for (const fn of localCleanups.splice(0)) {
+          try { fn() } catch { /* ignore */ }
+        }
+        unsubs.delete(teardown)
+      }
+
+      unsubs.add(teardown)
+      return teardown
     },
 
     pushSnapshots(partial): void {
@@ -429,7 +557,8 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
         clearTimeout(debounceTimer)
         debounceTimer = null
       }
-      for (const fn of unsubs) {
+      clearRetryTimer()
+      for (const fn of [...unsubs]) {
         try { fn() } catch { /* ignore */ }
       }
       unsubs.clear()

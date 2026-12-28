@@ -919,4 +919,164 @@ describe('@dsh-sora/dsh-brand: Settings › General Window Close Policy row & tr
       globalThis.fetch = origFetch
     }
   })
+
+  it('retries tray-status when POST fails with 503 without advancing dedup key until 2xx succeeds', async () => {
+    const { createTrayStatusReporter } = await import('../src/client/tray-bridge.ts')
+
+    let snap = new Map([['s1', { running: true }]])
+    const listeners = new Set()
+    const statusStore = {
+      getSnapshot: () => snap,
+      subscribe: (fn) => {
+        listeners.add(fn)
+        return () => listeners.delete(fn)
+      },
+      emitSame() {
+        for (const fn of listeners) fn()
+      },
+    }
+
+    let postAttempt = 0
+    const receivedBodies = []
+    const mockFetch = async (url, init) => {
+      if (url === '/__dsh_sora/api/bridge-config') {
+        return Response.json({ ok: true, csrfToken: 'csrf-retry', dshHome: '/tmp/dsh', capabilities: { traySettings: true } })
+      }
+      if (url === '/__dsh_sora/api/tray-settings') {
+        return Response.json({ ok: true, supported: true, policy: 'auto', status: { activeTasks: 0, pendingApprovals: 0, activeSchedules: 0, summary: '' } })
+      }
+      if (url === '/__dsh_sora/api/tray-status' && init?.method === 'POST') {
+        postAttempt += 1
+        receivedBodies.push(JSON.parse(init.body))
+        // First attempt fails with 503; subsequent attempts succeed
+        if (postAttempt === 1) {
+          return new Response(JSON.stringify({ ok: false, error: 'temporary unavailable' }), { status: 503 })
+        }
+        return Response.json({ ok: true, supported: true, policy: 'auto', status: JSON.parse(init.body) })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const reporter = createTrayStatusReporter({ fetchImpl: mockFetch, debounceMs: 10, retryBaseMs: 0 })
+    reporter.attachStore('sessionStatus', statusStore)
+    await reporter.start()
+
+    // First attempt failed (503) -> lastSentKey MUST NOT have been committed
+    assert.equal(postAttempt, 1)
+    assert.equal(receivedBodies[0].activeTasks, 1)
+
+    // Re-emit identical activity counts -> MUST retry and send a 2nd POST
+    statusStore.emitSame()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(postAttempt, 2)
+    assert.equal(receivedBodies[1].activeTasks, 1)
+
+    // Now that attempt #2 returned 200 OK, another identical emission MUST be deduplicated
+    statusStore.emitSame()
+    await new Promise((r) => setTimeout(r, 40))
+    assert.equal(postAttempt, 2)
+
+    reporter.dispose()
+  })
+
+  it('tracks real upstream remote.schedule.catalog() active schedules, refreshes on schedule/changed, and cleans up on dispose', async () => {
+    const { apply: applyClient } = await import('../src/client/index.ts')
+
+    let catalogCalls = 0
+    let catalogRecords = [
+      { id: 'sch-1', title: 'Morning Digest', status: 'active', scheduledAt: '2026-12-28T12:00:00Z', target: { kind: 'new' }, involvedSessionIds: [] },
+      { id: 'sch-2', title: 'Paused Job', status: 'paused', scheduledAt: '2026-12-28T13:00:00Z', target: { kind: 'new' }, involvedSessionIds: [] },
+      { id: 'sch-3', title: 'Ended Job', status: 'ended', scheduledAt: '2026-12-27T13:00:00Z', target: { kind: 'new' }, involvedSessionIds: [] },
+    ]
+    const remoteListeners = new Map()
+    const resetListeners = new Set()
+
+    const remoteSvc = {
+      schedule: {
+        async catalog() {
+          catalogCalls += 1
+          return { ok: true, value: [...catalogRecords] }
+        },
+      },
+      $on(event, fn) {
+        if (!remoteListeners.has(event)) remoteListeners.set(event, new Set())
+        remoteListeners.get(event).add(fn)
+        return () => remoteListeners.get(event)?.delete(fn)
+      },
+    }
+
+    const posted = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      if (url === '/__dsh_sora/api/bridge-config') {
+        return Response.json({ ok: true, csrfToken: 'csrf-sched', dshHome: '/tmp/dsh', capabilities: { traySettings: true } })
+      }
+      if (url === '/__dsh_sora/api/tray-settings') {
+        return Response.json({ ok: true, supported: true, policy: 'auto', status: { activeTasks: 0, pendingApprovals: 0, activeSchedules: 0, summary: '' } })
+      }
+      if (url === '/__dsh_sora/api/tray-status' && init?.method === 'POST') {
+        const body = JSON.parse(init.body)
+        posted.push(body)
+        return Response.json({ ok: true, supported: true, policy: 'auto', status: body })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const effects = []
+    try {
+      applyClient({
+        locale: { getSnapshot: () => ({ active: 'zh' }) },
+        remote: remoteSvc,
+        on(event, fn) {
+          if (event === 'connection/reset') resetListeners.add(fn)
+          return () => resetListeners.delete(fn)
+        },
+        effect(fn) {
+          const off = fn()
+          if (typeof off === 'function') effects.push(off)
+        },
+        slots: {
+          inject(_slot, fn) {
+            const out = fn()
+            if (out && typeof out[Symbol.iterator] === 'function') {
+              for (const _item of out) {}
+            }
+          },
+          register() {
+            return () => {}
+          },
+        },
+      })
+
+      // Initial catalog fetch counts ONLY `status === 'active'` (1 of 3)
+      await new Promise((r) => setTimeout(r, 180))
+      assert.ok(catalogCalls >= 1)
+      assert.ok(posted.some((p) => p.activeSchedules === 1), `expected activeSchedules=1 in ${JSON.stringify(posted)}`)
+      assert.equal(remoteListeners.get('schedule/changed')?.size, 1)
+      assert.equal(resetListeners.size, 1)
+
+      // Host emits `schedule/changed` after activating a 2nd schedule -> reports activeSchedules=2
+      catalogRecords = [
+        ...catalogRecords,
+        { id: 'sch-4', title: 'Nightly Check', status: 'active', scheduledAt: '2026-12-28T23:00:00Z', target: { kind: 'new' }, involvedSessionIds: [] },
+      ]
+      for (const fn of remoteListeners.get('schedule/changed') ?? []) fn()
+      await new Promise((r) => setTimeout(r, 200))
+      assert.equal(posted[posted.length - 1]?.activeSchedules, 2)
+
+      // Dispose plugin -> unsubscribes schedule/changed & connection/reset and stops refreshing
+      for (const off of effects.reverse()) off()
+      assert.equal(remoteListeners.get('schedule/changed')?.size, 0)
+      assert.equal(resetListeners.size, 0)
+
+      const callsAfterDispose = catalogCalls
+      const postsAfterDispose = posted.length
+      for (const fn of remoteListeners.get('schedule/changed') ?? []) fn()
+      await new Promise((r) => setTimeout(r, 180))
+      assert.equal(catalogCalls, callsAfterDispose)
+      assert.equal(posted.length, postsAfterDispose)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
 })
