@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-session-grants",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "In-memory per-session explicit permission grants engine and composer status UI for DSH Sora.",
   "license": "MIT",
   "type": "module",
