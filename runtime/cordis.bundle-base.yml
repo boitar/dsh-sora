@@ -66,3 +66,6 @@
     - id: dsh-sora-git-workbench
       name: '@dsh-sora/dsh-git-workbench'
       config: {}
+    - id: dsh-sora-workflow
+      name: '@dsh-sora/dsh-workflow'
+      config: {}

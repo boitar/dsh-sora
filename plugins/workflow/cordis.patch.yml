@@ -1,0 +1,5 @@
+# Cordis patch snippet for @dsh-sora/dsh-workflow
+- insert:
+    - id: dsh-sora-workflow
+      name: '@dsh-sora/dsh-workflow'
+      config: {}

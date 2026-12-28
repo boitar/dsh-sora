@@ -1,0 +1,542 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  API_PREFIX_PATH,
+  authorWorkflowWithLlm,
+  BUILTIN_WORKFLOW_TEMPLATES,
+  createWorkflowHttpHandler,
+  createWorkflowToolDefinitions,
+  registerWorkflowSystemPrompt,
+  WORKFLOW_CSRF_HEADER,
+  WORKFLOW_CUSTOM_HEADER,
+  WorkflowCsrfStore,
+  WorkflowEngine,
+  WorkflowStore,
+} from '../src/index.ts'
+import { computeTrayActivityStatus } from '../../brand/src/client/tray-bridge.ts'
+
+function createMockReqRes({ method = 'GET', url = `${API_PREFIX_PATH}/csrf`, headers = {}, body = undefined }) {
+  const req = new EventEmitter()
+  req.method = method
+  req.url = url
+  req.headers = {
+    host: '127.0.0.1:3000',
+    ...headers,
+  }
+
+  let statusCode = 200
+  const respHeaders = {}
+  let rawBody = ''
+  const res = {
+    writableEnded: false,
+    writeHead(status, hdrs) {
+      statusCode = status
+      for (const [k, v] of Object.entries(hdrs ?? {})) {
+        respHeaders[k.toLowerCase()] = v
+      }
+    },
+    end(payload) {
+      rawBody = payload ? String(payload) : ''
+      res.writableEnded = true
+    },
+  }
+
+  const pushBody = () => {
+    if (body !== undefined) {
+      const text = typeof body === 'string' ? body : JSON.stringify(body)
+      req.emit('data', Buffer.from(text, 'utf8'))
+    }
+    req.emit('end')
+  }
+
+  return {
+    req,
+    res,
+    pushBody,
+    result: () => ({
+      status: statusCode,
+      headers: respHeaders,
+      json: rawBody ? JSON.parse(rawBody) : null,
+    }),
+  }
+}
+
+describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fail-Closed HTTP', () => {
+  it('enforces Root Session (no origin:subagent), VDI parallel cap, immediate dispose(), and on-demand Worktree', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-engine-'))
+    try {
+      const store = new WorkflowStore({ storageDir: join(tmpDir, 'store') })
+      const createdCalls = []
+      const disposedSessions = []
+      const worktreeCalls = []
+      let currentRunning = 0
+      let maxObservedParallel = 0
+
+      const mockAgents = {
+        async create(opts) {
+          createdCalls.push(opts)
+          // Verify Root Session invariant: NEVER `origin: 'subagent'`
+          assert.equal(opts.meta?.origin, undefined, 'workflow steps MUST be Root Sessions without origin:subagent')
+          currentRunning += 1
+          maxObservedParallel = Math.max(maxObservedParallel, currentRunning)
+
+          let idleResolve
+          const idlePromise = new Promise((r) => {
+            idleResolve = r
+          })
+          const events = []
+          const agent = {
+            id: opts.sessionId,
+            session: { events },
+            followup(msg) {
+              setTimeout(() => {
+                events.push({
+                  type: 'assistant/message',
+                  data: {
+                    message: {
+                      content: [{ type: 'text', text: `Completed ${opts.sessionId}: ${msg.content[0].text.slice(0, 24)}` }],
+                    },
+                  },
+                })
+                currentRunning -= 1
+                idleResolve()
+              }, 25)
+            },
+            whenIdle: () => idlePromise,
+          }
+          return {
+            agent,
+            async dispose() {
+              disposedSessions.push(opts.sessionId)
+            },
+          }
+        },
+      }
+
+      const mockGitWorkbench = {
+        async createWorktree(cwd, opts) {
+          worktreeCalls.push({ cwd, ...opts })
+          return { path: join(cwd, '.agents', 'worktrees', opts.branch.replace(/\//g, '-')), branch: opts.branch, baseBranch: 'main' }
+        },
+      }
+
+      // Parallel review template has 3 parallel read-only branches; cap parallel to 2!
+      const def = {
+        ...BUILTIN_WORKFLOW_TEMPLATES[2],
+        limits: { parallel: 2, sendBack: 1, maxRounds: 8 },
+      }
+
+      const engine = new WorkflowEngine({
+        store,
+        getAgents: () => mockAgents,
+        getGitWorkbench: () => mockGitWorkbench,
+      })
+
+      const run = await engine.startRun({
+        definition: def,
+        task: 'Audit module X',
+        cwd: tmpDir,
+      })
+      const done = await engine.waitForIdle(run.id)
+
+      assert.equal(done.status, 'completed')
+      assert.equal(maxObservedParallel, 2, 'VDI parallel cap (limits.parallel = 2) must limit simultaneous handles to 2')
+      assert.equal(worktreeCalls.length, 0, 'read-only workflow must create ZERO worktrees')
+      assert.equal(disposedSessions.length, 5, 'every completed agent step must immediately call handle.dispose()')
+      assert.equal(createdCalls.length, 5)
+      await engine.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('handles controlled send-back, trips circuit breaker to HITL approval, and supports restart checkpoint recovery', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-sendback-'))
+    try {
+      const storeDir = join(tmpDir, 'store')
+      const store = new WorkflowStore({ storageDir: storeDir })
+      const worktreeCalls = []
+      const metricsHistory = []
+      let reviewCallCount = 0
+
+      const mockGitWorkbench = {
+        async createWorktree(cwd, opts) {
+          worktreeCalls.push(opts)
+          return { path: join(cwd, '.agents', 'worktrees', 'wt-impl'), branch: opts.branch, baseBranch: 'main' }
+        },
+      }
+
+      const engine = new WorkflowEngine({
+        store,
+        getGitWorkbench: () => mockGitWorkbench,
+        onMetricsChange: (m) => metricsHistory.push(m),
+        customStepExecutor: async ({ node }) => {
+          if (node.id === 'security_review') {
+            reviewCallCount += 1
+            // Always request send-back so we trigger limit (2) and then circuit breaker on 3rd review!
+            return `[SEND_BACK: implement] 发现第 ${reviewCallCount} 轮安全问题`
+          }
+          return `OK:${node.id}`
+        },
+      })
+
+      const featureDef = BUILTIN_WORKFLOW_TEMPLATES[0]
+      const run = await engine.startRun({ definition: featureDef, task: 'Deliver feature Y', cwd: tmpDir })
+      let state = await engine.waitForIdle(run.id)
+
+      // 1. Paused at plan_gate (HITL)
+      assert.equal(state.status, 'waiting_approval')
+      assert.equal(worktreeCalls.length, 0, 'worktree must not be created before plan_gate is approved')
+      const gateApproval = state.approvals.find((a) => a.status === 'pending' && a.kind === 'gate')
+      assert.ok(gateApproval, 'plan_gate should create pending gate approval')
+
+      // Verify tray metrics aggregation includes active workflow + pending approval
+      const trayMetrics = engine.getTrayMetrics()
+      assert.equal(trayMetrics.activeWorkflows, 1)
+      assert.equal(trayMetrics.pendingApprovals, 1)
+      const combinedTray = computeTrayActivityStatus({ workflowSnapshot: trayMetrics })
+      assert.equal(combinedTray.activeTasks, 1)
+      assert.equal(combinedTray.pendingApprovals, 1)
+
+      // 2. Approve plan_gate -> runs implement (creates worktree ONCE) -> security_review loops twice -> 3rd trips circuit breaker!
+      await engine.resolveApproval(run.id, gateApproval.id, { decision: 'approve', feedback: 'LGTM' })
+      state = await engine.waitForIdle(run.id)
+
+      assert.equal(worktreeCalls.length, 1, 'implement step must reuse its existing isolated worktree across send-back rounds')
+      assert.equal(reviewCallCount, 3, 'review runs 1st + 2 send-back retries = 3 times before tripping breaker')
+      assert.equal(state.status, 'waiting_approval')
+      assert.equal(state.edgeUsage['security_review->implement:send-back'], 2)
+      const breakerApproval = state.approvals.find((a) => a.status === 'pending' && a.kind === 'circuit_breaker')
+      assert.ok(breakerApproval, 'exceeding send-back limit must trip circuit_breaker HITL approval')
+      assert.ok(breakerApproval.worktreePath, 'circuit breaker approval should carry worktreePath for diff inspection')
+
+      // 3. Approve circuit breaker -> enters final_gate -> simulate server restart while running!
+      await engine.resolveApproval(run.id, breakerApproval.id, { decision: 'approve', feedback: '风险可接受' })
+      state = await engine.waitForIdle(run.id)
+      const finalGate = state.approvals.find((a) => a.status === 'pending' && a.stepId === 'final_gate')
+      assert.ok(finalGate)
+
+      // Simulate an interrupted `running` step persisted before crash
+      const crashedStore = new WorkflowStore({ storageDir: storeDir })
+      const crashedRun = crashedStore.getRun(run.id)
+      crashedStore.saveRun({
+        ...crashedRun,
+        status: 'running',
+        approvals: crashedRun.approvals.map((a) => ({ ...a, status: 'approved' })),
+        steps: {
+          ...crashedRun.steps,
+          final_gate: { ...crashedRun.steps.final_gate, status: 'completed' },
+          implement: { ...crashedRun.steps.implement, status: 'running' },
+        },
+      })
+
+      // Boot a fresh engine against the same disk store -> startup checkpoint recovery
+      const store2 = new WorkflowStore({ storageDir: storeDir })
+      const engine2 = new WorkflowEngine({
+        store: store2,
+        getGitWorkbench: () => mockGitWorkbench,
+        customStepExecutor: async ({ node }) => `RECOVERED:${node.id}`,
+      })
+      const recoveredCount = engine2.recoverInterruptedRuns()
+      assert.equal(recoveredCount, 1)
+      const recovered = store2.getRun(run.id)
+      assert.equal(recovered.status, 'paused_interrupted')
+      assert.equal(recovered.steps.implement.status, 'paused_interrupted')
+      assert.equal(recovered.steps.implement.worktreePath, state.steps.implement.worktreePath)
+      assert.equal(recovered.edgeUsage['security_review->implement:send-back'], 2)
+
+      // Resume from checkpoint!
+      await engine2.resumeRun(run.id)
+      const finished = await engine2.waitForIdle(run.id)
+      assert.equal(finished.status, 'completed')
+      assert.equal(worktreeCalls.length, 1, 'resume must reuse preserved worktree without recreating')
+      assert.ok(metricsHistory.length > 0)
+
+      await engine.dispose()
+      await engine2.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-heals invalid LLM first draft (missing send-back limit) within 2 repair rounds and enforces suggestion revocation', async () => {
+    const promptsSeen = []
+    let callIdx = 0
+    const mockLlm = {
+      async generate(opts) {
+        callIdx += 1
+        promptsSeen.push(opts.messages)
+        if (callIdx === 1) {
+          // Intentionally omit `limit` on send-back edge to trigger Layer 4 MISSING_SEND_BACK_LIMIT
+          return {
+            text: JSON.stringify({
+              summary: '初稿：编码加审查打回',
+              workflow: {
+                format: 2,
+                id: 'wf-ai-healed',
+                name: 'AI 生成安全流',
+                limits: { parallel: 2, sendBack: 2, maxRounds: 10 },
+                nodes: [
+                  { id: 'code', label: '编码', kind: 'agent', mode: 'workspace-write', worktree: true },
+                  { id: 'review', label: '审查', kind: 'agent', mode: 'read-only' },
+                ],
+                edges: [
+                  { from: 'code', to: 'review', kind: 'forward' },
+                  { from: 'review', to: 'code', kind: 'send-back' },
+                ],
+              },
+            }),
+          }
+        }
+        // Attempt 2 fixes the missing limit after seeing exact error code in repair prompt
+        return {
+          text: JSON.stringify({
+            summary: '已补齐受控打回上限（最多 2 次）',
+            workflow: {
+              format: 2,
+              id: 'wf-ai-healed',
+              name: 'AI 生成安全流',
+              limits: { parallel: 2, sendBack: 2, maxRounds: 10 },
+              nodes: [
+                { id: 'code', label: '编码', kind: 'agent', mode: 'workspace-write', worktree: true },
+                { id: 'review', label: '审查', kind: 'agent', mode: 'read-only' },
+              ],
+              edges: [
+                { from: 'code', to: 'review', kind: 'forward' },
+                { from: 'review', to: 'code', kind: 'send-back', limit: 2 },
+              ],
+            },
+          }),
+        }
+      },
+    }
+
+    const res = await authorWorkflowWithLlm(mockLlm, {
+      mode: 'generate',
+      instruction: '帮我建一个编码加审查打回的工作流',
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.healed, true)
+    assert.equal(res.attempts, 2)
+    assert.equal(res.trace.length, 2)
+    assert.equal(res.trace[0].ok, false)
+    assert.ok(res.trace[0].issues.some((i) => i.code === 'MISSING_SEND_BACK_LIMIT'))
+    assert.ok(JSON.stringify(promptsSeen[1]).includes('MISSING_SEND_BACK_LIMIT'))
+    assert.ok(res.yaml.includes('format: 2'))
+
+    // Native tools: list_workflows, create_workflow (validation feedback + keep), suggest_workflow auto-revocation
+    const store = new WorkflowStore({ memoryOnly: true })
+    const tools = createWorkflowToolDefinitions({ store })
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]))
+
+    const listRes = await byName.list_workflows.execute({}, {})
+    assert.equal(listRes.ok, true)
+    assert.equal(listRes.count, 4)
+
+    const badCreate = await byName.create_workflow.execute(
+      {
+        workflow: {
+          format: 2,
+          id: 'wf-bad',
+          name: 'Bad',
+          nodes: [{ id: 'a', label: 'A', kind: 'agent', mode: 'full-access' }],
+          edges: [],
+        },
+      },
+      {},
+    )
+    assert.equal(badCreate.ok, false)
+    assert.ok(badCreate.issues.some((i) => i.code === 'PRIVILEGE_ESCALATION'))
+
+    const goodCreate = await byName.create_workflow.execute({ workflow: res.definition, keep: true }, {})
+    assert.equal(goodCreate.ok, true)
+    assert.equal(goodCreate.saved, true)
+    assert.ok(store.getTemplate('wf-ai-healed'))
+
+    const sug1 = await byName.suggest_workflow.execute(
+      { workflowId: 'wf-feature-delivery', task: 'Build login', rationale: 'Multi-stage' },
+      { agent: { id: 'sess-chat-1' } },
+    )
+    assert.equal(sug1.ok, true)
+    assert.equal(store.listRuns().length, 0, 'suggest_workflow MUST NEVER auto-start execution')
+
+    const sug2 = await byName.suggest_workflow.execute(
+      { workflowId: 'wf-bugfix', task: 'Fix bug', rationale: 'Updated plan' },
+      { agent: { id: 'sess-chat-1' } },
+    )
+    assert.equal(sug2.ok, true)
+    assert.equal(sug2.revokedPreviousCount, 1, 'new suggestion in same session must auto-revoke previous pending card')
+    assert.equal(store.getSuggestion(sug1.suggestionId).status, 'revoked')
+    assert.equal(store.getSuggestion(sug2.suggestionId).status, 'pending')
+
+    // System prompt guidance honors autoSuggestInChat setting live
+    let capturedPromptSpec
+    registerWorkflowSystemPrompt({ section: (spec) => { capturedPromptSpec = spec; return () => {} } }, store)
+    assert.ok(capturedPromptSpec.text().includes('suggest_workflow'))
+    store.updateSettings({ autoSuggestInChat: false })
+    assert.equal(capturedPromptSpec.text(), '')
+  })
+
+  it('enforces fail-closed Owner auth, peer-bound CSRF, Same-Origin, and 403 UNTRUSTED_CWD on HTTP routes', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-http-'))
+    const trustedDir = join(tmpDir, 'trusted-ws')
+    const outsideDir = join(tmpDir, 'outside-ws')
+    mkdirSync(trustedDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+
+    try {
+      const store = new WorkflowStore({ memoryOnly: true })
+      const engine = new WorkflowEngine({
+        store,
+        customStepExecutor: async () => 'done',
+      })
+      const csrf = new WorkflowCsrfStore()
+      const ownerPeer = { id: 'owner-1', principal: { kind: 'owner' } }
+      let connMode = 'missing'
+
+      const handler = createWorkflowHttpHandler({
+        store,
+        engine,
+        csrf,
+        getTrustedRoots: () => [trustedDir],
+        getConnection: () => {
+          if (connMode === 'missing') return undefined
+          if (connMode === 'throws') return { admit() { throw new Error('boom') } }
+          if (connMode === 'guest') return { admit: () => ({ peer: { id: 'g1', principal: { kind: 'guest' } } }) }
+          if (connMode === 'reject401') return { admit: () => ({ rejection: 401 }) }
+          return { admit: () => ({ peer: ownerPeer }) }
+        },
+      })
+
+      // 1. Missing connection -> 503
+      {
+        const { req, res, result } = createMockReqRes({
+          method: 'GET',
+          url: `${API_PREFIX_PATH}/state`,
+          headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+        })
+        await handler(req, res)
+        assert.equal(result().status, 503)
+      }
+
+      // 2. Throwing connection -> 503
+      connMode = 'throws'
+      {
+        const { req, res, result } = createMockReqRes({
+          method: 'GET',
+          url: `${API_PREFIX_PATH}/state`,
+          headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+        })
+        await handler(req, res)
+        assert.equal(result().status, 503)
+      }
+
+      // 3. Non-owner peer -> 403
+      connMode = 'guest'
+      {
+        const { req, res, result } = createMockReqRes({
+          method: 'GET',
+          url: `${API_PREFIX_PATH}/state`,
+          headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+        })
+        await handler(req, res)
+        assert.equal(result().status, 403)
+      }
+
+      // 4. Owner without custom header -> 403
+      connMode = 'owner'
+      {
+        const { req, res, result } = createMockReqRes({ method: 'GET', url: `${API_PREFIX_PATH}/csrf` })
+        await handler(req, res)
+        assert.equal(result().status, 403)
+      }
+
+      // 5. Fetch valid peer-bound CSRF token
+      let token = ''
+      {
+        const { req, res, result } = createMockReqRes({
+          method: 'GET',
+          url: `${API_PREFIX_PATH}/csrf`,
+          headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+        })
+        await handler(req, res)
+        const r = result()
+        assert.equal(r.status, 200)
+        assert.equal(r.headers['cache-control'], 'no-store')
+        assert.equal(r.headers['x-content-type-options'], 'nosniff')
+        token = r.json.csrfToken
+        assert.ok(token.length > 10)
+      }
+
+      // 6. POST without CSRF token -> 403
+      {
+        const { req, res, pushBody, result } = createMockReqRes({
+          method: 'POST',
+          url: `${API_PREFIX_PATH}/runs/start`,
+          headers: {
+            [WORKFLOW_CUSTOM_HEADER]: '1',
+            origin: 'http://127.0.0.1:3000',
+            'content-type': 'application/json',
+          },
+          body: { workflowId: 'wf-blank', task: 'Hi', cwd: trustedDir },
+        })
+        const p = handler(req, res)
+        pushBody()
+        await p
+        assert.equal(result().status, 403)
+      }
+
+      // 7. POST with valid CSRF but UNTRUSTED external cwd -> 403 UNTRUSTED_CWD!
+      {
+        const { req, res, pushBody, result } = createMockReqRes({
+          method: 'POST',
+          url: `${API_PREFIX_PATH}/runs/start`,
+          headers: {
+            [WORKFLOW_CUSTOM_HEADER]: '1',
+            [WORKFLOW_CSRF_HEADER]: token,
+            origin: 'http://127.0.0.1:3000',
+            'content-type': 'application/json',
+          },
+          body: { workflowId: 'wf-blank', task: 'Escape', cwd: outsideDir },
+        })
+        const p = handler(req, res)
+        pushBody()
+        await p
+        const r = result()
+        assert.equal(r.status, 403)
+        assert.equal(r.json.code, 'UNTRUSTED_CWD')
+      }
+
+      // 8. POST with valid CSRF and trusted cwd -> 200 OK!
+      {
+        const { req, res, pushBody, result } = createMockReqRes({
+          method: 'POST',
+          url: `${API_PREFIX_PATH}/runs/start`,
+          headers: {
+            [WORKFLOW_CUSTOM_HEADER]: '1',
+            [WORKFLOW_CSRF_HEADER]: token,
+            origin: 'http://127.0.0.1:3000',
+            'content-type': 'application/json',
+          },
+          body: { workflowId: 'wf-blank', task: 'Run clean', cwd: trustedDir },
+        })
+        const p = handler(req, res)
+        pushBody()
+        await p
+        const r = result()
+        assert.equal(r.status, 200)
+        assert.equal(r.json.ok, true)
+        await engine.waitForIdle(r.json.run.id)
+      }
+
+      await engine.dispose()
+      csrf.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+})

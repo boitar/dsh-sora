@@ -52,10 +52,16 @@ export interface RemoteScheduleSourceOptions {
   readonly pollIntervalMs?: number
 }
 
+export interface WorkflowTraySnapshotLike {
+  readonly activeWorkflows?: number
+  readonly pendingApprovals?: number
+}
+
 export interface TrayActivitySources {
   readonly sessionsSnapshot?: unknown
   readonly sessionStatusSnapshot?: unknown
   readonly schedulesSnapshot?: unknown
+  readonly workflowSnapshot?: WorkflowTraySnapshotLike
 }
 
 const EMPTY_STATUS: TrayStatusSnapshot = {
@@ -184,9 +190,22 @@ export function computeTrayActivityStatus(sources: TrayActivitySources): TraySta
     activeSchedules += 1
   }
 
+  const wfActive =
+    typeof sources.workflowSnapshot?.activeWorkflows === 'number' &&
+    Number.isFinite(sources.workflowSnapshot.activeWorkflows) &&
+    sources.workflowSnapshot.activeWorkflows > 0
+      ? Math.floor(sources.workflowSnapshot.activeWorkflows)
+      : 0
+  const wfPending =
+    typeof sources.workflowSnapshot?.pendingApprovals === 'number' &&
+    Number.isFinite(sources.workflowSnapshot.pendingApprovals) &&
+    sources.workflowSnapshot.pendingApprovals > 0
+      ? Math.floor(sources.workflowSnapshot.pendingApprovals)
+      : 0
+
   return {
-    activeTasks: Math.min(10000, runningIds.size),
-    pendingApprovals: Math.min(10000, pendingIds.size),
+    activeTasks: Math.min(10000, runningIds.size + wfActive),
+    pendingApprovals: Math.min(10000, pendingIds.size + wfPending),
     activeSchedules: Math.min(10000, activeSchedules),
     summary: '',
   }
@@ -362,6 +381,7 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
     sessionsSnapshot?: unknown
     sessionStatusSnapshot?: unknown
     schedulesSnapshot?: unknown
+    workflowSnapshot?: WorkflowTraySnapshotLike
   } = {}
   const unsubs = new Set<() => void>()
 
@@ -371,6 +391,7 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
       sessionStatusSnapshot:
         pushed.sessionStatusSnapshot !== undefined ? pushed.sessionStatusSnapshot : readStoreSnapshot(stores.sessionStatus),
       schedulesSnapshot: pushed.schedulesSnapshot !== undefined ? pushed.schedulesSnapshot : readStoreSnapshot(stores.schedules),
+      workflowSnapshot: pushed.workflowSnapshot,
     })
 
   const statusKey = (s: TrayStatusSnapshot): string =>
@@ -543,6 +564,7 @@ export function createTrayStatusReporter(options: TrayStatusReporterOptions = {}
       if ('sessionsSnapshot' in partial) pushed.sessionsSnapshot = partial.sessionsSnapshot
       if ('sessionStatusSnapshot' in partial) pushed.sessionStatusSnapshot = partial.sessionStatusSnapshot
       if ('schedulesSnapshot' in partial) pushed.schedulesSnapshot = partial.schedulesSnapshot
+      if ('workflowSnapshot' in partial) pushed.workflowSnapshot = partial.workflowSnapshot
       scheduleSend()
     },
 

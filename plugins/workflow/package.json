@@ -1,0 +1,52 @@
+{
+  "name": "@dsh-sora/dsh-workflow",
+  "version": "0.3.0",
+  "description": "Visual durable workflow orchestration and natural-language authoring engine for DSH Sora.",
+  "license": "MIT",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./src": "./src/index.ts",
+    "./schema": "./lib/schema.js",
+    "./validator": "./lib/validator.js",
+    "./yaml": "./lib/yaml.js",
+    "./layout": "./lib/layout.js",
+    "./templates": "./lib/templates.js",
+    "./store": "./lib/store.js",
+    "./engine": "./lib/engine.js",
+    "./nl-authoring": "./lib/nl-authoring.js",
+    "./tools": "./lib/tools.js",
+    "./http": "./lib/http.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-commands",
+        "@deepseek-ai/dsh-client-ui-settings-general",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-api-remotes"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

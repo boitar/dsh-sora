@@ -276,6 +276,20 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
     sr.openTab?.(GIT_TAB_KIND)
   }
 
+  // Listen for Phase 2 workflow worktree focus events to open Git Workbench rightbar on that worktree
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const onFocusWorktree = (ev: Event): void => {
+      const detail = (ev as CustomEvent<{ readonly cwd?: string }>).detail
+      const targetCwd = typeof detail?.cwd === 'string' ? detail.cwd.trim() : ''
+      if (!targetCwd) return
+      hub.setCwdOverride(targetCwd)
+      const sr = sidebarRightRef ?? safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight')
+      sr?.openTab?.(GIT_TAB_KIND)
+    }
+    window.addEventListener('dsh-sora:git-focus-worktree', onFocusWorktree)
+    addDisposer(() => window.removeEventListener('dsh-sora:git-focus-worktree', onFocusWorktree))
+  }
+
   // 1. UI-less Composer bridge on `conversation.input.overlay`
   const ComposerBridge = createComposerBridge(hub, readFallbackCwd)
   addDisposer(

@@ -1460,6 +1460,25 @@ export function apply(ctx: BrandClientContext): () => void {
     const immediateSchedOff = tryAttachRemoteSchedule(ctx)
     if (immediateSchedOff) localUnsubs.push(immediateSchedOff)
 
+    // Listen to Phase 2 `@dsh-sora/dsh-workflow` tray status events (`{ activeWorkflows, pendingApprovals }`)
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      const onWorkflowTrayStatus = (ev: Event): void => {
+        const detail = (ev as CustomEvent<{ activeWorkflows?: number; pendingApprovals?: number }>).detail
+        if (detail && typeof detail === 'object') {
+          reporter.pushSnapshots({
+            workflowSnapshot: {
+              activeWorkflows: detail.activeWorkflows,
+              pendingApprovals: detail.pendingApprovals,
+            },
+          })
+        }
+      }
+      window.addEventListener('dsh-sora:workflow-tray-status', onWorkflowTrayStatus)
+      localUnsubs.push(() => {
+        window.removeEventListener('dsh-sora:workflow-tray-status', onWorkflowTrayStatus)
+      })
+    }
+
     if (typeof ctx.inject === 'function') {
       for (const svcName of ['sessions', 'sessionStatus', 'schedules'] as const) {
         try {

@@ -34,6 +34,7 @@ DEFAULT_PLUGINS = (
     "turbo-mode",
     "privacy-mask",
     "git-workbench",
+    "workflow",
 )
 
 

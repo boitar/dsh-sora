@@ -554,6 +554,7 @@ async function run() {
                 "plugins/turbo-mode",
                 "plugins/privacy-mask",
                 "plugins/git-workbench",
+                "plugins/workflow",
             ):
                 out = compile_and_install_builtin_plugin(repo_dir / rel, dest_nm, host_node)
                 pkg = json.loads((out / "package.json").read_text(encoding="utf-8"))

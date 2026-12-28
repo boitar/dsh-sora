@@ -92,6 +92,11 @@
           "name": "@dsh-sora/dsh-git-workbench",
           "path": "plugins/git-workbench",
           "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-workflow",
+          "path": "plugins/workflow",
+          "license": "MIT"
         }
       ],
       "communityPlugins": []
@@ -145,6 +150,11 @@
         {
           "name": "@dsh-sora/dsh-git-workbench",
           "path": "plugins/git-workbench",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-workflow",
+          "path": "plugins/workflow",
           "license": "MIT"
         }
       ],
