@@ -1293,6 +1293,46 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(recoveredStore.getSuggestion(sug.id).runId, existingRunId)
       assert.equal(recoveredStore.listRuns().length, 1)
 
+      // Terminal-state preservation: start -> revoke -> start MUST return 409 and keep status === 'revoked'
+      const revokeReq = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/revoke`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id },
+      })
+      const revokeP = handler(revokeReq.req, revokeReq.res)
+      revokeReq.pushBody()
+      await revokeP
+      assert.equal(revokeReq.result().status, 200)
+      assert.equal(recoveredStore.getSuggestion(sug.id).status, 'revoked')
+
+      const afterRevokeStartReq = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id, cwd: trustedDir },
+      })
+      const afterRevokeP = handler(afterRevokeStartReq.req, afterRevokeStartReq.res)
+      afterRevokeStartReq.pushBody()
+      await afterRevokeP
+      assert.equal(afterRevokeStartReq.result().status, 409)
+      assert.equal(
+        recoveredStore.getSuggestion(sug.id).status,
+        'revoked',
+        'terminal revoked suggestion MUST NOT flip back to started on retry',
+      )
+      assert.equal(recoveredStore.listRuns().length, 1)
+
       await recoveredEngine.dispose()
       csrf.dispose()
     } finally {

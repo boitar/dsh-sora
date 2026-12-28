@@ -704,18 +704,20 @@ export function createWorkflowHttpHandler(
             const suggestionId = typeof body.suggestionId === 'string' ? body.suggestionId.trim() : ''
             const sug = options.store.getSuggestion(suggestionId)
             if (!sug) throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
-            // Idempotent dedup guard: if a run linked to this suggestionId was already persisted
-            // (e.g. crash between startRun and saveSuggestion), converge to 'started' and reject 409.
+            // Preserve terminal states (`revoked`, `started`, `saved`) untouched and reject with 409 immediately
+            if (sug.status !== 'pending' && sug.status !== 'starting') {
+              throw new WorkflowError('SUGGESTION_NOT_PENDING', '该建议卡已处于终态，不能重复启动。', 409)
+            }
+            // Idempotent dedup guard ONLY for non-terminal (`pending` / `starting`) suggestions:
+            // if a run linked to this suggestionId was already persisted before a crash, converge to 'started' + 409.
             const existingLinkedRun = options.store.listRuns().find((r) => r.suggestionId === suggestionId)
             if (existingLinkedRun) {
-              if (sug.status !== 'started' || sug.runId !== existingLinkedRun.id) {
-                options.store.saveSuggestion({
-                  ...sug,
-                  status: 'started',
-                  runId: existingLinkedRun.id,
-                  updatedAt: new Date().toISOString(),
-                })
-              }
+              options.store.saveSuggestion({
+                ...sug,
+                status: 'started',
+                runId: existingLinkedRun.id,
+                updatedAt: new Date().toISOString(),
+              })
               throw new WorkflowError('SUGGESTION_NOT_PENDING', '该建议卡已启动运行，不能重复发起。', 409)
             }
             if (startingSuggestions.has(suggestionId) || sug.status !== 'pending') {
