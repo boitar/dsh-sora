@@ -10,6 +10,7 @@
 
 import {
   formatBytesCompact,
+  resolveSessionWorkingContext,
   type ClientConflictState,
   type ClientGitBranch,
   type ClientGitCommit,
@@ -22,6 +23,7 @@ import {
   type ClientWorktreeList,
   type GitWorkbenchClientHub,
   type MergeStrategy,
+  type SessionScopedSlotProps,
 } from './api.ts'
 import { AlertIcon, ChevronIcon, GitBranchIcon, RefreshIcon, SparkleIcon } from './icons.ts'
 import { t, type GitWorkbenchLocaleKey, type SupportedLocale } from './locales.ts'
@@ -41,6 +43,7 @@ export interface GitPaneDeps {
   readonly readLocale: () => SupportedLocale
   readonly subscribeLocale: (listener: () => void) => () => void
   readonly hub: GitWorkbenchClientHub
+  readonly readFallbackCwd?: (sessionId?: string) => string
 }
 
 export function strategyMetaKeys(strategy: MergeStrategy): {
@@ -97,13 +100,27 @@ function renderDiffLines(React: ReactHooksLike, diffText: string): unknown[] {
   })
 }
 
-export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
-  return function GitWorkbenchPane(): unknown {
+export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScopedSlotProps) => unknown {
+  return function GitWorkbenchPane(props?: SessionScopedSlotProps): unknown {
     const React = deps.getReact()
     const h = React.createElement
 
+    const sessionSnap = typeof props?.useSession === 'function' ? props.useSession((s) => s) : undefined
+    const sessionsSnap = typeof props?.useSessions === 'function' ? props.useSessions((s) => s) : undefined
+    const workspacesSnap = typeof props?.useWorkspaces === 'function' ? props.useWorkspaces((w) => w) : undefined
+    const resolved = resolveSessionWorkingContext({
+      propSessionId: props?.sessionId,
+      injectedSessionId: props?.injectedSessionId,
+      sessionSnap,
+      sessionsSnap,
+      workspacesSnap,
+      readFallbackCwd: deps.readFallbackCwd,
+    })
+    const sessionId = resolved.sessionId
+    const sessionCwd = resolved.cwd
+
     const [locale, setLocale] = React.useState<SupportedLocale>(() => deps.readLocale())
-    const [cwd, setCwd] = React.useState<string>(() => deps.hub.getEffectiveCwd())
+    const [cwd, setCwd] = React.useState<string>(() => deps.hub.getEffectiveCwd() || sessionCwd)
     const [subTab, setSubTab] = React.useState<GitSubTab>('changes')
     const [loading, setLoading] = React.useState<boolean>(false)
     const [inspect, setInspect] = React.useState<ClientGitInspect | null>(null)
@@ -226,19 +243,36 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
       const unsubLocale = deps.subscribeLocale(() => {
         if (mountedRef.current) setLocale(deps.readLocale())
       })
-      const unsubHub = deps.hub.subscribe(() => {
-        if (!mountedRef.current) return
-        const nextCwd = deps.hub.getEffectiveCwd()
-        setCwd(nextCwd)
-        if (nextCwd) void refreshAll(nextCwd)
-      })
-      if (cwd) void refreshAll(cwd)
       return () => {
         mountedRef.current = false
         unsubLocale()
+      }
+    }, [])
+
+    React.useEffect(() => {
+      const syncFromHub = () => {
+        if (!mountedRef.current) return
+        const nextCwd = deps.hub.getEffectiveCwd() || sessionCwd
+        setCwd(nextCwd)
+        if (nextCwd) {
+          void refreshAll(nextCwd)
+        } else {
+          setInspect(null)
+          setStatus(null)
+        }
+      }
+      const unsubHub = deps.hub.subscribe(syncFromHub)
+      const notified =
+        sessionId || sessionCwd
+          ? deps.hub.setActiveSessionContext(sessionId, sessionCwd)
+          : false
+      if (!notified) {
+        syncFromHub()
+      }
+      return () => {
         unsubHub()
       }
-    }, [refreshAll])
+    }, [sessionId, sessionCwd, refreshAll])
 
     const handleToggleDiff = async (filePath: string, staged: boolean): Promise<void> => {
       const key = `${staged ? 's' : 'u'}:${filePath}`

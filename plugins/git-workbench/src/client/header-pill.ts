@@ -9,7 +9,12 @@
  * @module @dsh-sora/dsh-git-workbench/client/header-pill
  */
 
-import type { ClientGitInspect, GitWorkbenchClientHub } from './api.ts'
+import {
+  resolveSessionWorkingContext,
+  type ClientGitInspect,
+  type GitWorkbenchClientHub,
+  type SessionScopedSlotProps,
+} from './api.ts'
 import type { ReactHooksLike } from './git-pane.ts'
 import { GitBranchIcon } from './icons.ts'
 import { t, type SupportedLocale } from './locales.ts'
@@ -18,13 +23,9 @@ export const HEADER_UTILITIES_SLOT = 'conversation.session.header.utilities'
 export const HEADER_BRANCH_PILL_ID = 'dsh-sora-git-branch-pill'
 export const HEADER_BRANCH_PILL_ORDER = 12
 
-export interface HeaderPillSlotProps {
-  readonly sessionId?: string
+export interface HeaderPillSlotProps extends SessionScopedSlotProps {
   readonly hideChrome?: boolean
   readonly usePanelInfo?: <T>(selector: (info: { readonly activePanelId?: string | null }) => T) => T
-  readonly useSession?: <T>(
-    selector: (session: { readonly blank?: boolean; readonly cwd?: string } | undefined) => T,
-  ) => T
 }
 
 export interface HeaderPillDeps {
@@ -32,6 +33,7 @@ export interface HeaderPillDeps {
   readonly readLocale: () => SupportedLocale
   readonly subscribeLocale: (listener: () => void) => () => void
   readonly hub: GitWorkbenchClientHub
+  readonly readFallbackCwd?: (sessionId?: string) => string
   readonly onToggleGitPane: () => void
   readonly isGitPaneActive: () => boolean
 }
@@ -47,8 +49,19 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
 
     const panelInfo = typeof props?.usePanelInfo === 'function' ? props.usePanelInfo((info) => info) : undefined
     const sessionSnap = typeof props?.useSession === 'function' ? props.useSession((s) => s) : undefined
-    const sessionId = props?.sessionId
-    const sessionCwd = typeof sessionSnap?.cwd === 'string' ? sessionSnap.cwd : ''
+    const sessionsSnap = typeof props?.useSessions === 'function' ? props.useSessions((s) => s) : undefined
+    const workspacesSnap = typeof props?.useWorkspaces === 'function' ? props.useWorkspaces((w) => w) : undefined
+
+    const resolved = resolveSessionWorkingContext({
+      propSessionId: props?.sessionId,
+      injectedSessionId: props?.injectedSessionId,
+      sessionSnap,
+      sessionsSnap,
+      workspacesSnap,
+      readFallbackCwd: deps.readFallbackCwd,
+    })
+    const sessionId = resolved.sessionId
+    const sessionCwd = resolved.cwd
 
     React.useEffect(() => {
       mountedRef.current = true
@@ -62,19 +75,13 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
     }, [])
 
     React.useEffect(() => {
-      if (sessionCwd) {
-        deps.hub.setActiveSessionContext(sessionId, sessionCwd)
-      }
-    }, [sessionId, sessionCwd])
-
-    React.useEffect(() => {
-      const effectiveCwd = sessionCwd || deps.hub.getEffectiveCwd()
-      if (!effectiveCwd) {
-        setInspect(null)
-        return
-      }
       let cancelled = false
       const run = () => {
+        const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
+        if (!effectiveCwd) {
+          if (!cancelled && mountedRef.current) setInspect(null)
+          return
+        }
         void deps.hub
           .inspect(effectiveCwd)
           .then((res) => {
@@ -84,19 +91,25 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
             if (!cancelled && mountedRef.current) setInspect(null)
           })
       }
-      run()
       const unsubHub = deps.hub.subscribe(run)
+      const notified =
+        sessionId || sessionCwd
+          ? deps.hub.setActiveSessionContext(sessionId, sessionCwd)
+          : false
+      if (!notified) {
+        run()
+      }
       return () => {
         cancelled = true
         unsubHub()
       }
-    }, [sessionCwd])
+    }, [sessionId, sessionCwd])
 
     if (
       props?.hideChrome === true ||
       (panelInfo?.activePanelId !== undefined && panelInfo.activePanelId !== null) ||
       !sessionId ||
-      sessionSnap?.blank === true ||
+      resolved.blank === true ||
       !inspect ||
       !inspect.isGitRepo
     ) {
@@ -121,6 +134,28 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       },
       GitBranchIcon(React, 13),
       h('span', { className: 'dsh-gw-header-pill-name' }, branchLabel),
+      inspect.isWorktree
+        ? h(
+            'span',
+            {
+              className: 'dsh-gw-header-pill-wt',
+              'data-gw-header-pill-wt': 'true',
+              title: t(locale, 'pane.worktreeBadge'),
+            },
+            t(locale, 'pane.worktreeShort'),
+          )
+        : null,
+      hasChanges
+        ? h(
+            'span',
+            {
+              className: 'dsh-gw-header-pill-count',
+              'data-gw-header-pill-count': 'true',
+              title: t(locale, 'pane.headerPillChanges', { count: inspect.totalChanged }),
+            },
+            String(inspect.totalChanged),
+          )
+        : null,
       hasConflict || hasChanges
         ? h('span', {
             className: 'dsh-gw-header-pill-dot',

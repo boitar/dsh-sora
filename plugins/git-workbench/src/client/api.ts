@@ -159,6 +159,153 @@ export function formatBytesCompact(bytes: number): string {
   return idx === 0 ? `${Math.round(val)} ${units[idx]}` : `${val.toFixed(val >= 100 ? 0 : 1)} ${units[idx]}`
 }
 
+export interface SessionSummaryLike {
+  readonly id?: string
+  readonly sessionId?: string
+  readonly cwd?: string
+  readonly worktreePath?: string
+  readonly blank?: boolean
+  readonly retainedBy?: { readonly mainView?: number }
+}
+
+export interface SessionListSnapshotLike {
+  readonly ids?: readonly string[]
+  readonly byId?: Readonly<Record<string, SessionSummaryLike | undefined>>
+  readonly items?: readonly SessionSummaryLike[]
+}
+
+export interface WorkspaceViewLike {
+  readonly workspaceId?: string
+  readonly path?: string
+  readonly sessionIds?: readonly string[]
+}
+
+export interface WorkspaceSnapshotLike {
+  readonly items?: readonly WorkspaceViewLike[]
+  readonly byId?: Readonly<Record<string, WorkspaceViewLike | undefined>>
+}
+
+export interface SessionSnapshotLike {
+  readonly sessionId?: string
+  readonly blank?: boolean
+  readonly cwd?: string
+  readonly worktreePath?: string
+}
+
+export interface SessionScopedSlotProps {
+  readonly sessionId?: string
+  readonly injectedSessionId?: string
+  readonly useSession?: <T>(selector: (s: SessionSnapshotLike | undefined) => T) => T
+  readonly useSessions?: <T>(selector: (s: SessionListSnapshotLike | undefined) => T) => T
+  readonly useWorkspaces?: <T>(selector: (w: WorkspaceSnapshotLike | undefined) => T) => T
+}
+
+export interface ResolvedSessionContext {
+  readonly sessionId: string | undefined
+  readonly cwd: string
+  readonly blank: boolean
+}
+
+function nonEmptyTrimmed(val: unknown): string {
+  return typeof val === 'string' ? val.trim() : ''
+}
+
+function findSessionEntry(
+  sessionsSnap: SessionListSnapshotLike | undefined,
+  sessionId: string | undefined,
+): SessionSummaryLike | undefined {
+  if (!sessionsSnap) return undefined
+  if (sessionId) {
+    const direct = sessionsSnap.byId?.[sessionId]
+    if (direct) return direct
+    if (Array.isArray(sessionsSnap.items)) {
+      const matched = sessionsSnap.items.find(
+        (item) => item && (item.id === sessionId || item.sessionId === sessionId),
+      )
+      if (matched) return matched
+    }
+    return undefined
+  }
+  if (sessionsSnap.byId) {
+    const mainRow = Object.values(sessionsSnap.byId).find(
+      (row) => row && (row.retainedBy?.mainView ?? 0) > 0,
+    )
+    if (mainRow) return mainRow
+  }
+  if (Array.isArray(sessionsSnap.items)) {
+    const mainRow = sessionsSnap.items.find((row) => row && (row.retainedBy?.mainView ?? 0) > 0)
+    if (mainRow) return mainRow
+  }
+  return undefined
+}
+
+function findWorkspacePathForSession(
+  workspacesSnap: WorkspaceSnapshotLike | undefined,
+  sessionId: string | undefined,
+): string {
+  if (!workspacesSnap || !sessionId) return ''
+  if (Array.isArray(workspacesSnap.items)) {
+    for (const ws of workspacesSnap.items) {
+      if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId)) {
+        const p = nonEmptyTrimmed(ws.path)
+        if (p) return p
+      }
+    }
+  }
+  if (workspacesSnap.byId) {
+    for (const ws of Object.values(workspacesSnap.byId)) {
+      if (ws && Array.isArray(ws.sessionIds) && ws.sessionIds.includes(sessionId)) {
+        const p = nonEmptyTrimmed(ws.path)
+        if (p) return p
+      }
+    }
+  }
+  return ''
+}
+
+/**
+ * Resolve active sessionId and working directory strictly compatible with
+ * real DSH v0.2.2-rc.5 runtime contracts:
+ * - `SessionSnapshot` (`useSession`) carries `sessionId` & `blank` without `.cwd`.
+ * - `cwd` lives on `SessionListState` (`useSessions`: `byId[sessionId].cwd` / `items`)
+ *   and falls back to `WorkspaceSnapshot` (`useWorkspaces`: `items[].path` matching `sessionIds`).
+ */
+export function resolveSessionWorkingContext(input: {
+  readonly propSessionId?: string
+  readonly injectedSessionId?: string
+  readonly sessionSnap?: SessionSnapshotLike
+  readonly sessionsSnap?: SessionListSnapshotLike
+  readonly workspacesSnap?: WorkspaceSnapshotLike
+  readonly readFallbackCwd?: (sessionId?: string) => string
+}): ResolvedSessionContext {
+  const mainEntryFallback =
+    !input.injectedSessionId && !input.propSessionId && !input.sessionSnap?.sessionId
+      ? findSessionEntry(input.sessionsSnap, undefined)
+      : undefined
+  const sessionId =
+    nonEmptyTrimmed(input.injectedSessionId) ||
+    nonEmptyTrimmed(input.propSessionId) ||
+    nonEmptyTrimmed(input.sessionSnap?.sessionId) ||
+    nonEmptyTrimmed(mainEntryFallback?.id ?? mainEntryFallback?.sessionId) ||
+    undefined
+
+  const listEntry = findSessionEntry(input.sessionsSnap, sessionId)
+  const cwd =
+    nonEmptyTrimmed(input.sessionSnap?.worktreePath) ||
+    nonEmptyTrimmed(input.sessionSnap?.cwd) ||
+    nonEmptyTrimmed(listEntry?.worktreePath) ||
+    nonEmptyTrimmed(listEntry?.cwd) ||
+    findWorkspacePathForSession(input.workspacesSnap, sessionId) ||
+    nonEmptyTrimmed(input.readFallbackCwd?.(sessionId))
+
+  const blank =
+    typeof input.sessionSnap?.blank === 'boolean'
+      ? input.sessionSnap.blank
+      : listEntry?.blank === true
+
+  return { sessionId, cwd, blank }
+}
+
 export class GitWorkbenchClientHub {
   private csrfToken: string = ''
   private readonly fetchImpl: FetchLike
@@ -185,15 +332,17 @@ export class GitWorkbenchClientHub {
     }
   }
 
-  setActiveSessionContext(sessionId: string | undefined, cwd: string | undefined): void {
+  setActiveSessionContext(sessionId: string | undefined, cwd: string | undefined): boolean {
     const nextCwd = typeof cwd === 'string' ? cwd.trim() : ''
-    const changed = this.activeSessionId !== sessionId || this.activeCwd !== nextCwd
-    this.activeSessionId = sessionId
-    if (nextCwd) {
-      this.activeCwd = nextCwd
-      this.cwdOverride = ''
+    if (this.activeSessionId === sessionId && this.activeCwd === nextCwd) {
+      return false
     }
-    if (changed) this.notify()
+    this.activeSessionId = sessionId
+    this.activeCwd = nextCwd
+    // Reset manual worktree view override only when the session or its backing cwd changed
+    this.cwdOverride = ''
+    this.notify()
+    return true
   }
 
   setCwdOverride(nextCwd: string): void {

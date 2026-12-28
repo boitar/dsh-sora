@@ -1019,4 +1019,257 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
       delete globalThis.__DSH_TEST_REACT__
     }
   })
+
+  it('resolves real DSH v0.2.2-rc.5 sessionId via slot inject and cwd via useSessions/useWorkspaces when SessionSnapshot lacks cwd', async () => {
+    const registeredSlots = []
+    const openedTabs = []
+    const inspectCalls = []
+
+    const origFetch = globalThis.fetch
+    globalThis.fetch = async (url) => {
+      const u = new URL(String(url), 'http://127.0.0.1:41234')
+      const cwd = u.searchParams.get('cwd') || ''
+      if (u.pathname.endsWith('/inspect')) {
+        inspectCalls.push(cwd)
+        return new Response(
+          JSON.stringify({
+            isGitRepo: true,
+            cwd,
+            repoRoot: cwd,
+            mainRepoRoot: cwd,
+            currentBranch: cwd.includes('worktrees') ? 'feat/wt-switched' : 'feat/live-wt',
+            detached: false,
+            baseBranch: 'main',
+            ahead: 1,
+            behind: 0,
+            isWorktree: true,
+            conflictKind: 'none',
+            conflictFiles: [],
+            remoteType: 'local',
+            ghAvailable: false,
+            totalChanged: 3,
+            isClean: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (u.pathname.endsWith('/status')) {
+        return new Response(
+          JSON.stringify({ repoRoot: cwd, staged: [], unstaged: [], untracked: [], conflicts: [], totalChanged: 3, isClean: false }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (u.pathname.endsWith('/branches')) {
+        return new Response(
+          JSON.stringify({ currentBranch: 'feat/live-wt', branches: [{ name: 'feat/live-wt', current: true, headSha: 'abc', subject: 's' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (u.pathname.endsWith('/commits')) {
+        return new Response(JSON.stringify({ baseBranch: 'main', commits: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (u.pathname.endsWith('/worktrees')) {
+        return new Response(
+          JSON.stringify({ mainRepoRoot: cwd, baseBranch: 'main', items: [], totalCount: 1, totalEstimatedBytes: 0, safeReclaimableCount: 0 }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+
+    // Minimal stateful React hook harness supporting multi-component renders + effect flushing
+    function createHookHarness() {
+      const states = []
+      const refs = []
+      const effects = []
+      let stateIdx = 0
+      let refIdx = 0
+      let effectIdx = 0
+
+      const react = {
+        createElement(type, props, ...children) {
+          return { type, props, children }
+        },
+        useState(init) {
+          const idx = stateIdx++
+          if (!(idx in states)) {
+            states[idx] = typeof init === 'function' ? init() : init
+          }
+          const setter = (next) => {
+            states[idx] = typeof next === 'function' ? next(states[idx]) : next
+          }
+          return [states[idx], setter]
+        },
+        useEffect(fn, deps) {
+          const idx = effectIdx++
+          const prev = effects[idx]
+          const changed =
+            !prev ||
+            !deps ||
+            !prev.deps ||
+            deps.length !== prev.deps.length ||
+            deps.some((d, i) => !Object.is(d, prev.deps[i]))
+          effects[idx] = { fn, deps, cleanup: prev?.cleanup, pending: changed }
+        },
+        useCallback(fn) {
+          return fn
+        },
+        useRef(init) {
+          const idx = refIdx++
+          if (!(idx in refs)) refs[idx] = { current: init }
+          return refs[idx]
+        },
+      }
+
+      return {
+        render(component, props) {
+          globalThis.__DSH_TEST_REACT__ = react
+          stateIdx = 0
+          refIdx = 0
+          effectIdx = 0
+          const tree = component(props)
+          for (const eff of effects) {
+            if (eff && eff.pending) {
+              eff.pending = false
+              if (typeof eff.cleanup === 'function') eff.cleanup()
+              eff.cleanup = eff.fn()
+            }
+          }
+          return tree
+        },
+        unmount() {
+          for (const eff of effects) {
+            if (eff && typeof eff.cleanup === 'function') eff.cleanup()
+          }
+        },
+      }
+    }
+
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }), register: () => () => {} },
+      sidebarRightTabs: { get: () => undefined, register: () => () => {} },
+      sidebarRight: {
+        isExpanded: () => false,
+        active: () => undefined,
+        openTab: (kind) => {
+          openedTabs.push(kind)
+        },
+        toggleExpanded: () => {},
+      },
+      slots: {
+        inject(_slot, fn) {
+          return fn()
+        },
+        register(spec, component) {
+          registeredSlots.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    const pillHarness = createHookHarness()
+    const paneHarness = createHookHarness()
+    let dispose
+    try {
+      dispose = applyClient(ctx)
+
+      const pillEntry = registeredSlots.find(
+        (s) => s.spec.name === HEADER_UTILITIES_SLOT && s.spec.id === HEADER_BRANCH_PILL_ID,
+      )
+      const overlayEntry = registeredSlots.find(
+        (s) => s.spec.name === COMPOSER_OVERLAY_SLOT && s.spec.id === COMPOSER_OVERLAY_ID,
+      )
+      const paneEntry = registeredSlots.find(
+        (s) => s.spec.name === RIGHTBAR_TAB_SLOT && s.spec.key === GIT_TAB_ID,
+      )
+      assert.ok(pillEntry && typeof pillEntry.spec.inject === 'function', 'header.utilities slot must declare inject(sessionId)')
+      assert.ok(overlayEntry && typeof overlayEntry.spec.inject === 'function', 'input.overlay slot must declare inject(sessionId)')
+      assert.ok(paneEntry && typeof paneEntry.spec.inject === 'function', 'sidebar.right.pane.tab slot must declare inject(sessionId)')
+
+      // Scenario A: Real DSH v0.2.2-rc.5 header.utilities receives `{}` ownerProps + inject(sessionId),
+      // SessionSnapshot intentionally has NO `.cwd`; `cwd` lives only in `useSessions(s => s.byId)`
+      const injectedPillProps = pillEntry.spec.inject('sess-live-1')
+      assert.equal(injectedPillProps.sessionId, 'sess-live-1')
+
+      const realPillProps = {
+        ...injectedPillProps,
+        usePanelInfo: (sel) => sel({ activePanelId: null }),
+        useSession: (sel) => sel({ sessionId: 'sess-live-1', blank: false, running: false }), // NO cwd!
+        useSessions: (sel) =>
+          sel({
+            ids: ['sess-live-1'],
+            byId: {
+              'sess-live-1': { id: 'sess-live-1', cwd: '/tmp/real-git-repo', blank: false, retainedBy: { mainView: 1 } },
+            },
+          }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+
+      pillHarness.render(pillEntry.component, realPillProps)
+      await new Promise((r) => setTimeout(r, 10))
+      assert.ok(inspectCalls.includes('/tmp/real-git-repo'), 'header pill must trigger inspect for session cwd from useSessions')
+
+      const pillTree = pillHarness.render(pillEntry.component, realPillProps)
+      assert.ok(pillTree !== null, 'header branch pill must render instead of returning null')
+      const pillJson = JSON.stringify(pillTree)
+      assert.ok(pillJson.includes('feat/live-wt'), 'header pill must display branch name')
+      assert.ok(pillJson.includes('data-gw-header-pill-wt'), 'header pill must display worktree badge')
+      assert.ok(pillJson.includes('工作树'), 'header pill worktree badge must use Chinese copy')
+      assert.ok(pillJson.includes('data-gw-header-pill-count') && pillJson.includes('"3"'), 'header pill must show change count')
+
+      // Clicking header pill focuses/opens the Git Workbench rightbar tab
+      pillTree.props.onClick()
+      assert.deepEqual(openedTabs, [GIT_TAB_KIND])
+
+      // Scenario B: Rightbar Git Workbench pane resolves cwd via `useWorkspaces(w => w.items)` when neither
+      // SessionSnapshot nor SessionListEntry has `cwd`
+      const injectedPaneProps = paneEntry.spec.inject('sess-ws-only')
+      const wsOnlyPaneProps = {
+        ...injectedPaneProps,
+        useSession: (sel) => sel({ sessionId: 'sess-ws-only', blank: false }), // NO cwd!
+        useSessions: (sel) => sel({ ids: ['sess-ws-only'], byId: { 'sess-ws-only': { id: 'sess-ws-only', blank: false } } }), // NO cwd!
+        useWorkspaces: (sel) =>
+          sel({
+            items: [{ workspaceId: 'ws-2', path: '/tmp/ws-git-repo', sessionIds: ['sess-ws-only'] }],
+          }),
+      }
+
+      paneHarness.render(paneEntry.component, wsOnlyPaneProps)
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(
+        inspectCalls.includes('/tmp/ws-git-repo'),
+        'rightbar Git Workbench pane must trigger inspect using WorkspaceView.path fallback',
+      )
+      const paneTree = paneHarness.render(paneEntry.component, wsOnlyPaneProps)
+      const paneJson = JSON.stringify(paneTree)
+      assert.equal(paneJson.includes('暂未关联工作目录'), false, 'pane must NOT stay on no-cwd empty state')
+      assert.ok(paneJson.includes('feat/live-wt'), 'pane must render inspected Git branch')
+
+      // Scenario C: Switching session to a linked worktree (`useSessions.items` shape) auto-refreshes inspect
+      const wtSwitchedProps = {
+        ...paneEntry.spec.inject('sess-wt-2'),
+        useSession: (sel) => sel({ sessionId: 'sess-wt-2', blank: false }),
+        useSessions: (sel) =>
+          sel({
+            items: [{ id: 'sess-wt-2', cwd: '/tmp/ws-git-repo/.agents/worktrees/feat-wt', blank: false }],
+          }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+      paneHarness.render(paneEntry.component, wtSwitchedProps)
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(
+        inspectCalls.includes('/tmp/ws-git-repo/.agents/worktrees/feat-wt'),
+        'switching to worktree session must automatically re-inspect new worktree cwd',
+      )
+    } finally {
+      pillHarness.unmount()
+      paneHarness.unmount()
+      if (dispose) dispose()
+      globalThis.fetch = origFetch
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
 })

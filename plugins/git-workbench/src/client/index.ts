@@ -13,7 +13,14 @@
  * @module @dsh-sora/dsh-git-workbench/client
  */
 
-import { createGitWorkbenchClientHub, type GitWorkbenchClientHub } from './api.ts'
+import {
+  createGitWorkbenchClientHub,
+  resolveSessionWorkingContext,
+  type GitWorkbenchClientHub,
+  type SessionListSnapshotLike,
+  type SessionScopedSlotProps,
+  type WorkspaceSnapshotLike,
+} from './api.ts'
 import {
   createGitWorkbenchPane,
   createGitWorkbenchPaneTitle,
@@ -86,13 +93,20 @@ interface SidebarRightControllerLike {
   active?(): { readonly id?: string; readonly kind?: string } | undefined
 }
 
-interface OverlayBridgeProps {
-  readonly sessionId?: string
-  readonly useSession?: <T>(selector: (s: { readonly cwd?: string } | undefined) => T) => T
+interface OverlayBridgeProps extends SessionScopedSlotProps {
   readonly inputActions?: {
     setDraft?(draft: string): void
     persistDraft?(): void
   }
+}
+
+interface SessionsServiceLike {
+  readonly list?: { getSnapshot?(): SessionListSnapshotLike }
+}
+
+interface WorkspacesServiceLike {
+  readonly list?: { getSnapshot?(): WorkspaceSnapshotLike }
+  getSnapshot?(): WorkspaceSnapshotLike
 }
 
 export interface GitWorkbenchClientContext {
@@ -145,15 +159,29 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   return 'zh'
 }
 
-function createComposerBridge(hub: GitWorkbenchClientHub): (props?: OverlayBridgeProps) => unknown {
+function createComposerBridge(
+  hub: GitWorkbenchClientHub,
+  readFallbackCwd: (sessionId?: string) => string,
+): (props?: OverlayBridgeProps) => unknown {
   return function GitWorkbenchComposerBridge(props?: OverlayBridgeProps): unknown {
     const React = getReact()
-    const sessionId = props?.sessionId
     const sessionSnap = typeof props?.useSession === 'function' ? props.useSession((s) => s) : undefined
-    const cwd = typeof sessionSnap?.cwd === 'string' ? sessionSnap.cwd : ''
+    const sessionsSnap = typeof props?.useSessions === 'function' ? props.useSessions((s) => s) : undefined
+    const workspacesSnap = typeof props?.useWorkspaces === 'function' ? props.useWorkspaces((w) => w) : undefined
+
+    const resolved = resolveSessionWorkingContext({
+      propSessionId: props?.sessionId,
+      injectedSessionId: props?.injectedSessionId,
+      sessionSnap,
+      sessionsSnap,
+      workspacesSnap,
+      readFallbackCwd,
+    })
+    const sessionId = resolved.sessionId
+    const cwd = resolved.cwd
 
     React.useEffect(() => {
-      if (cwd) {
+      if (sessionId || cwd) {
         hub.setActiveSessionContext(sessionId, cwd)
       }
     }, [sessionId, cwd])
@@ -198,6 +226,27 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
   }
 
   const hub: GitWorkbenchClientHub = createGitWorkbenchClientHub()
+  const readFallbackCwd = (sessionId?: string): string => {
+    try {
+      const sessionsSvc = safeGetService<SessionsServiceLike>(ctx, 'sessions')
+      const workspacesSvc = safeGetService<WorkspacesServiceLike>(ctx, 'workspaces')
+      const sessionsSnap = sessionsSvc?.list?.getSnapshot?.()
+      const workspacesSnap =
+        workspacesSvc?.list?.getSnapshot?.() ?? workspacesSvc?.getSnapshot?.()
+      if (!sessionsSnap && !workspacesSnap) return ''
+      return resolveSessionWorkingContext({
+        propSessionId: sessionId,
+        sessionsSnap,
+        workspacesSnap,
+      }).cwd
+    } catch {
+      return ''
+    }
+  }
+  const injectSessionId = (sessionId?: string): Record<string, unknown> =>
+    typeof sessionId === 'string' && sessionId.length > 0
+      ? { sessionId, injectedSessionId: sessionId }
+      : {}
   const readLocale = (): SupportedLocale => detectActiveLocale(ctx.locale)
   const subscribeLocale = (listener: () => void): (() => void) => {
     if (typeof ctx.locale?.subscribe === 'function') {
@@ -228,7 +277,7 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
   }
 
   // 1. UI-less Composer bridge on `conversation.input.overlay`
-  const ComposerBridge = createComposerBridge(hub)
+  const ComposerBridge = createComposerBridge(hub, readFallbackCwd)
   addDisposer(
     ctx.slots.inject(COMPOSER_OVERLAY_SLOT, () =>
       ctx.slots.register(
@@ -236,6 +285,7 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
           name: COMPOSER_OVERLAY_SLOT,
           id: COMPOSER_OVERLAY_ID,
           order: COMPOSER_OVERLAY_ORDER,
+          inject: injectSessionId,
         },
         ComposerBridge,
       ),
@@ -248,6 +298,7 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
     readLocale,
     subscribeLocale,
     hub,
+    readFallbackCwd,
     onToggleGitPane: toggleGitPane,
     isGitPaneActive,
   })
@@ -259,6 +310,7 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
           id: HEADER_BRANCH_PILL_ID,
           order: HEADER_BRANCH_PILL_ORDER,
           locale: LOCALE_NAMESPACE,
+          inject: injectSessionId,
         },
         HeaderBranchPill,
       ),
@@ -266,7 +318,7 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
   )
 
   // 3. Independent Right Sidebar Git Workbench Tab
-  const GitPane = createGitWorkbenchPane({ getReact, readLocale, subscribeLocale, hub })
+  const GitPane = createGitWorkbenchPane({ getReact, readLocale, subscribeLocale, hub, readFallbackCwd })
   const GitPaneTitle = createGitWorkbenchPaneTitle({ getReact, readLocale, subscribeLocale, hub })
 
   const mountRightbarTab = (
@@ -308,6 +360,7 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
           name: RIGHTBAR_TAB_SLOT,
           key: GIT_TAB_ID,
           locale: LOCALE_NAMESPACE,
+          inject: injectSessionId,
         },
         GitPane,
       ),

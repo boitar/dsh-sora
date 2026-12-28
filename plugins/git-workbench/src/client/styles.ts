@@ -101,10 +101,13 @@ body[data-ds-dark-theme] .dsh-gw-conflict-card{background:color-mix(in srgb,var(
 .dsh-gw-empty{padding:28px 16px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:6px;color:var(--dsh-fg-2,#5c5a54)}
 
 /* Compact Session Header Branch Pill */
-.dsh-gw-header-pill{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;gap:5px;height:26px;max-width:168px;padding:0 8px;border-radius:7px;border:1px solid var(--dsh-line,var(--dsw-alias-border-l1,#e6e4df));background:transparent;color:var(--dsh-fg-2,var(--dsw-alias-label-secondary,#5c5a54));font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;overflow:hidden;flex-shrink:0}
+.dsh-gw-header-pill{appearance:none;-webkit-appearance:none;display:inline-flex;align-items:center;gap:5px;height:26px;max-width:220px;padding:0 8px;border-radius:7px;border:1px solid var(--dsh-line,var(--dsw-alias-border-l1,#e6e4df));background:transparent;color:var(--dsh-fg-2,var(--dsw-alias-label-secondary,#5c5a54));font-family:var(--ds-font-family-code,ui-monospace,monospace);font-size:11px;line-height:16px;font-weight:500;cursor:pointer;white-space:nowrap;overflow:hidden;flex-shrink:0}
 .dsh-gw-header-pill:hover{background:var(--dsh-hover,var(--dsw-alias-interactive-bg-hover,#eae9e5));color:var(--dsh-fg,var(--dsw-alias-label-primary,#1c1b19))}
 .dsh-gw-header-pill[data-active="true"]{border-color:var(--dsh-accent,#2f5bd8);color:var(--dsh-fg,#1c1b19)}
 .dsh-gw-header-pill-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.dsh-gw-header-pill-wt{font-family:inherit;font-size:10px;line-height:14px;padding:0 4px;border-radius:4px;border:1px solid var(--dsh-line,#e6e4df);background:var(--dsh-sunken,#f5f4f1);color:var(--dsh-fg-2,#5c5a54);flex-shrink:0}
+body[data-ds-dark-theme] .dsh-gw-header-pill-wt{background:var(--dsh-sunken,#1a1b1f);border-color:var(--dsh-line,#363840)}
+.dsh-gw-header-pill-count{font-size:10px;line-height:14px;font-weight:600;color:var(--dsh-warn,#b45309);flex-shrink:0}
 .dsh-gw-header-pill-dot{width:6px;height:6px;border-radius:999px;background:var(--dsh-warn,#b45309);flex-shrink:0}
 .dsh-gw-header-pill-dot[data-conflict="true"]{background:var(--dsh-danger,#c0392f)}
 
