@@ -191,6 +191,7 @@ export interface StartRunInput {
   readonly cwd: string
   readonly baseBranch?: string
   readonly sourceSessionId?: string
+  readonly suggestionId?: string
 }
 
 export interface ResolveApprovalInput {
@@ -474,14 +475,32 @@ export class WorkflowEngine {
       }
     }
 
-    // Also roll back any suggestions stranded in transient `'starting'` state across restart
+    // Also reconcile any suggestions stranded in transient `'starting'` state across restart:
+    // if a run with matching `suggestionId` already persisted before the crash, converge
+    // idempotently to `'started'` + `runId`; only reset to `'pending'` when no run exists.
+    const runsBySuggestionId = new Map<string, WorkflowRun>()
+    for (const run of this.store.listRuns()) {
+      if (run.suggestionId && !runsBySuggestionId.has(run.suggestionId)) {
+        runsBySuggestionId.set(run.suggestionId, run)
+      }
+    }
     for (const sug of this.store.listSuggestions()) {
       if (sug.status === 'starting') {
-        this.store.saveSuggestion({
-          ...sug,
-          status: 'pending',
-          updatedAt: now,
-        })
+        const existingRun = runsBySuggestionId.get(sug.id)
+        if (existingRun) {
+          this.store.saveSuggestion({
+            ...sug,
+            status: 'started',
+            runId: existingRun.id,
+            updatedAt: now,
+          })
+        } else {
+          this.store.saveSuggestion({
+            ...sug,
+            status: 'pending',
+            updatedAt: now,
+          })
+        }
       }
     }
 
@@ -579,6 +598,7 @@ export class WorkflowEngine {
       cwd,
       ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
       ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
+      ...(input.suggestionId ? { suggestionId: input.suggestionId } : {}),
       status: 'running',
       roundCount: 0,
       edgeUsage: {},

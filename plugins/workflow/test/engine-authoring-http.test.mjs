@@ -1165,4 +1165,138 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('[Crash Recovery Idempotency] reconciles starting suggestion to started+runId on restart and rejects duplicate start with 409', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-crash-idem-'))
+    const storeDir = join(tmpDir, 'store')
+    const trustedDir = join(tmpDir, 'trusted-ws')
+    mkdirSync(trustedDir, { recursive: true })
+
+    try {
+      // Simulate a crash right after `startRun()` persisted a run with `suggestionId`,
+      // BEFORE the suggestion itself transitioned from `'starting'` to `'started'`.
+      const preCrashStore = new WorkflowStore({ storageDir: storeDir })
+      const sug = buildWorkflowSuggestionRecord({
+        sessionId: 'sess-crash',
+        title: 'Crash Idempotency Card',
+        rationale: 'Verify no duplicate run after crash',
+        task: 'Deliver safely',
+        definition: BUILTIN_WORKFLOW_TEMPLATES[3],
+      })
+      preCrashStore.saveSuggestion({ ...sug, status: 'starting' })
+
+      const existingRunId = 'wfrun_persisted_before_crash'
+      const now = new Date().toISOString()
+      preCrashStore.saveRun({
+        id: existingRunId,
+        workflowId: sug.definition.id,
+        workflowName: sug.definition.name,
+        definition: sug.definition,
+        task: sug.task,
+        cwd: trustedDir,
+        sourceSessionId: sug.sessionId,
+        suggestionId: sug.id,
+        status: 'running',
+        roundCount: 0,
+        edgeUsage: {},
+        steps: {
+          analyze: { nodeId: 'analyze', status: 'running', attempts: 1, startedAt: now },
+        },
+        approvals: [],
+        events: [{ at: now, type: 'run/started', message: 'started before crash' }],
+        createdAt: now,
+        updatedAt: now,
+      })
+
+      // Also persist a second 'starting' suggestion with NO associated run -> must reset to 'pending'
+      const orphanSug = buildWorkflowSuggestionRecord({
+        sessionId: 'sess-crash-2',
+        title: 'Orphan Starting Card',
+        rationale: 'No run was created before crash',
+        task: 'Retry cleanly',
+        definition: BUILTIN_WORKFLOW_TEMPLATES[3],
+      })
+      preCrashStore.saveSuggestion({ ...orphanSug, status: 'starting' })
+
+      // Boot fresh store + engine after restart
+      const recoveredStore = new WorkflowStore({ storageDir: storeDir })
+      const recoveredEngine = new WorkflowEngine({
+        store: recoveredStore,
+        customStepExecutor: async () => 'done',
+      })
+      recoveredEngine.recoverInterruptedRuns()
+
+      const repairedSug = recoveredStore.getSuggestion(sug.id)
+      assert.equal(repairedSug.status, 'started', 'starting suggestion with persisted run MUST converge to started')
+      assert.equal(repairedSug.runId, existingRunId, 'repaired suggestion MUST bind original runId')
+      assert.equal(
+        recoveredStore.getSuggestion(orphanSug.id).status,
+        'pending',
+        'starting suggestion with NO persisted run MUST reset to pending',
+      )
+
+      // Calling POST /suggestions/start again MUST return 409 and NOT create a second run
+      const csrf = new WorkflowCsrfStore()
+      const ownerPeer = { id: 'owner-crash', principal: { kind: 'owner' } }
+      const handler = createWorkflowHttpHandler({
+        store: recoveredStore,
+        engine: recoveredEngine,
+        csrf,
+        getTrustedRoots: () => [trustedDir],
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+      })
+
+      const csrfPair = createMockReqRes({
+        method: 'GET',
+        url: `${API_PREFIX_PATH}/csrf`,
+        headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+      })
+      await handler(csrfPair.req, csrfPair.res)
+      const token = csrfPair.result().json.csrfToken
+
+      const retryReq = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id, cwd: trustedDir },
+      })
+      const retryP = handler(retryReq.req, retryReq.res)
+      retryReq.pushBody()
+      await retryP
+      assert.equal(retryReq.result().status, 409)
+      assert.equal(recoveredStore.listRuns().length, 1, 'retry after crash MUST NOT create a second run')
+
+      // Even if a caller directly hits HTTP while suggestion is still 'pending' (e.g. without prior recoverInterruptedRuns),
+      // the HTTP handler's own suggestionId dedup check MUST still converge to 'started' and return 409!
+      recoveredStore.saveSuggestion({ ...sug, status: 'pending', runId: undefined })
+      const directDedupReq = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id, cwd: trustedDir },
+      })
+      const directP = handler(directDedupReq.req, directDedupReq.res)
+      directDedupReq.pushBody()
+      await directP
+      assert.equal(directDedupReq.result().status, 409)
+      assert.equal(recoveredStore.getSuggestion(sug.id).status, 'started')
+      assert.equal(recoveredStore.getSuggestion(sug.id).runId, existingRunId)
+      assert.equal(recoveredStore.listRuns().length, 1)
+
+      await recoveredEngine.dispose()
+      csrf.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

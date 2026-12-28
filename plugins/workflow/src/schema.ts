@@ -212,6 +212,7 @@ export interface WorkflowRun {
   readonly cwd: string
   readonly baseBranch?: string
   readonly sourceSessionId?: string
+  readonly suggestionId?: string
   readonly status: WorkflowRunStatus
   readonly roundCount: number
   readonly edgeUsage: Readonly<Record<string, number>>

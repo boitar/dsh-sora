@@ -704,6 +704,20 @@ export function createWorkflowHttpHandler(
             const suggestionId = typeof body.suggestionId === 'string' ? body.suggestionId.trim() : ''
             const sug = options.store.getSuggestion(suggestionId)
             if (!sug) throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
+            // Idempotent dedup guard: if a run linked to this suggestionId was already persisted
+            // (e.g. crash between startRun and saveSuggestion), converge to 'started' and reject 409.
+            const existingLinkedRun = options.store.listRuns().find((r) => r.suggestionId === suggestionId)
+            if (existingLinkedRun) {
+              if (sug.status !== 'started' || sug.runId !== existingLinkedRun.id) {
+                options.store.saveSuggestion({
+                  ...sug,
+                  status: 'started',
+                  runId: existingLinkedRun.id,
+                  updatedAt: new Date().toISOString(),
+                })
+              }
+              throw new WorkflowError('SUGGESTION_NOT_PENDING', '该建议卡已启动运行，不能重复发起。', 409)
+            }
             if (startingSuggestions.has(suggestionId) || sug.status !== 'pending') {
               throw new WorkflowError('SUGGESTION_NOT_PENDING', '该建议卡正在启动或已处理。', 409)
             }
@@ -722,6 +736,7 @@ export function createWorkflowHttpHandler(
                 task: typeof body.task === 'string' && body.task.trim() ? body.task.trim() : sug.task,
                 cwd: trustedCwd,
                 sourceSessionId: sug.sessionId,
+                suggestionId: sug.id,
               })
               const updatedSug = options.store.saveSuggestion({
                 ...sug,
@@ -737,14 +752,25 @@ export function createWorkflowHttpHandler(
               )
               return
             } catch (err) {
-              // Rollback status to pending on failure so user can retry after fixing e.g. cwd
+              // Only roll back to 'pending' when no run with this suggestionId was persisted;
+              // otherwise converge to 'started' + runId so retries never duplicate the run.
               const latest = options.store.getSuggestion(suggestionId)
               if (latest && latest.status === 'starting') {
-                options.store.saveSuggestion({
-                  ...latest,
-                  status: 'pending',
-                  updatedAt: new Date().toISOString(),
-                })
+                const persistedRun = options.store.listRuns().find((r) => r.suggestionId === suggestionId)
+                if (persistedRun) {
+                  options.store.saveSuggestion({
+                    ...latest,
+                    status: 'started',
+                    runId: persistedRun.id,
+                    updatedAt: new Date().toISOString(),
+                  })
+                } else {
+                  options.store.saveSuggestion({
+                    ...latest,
+                    status: 'pending',
+                    updatedAt: new Date().toISOString(),
+                  })
+                }
               }
               throw err
             } finally {
