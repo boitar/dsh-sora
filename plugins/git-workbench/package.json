@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-git-workbench",
-  "version": "0.2.9",
+  "version": "0.3.0",
   "description": "T3-style independent right-sidebar Git & Worktree automation workbench for DSH Sora.",
   "license": "MIT",
   "type": "module",
