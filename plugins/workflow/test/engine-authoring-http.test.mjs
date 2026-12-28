@@ -1339,4 +1339,125 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('[Live dsh-llm-pi-ai toPiAssistant contract] succeeds 2-round self-healing without triggering missing-source error and ignores reasoning-delta', async () => {
+    let attempt = 0
+    const seenMessages = []
+    const strictPiAiLlm = {
+      listProviders: () => [{ id: 'pi-local', name: 'Local Pi AI' }],
+      listModels: async () => [{ id: 'qwen-35b', provider: 'pi-local' }],
+      async *stream(opts) {
+        seenMessages.push(opts.messages)
+        // Strictly emulate `@deepseek-ai/dsh-llm-pi-ai` `toPiAssistant`: any assistant message
+        // lacking `source.provider` / `source.model` fails immediately with a stream error chunk!
+        for (const msg of opts.messages ?? []) {
+          if (msg.role === 'assistant' && (!msg.source || !msg.source.provider || !msg.source.model)) {
+            yield { type: 'error', error: 'TypeError: missing source' }
+            return
+          }
+        }
+        attempt += 1
+        // Reasoning tokens must NOT pollute JSON output
+        yield { type: 'reasoning-delta', text: 'thinking: let me design the graph...' }
+        if (attempt === 1) {
+          yield {
+            type: 'text-delta',
+            text: JSON.stringify({
+              summary: '初稿缺 limit',
+              workflow: {
+                format: 2,
+                id: 'wf-pi-heal',
+                name: 'PiAI 自愈流',
+                limits: { parallel: 2, sendBack: 2, maxRounds: 8 },
+                nodes: [
+                  { id: 'code', label: '编码', kind: 'agent', mode: 'workspace-write', worktree: true },
+                  { id: 'review', label: '审查', kind: 'agent', mode: 'read-only' },
+                ],
+                edges: [
+                  { from: 'code', to: 'review', kind: 'forward' },
+                  { from: 'review', to: 'code', kind: 'send-back' },
+                ],
+              },
+            }),
+          }
+          return
+        }
+        yield {
+          type: 'text-delta',
+          text: JSON.stringify({
+            summary: '第 2 轮已补齐 limit=2',
+            workflow: {
+              format: 2,
+              id: 'wf-pi-heal',
+              name: 'PiAI 自愈流',
+              limits: { parallel: 2, sendBack: 2, maxRounds: 8 },
+              nodes: [
+                { id: 'code', label: '编码', kind: 'agent', mode: 'workspace-write', worktree: true },
+                { id: 'review', label: '审查', kind: 'agent', mode: 'read-only' },
+              ],
+              edges: [
+                { from: 'code', to: 'review', kind: 'forward' },
+                { from: 'review', to: 'code', kind: 'send-back', limit: 2 },
+              ],
+            },
+          }),
+        }
+      },
+    }
+
+    const res = await authorWorkflowWithLlm(strictPiAiLlm, {
+      mode: 'generate',
+      instruction: '设计一个编码加审查打回工作流',
+    })
+    assert.equal(res.ok, true, `expected 2-round self-heal success, got error: ${res.error}`)
+    assert.equal(res.healed, true)
+    assert.equal(res.attempts, 2)
+    assert.equal(seenMessages.length, 2)
+    assert.ok(
+      JSON.stringify(seenMessages[1]).includes('MISSING_SEND_BACK_LIMIT'),
+      'repair prompt must include exact validation error code',
+    )
+    assert.ok(
+      JSON.stringify(seenMessages[1]).includes('wf-pi-heal'),
+      'repair prompt must include prior invalid draft context',
+    )
+  })
+
+  it('[Live Stream Error] propagates chunk.type === error and finish(error) instead of misreporting invalid JSON', async () => {
+    const errorChunkLlm = {
+      listProviders: () => [{ id: 'pi-local', name: 'Local Pi AI' }],
+      listModels: async () => [{ id: 'qwen-35b', provider: 'pi-local' }],
+      async *stream() {
+        yield { type: 'error', message: 'upstream rate limit' }
+      },
+    }
+    const res1 = await authorWorkflowWithLlm(errorChunkLlm, {
+      mode: 'generate',
+      instruction: '生成工作流',
+    })
+    assert.equal(res1.ok, false)
+    assert.equal(res1.attempts, 1, 'transport/stream error must fail immediately without bogus JSON retries')
+    assert.ok(res1.error.includes('upstream rate limit'), `expected real error message, got: ${res1.error}`)
+    assert.equal(res1.error.includes('模型输出不是合法 JSON'), false)
+
+    // Also verify real upstream `dsh-llm` finish(reason.kind === 'error') terminal chunk
+    const finishErrorLlm = {
+      listProviders: () => [{ id: 'pi-local', name: 'Local Pi AI' }],
+      listModels: async () => [{ id: 'qwen-35b', provider: 'pi-local' }],
+      async *stream() {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { code: 'RATE_LIMIT', message: 'upstream quota exhausted' } },
+        }
+      },
+    }
+    const res2 = await authorWorkflowWithLlm(finishErrorLlm, {
+      mode: 'generate',
+      instruction: '生成工作流',
+    })
+    assert.equal(res2.ok, false)
+    assert.equal(res2.attempts, 1)
+    assert.ok(res2.error.includes('upstream quota exhausted'))
+    assert.equal(res2.error.includes('模型输出不是合法 JSON'), false)
+  })
 })

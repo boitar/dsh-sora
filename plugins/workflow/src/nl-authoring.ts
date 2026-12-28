@@ -17,6 +17,19 @@ import {
 import { validateWorkflowDefinition } from './validator.ts'
 import { serializeWorkflowToYaml } from './yaml.ts'
 
+export interface WorkflowLlmStreamChunkLike {
+  readonly type?: string
+  readonly text?: string
+  readonly delta?: string
+  readonly message?: string
+  readonly error?: string | { readonly message?: string; readonly code?: string }
+  readonly failure?: { readonly message?: string; readonly code?: string }
+  readonly reason?: {
+    readonly kind?: string
+    readonly failure?: { readonly message?: string; readonly code?: string }
+  }
+}
+
 export interface WorkflowLlmServiceLike {
   listProviders?(): readonly {
     readonly id: string
@@ -26,7 +39,7 @@ export interface WorkflowLlmServiceLike {
   listModels?(provider: string): Promise<readonly { readonly id: string; readonly provider?: string }[]>
   stream?(
     options: Record<string, unknown>,
-  ): AsyncIterable<{ readonly type?: string; readonly text?: string; readonly delta?: string }>
+  ): AsyncIterable<WorkflowLlmStreamChunkLike>
   generate?(options: Record<string, unknown>): Promise<{ readonly text?: string; readonly content?: string }>
   complete?(options: Record<string, unknown>): Promise<{ readonly text?: string; readonly content?: string }>
 }
@@ -213,9 +226,29 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   return null
 }
 
+function extractStreamChunkError(chunk: WorkflowLlmStreamChunkLike | undefined): string | null {
+  if (!chunk || typeof chunk !== 'object') return null
+  if (chunk.type === 'error') {
+    if (typeof chunk.error === 'string' && chunk.error.trim()) return chunk.error.trim()
+    if (chunk.error && typeof chunk.error === 'object' && typeof chunk.error.message === 'string' && chunk.error.message.trim()) {
+      return chunk.error.message.trim()
+    }
+    if (chunk.failure && typeof chunk.failure.message === 'string' && chunk.failure.message.trim()) {
+      return chunk.failure.message.trim()
+    }
+    if (typeof chunk.message === 'string' && chunk.message.trim()) return chunk.message.trim()
+    return 'LLM stream returned error chunk'
+  }
+  if (chunk.type === 'finish' && chunk.reason && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+    const detail = chunk.reason.failure?.message?.trim()
+    return detail || `LLM stream finished with ${chunk.reason.kind}`
+  }
+  return null
+}
+
 async function callLlmOnce(
   llm: WorkflowLlmServiceLike,
-  messages: readonly { readonly role: 'user' | 'assistant'; readonly content: readonly { readonly type: 'text'; readonly text: string }[] }[],
+  messages: readonly { readonly role: 'user'; readonly content: readonly { readonly type: 'text'; readonly text: string }[] }[],
   route: ResolvedModelRoute | null,
   sessionId?: string,
 ): Promise<string> {
@@ -234,6 +267,12 @@ async function callLlmOnce(
   let output = ''
   if (typeof llm.stream === 'function') {
     for await (const chunk of llm.stream(reqOpts)) {
+      const errMsg = extractStreamChunkError(chunk)
+      if (errMsg !== null) {
+        throw new Error(errMsg)
+      }
+      // Do not mix reasoning/thinking tokens into the structured JSON output buffer
+      if (chunk?.type === 'reasoning-delta') continue
       if (typeof chunk?.text === 'string') output += chunk.text
       else if (typeof chunk?.delta === 'string') output += chunk.delta
     }
@@ -269,11 +308,19 @@ function buildInitialUserPrompt(req: AiAuthorRequest): string {
 }
 
 function buildRepairUserPrompt(
+  initialPrompt: string,
+  previousOutput: string,
   issues: readonly WorkflowValidationIssue[],
   parseError?: string,
 ): string {
+  const clippedDraft = previousOutput.trim().slice(0, 6000)
   if (parseError) {
     return [
+      initialPrompt,
+      '',
+      '上一轮草稿输出：',
+      clippedDraft || '(空输出)',
+      '',
       `上一轮输出无法解析为合法 JSON（${parseError}）。`,
       '请仅返回一个合法 JSON 对象，包含 "summary" 与 "workflow"（format: 2）。',
     ].join('\n')
@@ -282,6 +329,11 @@ function buildRepairUserPrompt(
     (it, idx) => `${idx + 1}. [Layer ${it.layer} / ${it.code}] ${it.path ? `(${it.path}) ` : ''}${it.message}`,
   )
   return [
+    initialPrompt,
+    '',
+    '上一轮草稿输出（未通过校验）：',
+    clippedDraft,
+    '',
     '上一轮生成的工作流未通过 5 重确定性校验器，请严格修复以下全部错误后重新输出完整 JSON：',
     ...lines,
     '',
@@ -327,12 +379,11 @@ export async function authorWorkflowWithLlm(
       : MAX_REPAIR_ROUNDS_DEFAULT
   const maxAttempts = 1 + maxRepairRounds
 
-  const messages: Array<{
-    readonly role: 'user' | 'assistant'
-    readonly content: readonly { readonly type: 'text'; readonly text: string }[]
-  }> = [
-    { role: 'user', content: [{ type: 'text', text: buildInitialUserPrompt(req) }] },
-  ]
+  const initialPrompt = buildInitialUserPrompt(req)
+  // Always keep repair prompts inside a clean single `user` turn (RequestUserInput) so
+  // upstream `@deepseek-ai/dsh-llm-pi-ai` `toPiAssistant()` never crashes on synthetic
+  // assistant turns lacking adapter `source` / `replayState` across any provider.
+  let currentPrompt = initialPrompt
 
   const resolvedRoute = await resolveLlmModelRoute(llm, req)
 
@@ -343,7 +394,12 @@ export async function authorWorkflowWithLlm(
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let rawText = ''
     try {
-      rawText = await callLlmOnce(llm, messages, resolvedRoute, req.sessionId)
+      rawText = await callLlmOnce(
+        llm,
+        [{ role: 'user', content: [{ type: 'text', text: currentPrompt }] }],
+        resolvedRoute,
+        req.sessionId,
+      )
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       trace.push({ attempt, ok: false, issues: [], error: msg })
@@ -363,8 +419,7 @@ export async function authorWorkflowWithLlm(
       lastError = '模型输出不是合法 JSON 对象'
       trace.push({ attempt, ok: false, issues: [], error: lastError })
       if (attempt < maxAttempts) {
-        messages.push({ role: 'assistant', content: [{ type: 'text', text: rawText.slice(0, 4000) }] })
-        messages.push({ role: 'user', content: [{ type: 'text', text: buildRepairUserPrompt([], lastError) }] })
+        currentPrompt = buildRepairUserPrompt(initialPrompt, rawText, [], lastError)
       }
       continue
     }
@@ -406,8 +461,7 @@ export async function authorWorkflowWithLlm(
     trace.push({ attempt, ok: false, summary, issues: validation.issues, error: lastError })
 
     if (attempt < maxAttempts) {
-      messages.push({ role: 'assistant', content: [{ type: 'text', text: rawText.slice(0, 6000) }] })
-      messages.push({ role: 'user', content: [{ type: 'text', text: buildRepairUserPrompt(validation.issues) }] })
+      currentPrompt = buildRepairUserPrompt(initialPrompt, rawText, validation.issues)
     }
   }
 
