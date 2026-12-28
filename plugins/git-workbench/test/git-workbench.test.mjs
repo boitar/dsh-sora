@@ -707,6 +707,10 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, trustedRoots bound
         'go run evil.go',
         'node -e"process.exit(0)"',
         'node -e "process.exit(0)"',
+        'node -p"1+1"',
+        'node -r./evil.js --test',
+        'node --test -r./evil.js',
+        'node --run test',
         'node --require=./evil.js --test',
         'node --test --test-reporter=./evil-reporter.mjs',
         'node --test --test-reporter ./evil-reporter.mjs',
@@ -715,9 +719,12 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, trustedRoots bound
         'npm test -- --require=./evil.js',
         'npm run test -- --import=./evil.mjs',
         'npm test -- -r ./evil.js',
+        'npm test -- -r./evil.js',
         'pnpm test -- --loader=./evil.mjs',
         'yarn test -- --preload=./evil.mjs',
         'vitest run --config=./evil.js',
+        'vitest run -c./evil.js',
+        'pytest -c./evil.ini',
         'jest --setupFiles=./evil.js',
         'eslint --rulesdir ./evil',
         '/bin/sh -c true',
@@ -728,14 +735,31 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, trustedRoots bound
 
       // Safe per-binary allowlisted gate commands & safe `--` passthrough filters pass cleanly
       assert.deepEqual(parseSafeGateCommand('go test ./internal/...').args, ['test', './internal/...'])
+      assert.deepEqual(parseSafeGateCommand('go test -race -run TestFoo ./...').args, [
+        'test',
+        '-race',
+        '-run',
+        'TestFoo',
+        './...',
+      ])
+      assert.deepEqual(parseSafeGateCommand('go test -count=1 ./...').args, ['test', '-count=1', './...'])
+      assert.deepEqual(parseSafeGateCommand('go test -cover -covermode=atomic -p 2 ./...').args, [
+        'test',
+        '-cover',
+        '-covermode=atomic',
+        '-p',
+        '2',
+        './...',
+      ])
       assert.deepEqual(parseSafeGateCommand('go vet ./...').args, ['vet', './...'])
       assert.deepEqual(parseSafeGateCommand('npm test').args, ['test'])
       assert.deepEqual(parseSafeGateCommand('npm run lint').args, ['run', 'lint'])
-      assert.deepEqual(parseSafeGateCommand('npm test -- --bail --watch=false').args, [
+      assert.deepEqual(parseSafeGateCommand('npm test -- --bail --watch=false --run').args, [
         'test',
         '--',
         '--bail',
         '--watch=false',
+        '--run',
       ])
       assert.deepEqual(parseSafeGateCommand('npm run test -- --grep=tray').args, [
         'run',
@@ -743,17 +767,22 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, trustedRoots bound
         '--',
         '--grep=tray',
       ])
+      assert.deepEqual(parseSafeGateCommand('vitest --run').args, ['--run'])
+      assert.deepEqual(parseSafeGateCommand('tsc --noEmit -p tsconfig.json').args, ['--noEmit', '-p', 'tsconfig.json'])
+      assert.deepEqual(parseSafeGateCommand('cargo test -p mypkg').args, ['test', '-p', 'mypkg'])
       assert.deepEqual(parseSafeGateCommand('node --test --test-concurrency=1 plugins/brand/test/brand.test.mjs').args, [
         '--test',
         '--test-concurrency=1',
         'plugins/brand/test/brand.test.mjs',
       ])
-      assert.deepEqual(parseSafeGateCommand('python3 -m unittest discover -s scripts').args, [
+      assert.deepEqual(parseSafeGateCommand('python3 -m unittest discover -s scripts -p test_build_runtime.py').args, [
         '-m',
         'unittest',
         'discover',
         '-s',
         'scripts',
+        '-p',
+        'test_build_runtime.py',
       ])
 
       // Disposed peer -> 401

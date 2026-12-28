@@ -261,12 +261,14 @@ const SAFE_GO_PKG_ARG_RE = /^[A-Za-z0-9._/@+-]+$/
 const SAFE_FILTER_VALUE_RE = /^[A-Za-z0-9._/:@ -]{1,128}$/
 
 /**
- * Global denylist of flags that can load arbitrary JS/native modules, execute
- * code inline, spawn external commands, or swap runner config files.
- * Checked across both separate (`--flag val`) and joined (`--flag=val`) forms.
+ * Cross-tool denylist of long flags that can load arbitrary JS/native modules,
+ * execute code inline, spawn external commands, or swap runner config files.
+ * Short flags (`-c`, `-e`, `-p`, `-r`) and concatenated short forms (`-r./x`,
+ * `-c"..."`) are scoped per binary inside `isForbiddenModuleOrExecArg` so
+ * legitimate single-dash multi-letter flags such as `go test -run` / `-race` /
+ * `-count` / `-cover` / `-p` are never falsely rejected.
  */
-const FORBIDDEN_MODULE_OR_EXEC_FLAGS: ReadonlySet<string> = new Set([
-  '-r',
+const FORBIDDEN_MODULE_OR_EXEC_LONG_FLAGS: ReadonlySet<string> = new Set([
   '--require',
   '--import',
   '--loader',
@@ -279,14 +281,10 @@ const FORBIDDEN_MODULE_OR_EXEC_FLAGS: ReadonlySet<string> = new Set([
   '--inspect-brk',
   '--inspect-wait',
   '--inspect-port',
-  '-e',
   '--eval',
-  '-p',
   '--print',
   '--env-file',
   '--env-file-if-exists',
-  '--run',
-  '-c',
   '--config',
   '--setupfiles',
   '--setupfilesafterenv',
@@ -310,17 +308,40 @@ const FORBIDDEN_MODULE_OR_EXEC_FLAGS: ReadonlySet<string> = new Set([
   '--globalconfig',
 ])
 
-function isForbiddenModuleOrExecArg(arg: string): boolean {
+const JS_PKG_MANAGER_BINS: ReadonlySet<string> = new Set(['npm', 'pnpm', 'yarn', 'bun'])
+const JS_RUNNER_BINS: ReadonlySet<string> = new Set(['vitest', 'jest', 'eslint'])
+
+function isForbiddenModuleOrExecArg(bin: string, arg: string): boolean {
   if (!arg.startsWith('-')) return false
   const eqIdx = arg.indexOf('=')
   const rawFlag = (eqIdx >= 0 ? arg.slice(0, eqIdx) : arg).toLowerCase()
-  if (FORBIDDEN_MODULE_OR_EXEC_FLAGS.has(rawFlag)) return true
+  if (FORBIDDEN_MODULE_OR_EXEC_LONG_FLAGS.has(rawFlag)) return true
   if (rawFlag.startsWith('--inspect')) return true
   if (rawFlag.startsWith('--env-file')) return true
   if (rawFlag.startsWith('--setupfiles')) return true
   if (rawFlag.startsWith('--test-reporter')) return true
-  // Catch concatenated short flags for eval/print/require/config (e.g. -r./evil.js, -e"...", -c"...")
-  if (/^-[repc].+/.test(arg)) return true
+
+  // Scope short flags & concatenated short flags strictly per executable so
+  // Go's single-dash flags (-run, -race, -count, -cover, -p) and tsc/cargo/unittest `-p`
+  // are preserved while inline-eval / module-preload / config-swap bypasses stay blocked.
+  if (bin === 'python' || bin === 'python3') {
+    if (rawFlag === '-c' || /^-c.+/.test(arg)) return true
+    return false
+  }
+  if (bin === 'pytest') {
+    if (rawFlag === '-c' || /^-c.+/.test(arg)) return true
+    return false
+  }
+  if (bin === 'node') {
+    if (rawFlag === '-r' || rawFlag === '-e' || rawFlag === '-p' || rawFlag === '--run') return true
+    if (/^-[epr].+/.test(arg)) return true
+    return false
+  }
+  if (JS_PKG_MANAGER_BINS.has(bin) || JS_RUNNER_BINS.has(bin)) {
+    if (rawFlag === '-r' || rawFlag === '-e' || rawFlag === '-p' || rawFlag === '-c') return true
+    if (/^-[eprc].+/.test(arg)) return true
+    return false
+  }
   return false
 }
 
@@ -344,7 +365,20 @@ function validateGoGateArgs(args: readonly string[]): void {
     rejectUnsafeGate("go gateCmd only allows 'go test', 'go vet', or 'go build'")
   }
   const allowedNoValFlags = new Set(['-v', '-race', '-short', '-json', '-failfast', '-cover', '-a', '-n'])
-  const allowedValFlags = new Set(['-run', '-skip', '-count', '-timeout', '-p', '-parallel', '-tags', '-bench', '-benchtime', '-cpu'])
+  const allowedValFlags = new Set([
+    '-run',
+    '-skip',
+    '-count',
+    '-timeout',
+    '-p',
+    '-parallel',
+    '-tags',
+    '-bench',
+    '-benchtime',
+    '-cpu',
+    '-covermode',
+    '-coverpkg',
+  ])
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]
@@ -446,7 +480,7 @@ function validateNodePkgManagerGateArgs(bin: 'npm' | 'pnpm' | 'yarn' | 'bun', ar
       afterDoubleDash = true
       continue
     }
-    if (isForbiddenModuleOrExecArg(a)) {
+    if (isForbiddenModuleOrExecArg(bin, a)) {
       rejectUnsafeGate(`disallowed module-loader or execution flag '${a}' in ${bin} gateCmd`)
     }
 
@@ -512,7 +546,7 @@ function validateNodeGateArgs(args: readonly string[]): void {
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i]
-    if (isForbiddenModuleOrExecArg(a)) {
+    if (isForbiddenModuleOrExecArg('node', a)) {
       rejectUnsafeGate(`node module-loader or execution flag '${a}' is forbidden in gateCmd`)
     }
     if (a.startsWith('-')) {
@@ -783,7 +817,7 @@ export function parseSafeGateCommand(raw: unknown): ParsedGateCommand {
 
   const args = tokens.slice(1)
   for (const a of args) {
-    if (isForbiddenModuleOrExecArg(a)) {
+    if (isForbiddenModuleOrExecArg(bin, a)) {
       rejectUnsafeGate(`module-loader or arbitrary execution flag '${a}' is forbidden in gateCmd`)
     }
   }
