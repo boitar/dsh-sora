@@ -3,11 +3,13 @@ import { execFileSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import {
   existsSync,
+  lstatSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -252,7 +254,7 @@ describe('@dsh-sora/dsh-git-workbench: real Git repo operations, merges, conflic
         sourceBranch: 'feat/ff-task',
         targetBranch: 'main',
         strategy: 'ff-only',
-        gateCmd: 'node --invalid-flag-that-fails',
+        gateCmd: 'node --test nonexistent-test-file.test.mjs',
         cleanupAfterMerge: true,
       })
       assert.equal(gateBlocked.ok, false)
@@ -411,13 +413,115 @@ describe('@dsh-sora/dsh-git-workbench: real Git repo operations, merges, conflic
       rmSync(repo, { recursive: true, force: true })
     }
   })
-})
 
-describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/gate injection defense', () => {
-  it('enforces fail-closed admission, same-origin, custom header, peer-bound CSRF, and rejects all injection vectors', async () => {
+  it('unlinks untracked symlink itself during discard without deleting tracked target file (Finding #4)', async () => {
     const repo = createTempRepo()
     try {
       const svc = createGitWorkbenchService({ probeGh: async () => false })
+      const targetPath = join(repo, 'app.txt')
+      const linkPath = join(repo, 'untracked-link.txt')
+      symlinkSync(targetPath, linkPath)
+
+      const stBefore = await svc.status(repo)
+      assert.ok(stBefore.untracked.some((u) => u.path === 'untracked-link.txt'))
+
+      await svc.discard(repo, ['untracked-link.txt'])
+
+      // The symlink itself MUST be deleted while tracked app.txt stays intact!
+      assert.throws(() => lstatSync(linkPath), /ENOENT/)
+      assert.equal(existsSync(targetPath), true)
+      assert.equal(readFileSync(targetPath, 'utf8'), 'alpha\nbeta\ngamma\n')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('protects detached worktree with unique unmerged commits from pruneSafeWorktrees while pruning merged detached ones (Finding #5)', async () => {
+    const repo = createTempRepo()
+    try {
+      const svc = createGitWorkbenchService({ probeGh: async () => false })
+
+      // 1. Create a detached worktree and add a unique commit NOT reachable from any branch
+      const wtDetachedUnmerged = join(repo, '.agents', 'worktrees', 'detached-unique')
+      git(repo, 'worktree', 'add', '--detach', wtDetachedUnmerged, 'main')
+      writeFileSync(join(wtDetachedUnmerged, 'unique.txt'), 'precious detached commit\n', 'utf8')
+      git(wtDetachedUnmerged, 'add', 'unique.txt')
+      git(wtDetachedUnmerged, 'commit', '-m', 'wip: unique detached commit')
+
+      // 2. Create another detached worktree sitting cleanly on main HEAD (already reachable)
+      const wtDetachedMerged = join(repo, '.agents', 'worktrees', 'detached-merged')
+      git(repo, 'worktree', 'add', '--detach', wtDetachedMerged, 'main')
+
+      const realUnmergedPath = realpathSync(wtDetachedUnmerged)
+      const realMergedPath = realpathSync(wtDetachedMerged)
+
+      const listed = await svc.listWorktrees(repo)
+      const byPath = new Map(listed.items.map((w) => [w.path, w]))
+      assert.equal(byPath.get(realUnmergedPath)?.state, 'detached_unmerged')
+      assert.equal(byPath.get(realMergedPath)?.state, 'orphan')
+      assert.equal(listed.safeReclaimableCount, 1)
+
+      // pruneSafeWorktrees MUST skip detached_unmerged and only remove detached_merged!
+      const pruned = await svc.pruneSafeWorktrees(repo)
+      assert.ok(pruned.removed.includes(realMergedPath))
+      assert.equal(existsSync(wtDetachedMerged), false)
+      assert.equal(existsSync(wtDetachedUnmerged), true)
+      assert.equal(readFileSync(join(wtDetachedUnmerged, 'unique.txt'), 'utf8'), 'precious detached commit\n')
+
+      // Non-force removeWorktree MUST refuse detached_unmerged with WORKTREE_DETACHED_UNMERGED
+      await assert.rejects(
+        () => svc.removeWorktree(repo, { worktreePath: wtDetachedUnmerged, force: false }),
+        (err) => err && err.code === 'WORKTREE_DETACHED_UNMERGED',
+      )
+
+      // Explicit force:true removes detached_unmerged cleanly
+      const removed = await svc.removeWorktree(repo, { worktreePath: wtDetachedUnmerged, force: true })
+      assert.equal(removed.removed, true)
+      assert.equal(existsSync(wtDetachedUnmerged), false)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('blocks Git magic pathspec :(top)** in validation and keeps literal-pathspecs non-expanding (Finding #3)', async () => {
+    const repo = createTempRepo()
+    try {
+      const svc = createGitWorkbenchService({ probeGh: async () => false })
+      writeFileSync(join(repo, 'app.txt'), 'unsaved-work\n', 'utf8')
+      writeFileSync(join(repo, 'README.md'), 'unsaved-readme\n', 'utf8')
+
+      for (const magic of [':(top)**', ':/', ':!app.txt', ':(glob)*.txt']) {
+        assert.throws(
+          () => validateRepoRelativePath(magic),
+          (err) => err && err.code === 'MAGIC_PATHSPEC',
+        )
+        await assert.rejects(
+          () => svc.discard(repo, [magic]),
+          (err) => err && err.code === 'MAGIC_PATHSPEC',
+        )
+      }
+
+      // Neither tracked file was reverted!
+      assert.equal(readFileSync(join(repo, 'app.txt'), 'utf8'), 'unsaved-work\n')
+      assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), 'unsaved-readme\n')
+
+      // Even direct low-level git invocation with --literal-pathspecs never expands :(top)**
+      assert.throws(() => git(repo, '--literal-pathspecs', 'checkout', '--', ':(top)**'))
+      assert.equal(readFileSync(join(repo, 'app.txt'), 'utf8'), 'unsaved-work\n')
+      assert.equal(readFileSync(join(repo, 'README.md'), 'utf8'), 'unsaved-readme\n')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, trustedRoots boundary, CSRF, path/option/gate injection defense', () => {
+  it('enforces fail-closed admission, trustedRoots cwd containment (incl. linked worktrees), same-origin, CSRF, and strict per-binary gateCmd allowlist', async () => {
+    const repo = createTempRepo()
+    const outsideRepo = createTempRepo()
+    try {
+      const svc = createGitWorkbenchService({ probeGh: async () => false })
+      const wtInside = await svc.createWorktree(repo, { branch: 'feat/allowed-wt', baseBranch: 'main' })
       const csrf = new GitWorkbenchCsrfStore()
       const ownerAc = new AbortController()
       const ownerPeer = { id: 'peer-owner-1', principal: { kind: 'owner' }, signal: ownerAc.signal }
@@ -431,7 +535,12 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/
         return { admit() { return { peer: ownerPeer } } }
       }
 
-      const handler = createGitWorkbenchHttpHandler({ service: svc, csrf, getConnection })
+      const handler = createGitWorkbenchHttpHandler({
+        service: svc,
+        csrf,
+        getConnection,
+        getTrustedRoots: () => [repo],
+      })
       const baseHeaders = {
         host: '127.0.0.1:41234',
         [GIT_WORKBENCH_CUSTOM_HEADER]: '1',
@@ -464,7 +573,7 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/
         403,
       )
 
-      // 4. Valid GET /inspect issues CSRF token + Cache-Control: no-store
+      // 4. Valid GET /inspect on trusted repo AND its linked worktree -> 200; external repo -> 403! (Finding #2)
       const okInspect = await invokeHttp(handler, {
         url: `${API_PREFIX_PATH}/inspect?cwd=${encodeURIComponent(repo)}`,
         headers: baseHeaders,
@@ -474,6 +583,46 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/
       assert.equal(okInspect.headers['x-content-type-options'], 'nosniff')
       const token = okInspect.headers[GIT_WORKBENCH_CSRF_HEADER]
       assert.ok(token && token.length >= 20)
+
+      const okWtInspect = await invokeHttp(handler, {
+        url: `${API_PREFIX_PATH}/inspect?cwd=${encodeURIComponent(wtInside.path)}`,
+        headers: baseHeaders,
+      })
+      assert.equal(okWtInspect.status, 200)
+      assert.equal(okWtInspect.json?.currentBranch, 'feat/allowed-wt')
+
+      // External repo outside trustedRoots MUST be rejected with 403 on both GET and POST!
+      const outsideGet = await invokeHttp(handler, {
+        url: `${API_PREFIX_PATH}/inspect?cwd=${encodeURIComponent(outsideRepo)}`,
+        headers: baseHeaders,
+      })
+      assert.equal(outsideGet.status, 403)
+      assert.equal(outsideGet.json?.code, 'UNTRUSTED_CWD')
+
+      const validWriteHeaders = {
+        ...baseHeaders,
+        origin: 'http://127.0.0.1:41234',
+        'content-type': 'application/json',
+        [GIT_WORKBENCH_CSRF_HEADER]: token,
+      }
+      const outsidePost = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/stage`,
+        headers: validWriteHeaders,
+        body: { cwd: outsideRepo, files: ['app.txt'] },
+      })
+      assert.equal(outsidePost.status, 403)
+      assert.equal(outsidePost.json?.code, 'UNTRUSTED_CWD')
+
+      // Fail-closed 403 when getTrustedRoots is omitted / empty
+      const noRootsHandler = createGitWorkbenchHttpHandler({ service: svc, csrf, getConnection })
+      assert.equal(
+        (await invokeHttp(noRootsHandler, {
+          url: `${API_PREFIX_PATH}/inspect?cwd=${encodeURIComponent(repo)}`,
+          headers: baseHeaders,
+        })).status,
+        403,
+      )
 
       // 5. POST without Origin / cross-origin Origin / missing CSRF / wrong CSRF -> 403
       const writeUrl = `${API_PREFIX_PATH}/stage`
@@ -515,18 +664,12 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/
         403,
       )
 
-      // 6. Path traversal, option injection (`-`), and shell metacharacter gateCmd all rejected
-      const validWriteHeaders = {
-        ...baseHeaders,
-        origin: 'http://127.0.0.1:41234',
-        'content-type': 'application/json',
-        [GIT_WORKBENCH_CSRF_HEADER]: token,
-      }
-      for (const badFile of ['../etc/passwd', '/etc/passwd', '-rf', '.git/config', 'a/../b']) {
+      // 6. Path traversal, magic pathspec :(top)**, option injection (`-`), and strict per-binary gateCmd bypass attempts ALL rejected! (Findings #1 & #3)
+      for (const badFile of ['../etc/passwd', '/etc/passwd', '-rf', '.git/config', 'a/../b', ':(top)**', ':/']) {
         assert.throws(() => validateRepoRelativePath(badFile))
         const r = await invokeHttp(handler, {
           method: 'POST',
-          url: `${API_PREFIX_PATH}/stage`,
+          url: `${API_PREFIX_PATH}/discard`,
           headers: validWriteHeaders,
           body: { cwd: repo, files: [badFile] },
         })
@@ -550,18 +693,44 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/
         'npm test && echo pwned',
         'npm test $(whoami)',
         'npm test `id`',
-        'node -e "process.exit(0)"',
+        'python3 -c"assert False"',
         'python3 -c "import os"',
+        'python -c"print(1)"',
+        'python3 evil.py',
+        'npm exec sh',
+        'npx sh',
+        'pnpm exec sh',
+        'yarn dlx sh',
+        'go test -exec=sh ./...',
+        'go test -exec sh ./...',
+        'go test -toolexec=sh ./...',
+        'go run evil.go',
+        'node -e"process.exit(0)"',
+        'node -e "process.exit(0)"',
+        'node --require=./evil.js --test',
+        'node evil.js',
         '/bin/sh -c true',
         'bash -c true',
       ]) {
         assert.throws(() => parseSafeGateCommand(badGate), `expected gate rejection for: ${badGate}`)
       }
 
-      // Safe gate command passes parser
-      const parsedOk = parseSafeGateCommand('go test ./internal/...')
-      assert.equal(parsedOk.bin, 'go')
-      assert.deepEqual(parsedOk.args, ['test', './internal/...'])
+      // Safe per-binary allowlisted gate commands pass cleanly
+      assert.deepEqual(parseSafeGateCommand('go test ./internal/...').args, ['test', './internal/...'])
+      assert.deepEqual(parseSafeGateCommand('go vet ./...').args, ['vet', './...'])
+      assert.deepEqual(parseSafeGateCommand('npm test').args, ['test'])
+      assert.deepEqual(parseSafeGateCommand('npm run lint').args, ['run', 'lint'])
+      assert.deepEqual(parseSafeGateCommand('node --test plugins/brand/test/brand.test.mjs').args, [
+        '--test',
+        'plugins/brand/test/brand.test.mjs',
+      ])
+      assert.deepEqual(parseSafeGateCommand('python3 -m unittest discover -s scripts').args, [
+        '-m',
+        'unittest',
+        'discover',
+        '-s',
+        'scripts',
+      ])
 
       // Disposed peer -> 401
       ownerAc.abort()
@@ -571,42 +740,71 @@ describe('@dsh-sora/dsh-git-workbench: fail-closed HTTP auth, CSRF, path/option/
       )
     } finally {
       rmSync(repo, { recursive: true, force: true })
+      rmSync(outsideRepo, { recursive: true, force: true })
     }
   })
 
-  it('host plugin exposes ctx.gitWorkbench service and registers prefix route via ctx.inject(["webServer"])', () => {
-    let providedName = ''
-    let providedService = null
-    let injectedDeps = null
-    let registeredRoute = null
+  it('host plugin exposes ctx.gitWorkbench service, registers prefix route via ctx.inject(["webServer"]), and enforces workspaceRegistry/sessions trustedRoots', async () => {
+    const trustedRepo = createTempRepo()
+    const untrustedRepo = createTempRepo()
+    try {
+      let providedName = ''
+      let providedService = null
+      let injectedDeps = null
+      let registeredRoute = null
+      const ownerPeer = { id: 'host-peer', principal: { kind: 'owner' } }
 
-    const ctx = {
-      provide(name, svc) {
-        providedName = name
-        providedService = svc
-        return () => {}
-      },
-      inject(deps, cb) {
-        injectedDeps = deps
-        cb({
-          webServer: {
-            protocol: 'http:',
-            register(route) {
-              registeredRoute = route
-              return () => {}
+      const ctx = {
+        connection: { admit: () => ({ peer: ownerPeer }) },
+        workspaceRegistry: { list: () => [{ id: 'ws-1', path: trustedRepo }] },
+        provide(name, svc) {
+          providedName = name
+          providedService = svc
+          return () => {}
+        },
+        inject(deps, cb) {
+          injectedDeps = deps
+          cb({
+            webServer: {
+              protocol: 'http:',
+              register(route) {
+                registeredRoute = route
+                return () => {}
+              },
             },
-          },
-        })
-      },
-    }
+          })
+        },
+      }
 
-    const dispose = applyHost(ctx)
-    assert.equal(providedName, 'gitWorkbench')
-    assert.ok(providedService && typeof providedService.mergeLocal === 'function')
-    assert.deepEqual(injectedDeps, ['webServer'])
-    assert.equal(registeredRoute?.kind, 'prefix')
-    assert.equal(registeredRoute?.path, API_PREFIX_PATH)
-    dispose()
+      const dispose = applyHost(ctx)
+      assert.equal(providedName, 'gitWorkbench')
+      assert.ok(providedService && typeof providedService.mergeLocal === 'function')
+      assert.deepEqual(injectedDeps, ['webServer'])
+      assert.equal(registeredRoute?.kind, 'prefix')
+      assert.equal(registeredRoute?.path, API_PREFIX_PATH)
+
+      const headers = {
+        host: '127.0.0.1:41234',
+        [GIT_WORKBENCH_CUSTOM_HEADER]: '1',
+        'sec-fetch-site': 'same-origin',
+      }
+      const okRes = await invokeHttp(registeredRoute.handler, {
+        url: `${API_PREFIX_PATH}/inspect?cwd=${encodeURIComponent(trustedRepo)}`,
+        headers,
+      })
+      assert.equal(okRes.status, 200)
+
+      const blockedRes = await invokeHttp(registeredRoute.handler, {
+        url: `${API_PREFIX_PATH}/inspect?cwd=${encodeURIComponent(untrustedRepo)}`,
+        headers,
+      })
+      assert.equal(blockedRes.status, 403)
+      assert.equal(blockedRes.json?.code, 'UNTRUSTED_CWD')
+      dispose()
+    } finally {
+      rmSync(trustedRepo, { recursive: true, force: true })
+      rmSync(untrustedRepo, { recursive: true, force: true })
+    }
   })
 })
 

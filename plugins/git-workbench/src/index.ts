@@ -29,8 +29,38 @@ export * from './http.ts'
 export const name = 'dsh-sora-git-workbench'
 
 export interface GitWorkbenchPluginConfig {
+  readonly trustedRoots?: readonly string[]
   readonly maxBodyBytes?: number
   readonly bodyTimeoutMs?: number
+}
+
+export interface HostWorkspaceRecordLike {
+  readonly id?: string
+  readonly path?: string
+}
+
+export interface HostWorkspaceRegistryLike {
+  list?(): readonly HostWorkspaceRecordLike[]
+}
+
+export interface HostSessionLike {
+  readonly id?: string
+  readonly cwd?: string
+  readonly header?: {
+    readonly cwd?: string
+  }
+}
+
+export interface HostSessionsServiceLike {
+  list?(): readonly HostSessionLike[]
+  values?(): Iterable<HostSessionLike>
+}
+
+export interface HostSandboxPolicyServiceLike {
+  resolve?(): {
+    readonly workspaceRoot?: string
+    readonly additionalWritableRoots?: readonly string[]
+  }
 }
 
 export interface WebServerRouteSpec {
@@ -48,6 +78,10 @@ export interface GitWorkbenchHostContext {
   readonly webServer?: HostWebServerLike
   readonly connection?: ConnectionServiceLike
   readonly llm?: LlmServiceLike
+  readonly workspaceRegistry?: HostWorkspaceRegistryLike
+  readonly workspaces?: HostWorkspaceRegistryLike
+  readonly sessions?: HostSessionsServiceLike
+  readonly sandboxPolicy?: HostSandboxPolicyServiceLike
   readonly get?: (serviceName: string) => unknown
   readonly reflect?: {
     get?(serviceName: string): unknown
@@ -103,6 +137,58 @@ export function apply(ctx: GitWorkbenchHostContext, config: GitWorkbenchPluginCo
     addDisposer(ctx.reflect.provide('gitWorkbench', service))
   }
 
+  const collectTrustedRoots = (wsCtx: GitWorkbenchHostContext): readonly string[] => {
+    const roots = new Set<string>()
+    const addRoot = (raw: unknown): void => {
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        roots.add(raw.trim())
+      }
+    }
+
+    if (Array.isArray(config.trustedRoots)) {
+      for (const r of config.trustedRoots) addRoot(r)
+    }
+
+    const wsReg = (resolveService('workspaceRegistry', wsCtx, ctx) ??
+      resolveService('workspaces', wsCtx, ctx)) as HostWorkspaceRegistryLike | undefined
+    if (wsReg && typeof wsReg.list === 'function') {
+      try {
+        for (const ws of wsReg.list()) {
+          addRoot(ws?.path)
+        }
+      } catch { /* ignore */ }
+    }
+
+    const sessionsSvc = resolveService('sessions', wsCtx, ctx) as HostSessionsServiceLike | undefined
+    if (sessionsSvc) {
+      try {
+        const iter: Iterable<HostSessionLike> =
+          typeof sessionsSvc.list === 'function'
+            ? sessionsSvc.list()
+            : typeof sessionsSvc.values === 'function'
+              ? sessionsSvc.values()
+              : []
+        for (const s of iter) {
+          addRoot(s?.header?.cwd)
+          addRoot(s?.cwd)
+        }
+      } catch { /* ignore */ }
+    }
+
+    const sandboxPolicy = resolveService('sandboxPolicy', wsCtx, ctx) as HostSandboxPolicyServiceLike | undefined
+    if (sandboxPolicy && typeof sandboxPolicy.resolve === 'function') {
+      try {
+        const resolved = sandboxPolicy.resolve()
+        addRoot(resolved?.workspaceRoot)
+        if (Array.isArray(resolved?.additionalWritableRoots)) {
+          for (const extra of resolved.additionalWritableRoots) addRoot(extra)
+        }
+      } catch { /* ignore */ }
+    }
+
+    return [...roots]
+  }
+
   const mountRoutes = (wsCtx: GitWorkbenchHostContext): void => {
     const ws = wsCtx.webServer
     if (!ws || typeof ws.register !== 'function') return
@@ -112,6 +198,7 @@ export function apply(ctx: GitWorkbenchHostContext, config: GitWorkbenchPluginCo
       service,
       csrf,
       getConnection: () => resolveService('connection', wsCtx, ctx) as ConnectionServiceLike | undefined,
+      getTrustedRoots: () => collectTrustedRoots(wsCtx),
       protocol,
       maxBodyBytes: config.maxBodyBytes,
       bodyTimeoutMs: config.bodyTimeoutMs,

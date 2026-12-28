@@ -27,11 +27,16 @@ import {
   type DSHHomeSource,
 } from './dsh-home-bridge.ts'
 import {
+  computeTrayActivityStatus,
+  createTrayStatusReporter,
   fetchTraySettings,
   normalizeWindowClosePolicy,
   syncTrayStatus,
   updateTrayPolicy,
+  type SubscribableStoreLike,
+  type TrayActivitySources,
   type TraySettingsState,
+  type TrayStatusReporter,
   type TrayStatusSnapshot,
   type WindowClosePolicy,
 } from './tray-bridge.ts'
@@ -55,11 +60,16 @@ export {
 export {
   TRAY_SETTINGS_PATH,
   TRAY_STATUS_PATH,
+  computeTrayActivityStatus,
+  createTrayStatusReporter,
   fetchTraySettings,
   normalizeWindowClosePolicy,
   syncTrayStatus,
   updateTrayPolicy,
+  type SubscribableStoreLike,
+  type TrayActivitySources,
   type TraySettingsState,
+  type TrayStatusReporter,
   type TrayStatusSnapshot,
   type WindowClosePolicy,
 } from './tray-bridge.ts'
@@ -118,8 +128,35 @@ interface SlotRegistryLike {
 export interface BrandClientContext {
   readonly slots: SlotRegistryLike
   readonly locale?: LocaleServiceLike
+  readonly sessions?: SubscribableStoreLike
+  readonly sessionStatus?: SubscribableStoreLike
+  readonly schedules?: SubscribableStoreLike
+  readonly get?: (serviceName: string) => unknown
+  readonly reflect?: { get?(serviceName: string): unknown }
+  readonly inject?: (deps: readonly string[], callback: (scoped: BrandClientContext) => unknown) => unknown
   readonly effect?: (cb: () => (() => void) | void, label?: string) => unknown
 }
+
+function safeGetClientService<T>(ctx: BrandClientContext, name: string): T | undefined {
+  try {
+    if (typeof ctx.get === 'function') {
+      const val = ctx.get(name)
+      if (val !== undefined) return val as T
+    }
+  } catch { /* ignore */ }
+  try {
+    if (typeof ctx.reflect?.get === 'function') {
+      const val = ctx.reflect.get(name)
+      if (val !== undefined) return val as T
+    }
+  } catch { /* ignore */ }
+  if (!ctx.reflect && typeof ctx.get !== 'function') {
+    return (ctx as unknown as Record<string, unknown>)[name] as T | undefined
+  }
+  return undefined
+}
+
+let activeTrayReporter: TrayStatusReporter | null = null
 
 function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
   try {
@@ -220,10 +257,37 @@ export function BrandMark(props: { readonly size?: number }) {
  * cursor block, driven purely by CSS variables `--fg`, `--bg`, and `--accent`
  * so it stays crisp at 18px, 22px, and 32px in both light and dark themes.
  */
-export function SidebarBrandMark(props: { readonly size?: number; readonly className?: string }) {
+export function SidebarBrandMark(props: {
+  readonly size?: number
+  readonly className?: string
+  readonly useSessions?: <T>(selector: (s: unknown) => T) => T
+  readonly useSessionStatus?: <T>(selector: (m: unknown) => T) => T
+  readonly useSchedules?: <T>(selector: (sc: unknown) => T) => T
+}) {
   const React = getReact()
   const brand = readBrandRuntime()
   const px = typeof props?.size === 'number' && props.size > 0 ? props.size : 22
+
+  // Passively bridge root slot hooks (`useSessions` / `useSessionStatus` / `useSchedules`)
+  // into the persistent desktop TrayStatusReporter whenever SidebarBrandMark renders.
+  const hasRootHooks =
+    typeof props?.useSessions === 'function' ||
+    typeof props?.useSessionStatus === 'function' ||
+    typeof props?.useSchedules === 'function'
+  const sessionsSnap = typeof props?.useSessions === 'function' ? props.useSessions((s) => s) : undefined
+  const statusSnap = typeof props?.useSessionStatus === 'function' ? props.useSessionStatus((m) => m) : undefined
+  const schedulesSnap = typeof props?.useSchedules === 'function' ? props.useSchedules((sc) => sc) : undefined
+
+  if (hasRootHooks && typeof React.useEffect === 'function') {
+    React.useEffect(() => {
+      if (!activeTrayReporter) return
+      activeTrayReporter.pushSnapshots({
+        ...(typeof props?.useSessions === 'function' ? { sessionsSnapshot: sessionsSnap } : {}),
+        ...(typeof props?.useSessionStatus === 'function' ? { sessionStatusSnapshot: statusSnap } : {}),
+        ...(typeof props?.useSchedules === 'function' ? { schedulesSnapshot: schedulesSnap } : {}),
+      })
+    }, [sessionsSnap, statusSnap, schedulesSnap])
+  }
   return React.createElement(
     'svg',
     {
@@ -1329,9 +1393,56 @@ export function createDataDirectoryRow(localeSvc?: LocaleServiceLike) {
   }
 }
 
-export function apply(ctx: BrandClientContext): void {
+export function apply(ctx: BrandClientContext): () => void {
   const brand = readBrandRuntime()
   syncDocumentBrand(brand.name, brand.svgDataUri)
+  const cleanupFns: Array<() => void> = []
+
+  // Long-lived desktop tray activity status reporter (graceful no-op in Web mode)
+  const startTrayReporter = (): (() => void) => {
+    const reporter = createTrayStatusReporter()
+    activeTrayReporter = reporter
+    const localUnsubs: Array<() => void> = []
+
+    const bindService = (kind: 'sessions' | 'sessionStatus' | 'schedules', svc: SubscribableStoreLike | undefined): void => {
+      if (svc) localUnsubs.push(reporter.attachStore(kind, svc))
+    }
+
+    bindService('sessions', safeGetClientService<SubscribableStoreLike>(ctx, 'sessions'))
+    bindService('sessionStatus', safeGetClientService<SubscribableStoreLike>(ctx, 'sessionStatus'))
+    bindService(
+      'schedules',
+      safeGetClientService<SubscribableStoreLike>(ctx, 'schedules') ??
+        safeGetClientService<SubscribableStoreLike>(ctx, 'routines'),
+    )
+
+    if (typeof ctx.inject === 'function') {
+      for (const svcName of ['sessions', 'sessionStatus', 'schedules'] as const) {
+        try {
+          ctx.inject([svcName], (scoped) => {
+            const svc = safeGetClientService<SubscribableStoreLike>(scoped, svcName)
+            return reporter.attachStore(svcName, svc)
+          })
+        } catch { /* optional service */ }
+      }
+    }
+
+    void reporter.start()
+
+    return () => {
+      for (const fn of localUnsubs) {
+        try { fn() } catch { /* ignore */ }
+      }
+      reporter.dispose()
+      if (activeTrayReporter === reporter) activeTrayReporter = null
+    }
+  }
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(startTrayReporter, 'dsh-sora-brand: tray status sync')
+  } else {
+    cleanupFns.push(startTrayReporter())
+  }
 
   if (ctx.locale?.register) {
     const registerDicts = () => {
@@ -1400,4 +1511,10 @@ export function apply(ctx: BrandClientContext): void {
       DataDirectoryRow,
     ),
   )
+
+  return () => {
+    for (const fn of cleanupFns.reverse()) {
+      try { fn() } catch { /* ignore */ }
+    }
+  }
 }

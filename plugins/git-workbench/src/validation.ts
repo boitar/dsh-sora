@@ -1,12 +1,15 @@
 /**
- * Fail-closed argument, ref, path containment, and gate command validators
- * for `@dsh-sora/dsh-git-workbench`.
+ * Fail-closed argument, ref, path containment, and strict per-binary gate
+ * command validators for `@dsh-sora/dsh-git-workbench`.
  *
  * Security invariants:
  * - Zero shell execution: every external command runs via `execFile` / `spawn(..., { shell: false })`.
- * - Reject leading `-`, `..`, NUL, control characters, and option-injection patterns on all refs/paths.
+ * - Reject leading `-`, leading `:` (Git magic pathspecs), `..`, NUL, control characters,
+ *   and option-injection patterns on all refs/paths.
  * - Enforce `fs.realpathSync` boundary containment against target repo roots and worktree trees.
- * - Strictly tokenize `gateCmd` without shell metacharacters and allowlist safe build/test executables.
+ * - Strictly validate `gateCmd` per binary, per subcommand, and per argument — blocking
+ *   arbitrary command forwarders (`npm exec`, `npx`, `pnpm exec`, `yarn dlx`, `go test -exec`)
+ *   and concatenated inline-eval flags (`python3 -c"..."`, `node -e"..."`).
  *
  * @module @dsh-sora/dsh-git-workbench/validation
  */
@@ -82,7 +85,8 @@ export function validateGitRefName(raw: unknown, fieldName: string = 'branch'): 
 }
 
 /**
- * Validate a repository-relative file path against option injection and path traversal.
+ * Validate a repository-relative file path against option injection, Git magic
+ * pathspecs (`:` prefix such as `:(top)**`), and path traversal.
  */
 export function validateRepoRelativePath(raw: unknown): string {
   if (typeof raw !== 'string') {
@@ -96,6 +100,9 @@ export function validateRepoRelativePath(raw: unknown): string {
   }
   if (raw.startsWith('-')) {
     throw new GitValidationError('OPTION_INJECTION', "file path must not start with '-'")
+  }
+  if (raw.startsWith(':')) {
+    throw new GitValidationError('MAGIC_PATHSPEC', "file path must not start with ':' (Git magic pathspec is forbidden)")
   }
   if (raw.includes('\\') || isAbsolute(raw) || /^[A-Za-z]:/.test(raw)) {
     throw new GitValidationError('PATH_TRAVERSAL', 'file path must be repository-relative POSIX path')
@@ -177,7 +184,6 @@ export function assertPathContainedInRoots(
   if (existsSync(candidatePath)) {
     resolvedCandidate = realpathSync(candidatePath)
   } else if (allowMissingLeaf) {
-    // Walk up until an existing ancestor is found, resolve its realpath, and re-append tail segments.
     const abs = resolve(candidatePath)
     const tail: string[] = []
     let cursor = abs
@@ -224,15 +230,14 @@ export function buildWorktreeSlug(branch: string): string {
 }
 
 /**
- * Allowlisted build/test executables for optional local merge gate verification.
- * Executed directly with `shell: false` (never via `/bin/sh` or `cmd.exe`).
+ * Strictly allowlisted build/test executables for optional local merge gate verification.
+ * Arbitrary command forwarders (`npx`, `sh`, `bash`, etc.) are explicitly excluded.
  */
 export const ALLOWED_GATE_COMMANDS: ReadonlySet<string> = new Set([
   'npm',
   'pnpm',
   'yarn',
   'bun',
-  'npx',
   'node',
   'go',
   'cargo',
@@ -241,9 +246,7 @@ export const ALLOWED_GATE_COMMANDS: ReadonlySet<string> = new Set([
   'python3',
   'mvn',
   'gradle',
-  'make',
   'dotnet',
-  'just',
   'tsc',
   'vitest',
   'jest',
@@ -252,6 +255,336 @@ export const ALLOWED_GATE_COMMANDS: ReadonlySet<string> = new Set([
 ])
 
 const FORBIDDEN_SHELL_META_RE = /[;|&$><`\r\n\u0000(){}*?~!#]/
+const SAFE_SCRIPT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,63}$/
+const SAFE_RELATIVE_ARG_RE = /^[A-Za-z0-9._/@:+-]+$/
+const SAFE_GO_PKG_ARG_RE = /^[A-Za-z0-9._/@+-]+$/
+
+function isSafeRelativeArg(arg: string): boolean {
+  if (!arg || arg.startsWith('-') || arg.startsWith('/') || arg.includes('\\') || /^[A-Za-z]:/.test(arg)) {
+    return false
+  }
+  if (arg === '..' || arg.startsWith('../') || arg.includes('/../') || arg.endsWith('/..')) {
+    return false
+  }
+  return SAFE_RELATIVE_ARG_RE.test(arg)
+}
+
+function rejectUnsafeGate(reason: string): never {
+  throw new GitValidationError('UNSAFE_GATE_CMD', reason)
+}
+
+function validateGoGateArgs(args: readonly string[]): void {
+  const sub = args[0]
+  if (sub !== 'test' && sub !== 'vet' && sub !== 'build') {
+    rejectUnsafeGate("go gateCmd only allows 'go test', 'go vet', or 'go build'")
+  }
+  const allowedNoValFlags = new Set(['-v', '-race', '-short', '-json', '-failfast', '-cover', '-a', '-n'])
+  const allowedValFlags = new Set(['-run', '-skip', '-count', '-timeout', '-p', '-parallel', '-tags', '-bench', '-benchtime', '-cpu'])
+
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]
+    if (a.startsWith('-')) {
+      const eqIdx = a.indexOf('=')
+      const flagName = eqIdx >= 0 ? a.slice(0, eqIdx) : a
+      // Normalize `--flag` to `-flag` for explicit blocklist + allowlist checks
+      const normFlag = flagName.startsWith('--') ? flagName.slice(1) : flagName
+      if (
+        normFlag === '-exec' ||
+        normFlag === '-toolexec' ||
+        normFlag === '-overlay' ||
+        normFlag === '-modfile' ||
+        normFlag === '-o' ||
+        normFlag === '-C'
+      ) {
+        rejectUnsafeGate(`go flag '${flagName}' is forbidden in gateCmd`)
+      }
+      if (allowedNoValFlags.has(normFlag) && eqIdx < 0) {
+        continue
+      }
+      if (allowedValFlags.has(normFlag)) {
+        if (eqIdx >= 0) {
+          const val = a.slice(eqIdx + 1)
+          if (!val || val.startsWith('-')) rejectUnsafeGate(`invalid value for go flag '${flagName}'`)
+          continue
+        }
+        const next = args[i + 1]
+        if (!next || next.startsWith('-')) {
+          rejectUnsafeGate(`missing value for go flag '${flagName}'`)
+        }
+        i += 1
+        continue
+      }
+      rejectUnsafeGate(`go flag '${flagName}' is not in the gateCmd allowlist`)
+    }
+    if (!SAFE_GO_PKG_ARG_RE.test(a) || a.startsWith('/') || a.includes('..') && a !== './...' && !a.endsWith('/...')) {
+      rejectUnsafeGate(`disallowed go package argument '${a}'`)
+    }
+  }
+}
+
+function validateNodePkgManagerGateArgs(bin: 'npm' | 'pnpm' | 'yarn' | 'bun', args: readonly string[]): void {
+  const sub = args[0]
+  if (!sub) rejectUnsafeGate(`${bin} gateCmd requires a subcommand`)
+
+  const directAllowed = bin === 'npm'
+    ? new Set(['test'])
+    : bin === 'bun'
+      ? new Set(['test'])
+      : new Set(['test', 'typecheck', 'lint', 'build'])
+
+  let idx = 1
+  if (sub === 'run') {
+    const scriptName = args[1]
+    if (!scriptName || !SAFE_SCRIPT_NAME_RE.test(scriptName)) {
+      rejectUnsafeGate(`${bin} run requires a safe script name`)
+    }
+    idx = 2
+  } else if (!directAllowed.has(sub)) {
+    rejectUnsafeGate(`${bin} subcommand '${sub}' is not permitted in gateCmd (exec/dlx/create/install are forbidden)`)
+  }
+
+  for (let i = idx; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--') continue
+    if (a.startsWith('-')) {
+      const lower = a.toLowerCase()
+      if (
+        lower.startsWith('--script-shell') ||
+        lower.startsWith('--shell') ||
+        lower.startsWith('--prefix') ||
+        lower.startsWith('--cwd') ||
+        lower.startsWith('--dir') ||
+        lower.startsWith('--userconfig') ||
+        lower.startsWith('--globalconfig') ||
+        lower.startsWith('--preload') ||
+        lower === '-c' ||
+        lower === '-r' ||
+        lower === '-e' ||
+        lower.startsWith('-e') ||
+        lower.startsWith('-r') ||
+        lower === '-c' ||
+        lower.startsWith('-c') ||
+        a === '-C'
+      ) {
+        rejectUnsafeGate(`disallowed ${bin} flag '${a}' in gateCmd`)
+      }
+      if (!/^--?[A-Za-z0-9][A-Za-z0-9_.-]*(?:=[A-Za-z0-9_.:/-]+)?$/.test(a)) {
+        rejectUnsafeGate(`disallowed ${bin} flag syntax '${a}' in gateCmd`)
+      }
+      continue
+    }
+    if (!isSafeRelativeArg(a)) {
+      rejectUnsafeGate(`disallowed ${bin} argument '${a}' in gateCmd`)
+    }
+  }
+}
+
+function validateNodeGateArgs(args: readonly string[]): void {
+  if (args.length === 0) {
+    rejectUnsafeGate("node gateCmd requires '--test' or '--version'")
+  }
+  if (args.length === 1 && args[0] === '--version') {
+    return
+  }
+  if (args[0] !== '--test') {
+    rejectUnsafeGate("node gateCmd only allows 'node --test ...' (inline eval/preload/script execution is forbidden)")
+  }
+  const allowedEqPrefixes = [
+    '--test-concurrency=',
+    '--test-name-pattern=',
+    '--test-reporter=',
+    '--test-timeout=',
+    '--test-shard=',
+  ]
+  const allowedBoolFlags = new Set(['--test-only', '--test-force-exit'])
+
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]
+    if (a.startsWith('-')) {
+      if (allowedBoolFlags.has(a)) continue
+      if (allowedEqPrefixes.some((p) => a.startsWith(p) && a.length > p.length)) continue
+      rejectUnsafeGate(`node flag '${a}' is not permitted in gateCmd`)
+    }
+    if (!isSafeRelativeArg(a)) {
+      rejectUnsafeGate(`disallowed node test target '${a}'`)
+    }
+  }
+}
+
+function validatePythonGateArgs(args: readonly string[]): void {
+  // Strictly allow ONLY `python(3) -m unittest ...` or `python(3) -m pytest ...`.
+  // Any `-c`, `-c"..."`, `-ic...`, or direct script execution is impossible by construction.
+  if (args.length < 2 || args[0] !== '-m' || (args[1] !== 'unittest' && args[1] !== 'pytest')) {
+    rejectUnsafeGate("python gateCmd only allows 'python3 -m unittest ...' or 'python3 -m pytest ...'")
+  }
+  if (args[1] === 'pytest') {
+    validatePytestArgs(args.slice(2))
+    return
+  }
+  // unittest arguments
+  const allowedNoVal = new Set(['discover', '-v', '--verbose', '-q', '--quiet', '-f', '--failfast', '-b', '--buffer'])
+  const allowedVal = new Set(['-s', '--start-directory', '-p', '--pattern', '-t', '--top-level-directory', '-k'])
+  for (let i = 2; i < args.length; i++) {
+    const a = args[i]
+    if (allowedNoVal.has(a)) continue
+    if (allowedVal.has(a)) {
+      const next = args[i + 1]
+      if (!next || next.startsWith('-') || next.includes('..') || next.startsWith('/') || next.includes('\\')) {
+        rejectUnsafeGate(`invalid value for unittest flag '${a}'`)
+      }
+      i += 1
+      continue
+    }
+    if (a.startsWith('-')) {
+      rejectUnsafeGate(`unittest flag '${a}' is not permitted in gateCmd`)
+    }
+    if (!isSafeRelativeArg(a)) {
+      rejectUnsafeGate(`disallowed unittest target '${a}'`)
+    }
+  }
+}
+
+function validatePytestArgs(args: readonly string[]): void {
+  const allowedBool = new Set(['-q', '-v', '-vv', '-x', '-s', '--quiet', '--verbose', '--exitfirst', '--lf', '--ff'])
+  const allowedVal = new Set(['-k', '-m', '--maxfail', '--tb'])
+  const allowedEq = ['--maxfail=', '--tb=']
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (a.startsWith('-')) {
+      if (allowedBool.has(a)) continue
+      if (allowedEq.some((p) => a.startsWith(p) && a.length > p.length)) continue
+      if (allowedVal.has(a)) {
+        const next = args[i + 1]
+        if (!next || next.startsWith('-')) rejectUnsafeGate(`missing value for pytest flag '${a}'`)
+        i += 1
+        continue
+      }
+      rejectUnsafeGate(`pytest flag '${a}' is not permitted in gateCmd`)
+    }
+    if (!isSafeRelativeArg(a)) {
+      rejectUnsafeGate(`disallowed pytest path '${a}'`)
+    }
+  }
+}
+
+function validateCargoGateArgs(args: readonly string[]): void {
+  const sub = args[0]
+  if (sub !== 'test' && sub !== 'check' && sub !== 'clippy' && sub !== 'build') {
+    rejectUnsafeGate("cargo gateCmd only allows 'cargo test', 'cargo check', 'cargo clippy', or 'cargo build'")
+  }
+  const allowedBool = new Set(['--workspace', '--all-targets', '--lib', '--bins', '--tests', '--release', '--locked', '--offline', '--quiet', '-q'])
+  const allowedVal = new Set(['-p', '--package', '--bin', '--test', '--features'])
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]
+    if (a === '--') continue
+    if (a.startsWith('-')) {
+      if (allowedBool.has(a)) continue
+      if (allowedVal.has(a)) {
+        const next = args[i + 1]
+        if (!next || next.startsWith('-')) rejectUnsafeGate(`missing value for cargo flag '${a}'`)
+        i += 1
+        continue
+      }
+      rejectUnsafeGate(`cargo flag '${a}' is not permitted in gateCmd`)
+    }
+    if (!isSafeRelativeArg(a)) {
+      rejectUnsafeGate(`disallowed cargo argument '${a}'`)
+    }
+  }
+}
+
+function validateSimpleToolGateArgs(bin: string, args: readonly string[]): void {
+  if (bin === 'mvn') {
+    const allowedGoals = new Set(['test', 'verify', 'compile', 'test-compile', 'checkstyle:check'])
+    if (args.length === 0 || !allowedGoals.has(args[0])) {
+      rejectUnsafeGate("mvn gateCmd only allows 'test', 'verify', 'compile', or 'test-compile'")
+    }
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if (allowedGoals.has(a) || a === '-q' || a === '-B' || a === '-o' || a === '--batch-mode' || a === '--offline') {
+        continue
+      }
+      rejectUnsafeGate(`mvn argument '${a}' is not permitted in gateCmd`)
+    }
+    return
+  }
+
+  if (bin === 'gradle') {
+    const allowedTasks = new Set(['test', 'check', 'build', 'compileJava', 'compileKotlin'])
+    if (args.length === 0 || !allowedTasks.has(args[0])) {
+      rejectUnsafeGate("gradle gateCmd only allows 'test', 'check', or 'build'")
+    }
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if (allowedTasks.has(a) || a === '--offline' || a === '--no-daemon' || a === '--quiet' || a === '-q') {
+        continue
+      }
+      rejectUnsafeGate(`gradle argument '${a}' is not permitted in gateCmd`)
+    }
+    return
+  }
+
+  if (bin === 'dotnet') {
+    if (args[0] !== 'test' && args[0] !== 'build') {
+      rejectUnsafeGate("dotnet gateCmd only allows 'dotnet test' or 'dotnet build'")
+    }
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if (a === '--no-restore' || a === '--no-build' || a === '-q' || a === '--nologo' || isSafeRelativeArg(a)) {
+        continue
+      }
+      rejectUnsafeGate(`dotnet argument '${a}' is not permitted in gateCmd`)
+    }
+    return
+  }
+
+  if (bin === 'tsc') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]
+      if (a === '--noEmit' || a === '--pretty' || a === '--strict') continue
+      if (a === '-p' || a === '--project') {
+        const next = args[i + 1]
+        if (!next || !isSafeRelativeArg(next)) rejectUnsafeGate('invalid tsc project path')
+        i += 1
+        continue
+      }
+      rejectUnsafeGate(`tsc argument '${a}' is not permitted in gateCmd`)
+    }
+    return
+  }
+
+  if (bin === 'vitest' || bin === 'jest') {
+    const allowedBool = new Set(['run', '--run', '--runInBand', '--ci', '--silent', '--passWithNoTests', '--bail'])
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]
+      if (allowedBool.has(a) || isSafeRelativeArg(a)) continue
+      rejectUnsafeGate(`${bin} argument '${a}' is not permitted in gateCmd`)
+    }
+    return
+  }
+
+  if (bin === 'eslint') {
+    for (let i = 0; i < args.length; i++) {
+      const a = args[i]
+      if (a === '--quiet' || a === '--max-warnings=0' || a === '--no-warn-ignored' || isSafeRelativeArg(a)) {
+        continue
+      }
+      rejectUnsafeGate(`eslint argument '${a}' is not permitted in gateCmd`)
+    }
+    return
+  }
+
+  if (bin === 'ruff') {
+    if (args[0] !== 'check' && args[0] !== 'format') {
+      rejectUnsafeGate("ruff gateCmd only allows 'ruff check' or 'ruff format --check'")
+    }
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i]
+      if (a === '--check' || a === '--quiet' || a === '--no-fix' || isSafeRelativeArg(a)) continue
+      rejectUnsafeGate(`ruff argument '${a}' is not permitted in gateCmd`)
+    }
+  }
+}
 
 export interface ParsedGateCommand {
   readonly bin: string
@@ -260,9 +593,8 @@ export interface ParsedGateCommand {
 }
 
 /**
- * Tokenize and validate a `gateCmd` string without invoking a shell.
- * Rejects any shell metacharacter, inline eval flags (`-e`/`--eval`/`-c`),
- * path separators in executable name, or non-allowlisted binaries.
+ * Tokenize and strictly validate a `gateCmd` string without invoking a shell.
+ * Enforces per-binary, per-subcommand, and per-argument allowlists.
  */
 export function parseSafeGateCommand(raw: unknown): ParsedGateCommand {
   if (typeof raw !== 'string') {
@@ -327,23 +659,32 @@ export function parseSafeGateCommand(raw: unknown): ParsedGateCommand {
   }
 
   const args = tokens.slice(1)
-  // Block direct inline-code evaluation flags on interpreters (`node -e`, `python3 -c`, etc.)
-  if (bin === 'node' || bin === 'python' || bin === 'python3' || bin === 'bun') {
-    for (const arg of args) {
-      if (
-        arg === '-e' ||
-        arg === '--eval' ||
-        arg === '-p' ||
-        arg === '--print' ||
-        arg === '-c' ||
-        arg.startsWith('--eval=')
-      ) {
-        throw new GitValidationError(
-          'UNSAFE_GATE_CMD',
-          `inline code execution flag '${arg}' is not permitted in gateCmd`,
-        )
-      }
-    }
+  switch (bin) {
+    case 'go':
+      validateGoGateArgs(args)
+      break
+    case 'npm':
+    case 'pnpm':
+    case 'yarn':
+    case 'bun':
+      validateNodePkgManagerGateArgs(bin, args)
+      break
+    case 'node':
+      validateNodeGateArgs(args)
+      break
+    case 'python':
+    case 'python3':
+      validatePythonGateArgs(args)
+      break
+    case 'pytest':
+      validatePytestArgs(args)
+      break
+    case 'cargo':
+      validateCargoGateArgs(args)
+      break
+    default:
+      validateSimpleToolGateArgs(bin, args)
+      break
   }
 
   return { bin, args, raw: trimmed }

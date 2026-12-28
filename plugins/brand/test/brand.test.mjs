@@ -770,4 +770,153 @@ describe('@dsh-sora/dsh-brand: Settings › General Window Close Policy row & tr
       delete globalThis.__DSH_TEST_REACT__
     }
   })
+
+  it('continuously syncs live running tasks, pending approvals, and active schedules to /__dsh_sora/api/tray-status and cleans up on dispose (Finding #6)', async () => {
+    const mod = await import('../src/client/index.ts')
+    const { apply: applyClient, computeTrayActivityStatus } = mod
+
+    // Pure aggregator check
+    const agg = computeTrayActivityStatus({
+      sessionsSnapshot: { byId: { s1: { id: 's1', running: true }, s2: { id: 's2', running: false } } },
+      sessionStatusSnapshot: new Map([
+        ['s1', { running: true, pendingInteraction: null }],
+        ['s2', { running: false, pendingInteraction: { kind: 'approval' } }],
+      ]),
+      schedulesSnapshot: [{ id: 'cron1', enabled: true }, { id: 'cron2', enabled: false }],
+    })
+    assert.deepEqual(agg, { activeTasks: 1, pendingApprovals: 1, activeSchedules: 1, summary: '' })
+
+    // Reactive store mock
+    function makeStore(initial) {
+      let snap = initial
+      const subs = new Set()
+      return {
+        getSnapshot: () => snap,
+        subscribe: (fn) => {
+          subs.add(fn)
+          return () => subs.delete(fn)
+        },
+        set(next) {
+          snap = next
+          for (const fn of subs) fn()
+        },
+        listenerCount: () => subs.size,
+      }
+    }
+
+    const sessionsStore = makeStore({ byId: {} })
+    const statusStore = makeStore(new Map())
+    const schedulesStore = makeStore([])
+
+    const postedStatuses = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      if (url === '/__dsh_sora/api/bridge-config') {
+        return Response.json({
+          ok: true,
+          csrfToken: 'csrf-live-99',
+          dshHome: '/tmp/dsh',
+          capabilities: { traySettings: true },
+        })
+      }
+      if (url === '/__dsh_sora/api/tray-settings') {
+        return Response.json({
+          ok: true,
+          supported: true,
+          policy: 'auto',
+          status: { activeTasks: 0, pendingApprovals: 0, activeSchedules: 0, summary: '' },
+        })
+      }
+      if (url === '/__dsh_sora/api/tray-status' && init?.method === 'POST') {
+        assert.equal(init.headers['X-DSH-Sora-Bridge'], '1')
+        assert.equal(init.headers['X-DSH-Sora-CSRF'], 'csrf-live-99')
+        postedStatuses.push(JSON.parse(init.body))
+        return Response.json({ ok: true, supported: true, policy: 'auto', status: JSON.parse(init.body) })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const effects = []
+    try {
+      const ctx = {
+        locale: { getSnapshot: () => ({ active: 'zh' }) },
+        sessions: sessionsStore,
+        sessionStatus: statusStore,
+        schedules: schedulesStore,
+        effect(fn) {
+          const clean = fn()
+          if (typeof clean === 'function') effects.push(clean)
+        },
+        slots: {
+          inject(_slot, fn) {
+            const out = fn()
+            if (out && typeof out[Symbol.iterator] === 'function') {
+              for (const _item of out) {}
+            }
+          },
+          register() {
+            return () => {}
+          },
+        },
+      }
+
+      applyClient(ctx)
+
+      // 1. Wait for initial bootstrap sync
+      await new Promise((r) => setTimeout(r, 40))
+      assert.equal(postedStatuses.length, 1)
+      assert.deepEqual(postedStatuses[0], { activeTasks: 0, pendingApprovals: 0, activeSchedules: 0, summary: '' })
+      assert.equal(statusStore.listenerCount(), 1)
+      assert.equal(schedulesStore.listenerCount(), 1)
+
+      // 2. Emit running task + pending approval + active schedule -> debounced sync fires
+      statusStore.set(
+        new Map([
+          ['sess-1', { running: true, pendingInteraction: null }],
+          ['sess-2', { running: false, pendingInteraction: { kind: 'approval' } }],
+        ]),
+      )
+      schedulesStore.set([{ id: 'sch-1', enabled: true }])
+
+      await new Promise((r) => setTimeout(r, 180))
+      assert.equal(postedStatuses.length, 2)
+      assert.deepEqual(postedStatuses[1], { activeTasks: 1, pendingApprovals: 1, activeSchedules: 1, summary: '' })
+
+      // 3. Duplicate unchanged emission -> deduplicated (no extra POST)
+      schedulesStore.set([{ id: 'sch-1', enabled: true }])
+      await new Promise((r) => setTimeout(r, 180))
+      assert.equal(postedStatuses.length, 2)
+
+      // 4. Dispose plugin -> unsubscribes all listeners and suppresses future updates
+      for (const clean of effects.reverse()) clean()
+      assert.equal(statusStore.listenerCount(), 0)
+      assert.equal(schedulesStore.listenerCount(), 0)
+
+      statusStore.set(new Map([['sess-3', { running: true }]]))
+      await new Promise((r) => setTimeout(r, 180))
+      assert.equal(postedStatuses.length, 2)
+
+      // 5. Pure Web mode degrades silently with zero tray-status POSTs
+      const webStatusPosts = []
+      globalThis.fetch = async (url) => {
+        if (url === '/__dsh_sora/api/tray-status') webStatusPosts.push(url)
+        return new Response('not found', { status: 404 })
+      }
+      const webEffects = []
+      applyClient({
+        ...ctx,
+        effect(fn) {
+          const clean = fn()
+          if (typeof clean === 'function') webEffects.push(clean)
+        },
+      })
+      await new Promise((r) => setTimeout(r, 40))
+      statusStore.set(new Map([['sess-web', { running: true }]]))
+      await new Promise((r) => setTimeout(r, 180))
+      assert.equal(webStatusPosts.length, 0)
+      for (const clean of webEffects.reverse()) clean()
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
 })

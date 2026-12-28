@@ -17,10 +17,10 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
   assertPathContainedInRoots,
@@ -49,7 +49,7 @@ const CONFLICT_CODES = new Set(['UU', 'AA', 'DD', 'DU', 'UD', 'AU', 'UA'])
 export type ConflictKind = 'none' | 'merging' | 'rebasing' | 'cherry-picking'
 export type RemoteType = 'github' | 'gitlab' | 'other' | 'local'
 export type MergeStrategy = 'squash' | 'ff-only' | 'rebase-ff'
-export type WorktreeState = 'main' | 'active' | 'merged' | 'orphan' | 'dirty'
+export type WorktreeState = 'main' | 'active' | 'merged' | 'orphan' | 'dirty' | 'detached_unmerged'
 
 export interface GitInspectResult {
   readonly isGitRepo: boolean
@@ -215,6 +215,7 @@ function gitEnv(): NodeJS.ProcessEnv {
   return {
     ...process.env,
     GIT_TERMINAL_PROMPT: '0',
+    GIT_LITERAL_PATHSPECS: '1',
     LC_ALL: 'C',
     LANG: 'C',
   }
@@ -226,7 +227,7 @@ async function runGit(
   options?: { readonly allowFailure?: boolean; readonly timeoutMs?: number },
 ): Promise<ExecResult> {
   try {
-    const { stdout, stderr } = await execFileAsync('git', [...args], {
+    const { stdout, stderr } = await execFileAsync('git', ['--literal-pathspecs', ...args], {
       cwd,
       env: gitEnv(),
       maxBuffer: GIT_MAX_BUFFER,
@@ -259,7 +260,7 @@ async function runGitWithStdin(
   timeoutMs: number = DEFAULT_GIT_TIMEOUT_MS,
 ): Promise<ExecResult> {
   return new Promise<ExecResult>((resolvePromise, rejectPromise) => {
-    const child = spawn('git', [...args], {
+    const child = spawn('git', ['--literal-pathspecs', ...args], {
       cwd,
       env: gitEnv(),
       shell: false,
@@ -620,6 +621,78 @@ export class GitWorkbenchService {
     return ok
   }
 
+  /**
+   * Fail-closed server-side workspace boundary enforcement for HTTP requests.
+   *
+   * Verifies that `rawCwd` (and, when inside a Git repository, its resolved
+   * `repoRoot`) strictly resides within one of the server-authorized
+   * `trustedRoots` OR within a linked worktree authoritatively registered by
+   * a trusted root (`git worktree list --porcelain` queried from the trusted root).
+   */
+  async assertTrustedCwd(rawCwd: string, trustedRoots: readonly string[]): Promise<string> {
+    const realCwd = validateExistingDirectory(rawCwd, 'cwd')
+    const realTrustedRoots: string[] = []
+    const seenRoots = new Set<string>()
+    for (const candidate of trustedRoots) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue
+      try {
+        const real = realpathSync(candidate.trim())
+        if (!seenRoots.has(real)) {
+          seenRoots.add(real)
+          realTrustedRoots.push(real)
+        }
+      } catch {
+        // Ignore nonexistent trusted root entries
+      }
+    }
+    if (realTrustedRoots.length === 0) {
+      throw new GitValidationError('UNTRUSTED_CWD', '当前没有已授权的服务端工作区边界，拒绝访问', 403)
+    }
+
+    // Collect legitimate linked worktree roots queried strictly FROM trusted roots
+    // (immune to forged `.git` pointer files placed in untrusted directories).
+    const allowedWorktreeRoots = new Set<string>(realTrustedRoots)
+    for (const root of realTrustedRoots) {
+      const wtRes = await runGit(root, ['worktree', 'list', '--porcelain'], { allowFailure: true })
+      if (wtRes.exitCode !== 0) continue
+      for (const wt of parseWorktreeListPorcelain(wtRes.stdout)) {
+        if (wt.bare || !wt.path || !existsSync(wt.path)) continue
+        try {
+          allowedWorktreeRoots.add(realpathSync(wt.path))
+        } catch {
+          // ignore unreadable worktree
+        }
+      }
+    }
+
+    const allowedList = [...allowedWorktreeRoots]
+    const cwdAllowed = allowedList.some((root) => isPathInsideRoot(realCwd, root))
+    if (!cwdAllowed) {
+      throw new GitValidationError(
+        'UNTRUSTED_CWD',
+        '目标目录不在服务端已授权的工作区或合法关联工作树边界内',
+        403,
+      )
+    }
+
+    // If `realCwd` is inside a Git repository, its `repoRoot` must ALSO be
+    // contained within an authorized root or registered linked worktree so a
+    // subdirectory inside a trusted folder cannot walk up to an untrusted parent repo.
+    const repoCtx = await this.resolveRepoContext(realCwd)
+    if (repoCtx) {
+      const repoAllowed = allowedList.some((root) => isPathInsideRoot(repoCtx.repoRoot, root))
+      if (!repoAllowed) {
+        throw new GitValidationError(
+          'UNTRUSTED_REPO_ROOT',
+          '解析出的 Git 仓库根目录超出服务端已授权工作区边界',
+          403,
+        )
+      }
+    }
+
+    return realCwd
+  }
+
   private async resolveRepoContext(rawCwd: string): Promise<{
     readonly cwd: string
     readonly repoRoot: string
@@ -944,10 +1017,12 @@ export class GitWorkbenchService {
     for (const rawFile of files) {
       const rel = validateRepoRelativePath(rawFile)
       const abs = resolve(ctx.repoRoot, rel)
-      assertPathContainedInRoots(abs, [ctx.repoRoot], true)
       if (untrackedSet.has(rel)) {
-        untrackedToRemove.push(abs)
+        // Validate the parent directory realpath WITHOUT resolving the leaf symlink!
+        const realParent = assertPathContainedInRoots(dirname(abs), [ctx.repoRoot], false)
+        untrackedToRemove.push(join(realParent, basename(abs)))
       } else {
+        assertPathContainedInRoots(abs, [ctx.repoRoot], true)
         trackedToRestore.push(rel)
       }
     }
@@ -955,13 +1030,20 @@ export class GitWorkbenchService {
     if (trackedToRestore.length > 0) {
       await runGit(ctx.repoRoot, ['checkout', '--', ...trackedToRestore])
     }
-    for (const abs of untrackedToRemove) {
-      if (existsSync(abs)) {
-        const realPath = assertPathContainedInRoots(abs, [ctx.repoRoot], false)
-        const st = lstatSync(realPath)
-        if (st.isFile() || st.isSymbolicLink()) {
-          rmSync(realPath, { force: true })
-        }
+    for (const safePath of untrackedToRemove) {
+      let st
+      try {
+        st = lstatSync(safePath)
+      } catch {
+        continue
+      }
+      if (st.isSymbolicLink()) {
+        // Strictly unlink the symlink itself; NEVER follow or delete its target!
+        unlinkSync(safePath)
+      } else if (st.isFile()) {
+        // Double-check regular file realpath stays inside repoRoot before unlink.
+        assertPathContainedInRoots(safePath, [ctx.repoRoot], false)
+        unlinkSync(safePath)
       }
     }
     return this.readStatusInRepo(ctx.repoRoot)
@@ -1240,11 +1322,15 @@ export class GitWorkbenchService {
       if (isMain) {
         state = 'main'
       } else if (!dirExists || raw.prunable) {
+        // Truly missing / prunable worktree directory
         state = 'orphan'
       } else if (dirtyCount > 0) {
         state = 'dirty'
       } else if (raw.detached || !raw.branch) {
-        state = 'orphan'
+        // Existing clean detached worktree: only safe to reclaim when its HEAD commit
+        // is already reachable from baseBranch or at least one surviving local branch.
+        const headContained = await this.isCommitContainedInAnyBranch(ctx.mainRepoRoot, raw.head, baseBranch, hasBase)
+        state = headContained ? 'orphan' : 'detached_unmerged'
       } else if (raw.branch === baseBranch) {
         state = 'active'
       } else if (hasBase) {
@@ -1287,6 +1373,30 @@ export class GitWorkbenchService {
       totalEstimatedBytes,
       safeReclaimableCount,
     }
+  }
+
+  private async isCommitContainedInAnyBranch(
+    mainRepoRoot: string,
+    headSha: string,
+    baseBranch: string,
+    hasBase: boolean,
+  ): Promise<boolean> {
+    if (!headSha || !/^[0-9a-fA-F]{7,64}$/.test(headSha)) return false
+    if (hasBase) {
+      const ancBase = await runGit(
+        mainRepoRoot,
+        ['merge-base', '--is-ancestor', headSha, `refs/heads/${baseBranch}`],
+        { allowFailure: true },
+      )
+      if (ancBase.exitCode === 0) return true
+    }
+    const containing = await runGit(
+      mainRepoRoot,
+      ['for-each-ref', '--format=%(refname:short)', '--contains', headSha, 'refs/heads'],
+      { allowFailure: true },
+    )
+    if (containing.exitCode !== 0) return false
+    return containing.stdout.split(/\r?\n/).some((line) => line.trim().length > 0)
   }
 
   async pruneSafeWorktrees(rawCwd: string): Promise<{
@@ -1361,6 +1471,14 @@ export class GitWorkbenchService {
     }
     if (registered.locked) {
       throw new GitValidationError('WORKTREE_LOCKED', '该工作树已被锁定，请先解锁后再移除', 409)
+    }
+
+    if (registered.state === 'detached_unmerged' && !options.force) {
+      throw new GitValidationError(
+        'WORKTREE_DETACHED_UNMERGED',
+        '该游离工作树包含尚未合入任何分支的独有提交，如需强制移除请显式确认强制操作。',
+        409,
+      )
     }
 
     if (existsSync(registered.path)) {

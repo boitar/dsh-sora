@@ -47,6 +47,7 @@ export interface GitWorkbenchHttpOptions {
   readonly service: GitWorkbenchService
   readonly csrf: GitWorkbenchCsrfStore
   readonly getConnection: () => ConnectionServiceLike | undefined
+  readonly getTrustedRoots?: () => readonly string[]
   readonly protocol?: 'http:' | 'https:'
   readonly maxBodyBytes?: number
   readonly bodyTimeoutMs?: number
@@ -358,7 +359,9 @@ export function createGitWorkbenchHttpHandler(
           sendJson(res, 200, { ok: true, csrfToken }, csrfHeaders)
           return
         }
-        const cwd = parsedUrl.searchParams.get('cwd') ?? ''
+        const rawCwd = parsedUrl.searchParams.get('cwd') ?? ''
+        const trustedRoots = options.getTrustedRoots ? options.getTrustedRoots() : []
+        const cwd = await options.service.assertTrustedCwd(rawCwd, trustedRoots)
         switch (subPath) {
           case '/inspect': {
             const data = await options.service.inspect(cwd)
@@ -411,7 +414,9 @@ export function createGitWorkbenchHttpHandler(
 
       if (method === 'POST') {
         const body = await readJsonBody(req, maxBodyBytes, bodyTimeoutMs)
-        const cwd = typeof body.cwd === 'string' ? body.cwd : ''
+        const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
+        const trustedRoots = options.getTrustedRoots ? options.getTrustedRoots() : []
+        const cwd = await options.service.assertTrustedCwd(rawCwd, trustedRoots)
 
         switch (subPath) {
           case '/stage': {

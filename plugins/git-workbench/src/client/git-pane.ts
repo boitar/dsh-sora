@@ -1072,7 +1072,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
                       const stateTone =
                         wt.state === 'merged'
                           ? 'ok'
-                          : wt.state === 'dirty'
+                          : wt.state === 'dirty' || wt.state === 'detached_unmerged'
                             ? 'danger'
                             : wt.state === 'orphan'
                               ? 'warn'
@@ -1084,9 +1084,12 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
                             ? tr('worktrees.state.merged')
                             : wt.state === 'orphan'
                               ? tr('worktrees.state.orphan')
-                              : wt.state === 'dirty'
-                                ? tr('worktrees.state.dirty', { count: wt.dirtyCount })
-                                : tr('worktrees.state.active')
+                              : wt.state === 'detached_unmerged'
+                                ? tr('worktrees.state.detachedUnmerged')
+                                : wt.state === 'dirty'
+                                  ? tr('worktrees.state.dirty', { count: wt.dirtyCount })
+                                  : tr('worktrees.state.active')
+                      const requiresForce = wt.dirtyCount > 0 || wt.state === 'detached_unmerged'
                       const confirmingForce = confirmForceWt === wt.path
                       return h(
                         'div',
@@ -1121,7 +1124,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
                                   tr('worktrees.actionInspect'),
                                 )
                               : null,
-                            !wt.isMain && wt.dirtyCount === 0
+                            !wt.isMain && !requiresForce
                               ? h(
                                   'button',
                                   {
@@ -1132,7 +1135,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
                                   tr('worktrees.actionClean'),
                                 )
                               : null,
-                            !wt.isMain && wt.dirtyCount > 0 && !confirmingForce
+                            !wt.isMain && requiresForce && !confirmingForce
                               ? h(
                                   'button',
                                   {
@@ -1150,7 +1153,13 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): () => unknown {
                           ? h(
                               'div',
                               { className: 'dsh-gw-error', 'data-gw-force-confirm': wt.path },
-                              h('div', null, tr('worktrees.forceConfirmWarn', { count: wt.dirtyCount })),
+                              h(
+                                'div',
+                                null,
+                                wt.dirtyCount > 0
+                                  ? tr('worktrees.forceConfirmWarn', { count: wt.dirtyCount })
+                                  : tr('worktrees.forceConfirmDetachedWarn'),
+                              ),
                               h(
                                 'div',
                                 { style: { display: 'flex', gap: '6px', marginTop: '6px' } },

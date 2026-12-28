@@ -13,7 +13,7 @@ export const CSRF_HEADER = 'X-DSH-Sora-Git-Workbench-CSRF'
 export type ConflictKind = 'none' | 'merging' | 'rebasing' | 'cherry-picking'
 export type RemoteType = 'github' | 'gitlab' | 'other' | 'local'
 export type MergeStrategy = 'squash' | 'ff-only' | 'rebase-ff'
-export type WorktreeState = 'main' | 'active' | 'merged' | 'orphan' | 'dirty'
+export type WorktreeState = 'main' | 'active' | 'merged' | 'orphan' | 'dirty' | 'detached_unmerged'
 
 export interface ClientGitInspect {
   readonly isGitRepo: boolean
