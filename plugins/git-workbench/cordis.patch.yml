@@ -1,0 +1,5 @@
+# Cordis patch snippet for @dsh-sora/dsh-git-workbench
+- insert:
+    - id: dsh-sora-git-workbench
+      name: '@dsh-sora/dsh-git-workbench'
+      config: {}

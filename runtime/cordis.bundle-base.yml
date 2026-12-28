@@ -63,3 +63,6 @@
       name: '@dsh-sora/dsh-privacy-mask'
       config:
         defaultEnabled: false
+    - id: dsh-sora-git-workbench
+      name: '@dsh-sora/dsh-git-workbench'
+      config: {}

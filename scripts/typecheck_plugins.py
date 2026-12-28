@@ -33,6 +33,7 @@ DEFAULT_PLUGINS = (
     "session-grants",
     "turbo-mode",
     "privacy-mask",
+    "git-workbench",
 )
 
 

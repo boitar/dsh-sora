@@ -646,3 +646,128 @@ it('stops polling a running migration after one minute and aborts stalled fetche
   t.mock.timers.tick(60_000)
   await stalled
 })
+
+describe('@dsh-sora/dsh-brand: Settings › General Window Close Policy row & tray bridge', () => {
+  it('registers Window Close Policy at settings.general.item order 70, renders desktop 3-way selector, and gracefully degrades in Web mode', async () => {
+    const mod = await import('../src/client/index.ts')
+    const {
+      apply: applyClient,
+      WINDOW_CLOSE_POLICY_SETTING_ID,
+      WINDOW_CLOSE_POLICY_SETTING_ORDER,
+      fetchTraySettings,
+      updateTrayPolicy,
+      syncTrayStatus,
+    } = mod
+
+    // 1. Pure Web mode (404 / unreachable) degrades with supported=false and zero errors
+    const webState = await fetchTraySettings(async () => new Response('not found', { status: 404 }))
+    assert.equal(webState.supported, false)
+    assert.equal(webState.policy, 'auto')
+
+    const netErrState = await fetchTraySettings(async () => { throw new Error('offline') })
+    assert.equal(netErrState.supported, false)
+
+    // 2. Desktop mode fetch + update + status sync with custom headers
+    const calls = []
+    const mockFetch = async (url, init) => {
+      calls.push({ url, method: init?.method, headers: init?.headers, body: init?.body })
+      if (url === '/__dsh_sora/api/tray-settings' && init?.method === 'GET') {
+        return Response.json({
+          ok: true,
+          supported: true,
+          policy: 'auto',
+          status: { activeTasks: 1, pendingApprovals: 0, activeSchedules: 0, summary: '' },
+        })
+      }
+      if (url === '/__dsh_sora/api/tray-settings' && init?.method === 'POST') {
+        const parsed = JSON.parse(init.body)
+        return Response.json({
+          ok: true,
+          supported: true,
+          policy: parsed.policy,
+          status: { activeTasks: 1, pendingApprovals: 0, activeSchedules: 0, summary: '' },
+        })
+      }
+      if (url === '/__dsh_sora/api/tray-status' && init?.method === 'POST') {
+        return Response.json({ ok: true, supported: true, policy: 'always', status: JSON.parse(init.body) })
+      }
+      return new Response('not found', { status: 404 })
+    }
+
+    const desktopState = await fetchTraySettings(mockFetch)
+    assert.equal(desktopState.supported, true)
+    assert.equal(desktopState.policy, 'auto')
+    assert.equal(desktopState.status.activeTasks, 1)
+
+    const updated = await updateTrayPolicy('csrf-tok-1', 'always', mockFetch)
+    assert.equal(updated.policy, 'always')
+    const postCall = calls.find((c) => c.url === '/__dsh_sora/api/tray-settings' && c.method === 'POST')
+    assert.equal(postCall.headers['X-DSH-Sora-Bridge'], '1')
+    assert.equal(postCall.headers['X-DSH-Sora-CSRF'], 'csrf-tok-1')
+
+    const synced = await syncTrayStatus('csrf-tok-1', { activeTasks: 2, pendingApprovals: 1 }, mockFetch)
+    assert.equal(synced, true)
+
+    // 3. Slot registration and rendering in desktop vs pure Web mode
+    const registered = []
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }) },
+      slots: {
+        inject(_slot, fn) {
+          const out = fn()
+          if (out && typeof out[Symbol.iterator] === 'function') {
+            for (const _item of out) {}
+          }
+        },
+        register(spec, component) {
+          registered.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    let states = []
+    let stateIdx = 0
+    globalThis.__DSH_TEST_REACT__ = {
+      createElement(type, props, ...children) {
+        return { type, props, children }
+      },
+      useState(init) {
+        const idx = stateIdx++
+        const val = idx < states.length ? states[idx] : (typeof init === 'function' ? init() : init)
+        return [val, () => {}]
+      },
+      useEffect() {},
+    }
+    try {
+      applyClient(ctx)
+      const entry = registered.find(
+        (r) => r.spec.name === 'settings.general.item' && r.spec.id === WINDOW_CLOSE_POLICY_SETTING_ID,
+      )
+      assert.ok(entry, 'must register window close policy row in settings.general.item')
+      assert.equal(entry.spec.order, WINDOW_CLOSE_POLICY_SETTING_ORDER)
+
+      // Pure Web mode -> friendly "仅桌面端生效" notice
+      states = [true, false, '', 'auto', false, false, null]
+      stateIdx = 0
+      const webTree = entry.component()
+      const webFlat = JSON.stringify(webTree)
+      assert.ok(webFlat.includes('仅桌面端生效'))
+      assert.ok(webFlat.includes('data-window-close-policy-desktop-only'))
+
+      // Desktop mode -> 3 Chinese radio cards
+      states = [true, true, 'csrf-tok-1', 'auto', false, false, null]
+      stateIdx = 0
+      const deskTree = entry.component()
+      const deskFlat = JSON.stringify(deskTree)
+      assert.ok(deskFlat.includes('智能常驻'))
+      assert.ok(deskFlat.includes('始终最小化到系统托盘'))
+      assert.ok(deskFlat.includes('直接退出'))
+      assert.ok(deskFlat.includes('"data-policy-option":"auto"'))
+      assert.ok(deskFlat.includes('"data-policy-option":"always"'))
+      assert.ok(deskFlat.includes('"data-policy-option":"quit"'))
+    } finally {
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
+})

@@ -27,6 +27,15 @@ import {
   type DSHHomeSource,
 } from './dsh-home-bridge.ts'
 import {
+  fetchTraySettings,
+  normalizeWindowClosePolicy,
+  syncTrayStatus,
+  updateTrayPolicy,
+  type TraySettingsState,
+  type TrayStatusSnapshot,
+  type WindowClosePolicy,
+} from './tray-bridge.ts'
+import {
   BRAND_ABOUT_MESSAGES,
   resolveLocale,
   t,
@@ -43,12 +52,25 @@ export {
   inspectDshHome,
   pickTargetDirectory,
 } from './dsh-home-bridge.ts'
+export {
+  TRAY_SETTINGS_PATH,
+  TRAY_STATUS_PATH,
+  fetchTraySettings,
+  normalizeWindowClosePolicy,
+  syncTrayStatus,
+  updateTrayPolicy,
+  type TraySettingsState,
+  type TrayStatusSnapshot,
+  type WindowClosePolicy,
+} from './tray-bridge.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
 export const inject = ['slots', 'locale']
 export const LOCALE_NAMESPACE = 'dshSoraAbout'
 export const ABOUT_SECTION_ID = 'dsh-sora-about'
+export const WINDOW_CLOSE_POLICY_SETTING_ID = 'dsh-sora-window-close-policy'
+export const WINDOW_CLOSE_POLICY_SETTING_ORDER = 70
 export const DATA_DIR_SETTING_ID = 'dsh-sora-data-dir'
 export const DATA_DIR_SETTING_ORDER = 80
 
@@ -652,6 +674,67 @@ html[data-motion="off"] .dsh-sora-about * {
   line-height: 1.6;
   color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #a5a5ad));
 }
+.dsh-sora-close-policy {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 0;
+  color: var(--dsh-fg, var(--dsw-alias-label-primary, #1c1b19));
+  font-size: 13px;
+}
+.dsh-sora-close-policy__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.dsh-sora-close-policy__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 8px;
+}
+.dsh-sora-close-policy__card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-raised, var(--dsw-alias-bg-layer-2, #ffffff));
+  cursor: pointer;
+  transition: border-color var(--dsh-dur-fast, 100ms) ease, background-color var(--dsh-dur-fast, 100ms) ease;
+}
+.dsh-sora-close-policy__card:hover {
+  background: var(--dsh-hover, var(--dsw-alias-interactive-bg-hover, #eae9e5));
+}
+.dsh-sora-close-policy__card[data-selected="true"] {
+  border-color: var(--dsh-accent, var(--dsw-alias-state-business-primary, #2f5bd8));
+  background: color-mix(in srgb, var(--dsh-accent, #2f5bd8) 6%, var(--dsh-raised, #ffffff));
+}
+body[data-ds-dark-theme] .dsh-sora-close-policy__card[data-selected="true"] {
+  background: color-mix(in srgb, var(--dsh-accent, #4f82f7) 12%, var(--dsh-raised, #242529));
+}
+.dsh-sora-close-policy__card-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.dsh-sora-close-policy__card-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
+}
+.dsh-sora-close-policy__desktop-only {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px dashed var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
+  background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f5f4f1));
+  color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
+  font-size: 12px;
+}
 `
 
 function ensureAboutStyles(): void {
@@ -837,6 +920,152 @@ function sourceBadgeKey(source: DSHHomeSource): BrandAboutLocaleKey {
       return 'dataDir.source.cli'
     default:
       return 'dataDir.source.default'
+  }
+}
+
+export function createWindowClosePolicyRow(localeSvc?: LocaleServiceLike) {
+  return function WindowClosePolicySettingRow() {
+    const React = getReact()
+    const h = React.createElement
+    const locale = detectActiveLocale(localeSvc)
+    const useState = React.useState
+      ?? (<T,>(init: T | (() => T)): [T, (next: T | ((prev: T) => T)) => void] => [
+        typeof init === 'function' ? (init as () => T)() : init,
+        () => {},
+      ])
+
+    const [loaded, setLoaded] = useState(false)
+    const [supported, setSupported] = useState(false)
+    const [csrfToken, setCsrfToken] = useState('')
+    const [policy, setPolicy] = useState<WindowClosePolicy>('auto')
+    const [saving, setSaving] = useState(false)
+    const [savedHint, setSavedHint] = useState(false)
+    const [errorText, setErrorText] = useState<string | null>(null)
+
+    if (typeof React.useEffect === 'function') {
+      React.useEffect(() => {
+        ensureAboutStyles()
+        let active = true
+        void Promise.all([fetchBridgeConfig(), fetchTraySettings()]).then(([bridgeCfg, trayState]) => {
+          if (!active) return
+          const ok = Boolean(bridgeCfg.available && bridgeCfg.csrfToken && trayState.supported)
+          setSupported(ok)
+          setCsrfToken(bridgeCfg.csrfToken)
+          setPolicy(trayState.policy)
+          setLoaded(true)
+        })
+        return () => {
+          active = false
+        }
+      }, [])
+    } else {
+      ensureAboutStyles()
+    }
+
+    const onSelect = async (next: WindowClosePolicy) => {
+      if (!supported || !csrfToken || saving || next === policy) return
+      const prev = policy
+      setPolicy(next)
+      setSaving(true)
+      setSavedHint(false)
+      setErrorText(null)
+      try {
+        const res = await updateTrayPolicy(csrfToken, next)
+        setPolicy(res.policy)
+        setSavedHint(true)
+      } catch (err) {
+        setPolicy(prev)
+        setErrorText(err instanceof Error && err.message ? err.message : t(locale, 'closePolicy.saveError'))
+      } finally {
+        setSaving(false)
+      }
+    }
+
+    const options: ReadonlyArray<{
+      readonly value: WindowClosePolicy
+      readonly titleKey: BrandAboutLocaleKey
+      readonly descKey: BrandAboutLocaleKey
+      readonly badgeKey?: BrandAboutLocaleKey
+    }> = [
+      {
+        value: 'auto',
+        titleKey: 'closePolicy.auto.title',
+        badgeKey: 'closePolicy.auto.badge',
+        descKey: 'closePolicy.auto.desc',
+      },
+      {
+        value: 'always',
+        titleKey: 'closePolicy.always.title',
+        descKey: 'closePolicy.always.desc',
+      },
+      {
+        value: 'quit',
+        titleKey: 'closePolicy.quit.title',
+        descKey: 'closePolicy.quit.desc',
+      },
+    ]
+
+    return h(
+      'div',
+      { className: 'dsh-sora-close-policy', 'data-window-close-policy-setting': 'true' },
+      h(
+        'div',
+        { className: 'dsh-sora-close-policy__head' },
+        h(
+          'div',
+          null,
+          h('div', { className: 'dsh-sora-datadir__title' }, t(locale, 'closePolicy.title')),
+          h('div', { className: 'dsh-sora-datadir__desc' }, t(locale, 'closePolicy.description')),
+        ),
+        saving
+          ? h('span', { className: 'dsh-sora-datadir__badge' }, t(locale, 'closePolicy.saving'))
+          : savedHint
+            ? h('span', { className: 'dsh-sora-datadir__badge' }, t(locale, 'closePolicy.saved'))
+            : null,
+      ),
+      !loaded || !supported
+        ? h(
+            'div',
+            {
+              className: 'dsh-sora-close-policy__desktop-only',
+              'data-window-close-policy-desktop-only': 'true',
+            },
+            t(locale, 'closePolicy.desktopOnly'),
+          )
+        : h(
+            'div',
+            { className: 'dsh-sora-close-policy__cards', role: 'radiogroup', 'aria-label': t(locale, 'closePolicy.title') },
+            ...options.map((opt) =>
+              h(
+                'label',
+                {
+                  key: opt.value,
+                  className: 'dsh-sora-close-policy__card',
+                  'data-policy-option': opt.value,
+                  'data-selected': policy === opt.value ? 'true' : 'false',
+                },
+                h(
+                  'div',
+                  { className: 'dsh-sora-close-policy__card-top' },
+                  h('input', {
+                    type: 'radio',
+                    name: 'dsh-sora-window-close-policy',
+                    value: opt.value,
+                    checked: policy === opt.value,
+                    disabled: saving,
+                    onChange: () => {
+                      void onSelect(opt.value)
+                    },
+                  }),
+                  h('span', null, t(locale, opt.titleKey)),
+                  opt.badgeKey ? h('span', { className: 'dsh-sora-datadir__badge' }, t(locale, opt.badgeKey)) : null,
+                ),
+                h('div', { className: 'dsh-sora-close-policy__card-desc' }, t(locale, opt.descKey)),
+              ),
+            ),
+          ),
+      errorText ? h('div', { className: 'dsh-sora-datadir__err' }, errorText) : null,
+    )
   }
 }
 
@@ -1143,6 +1372,19 @@ export function apply(ctx: BrandClientContext): void {
         label: () => t(detectActiveLocale(ctx.locale), 'about.nav'),
       },
       AboutSection,
+    ),
+  )
+
+  const WindowClosePolicyRow = createWindowClosePolicyRow(ctx.locale)
+  ctx.slots.inject('settings.general.item', () =>
+    ctx.slots.register(
+      {
+        name: 'settings.general.item',
+        id: WINDOW_CLOSE_POLICY_SETTING_ID,
+        order: WINDOW_CLOSE_POLICY_SETTING_ORDER,
+        locale: LOCALE_NAMESPACE,
+      },
+      WindowClosePolicyRow,
     ),
   )
 

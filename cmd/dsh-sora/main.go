@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -166,10 +167,17 @@ func executeDSHHomeTransition(req proxy.DSHHomeApplyRequest, deps dshHomeTransit
 		logf("migrated %d files (%d bytes) to %s (backup preserved at %s)", stats.CopiedFiles, stats.CopiedBytes, req.TargetDir, deps.CurrentDSHHome)
 	}
 
-	if saveErr := saveCfg(deps.AppID, config.ShellConfig{
+	nextShellCfg := config.ShellConfig{
 		SchemaVersion: config.ShellConfigSchemaVersion,
 		DSHHome:       req.TargetDir,
-	}); saveErr != nil {
+	}
+	if oldSnap.Existed && len(oldSnap.Raw) > 0 {
+		var prevCfg config.ShellConfig
+		if json.Unmarshal(oldSnap.Raw, &prevCfg) == nil && config.IsValidWindowClosePolicy(prevCfg.WindowClosePolicy) {
+			nextShellCfg.WindowClosePolicy = strings.TrimSpace(prevCfg.WindowClosePolicy)
+		}
+	}
+	if saveErr := saveCfg(deps.AppID, nextShellCfg); saveErr != nil {
 		if rbErr := restoreCfg(deps.AppID, oldSnap); rbErr != nil {
 			logf("error: rollback shell.json after save failure: %v", rbErr)
 		}
@@ -215,6 +223,63 @@ func buildOpenFileDialogOptions(parent *mygo.Window, spec proxy.PickFileSpec) my
 		Directory: false,
 		Filters:   filters,
 	}
+}
+
+type webviewTrayBridgeAdapter struct {
+	ctrl *webview.TrayController
+}
+
+func (a webviewTrayBridgeAdapter) GetSettings() proxy.TraySettingsSnapshot {
+	snap := a.ctrl.Snapshot()
+	return proxy.TraySettingsSnapshot{
+		Supported: snap.Supported,
+		Policy:    snap.Policy,
+		Status: proxy.TrayStatusPayload{
+			ActiveTasks:      snap.Status.ActiveTasks,
+			PendingApprovals: snap.Status.PendingApprovals,
+			ActiveSchedules:  snap.Status.ActiveSchedules,
+			Summary:          snap.Status.Summary,
+		},
+	}
+}
+
+func (a webviewTrayBridgeAdapter) SetPolicy(policy string) (proxy.TraySettingsSnapshot, error) {
+	snap, err := a.ctrl.SetPolicy(policy)
+	if err != nil {
+		return proxy.TraySettingsSnapshot{}, err
+	}
+	return proxy.TraySettingsSnapshot{
+		Supported: snap.Supported,
+		Policy:    snap.Policy,
+		Status: proxy.TrayStatusPayload{
+			ActiveTasks:      snap.Status.ActiveTasks,
+			PendingApprovals: snap.Status.PendingApprovals,
+			ActiveSchedules:  snap.Status.ActiveSchedules,
+			Summary:          snap.Status.Summary,
+		},
+	}, nil
+}
+
+func (a webviewTrayBridgeAdapter) UpdateStatus(status proxy.TrayStatusPayload) (proxy.TraySettingsSnapshot, error) {
+	snap, err := a.ctrl.UpdateStatus(webview.TrayStatus{
+		ActiveTasks:      status.ActiveTasks,
+		PendingApprovals: status.PendingApprovals,
+		ActiveSchedules:  status.ActiveSchedules,
+		Summary:          status.Summary,
+	})
+	if err != nil {
+		return proxy.TraySettingsSnapshot{}, err
+	}
+	return proxy.TraySettingsSnapshot{
+		Supported: snap.Supported,
+		Policy:    snap.Policy,
+		Status: proxy.TrayStatusPayload{
+			ActiveTasks:      snap.Status.ActiveTasks,
+			PendingApprovals: snap.Status.PendingApprovals,
+			ActiveSchedules:  snap.Status.ActiveSchedules,
+			Summary:          snap.Status.Summary,
+		},
+	}, nil
 }
 
 func main() {
@@ -400,12 +465,22 @@ func main() {
 		})
 	}
 
+	initialClosePolicy, closePolicyErr := config.LoadWindowClosePolicy(cfg.AppID)
+	if closePolicyErr != nil {
+		log.Printf("warning: load window close policy: %v (defaulting to auto)", closePolicyErr)
+		initialClosePolicy = config.WindowClosePolicyAuto
+	}
+	trayCtrl := webview.NewTrayController(cfg.AppName, initialClosePolicy, func(policy string) error {
+		return config.SaveWindowClosePolicy(cfg.AppID, policy)
+	})
+
 	proxySrv, err = proxy.Start(bootCtx, proxy.Options{
 		AppConfig:     cfg,
 		BackendURL:    launchInfo.BaseURL,
 		TokenURL:      launchInfo.TokenURL,
 		PreferredPort: cfg.ProxyPort,
 		ManageDSHHome: manageDSHHome,
+		TrayBridge:    webviewTrayBridgeAdapter{ctrl: trayCtrl},
 		PickDirectory: func(ctx context.Context, title string) (string, error) {
 			if title == "" {
 				title = "选择目录"
@@ -479,9 +554,10 @@ func main() {
 
 	log.Printf("serving %s via loopback proxy at %s", cfg.AppName, startURL)
 	if err := webview.Run(webview.RunOptions{
-		Config:    cfg,
-		StartURL:  startURL,
-		OnCleanup: cleanup,
+		Config:         cfg,
+		StartURL:       startURL,
+		OnCleanup:      cleanup,
+		TrayController: trayCtrl,
 		OnWindowReady: func(fn func(), win *mygo.Window) {
 			focusMu.Lock()
 			focusFn = fn

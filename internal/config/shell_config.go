@@ -30,13 +30,80 @@ const (
 	// DSHHomeSourceDefault indicates the fallback ~/.dsh path is active.
 	DSHHomeSourceDefault = "default"
 
+	// WindowClosePolicyAuto hides the window to the system tray when background
+	// tasks, pending approvals, or schedules are active, and exits cleanly when idle.
+	WindowClosePolicyAuto = "auto"
+	// WindowClosePolicyAlways always hides the window to the system tray on close.
+	WindowClosePolicyAlways = "always"
+	// WindowClosePolicyQuit always exits cleanly on window close.
+	WindowClosePolicyQuit = "quit"
+
 	maxShellConfigBytes = 1 << 20 // 1 MiB safety cap
 )
 
 // ShellConfig persists shell-level bootstrap settings outside $DSH_HOME.
 type ShellConfig struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	DSHHome       string `json:"dshHome,omitempty"`
+	SchemaVersion     int    `json:"schemaVersion"`
+	DSHHome           string `json:"dshHome,omitempty"`
+	WindowClosePolicy string `json:"windowClosePolicy,omitempty"`
+}
+
+// IsValidWindowClosePolicy reports whether raw is one of the 3 allowlisted close policies.
+func IsValidWindowClosePolicy(raw string) bool {
+	switch raw {
+	case WindowClosePolicyAuto, WindowClosePolicyAlways, WindowClosePolicyQuit:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeWindowClosePolicy returns the canonical policy string and true when valid.
+// Empty input returns (WindowClosePolicyAuto, true) so missing config defaults to auto.
+func NormalizeWindowClosePolicy(raw string) (string, bool) {
+	if raw == "" {
+		return WindowClosePolicyAuto, true
+	}
+	if IsValidWindowClosePolicy(raw) {
+		return raw, true
+	}
+	return "", false
+}
+
+// LoadWindowClosePolicy loads the persisted window close policy for appID,
+// defaulting to WindowClosePolicyAuto when absent or unset.
+func LoadWindowClosePolicy(appID string) (string, error) {
+	sc, ok, err := LoadShellConfig(appID)
+	if err != nil {
+		return WindowClosePolicyAuto, err
+	}
+	if !ok {
+		return WindowClosePolicyAuto, nil
+	}
+	if policy, valid := NormalizeWindowClosePolicy(sc.WindowClosePolicy); valid {
+		return policy, nil
+	}
+	return WindowClosePolicyAuto, nil
+}
+
+// SaveWindowClosePolicy validates and persists policy into shell.json while
+// preserving any existing shell-level settings (such as dshHome).
+func SaveWindowClosePolicy(appID, policy string) error {
+	if !IsValidWindowClosePolicy(policy) {
+		return fmt.Errorf("invalid window close policy %q: must be auto, always, or quit", policy)
+	}
+	sc, ok, err := LoadShellConfig(appID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		sc = ShellConfig{SchemaVersion: ShellConfigSchemaVersion}
+	}
+	if sc.SchemaVersion <= 0 {
+		sc.SchemaVersion = ShellConfigSchemaVersion
+	}
+	sc.WindowClosePolicy = policy
+	return SaveShellConfig(appID, sc)
 }
 
 // ShellConfigSnapshot captures the raw pre-change state of shell.json so a

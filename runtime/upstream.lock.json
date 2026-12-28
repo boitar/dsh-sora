@@ -87,6 +87,11 @@
           "name": "@dsh-sora/dsh-privacy-mask",
           "path": "plugins/privacy-mask",
           "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-git-workbench",
+          "path": "plugins/git-workbench",
+          "license": "MIT"
         }
       ],
       "communityPlugins": []
@@ -135,6 +140,11 @@
         {
           "name": "@dsh-sora/dsh-privacy-mask",
           "path": "plugins/privacy-mask",
+          "license": "MIT"
+        },
+        {
+          "name": "@dsh-sora/dsh-git-workbench",
+          "path": "plugins/git-workbench",
           "license": "MIT"
         }
       ],

@@ -3,12 +3,14 @@ package webview
 import (
 	"fmt"
 	"image/color"
+	"log"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/boitar/dsh-sora/internal/config"
@@ -174,6 +176,8 @@ type RunOptions struct {
 	Config    config.AppConfig
 	StartURL  string
 	OnCleanup func()
+	// TrayController manages the system tray resident policy and runtime status.
+	TrayController *TrayController
 	// OnWindowReady receives a focus callback invoked when a second instance wakes this one.
 	OnWindowReady func(focusFn func(), win *mygo.Window)
 }
@@ -289,13 +293,34 @@ func themeSourceForColor(c color.NRGBA, ok bool) mygo.ThemeSource {
 // with graceful fallback to the default browser, binds theme color sync, and
 // executes cleanup on close/quit.
 func Run(opts RunOptions) error {
-	var cleanupOnce sync.Once
+	var (
+		cleanupOnce sync.Once
+		quitting    atomic.Bool
+		trayMu      sync.Mutex
+		tray        *mygo.Tray
+	)
+	destroyTray := func() {
+		trayMu.Lock()
+		activeTray := tray
+		tray = nil
+		trayMu.Unlock()
+		if activeTray != nil {
+			activeTray.Destroy()
+		}
+	}
 	runCleanup := func() {
 		cleanupOnce.Do(func() {
+			quitting.Store(true)
+			destroyTray()
 			if opts.OnCleanup != nil {
 				opts.OnCleanup()
 			}
 		})
+	}
+
+	trayCtrl := opts.TrayController
+	if trayCtrl == nil {
+		trayCtrl = NewTrayController(opts.Config.AppName, config.WindowClosePolicyAuto, nil)
 	}
 
 	mygo.App.SetName(opts.Config.AppName)
@@ -331,6 +356,56 @@ func Run(opts RunOptions) error {
 		}
 
 		win := mygo.NewWindow(buildWindowOptions(opts.Config, runtime.GOOS))
+
+		showWindow := func() {
+			if win.IsDestroyed() {
+				return
+			}
+			if win.IsMinimized() {
+				win.Restore()
+			}
+			win.Show()
+			win.Focus()
+		}
+
+		quitCompletely := func() {
+			quitting.Store(true)
+			runCleanup()
+			mygo.App.Quit()
+		}
+
+		// Re-show the hidden main window when the user clicks the Dock icon on macOS.
+		mygo.App.OnActivate(func(hasVisibleWindows bool) {
+			if !hasVisibleWindows && !quitting.Load() {
+				showWindow()
+			}
+		})
+
+		// Mount native system tray (macOS menu bar / Windows notification area).
+		initialSnap := trayCtrl.Snapshot()
+		if t, trayErr := mygo.NewTray(mygo.TrayOptions{
+			ID:             opts.Config.AppID + ".tray",
+			Icon:           TrayTemplateIconPNG(),
+			IconIsTemplate: true,
+			ToolTip:        FormatTrayToolTip(opts.Config.AppName, initialSnap.Status),
+			Menu:           buildNativeTrayMenu(initialSnap.Status, showWindow, quitCompletely),
+		}); trayErr != nil {
+			log.Printf("warning: initialize system tray: %v", trayErr)
+		} else {
+			trayMu.Lock()
+			tray = t
+			trayMu.Unlock()
+			trayCtrl.SetOnStateSync(func(snap TraySettingsSnapshot) {
+				trayMu.Lock()
+				activeTray := tray
+				trayMu.Unlock()
+				if activeTray == nil || quitting.Load() {
+					return
+				}
+				activeTray.SetToolTip(FormatTrayToolTip(opts.Config.AppName, snap.Status))
+				activeTray.SetMenu(buildNativeTrayMenu(snap.Status, showWindow, quitCompletely))
+			})
+		}
 
 		brandTitle := strings.TrimSpace(opts.Config.WindowTitle)
 		if brandTitle == "" {
@@ -382,21 +457,21 @@ func Run(opts RunOptions) error {
 		})
 
 		win.OnClose(func(e *mygo.CloseEvent) {
-			runCleanup()
-			mygo.App.Quit()
+			if !quitting.Load() && trayCtrl.ShouldHideOnClose() {
+				trayMu.Lock()
+				hasTray := tray != nil
+				trayMu.Unlock()
+				if hasTray {
+					e.PreventDefault()
+					win.Hide()
+					return
+				}
+			}
+			quitCompletely()
 		})
 
 		if opts.OnWindowReady != nil {
-			opts.OnWindowReady(func() {
-				if win.IsDestroyed() {
-					return
-				}
-				if win.IsMinimized() {
-					win.Restore()
-				}
-				win.Show()
-				win.Focus()
-			}, win)
+			opts.OnWindowReady(showWindow, win)
 		}
 
 		_ = win.Page().LoadURL(opts.StartURL)

@@ -103,6 +103,8 @@ type Options struct {
 	DiskFreeBytes func(path string) (uint64, error)
 	// ProbeHTTPClient allows tests to inject a custom HTTP client for gateway probing.
 	ProbeHTTPClient *http.Client
+	// TrayBridge exposes desktop system-tray settings and status over /__dsh_sora/api/tray-*.
+	TrayBridge TrayBridge
 }
 
 // Server is the loopback-only authenticating HTTP + WebSocket reverse proxy.
@@ -422,6 +424,7 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 				"pickDirectory": s.opts.PickDirectory != nil,
 				"pickFile":      s.opts.PickFile != nil,
 				"manageDshHome": s.opts.ManageDSHHome != nil,
+				"traySettings":  s.opts.TrayBridge != nil,
 			},
 			"fixedDrives": fixedDrives,
 		})
@@ -761,6 +764,14 @@ func (s *Server) handleInternalAPI(w http.ResponseWriter, r *http.Request) {
 				s.dshHomeOps[opID] = map[string]string{"opId": opID, "status": "succeeded"}
 			}
 		}()
+		return
+
+	case TraySettingsPath:
+		s.handleTraySettings(w, r)
+		return
+
+	case TrayStatusPath:
+		s.handleTrayStatus(w, r)
 		return
 
 	default:
