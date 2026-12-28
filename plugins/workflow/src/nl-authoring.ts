@@ -23,6 +23,7 @@ export interface WorkflowLlmServiceLike {
     readonly name?: string
     readonly models?: readonly (string | { readonly id: string })[]
   }[]
+  listModels?(provider: string): Promise<readonly { readonly id: string; readonly provider?: string }[]>
   stream?(
     options: Record<string, unknown>,
   ): AsyncIterable<{ readonly type?: string; readonly text?: string; readonly delta?: string }>
@@ -30,12 +31,107 @@ export interface WorkflowLlmServiceLike {
   complete?(options: Record<string, unknown>): Promise<{ readonly text?: string; readonly content?: string }>
 }
 
+export interface AgentDefaultModelLike {
+  currentSelection?(): { readonly provider?: string; readonly model?: string } | undefined
+}
+
+export interface ModelResolverContextLike {
+  readonly getAgentDefaultModel?: () => AgentDefaultModelLike | undefined
+  readonly getSessionModel?: (sessionId: string) => { readonly provider?: string; readonly model?: string } | undefined
+}
+
 export interface AiAuthorRequest {
   readonly mode: 'generate' | 'patch'
   readonly instruction: string
   readonly currentDefinition?: WorkflowDefinition
   readonly sessionId?: string
+  readonly provider?: string
+  readonly model?: string
   readonly maxRepairRounds?: number
+  readonly modelContext?: ModelResolverContextLike
+}
+
+export interface ResolvedModelRoute {
+  readonly provider: string
+  readonly model: string
+}
+
+/**
+ * Resolve a complete, valid `(provider, model)` pair strictly compatible with
+ * real DSH v0.2.2-rc.5 `LlmRuntime` (where `listProviders()` omits `.models`
+ * and models are fetched via `await llm.listModels(providerId)`):
+ *   1. Explicit `(provider, model)` in request;
+ *   2. Active session's recorded/current model selection;
+ *   3. Host `ctx.agentDefaultModel.currentSelection()`;
+ *   4. Async `ctx.llm.listModels(provider.id)` across `ctx.llm.listProviders()`;
+ *   5. Legacy `.models` fallback on provider entry (minimal test doubles).
+ */
+export async function resolveLlmModelRoute(
+  llm: WorkflowLlmServiceLike,
+  req: Pick<AiAuthorRequest, 'provider' | 'model' | 'sessionId' | 'modelContext'>,
+): Promise<ResolvedModelRoute | null> {
+  const cleanPair = (
+    p: unknown,
+    m: unknown,
+  ): ResolvedModelRoute | null => {
+    const provider = typeof p === 'string' ? p.trim() : ''
+    const model = typeof m === 'string' ? m.trim() : ''
+    return provider && model ? { provider, model } : null
+  }
+
+  // 1. Explicit request override
+  const explicit = cleanPair(req.provider, req.model)
+  if (explicit) return explicit
+
+  // 2. Active session model selection (if sessionId provided)
+  if (req.sessionId && typeof req.modelContext?.getSessionModel === 'function') {
+    try {
+      const fromSession = req.modelContext.getSessionModel(req.sessionId)
+      const pair = cleanPair(fromSession?.provider, fromSession?.model)
+      if (pair) return pair
+    } catch { /* ignore */ }
+  }
+
+  // 3. Host `ctx.agentDefaultModel.currentSelection()`
+  try {
+    const defSel = req.modelContext?.getAgentDefaultModel?.()?.currentSelection?.()
+    const pair = cleanPair(defSel?.provider, defSel?.model)
+    if (pair) return pair
+  } catch { /* ignore */ }
+
+  // 4. Real upstream `llm.listProviders()` + async `await llm.listModels(provider.id)`
+  const providers = typeof llm.listProviders === 'function' ? llm.listProviders() : []
+  if (Array.isArray(providers)) {
+    if (typeof llm.listModels === 'function') {
+      for (const p of providers) {
+        if (!p || typeof p.id !== 'string' || !p.id.trim()) continue
+        try {
+          const models = await llm.listModels(p.id)
+          if (Array.isArray(models)) {
+            const first = models.find((m) => m && typeof m.id === 'string' && m.id.trim().length > 0)
+            if (first) {
+              return { provider: p.id.trim(), model: first.id.trim() }
+            }
+          }
+        } catch {
+          // Try next registered provider
+        }
+      }
+    }
+
+    // 5. Fallback for non-standard provider descriptors embedding `.models`
+    for (const p of providers) {
+      if (!p || typeof p.id !== 'string' || !p.id.trim()) continue
+      if (Array.isArray(p.models) && p.models.length > 0) {
+        const first = p.models[0]
+        const modelId = typeof first === 'string' ? first : first?.id
+        const pair = cleanPair(p.id, modelId)
+        if (pair) return pair
+      }
+    }
+  }
+
+  return null
 }
 
 export interface AiAuthorTraceEntry {
@@ -120,22 +216,15 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
 async function callLlmOnce(
   llm: WorkflowLlmServiceLike,
   messages: readonly { readonly role: 'user' | 'assistant'; readonly content: readonly { readonly type: 'text'; readonly text: string }[] }[],
+  route: ResolvedModelRoute | null,
   sessionId?: string,
 ): Promise<string> {
-  const providers = typeof llm.listProviders === 'function' ? llm.listProviders() : []
-  const firstProvider = Array.isArray(providers) ? providers.find((p) => p && p.id) : undefined
-  const providerId = firstProvider?.id
-  const rawModels = firstProvider?.models
-  const firstModel =
-    Array.isArray(rawModels) && rawModels.length > 0
-      ? typeof rawModels[0] === 'string'
-        ? rawModels[0]
-        : rawModels[0]?.id
-      : undefined
+  if (typeof llm.stream === 'function' && (!route || !route.provider || !route.model)) {
+    throw new Error('未能解析到有效的模型路由（provider/model），请先在设置中配置默认模型后再使用 AI 编排。')
+  }
 
   const reqOpts: Record<string, unknown> = {
-    ...(providerId ? { provider: providerId } : {}),
-    ...(firstModel ? { model: firstModel } : {}),
+    ...(route ? { provider: route.provider, model: route.model } : {}),
     ...(sessionId ? { sessionId } : {}),
     purpose: 'workflow-ai-author',
     system: SYSTEM_PROMPT,
@@ -245,6 +334,8 @@ export async function authorWorkflowWithLlm(
     { role: 'user', content: [{ type: 'text', text: buildInitialUserPrompt(req) }] },
   ]
 
+  const resolvedRoute = await resolveLlmModelRoute(llm, req)
+
   const trace: AiAuthorTraceEntry[] = []
   let lastIssues: readonly WorkflowValidationIssue[] = []
   let lastError: string | undefined
@@ -252,7 +343,7 @@ export async function authorWorkflowWithLlm(
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let rawText = ''
     try {
-      rawText = await callLlmOnce(llm, messages, req.sessionId)
+      rawText = await callLlmOnce(llm, messages, resolvedRoute, req.sessionId)
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       trace.push({ attempt, ok: false, issues: [], error: msg })

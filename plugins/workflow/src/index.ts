@@ -28,7 +28,7 @@ import {
   WorkflowCsrfStore,
   type ConnectionServiceLike,
 } from './http.ts'
-import type { WorkflowLlmServiceLike } from './nl-authoring.ts'
+import type { AgentDefaultModelLike, WorkflowLlmServiceLike } from './nl-authoring.ts'
 import { WorkflowStore } from './store.ts'
 import {
   registerWorkflowSystemPrompt,
@@ -70,9 +70,11 @@ export interface HostSessionLike {
   readonly id?: string
   readonly cwd?: string
   readonly header?: { readonly cwd?: string }
+  requestHeader?(): { readonly config?: { readonly provider?: string; readonly model?: string } } | undefined
 }
 
 export interface HostSessionsServiceLike {
+  get?(id: string): HostSessionLike | undefined
   list?(): readonly HostSessionLike[]
   values?(): Iterable<HostSessionLike>
 }
@@ -266,6 +268,19 @@ export function apply(ctx: WorkflowHostContext, config: WorkflowPluginConfig = {
       csrf,
       getConnection: () => resolveService('connection', wsCtx, ctx) as ConnectionServiceLike | undefined,
       getLlm: () => resolveService('llm', wsCtx, ctx) as WorkflowLlmServiceLike | undefined,
+      getAgentDefaultModel: () =>
+        resolveService('agentDefaultModel', wsCtx, ctx) as AgentDefaultModelLike | undefined,
+      getSessionModel: (sid: string) => {
+        const agentsSvc = resolveService('agents', wsCtx, ctx) as
+          | { get?(id: string): { model?: { current?(): { provider?: string; model?: string } | undefined } } | undefined }
+          | undefined
+        const fromAgent = agentsSvc?.get?.(sid)?.model?.current?.()
+        if (fromAgent?.provider && fromAgent?.model) return fromAgent
+        const sessionsSvc = resolveService('sessions', wsCtx, ctx) as HostSessionsServiceLike | undefined
+        const fromHeader = sessionsSvc?.get?.(sid)?.requestHeader?.()?.config
+        if (fromHeader?.provider && fromHeader?.model) return fromHeader
+        return undefined
+      },
       getTrustedRoots: () => collectTrustedRoots(wsCtx),
       protocol,
       maxBodyBytes: config.maxBodyBytes,

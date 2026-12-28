@@ -8,9 +8,13 @@ import {
   API_PREFIX_PATH,
   authorWorkflowWithLlm,
   BUILTIN_WORKFLOW_TEMPLATES,
+  buildWorkflowSuggestionRecord,
   createWorkflowHttpHandler,
   createWorkflowToolDefinitions,
+  extractAssistantTextFromSession,
   registerWorkflowSystemPrompt,
+  resolveLlmModelRoute,
+  resolveWorkflowStepPolicy,
   WORKFLOW_CSRF_HEADER,
   WORKFLOW_CUSTOM_HEADER,
   WorkflowCsrfStore,
@@ -88,18 +92,39 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
           const idlePromise = new Promise((r) => {
             idleResolve = r
           })
-          const events = []
+          const log = []
+          const listeners = new Set()
+          const session = {
+            id: opts.sessionId,
+            get seq() {
+              return log.length
+            },
+            append(type, data) {
+              const ev = { seq: log.length, type, data }
+              log.push(ev)
+              for (const fn of listeners) fn(session, ev)
+              return ev
+            },
+            ownEvents: () => [...log],
+            snapshotEvents: () => [...log],
+            eventAt: (i) => log[i],
+          }
+          const agentCtx = {
+            on(event, fn) {
+              if (event === 'session/event') listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          }
           const agent = {
             id: opts.sessionId,
-            session: { events },
+            session,
+            ctx: agentCtx,
             followup(msg) {
               setTimeout(() => {
-                events.push({
-                  type: 'assistant/message',
-                  data: {
-                    message: {
-                      content: [{ type: 'text', text: `Completed ${opts.sessionId}: ${msg.content[0].text.slice(0, 24)}` }],
-                    },
+                session.append('assistant/message', {
+                  message: {
+                    role: 'assistant',
+                    content: [{ type: 'text', text: `Completed ${opts.sessionId}: ${msg.content[0].text.slice(0, 24)}` }],
                   },
                 })
                 currentRunning -= 1
@@ -107,6 +132,9 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
               }, 25)
             },
             whenIdle: () => idlePromise,
+          }
+          if (typeof opts.setup === 'function') {
+            await opts.setup(agentCtx, agent)
           }
           return {
             agent,
@@ -533,6 +561,604 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
         await engine.waitForIdle(r.json.run.id)
       }
 
+      await engine.dispose()
+      csrf.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Blocking #1] maps node.mode onto real upstream sandbox/mode & approval/policy in setup() and blocks read-only writes at runtime', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-sandbox-'))
+    try {
+      const store = new WorkflowStore({ memoryOnly: true })
+      const observedPolicies = []
+      const observedToolRestrictions = []
+      const writeAttemptResults = []
+
+      // Simulate permissive Host default (`danger-full-access`) to prove workflow overrides it downward
+      const hostDefaultSandboxMode = 'danger-full-access'
+      const mockAgents = {
+        async create(opts) {
+          const log = []
+          const listeners = new Set()
+          let deniedTools = new Set()
+          // Simulate upstream `session/created` seeding host default preset BEFORE `setup()` runs
+          const session = {
+            id: opts.sessionId,
+            get seq() {
+              return log.length
+            },
+            append(type, data) {
+              const ev = { seq: log.length, type, data }
+              log.push(ev)
+              for (const fn of listeners) fn(session, ev)
+              return ev
+            },
+            ownEvents: () => [...log],
+            snapshotEvents: () => [...log],
+            eventAt: (i) => log[i],
+          }
+          session.append('sandbox/mode', { mode: hostDefaultSandboxMode })
+          session.append('approval/policy', { policy: 'ask' })
+
+          const resolveEffectiveSandboxMode = () => {
+            let cur = hostDefaultSandboxMode
+            for (const ev of log) {
+              if (ev.type === 'sandbox/mode') cur = ev.data.mode
+            }
+            return cur
+          }
+          const resolveEffectiveApprovalPolicy = () => {
+            let cur = 'ask'
+            for (const ev of log) {
+              if (ev.type === 'approval/policy') cur = ev.data.policy
+            }
+            return cur
+          }
+
+          const agentCtx = {
+            on(event, fn) {
+              if (event === 'session/event') listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+            tools: {
+              definitions: () => [{ name: 'read' }, { name: 'write' }, { name: 'edit' }, { name: 'apply_patch' }],
+              restrict(filter) {
+                for (const name of filter.deny ?? []) deniedTools.add(name)
+                observedToolRestrictions.push({ sessionId: opts.sessionId, deny: [...deniedTools] })
+                return () => {}
+              },
+            },
+          }
+
+          let idleResolve
+          const idlePromise = new Promise((r) => {
+            idleResolve = r
+          })
+          const agent = {
+            id: opts.sessionId,
+            session,
+            ctx: agentCtx,
+            followup() {
+              const effectiveMode = resolveEffectiveSandboxMode()
+              const effectiveApproval = resolveEffectiveApprovalPolicy()
+              observedPolicies.push({
+                sessionId: opts.sessionId,
+                sandboxMode: effectiveMode,
+                approvalPolicy: effectiveApproval,
+              })
+              // Simulate runtime file-write attempt inside this step
+              const writeBlocked = effectiveMode === 'read-only' || deniedTools.has('write')
+              writeAttemptResults.push({
+                sessionId: opts.sessionId,
+                effectiveMode,
+                writeBlocked,
+              })
+              session.append('assistant/message', {
+                message: { role: 'assistant', content: [{ type: 'text', text: `mode=${effectiveMode}` }] },
+              })
+              idleResolve()
+            },
+            whenIdle: () => idlePromise,
+          }
+
+          assert.equal(typeof opts.setup, 'function', 'agents.create MUST supply setup(agentCtx, agent)')
+          await opts.setup(agentCtx, agent)
+          return { agent, dispose: async () => {} }
+        },
+      }
+
+      const def = {
+        format: 2,
+        id: 'wf-policy-check',
+        name: 'Sandbox Policy Test',
+        limits: { parallel: 1, sendBack: 1, maxRounds: 4 },
+        nodes: [
+          { id: 'ro_step', label: 'ReadOnly', kind: 'agent', mode: 'read-only' },
+          { id: 'ww_step', label: 'WorkspaceWrite', kind: 'agent', mode: 'workspace-write' },
+          { id: 'ap_step', label: 'ApprovalStep', kind: 'agent', mode: 'approval' },
+        ],
+        edges: [
+          { from: 'ro_step', to: 'ww_step', kind: 'forward' },
+          { from: 'ww_step', to: 'ap_step', kind: 'forward' },
+        ],
+      }
+
+      const engine = new WorkflowEngine({ store, getAgents: () => mockAgents })
+      const run = await engine.startRun({ definition: def, task: 'Verify sandbox policies', cwd: tmpDir })
+      const done = await engine.waitForIdle(run.id)
+      assert.equal(done.status, 'completed')
+
+      // Verify exact upstream sandbox/mode & approval/policy mapping (never danger-full-access!)
+      assert.equal(observedPolicies.length, 3)
+      assert.deepEqual(
+        observedPolicies.map(({ sandboxMode, approvalPolicy }) => ({ sandboxMode, approvalPolicy })),
+        [
+          { sandboxMode: 'read-only', approvalPolicy: 'never' },
+          { sandboxMode: 'workspace-write', approvalPolicy: 'ask' },
+          { sandboxMode: 'read-only', approvalPolicy: 'ask' },
+        ],
+      )
+      assert.equal(
+        observedPolicies.some((p) => p.sandboxMode === 'danger-full-access'),
+        false,
+        'workflow MUST NEVER pass danger-full-access',
+      )
+
+      // Runtime write denial on read-only step
+      assert.equal(writeAttemptResults[0].writeBlocked, true, 'read-only step MUST block writes at runtime')
+      assert.equal(writeAttemptResults[1].writeBlocked, false, 'workspace-write step may write inside confined workspace')
+      assert.equal(writeAttemptResults[2].writeBlocked, true, 'approval step defaults to read-only confinement')
+      assert.equal(observedToolRestrictions.length, 1)
+      assert.deepEqual(observedToolRestrictions[0].deny.sort(), ['apply_patch', 'edit', 'write'])
+      assert.deepEqual(resolveWorkflowStepPolicy('read-only'), {
+        sandboxMode: 'read-only',
+        approvalPolicy: 'never',
+        denyWriteTools: true,
+      })
+
+      await engine.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Blocking #2] extracts handoff summary and triggers [SEND_BACK] using real upstream Session API (NO .events / .getEvents)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-real-session-'))
+    try {
+      const store = new WorkflowStore({ memoryOnly: true })
+      const seenReviewPrompts = []
+      const seenCodePrompts = []
+      let reviewRound = 0
+
+      // Strictly real upstream Session shape: NO `.events` property and NO `.getEvents()` method!
+      const mockAgents = {
+        async create(opts) {
+          const privateLog = []
+          const listeners = new Set()
+          const realSession = {
+            id: opts.sessionId,
+            get seq() {
+              return privateLog.length
+            },
+            append(type, data) {
+              const ev = Object.freeze({ seq: privateLog.length, type, data })
+              privateLog.push(ev)
+              for (const fn of listeners) fn(realSession, ev)
+              return ev
+            },
+            ownEvents: () => Object.freeze([...privateLog]),
+            snapshotEvents: (from = 0, to = privateLog.length) => Object.freeze(privateLog.slice(from, to)),
+            eventAt: (i) => privateLog[i],
+            deriveMessages: () =>
+              privateLog
+                .filter((e) => e.type === 'assistant/message')
+                .map((e) => e.data.message),
+          }
+          assert.equal('events' in realSession, false, 'real upstream Session MUST NOT expose .events')
+          assert.equal('getEvents' in realSession, false, 'real upstream Session MUST NOT expose .getEvents()')
+
+          const agentCtx = {
+            on(event, fn) {
+              if (event === 'session/event') listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+          }
+
+          let idleResolve
+          const idlePromise = new Promise((r) => {
+            idleResolve = r
+          })
+          const agent = {
+            id: opts.sessionId,
+            session: realSession,
+            ctx: agentCtx,
+            followup(msg) {
+              const promptText = msg.content[0].text
+              if (opts.sessionId.includes('_code_')) {
+                seenCodePrompts.push(promptText)
+                realSession.append('assistant/message', {
+                  message: { role: 'assistant', content: [{ type: 'text', text: `CODE_HANDOFF_${seenCodePrompts.length}` }] },
+                })
+              } else {
+                seenReviewPrompts.push(promptText)
+                reviewRound += 1
+                const text =
+                  reviewRound === 1
+                    ? '[SEND_BACK: code] 缺少空指针校验，请补齐单测'
+                    : '审查通过：边界校验与单测齐全'
+                realSession.append('assistant/message', {
+                  message: { role: 'assistant', content: [{ type: 'text', text }] },
+                })
+              }
+              idleResolve()
+            },
+            whenIdle: () => idlePromise,
+          }
+          await opts.setup(agentCtx, agent)
+          return { agent, dispose: async () => {} }
+        },
+      }
+
+      const def = {
+        format: 2,
+        id: 'wf-handoff-check',
+        name: 'Real Session Handoff',
+        limits: { parallel: 2, sendBack: 2, maxRounds: 6 },
+        nodes: [
+          {
+            id: 'code',
+            label: '编码',
+            kind: 'agent',
+            mode: 'workspace-write',
+            prompt: 'Task={{task}} Feedback={{feedback}}',
+          },
+          {
+            id: 'review',
+            label: '审查',
+            kind: 'agent',
+            mode: 'read-only',
+            prompt: 'Inspect upstream: {{code.summary}}',
+          },
+        ],
+        edges: [
+          { from: 'code', to: 'review', kind: 'forward' },
+          { from: 'review', to: 'code', kind: 'send-back', limit: 2 },
+        ],
+      }
+
+      const engine = new WorkflowEngine({ store, getAgents: () => mockAgents })
+      const run = await engine.startRun({ definition: def, task: 'Implement parser', cwd: tmpDir })
+      const done = await engine.waitForIdle(run.id)
+
+      assert.equal(done.status, 'completed')
+      assert.equal(reviewRound, 2, '[SEND_BACK: code] MUST trigger round 2 re-execution')
+      assert.equal(done.edgeUsage['review->code:send-back'], 1)
+      assert.ok(seenReviewPrompts[0].includes('CODE_HANDOFF_1'), 'downstream review MUST receive non-empty {{code.summary}}')
+      assert.ok(seenCodePrompts[1].includes('缺少空指针校验'), 'round 2 code MUST receive send-back {{feedback}}')
+      assert.ok(seenReviewPrompts[1].includes('CODE_HANDOFF_2'), 'round 2 review MUST receive updated {{code.summary}}')
+
+      // Also verify fallback extraction via snapshotEvents() and deriveMessages() without live observer
+      const snapshotOnlyAgent = {
+        id: 'a-snap',
+        session: {
+          snapshotEvents: () => [
+            { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'FROM_SNAPSHOT' }] } } },
+          ],
+        },
+      }
+      assert.equal(extractAssistantTextFromSession(snapshotOnlyAgent), 'FROM_SNAPSHOT')
+
+      const deriveOnlyAgent = {
+        id: 'a-derive',
+        session: {
+          deriveMessages: () => [{ role: 'assistant', content: [{ type: 'text', text: 'FROM_DERIVE' }] }],
+        },
+      }
+      assert.equal(extractAssistantTextFromSession(deriveOnlyAgent), 'FROM_DERIVE')
+
+      await engine.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Important #3] resolves valid (provider, model) when real llm.listProviders() omits .models', async () => {
+    const streamCalls = []
+    let attempt = 0
+    // Real upstream LlmRuntime shape: listProviders() has NO `.models`, listModels(provider) is async,
+    // and stream(opts) throws if provider or model is missing!
+    const realShapeLlm = {
+      listProviders: () => [{ id: 'local-openai', name: 'Local OpenAI' }],
+      async listModels(providerId) {
+        assert.equal(providerId, 'local-openai')
+        return [{ id: 'qwen-35b-instruct', provider: 'local-openai', name: 'Qwen 35B' }]
+      },
+      async *stream(opts) {
+        assert.ok(opts.provider && typeof opts.provider === 'string', 'llm.stream MUST receive non-empty provider')
+        assert.ok(opts.model && typeof opts.model === 'string', 'llm.stream MUST receive non-empty model')
+        streamCalls.push({ provider: opts.provider, model: opts.model })
+        attempt += 1
+        if (attempt === 1) {
+          // Missing limit -> triggers self-heal
+          yield {
+            text: JSON.stringify({
+              summary: '初稿',
+              workflow: {
+                format: 2,
+                id: 'wf-stream-heal',
+                name: 'Stream Self Heal',
+                limits: { parallel: 2, sendBack: 2, maxRounds: 8 },
+                nodes: [
+                  { id: 'a', label: 'A', kind: 'agent', mode: 'read-only' },
+                  { id: 'b', label: 'B', kind: 'agent', mode: 'read-only' },
+                ],
+                edges: [
+                  { from: 'a', to: 'b', kind: 'forward' },
+                  { from: 'b', to: 'a', kind: 'send-back' },
+                ],
+              },
+            }),
+          }
+          return
+        }
+        yield {
+          delta: JSON.stringify({
+            summary: '修复后通过',
+            workflow: {
+              format: 2,
+              id: 'wf-stream-heal',
+              name: 'Stream Self Heal',
+              limits: { parallel: 2, sendBack: 2, maxRounds: 8 },
+              nodes: [
+                { id: 'a', label: 'A', kind: 'agent', mode: 'read-only' },
+                { id: 'b', label: 'B', kind: 'agent', mode: 'read-only' },
+              ],
+              edges: [
+                { from: 'a', to: 'b', kind: 'forward' },
+                { from: 'b', to: 'a', kind: 'send-back', limit: 2 },
+              ],
+            },
+          }),
+        }
+      },
+    }
+
+    // Case 1: Catalog fallback via async llm.listModels(provider.id)
+    const authored = await authorWorkflowWithLlm(realShapeLlm, {
+      mode: 'generate',
+      instruction: '生成双节点带打回工作流',
+    })
+    assert.equal(authored.ok, true)
+    assert.equal(authored.healed, true)
+    assert.equal(authored.attempts, 2)
+    assert.deepEqual(streamCalls, [
+      { provider: 'local-openai', model: 'qwen-35b-instruct' },
+      { provider: 'local-openai', model: 'qwen-35b-instruct' },
+    ])
+
+    // Case 2: Priority order: active session model > agentDefaultModel > llm.listModels()
+    const fromDefault = await resolveLlmModelRoute(realShapeLlm, {
+      modelContext: {
+        getAgentDefaultModel: () => ({ currentSelection: () => ({ provider: 'default-p', model: 'default-m' }) }),
+      },
+    })
+    assert.deepEqual(fromDefault, { provider: 'default-p', model: 'default-m' })
+
+    const fromSession = await resolveLlmModelRoute(realShapeLlm, {
+      sessionId: 'sess-active',
+      modelContext: {
+        getSessionModel: () => ({ provider: 'sess-p', model: 'sess-m' }),
+        getAgentDefaultModel: () => ({ currentSelection: () => ({ provider: 'default-p', model: 'default-m' }) }),
+      },
+    })
+    assert.deepEqual(fromSession, { provider: 'sess-p', model: 'sess-m' })
+  })
+
+  it('[Important #4] enforces upstream topology, edge.limit, limits.maxRounds, and circuit-breaker block on approval send-back', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-ap-sendback-'))
+    try {
+      const store = new WorkflowStore({ memoryOnly: true })
+      const engine = new WorkflowEngine({
+        store,
+        customStepExecutor: async ({ node }) => `DONE:${node.id}`,
+      })
+
+      // Graph: start -> gate1 (send-back -> start, limit: 1) -> after_gate, plus sibling branch start -> side_branch
+      const def = {
+        format: 2,
+        id: 'wf-gate-bounds',
+        name: 'Gate SendBack Bounds',
+        limits: { parallel: 2, sendBack: 2, maxRounds: 2 },
+        nodes: [
+          { id: 'start', label: 'Start', kind: 'agent', mode: 'read-only' },
+          { id: 'gate1', label: 'Gate 1', kind: 'gate', mode: 'gate' },
+          { id: 'after_gate', label: 'After', kind: 'agent', mode: 'read-only' },
+          { id: 'side_branch', label: 'Side', kind: 'agent', mode: 'read-only' },
+        ],
+        edges: [
+          { from: 'start', to: 'gate1', kind: 'forward' },
+          { from: 'gate1', to: 'after_gate', kind: 'forward' },
+          { from: 'start', to: 'side_branch', kind: 'forward' },
+          { from: 'gate1', to: 'start', kind: 'send-back', limit: 1 },
+        ],
+      }
+
+      const run = await engine.startRun({ definition: def, task: 'Test gate bounds', cwd: tmpDir })
+      let state = await engine.waitForIdle(run.id)
+      let ap = state.approvals.find((a) => a.status === 'pending' && a.stepId === 'gate1')
+      assert.ok(ap)
+
+      // 1. Downstream target MUST be rejected
+      await assert.rejects(
+        () => engine.resolveApproval(run.id, ap.id, { decision: 'send_back', targetStepId: 'after_gate' }),
+        (err) => err?.code === 'INVALID_SEND_BACK_TARGET',
+      )
+
+      // 2. Unrelated sibling branch MUST be rejected
+      await assert.rejects(
+        () => engine.resolveApproval(run.id, ap.id, { decision: 'send_back', targetStepId: 'side_branch' }),
+        (err) => err?.code === 'INVALID_SEND_BACK_TARGET',
+      )
+
+      // 3. Self target MUST be rejected
+      await assert.rejects(
+        () => engine.resolveApproval(run.id, ap.id, { decision: 'send_back', targetStepId: 'gate1' }),
+        (err) => err?.code === 'INVALID_SEND_BACK_TARGET',
+      )
+
+      // 4. First valid send-back to upstream `start` succeeds (1/1)
+      await engine.resolveApproval(run.id, ap.id, { decision: 'send_back', targetStepId: 'start', feedback: '补充细节' })
+      state = await engine.waitForIdle(run.id)
+      assert.equal(state.edgeUsage['gate1->start:send-back'], 1)
+      assert.equal(state.roundCount, 1)
+
+      // 5. Second send-back at gate1 MUST be rejected because edge limit (1) is exhausted!
+      ap = state.approvals.find((a) => a.status === 'pending' && a.stepId === 'gate1')
+      assert.ok(ap)
+      await assert.rejects(
+        () => engine.resolveApproval(run.id, ap.id, { decision: 'send_back', targetStepId: 'start' }),
+        (err) => err?.code === 'SEND_BACK_LIMIT_EXCEEDED' && err?.status === 409,
+      )
+
+      // 6. Global maxRounds limit check on a gate with higher edge limit (limit: 3, maxRounds: 1)
+      const defMaxRounds = {
+        format: 2,
+        id: 'wf-max-rounds',
+        name: 'Max Rounds Gate',
+        limits: { parallel: 2, sendBack: 3, maxRounds: 1 },
+        nodes: [
+          { id: 'prep', label: 'Prep', kind: 'agent', mode: 'read-only' },
+          { id: 'review_gate', label: 'Gate', kind: 'gate', mode: 'gate' },
+        ],
+        edges: [
+          { from: 'prep', to: 'review_gate', kind: 'forward' },
+          { from: 'review_gate', to: 'prep', kind: 'send-back', limit: 3 },
+        ],
+      }
+      const run2 = await engine.startRun({ definition: defMaxRounds, task: 'Max rounds check', cwd: tmpDir })
+      let state2 = await engine.waitForIdle(run2.id)
+      const ap2a = state2.approvals.find((a) => a.status === 'pending')
+      await engine.resolveApproval(run2.id, ap2a.id, { decision: 'send_back', targetStepId: 'prep' })
+      state2 = await engine.waitForIdle(run2.id)
+      const ap2b = state2.approvals.find((a) => a.status === 'pending')
+      await assert.rejects(
+        () => engine.resolveApproval(run2.id, ap2b.id, { decision: 'send_back', targetStepId: 'prep' }),
+        (err) => err?.code === 'MAX_ROUNDS_EXCEEDED' && err?.status === 409,
+      )
+
+      await engine.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Important #5] prevents concurrent duplicate runs on POST /suggestions/start (1x 200 + 1x 409) and rolls back on failure', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-toctou-'))
+    const trustedDir = join(tmpDir, 'trusted-ws')
+    const outsideDir = join(tmpDir, 'outside-ws')
+    mkdirSync(trustedDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+
+    try {
+      const store = new WorkflowStore({ memoryOnly: true })
+      const engine = new WorkflowEngine({
+        store,
+        customStepExecutor: async () => 'ok',
+      })
+      // Introduce an async yield before `startRun` finishes to widen the TOCTOU window
+      const origStartRun = engine.startRun.bind(engine)
+      let startRunInvocations = 0
+      engine.startRun = async (input) => {
+        startRunInvocations += 1
+        await new Promise((r) => setTimeout(r, 30))
+        return origStartRun(input)
+      }
+
+      const sug = buildWorkflowSuggestionRecord({
+        sessionId: 'sess-race',
+        title: 'Race Suggestion',
+        rationale: 'Test atomic claim',
+        task: 'Run once only',
+        definition: BUILTIN_WORKFLOW_TEMPLATES[3],
+      })
+      store.saveSuggestion(sug)
+
+      const csrf = new WorkflowCsrfStore()
+      const ownerPeer = { id: 'owner-race', principal: { kind: 'owner' } }
+      const handler = createWorkflowHttpHandler({
+        store,
+        engine,
+        csrf,
+        getTrustedRoots: () => [trustedDir],
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+      })
+
+      // Fetch CSRF token
+      const csrfPair = createMockReqRes({
+        method: 'GET',
+        url: `${API_PREFIX_PATH}/csrf`,
+        headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+      })
+      await handler(csrfPair.req, csrfPair.res)
+      const token = csrfPair.result().json.csrfToken
+
+      // 1. Failing start with untrusted cwd MUST roll suggestion back to 'pending'
+      const badReq = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id, cwd: outsideDir },
+      })
+      const badP = handler(badReq.req, badReq.res)
+      badReq.pushBody()
+      await badP
+      assert.equal(badReq.result().status, 403)
+      assert.equal(store.getSuggestion(sug.id).status, 'pending', 'failed start MUST roll back status to pending')
+
+      // 2. Concurrent double POST /suggestions/start -> strictly 1x 200 + 1x 409, and strictly 1 run!
+      const req1 = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id, cwd: trustedDir },
+      })
+      const req2 = createMockReqRes({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sug.id, cwd: trustedDir },
+      })
+
+      const p1 = handler(req1.req, req1.res)
+      const p2 = handler(req2.req, req2.res)
+      req1.pushBody()
+      req2.pushBody()
+      await Promise.all([p1, p2])
+
+      const statuses = [req1.result().status, req2.result().status].sort((a, b) => a - b)
+      assert.deepEqual(statuses, [200, 409], 'concurrent double-start MUST return strictly one 200 and one 409')
+      assert.equal(startRunInvocations, 1, 'engine.startRun MUST execute strictly once')
+      assert.equal(store.listRuns().length, 1, 'strictly one WorkflowRun MUST be created')
+      assert.equal(store.getSuggestion(sug.id).status, 'started')
+
+      for (const r of store.listRuns()) await engine.waitForIdle(r.id)
       await engine.dispose()
       csrf.dispose()
     } finally {

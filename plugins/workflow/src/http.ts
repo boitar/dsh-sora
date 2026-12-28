@@ -23,7 +23,12 @@ import { existsSync, realpathSync, statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute, relative, resolve } from 'node:path'
 import type { WorkflowEngine } from './engine.ts'
-import { authorWorkflowWithLlm, type WorkflowLlmServiceLike } from './nl-authoring.ts'
+import {
+  authorWorkflowWithLlm,
+  type AgentDefaultModelLike,
+  type ModelResolverContextLike,
+  type WorkflowLlmServiceLike,
+} from './nl-authoring.ts'
 import {
   WORKFLOW_DSL_FORMAT,
   WorkflowError,
@@ -63,6 +68,8 @@ export interface WorkflowHttpOptions {
   readonly csrf: WorkflowCsrfStore
   readonly getConnection: () => ConnectionServiceLike | undefined
   readonly getLlm?: () => WorkflowLlmServiceLike | undefined
+  readonly getAgentDefaultModel?: () => AgentDefaultModelLike | undefined
+  readonly getSessionModel?: ModelResolverContextLike['getSessionModel']
   readonly getTrustedRoots?: () => readonly string[]
   readonly protocol?: 'http:' | 'https:'
   readonly maxBodyBytes?: number
@@ -370,6 +377,7 @@ export function createWorkflowHttpHandler(
   const expectedProtocol = options.protocol ?? 'http:'
   const maxBodyBytes = options.maxBodyBytes ?? MAX_JSON_BODY_BYTES
   const bodyTimeoutMs = options.bodyTimeoutMs ?? DEFAULT_BODY_TIMEOUT_MS
+  const startingSuggestions = new Set<string>()
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const method = (req.method ?? 'GET').toUpperCase()
@@ -591,6 +599,12 @@ export function createWorkflowHttpHandler(
               instruction,
               currentDefinition,
               sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
+              provider: typeof body.provider === 'string' ? body.provider : undefined,
+              model: typeof body.model === 'string' ? body.model : undefined,
+              modelContext: {
+                getAgentDefaultModel: options.getAgentDefaultModel,
+                getSessionModel: options.getSessionModel,
+              },
             })
             sendJson(res, result.ok ? 200 : 422, result, csrfHeaders)
             return
@@ -690,30 +704,52 @@ export function createWorkflowHttpHandler(
             const suggestionId = typeof body.suggestionId === 'string' ? body.suggestionId.trim() : ''
             const sug = options.store.getSuggestion(suggestionId)
             if (!sug) throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
-            if (sug.status !== 'pending') {
-              throw new WorkflowError('SUGGESTION_NOT_PENDING', '该建议卡已处理或已失效。', 409)
+            if (startingSuggestions.has(suggestionId) || sug.status !== 'pending') {
+              throw new WorkflowError('SUGGESTION_NOT_PENDING', '该建议卡正在启动或已处理。', 409)
             }
-            const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
-            const trustedCwd = assertTrustedWorkflowCwd(rawCwd, getRoots())
-            const run = await options.engine.startRun({
-              definition: sug.definition,
-              task: typeof body.task === 'string' && body.task.trim() ? body.task.trim() : sug.task,
-              cwd: trustedCwd,
-              sourceSessionId: sug.sessionId,
-            })
-            const updatedSug = options.store.saveSuggestion({
+            // Synchronous atomic claim BEFORE any await to prevent concurrent duplicate launches (TOCTOU)
+            startingSuggestions.add(suggestionId)
+            options.store.saveSuggestion({
               ...sug,
-              status: 'started',
-              runId: run.id,
+              status: 'starting',
               updatedAt: new Date().toISOString(),
             })
-            sendJson(
-              res,
-              200,
-              { ok: true, suggestion: updatedSug, run, trayMetrics: options.engine.getTrayMetrics() },
-              csrfHeaders,
-            )
-            return
+            try {
+              const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
+              const trustedCwd = assertTrustedWorkflowCwd(rawCwd, getRoots())
+              const run = await options.engine.startRun({
+                definition: sug.definition,
+                task: typeof body.task === 'string' && body.task.trim() ? body.task.trim() : sug.task,
+                cwd: trustedCwd,
+                sourceSessionId: sug.sessionId,
+              })
+              const updatedSug = options.store.saveSuggestion({
+                ...sug,
+                status: 'started',
+                runId: run.id,
+                updatedAt: new Date().toISOString(),
+              })
+              sendJson(
+                res,
+                200,
+                { ok: true, suggestion: updatedSug, run, trayMetrics: options.engine.getTrayMetrics() },
+                csrfHeaders,
+              )
+              return
+            } catch (err) {
+              // Rollback status to pending on failure so user can retry after fixing e.g. cwd
+              const latest = options.store.getSuggestion(suggestionId)
+              if (latest && latest.status === 'starting') {
+                options.store.saveSuggestion({
+                  ...latest,
+                  status: 'pending',
+                  updatedAt: new Date().toISOString(),
+                })
+              }
+              throw err
+            } finally {
+              startingSuggestions.delete(suggestionId)
+            }
           }
           case '/suggestions/save': {
             const suggestionId = typeof body.suggestionId === 'string' ? body.suggestionId.trim() : ''

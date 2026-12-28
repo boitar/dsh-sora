@@ -47,24 +47,97 @@ import {
   type WorkflowTrayMetrics,
 } from './schema.ts'
 import type { WorkflowStore } from './store.ts'
-import { computeForwardDownstreamClosure, validateWorkflowDefinition } from './validator.ts'
+import { computeForwardAncestors, computeForwardDownstreamClosure, validateWorkflowDefinition } from './validator.ts'
+
+export type UpstreamSandboxMode = 'read-only' | 'workspace-write'
+export type UpstreamApprovalPolicy = 'ask' | 'never'
+
+export interface WorkflowStepRuntimePolicy {
+  readonly sandboxMode: UpstreamSandboxMode
+  readonly approvalPolicy: UpstreamApprovalPolicy
+  readonly denyWriteTools: boolean
+}
+
+const READ_ONLY_DENIED_WRITE_TOOLS = new Set([
+  'write',
+  'write_file',
+  'edit',
+  'edit_file',
+  'apply_patch',
+  'str_replace_editor',
+  'delete_file',
+  'rm',
+])
+
+/**
+ * Deterministically map a workflow node's `mode` onto real upstream DSH
+ * `sandbox/mode` + `approval/policy` events. Strictly non-escalating: NEVER
+ * emits `danger-full-access`.
+ */
+export function resolveWorkflowStepPolicy(nodeMode: WorkflowNode['mode']): WorkflowStepRuntimePolicy {
+  switch (nodeMode) {
+    case 'workspace-write':
+      return {
+        sandboxMode: 'workspace-write',
+        approvalPolicy: 'ask',
+        denyWriteTools: false,
+      }
+    case 'approval':
+      return {
+        sandboxMode: 'read-only',
+        approvalPolicy: 'ask',
+        denyWriteTools: false,
+      }
+    case 'read-only':
+    case 'gate':
+    default:
+      return {
+        sandboxMode: 'read-only',
+        approvalPolicy: 'never',
+        denyWriteTools: true,
+      }
+  }
+}
 
 export interface AgentSessionEventLike {
   readonly type: string
   readonly data?: {
     readonly message?: {
+      readonly role?: string
       readonly content?: readonly { readonly type?: string; readonly text?: string }[]
     }
     readonly stream?: readonly { readonly type?: string; readonly text?: string; readonly delta?: string }[]
   }
 }
 
+export interface DerivedMessageLike {
+  readonly role?: string
+  readonly content?: string | readonly { readonly type?: string; readonly text?: string }[]
+}
+
+export interface AgentSessionLike {
+  readonly id?: string
+  readonly seq?: number
+  append?(type: string, data: Record<string, unknown>): unknown
+  ownEvents?(): readonly AgentSessionEventLike[]
+  snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly AgentSessionEventLike[]
+  eventAt?(seq: number): AgentSessionEventLike | undefined
+  deriveMessages?(): readonly DerivedMessageLike[]
+}
+
+export interface AgentScopedContextLike {
+  readonly on?: (event: string, listener: (...args: unknown[]) => unknown) => (() => void) | void
+  readonly tools?: {
+    definitions?(): readonly { readonly name?: string }[]
+    restrict?(filter: { readonly allow?: readonly string[]; readonly deny?: readonly string[] }): () => void
+  }
+  readonly get?: (serviceName: string) => unknown
+}
+
 export interface LiveAgentLike {
   readonly id: string
-  readonly session?: {
-    readonly events?: readonly AgentSessionEventLike[]
-    getEvents?(): readonly AgentSessionEventLike[]
-  }
+  readonly session?: AgentSessionLike
+  readonly ctx?: AgentScopedContextLike
   followup?(message: {
     readonly id: string
     readonly role: 'user'
@@ -91,8 +164,10 @@ export interface AgentRegistryLike {
       readonly origin?: undefined
     }
     readonly agentOptions?: {
+      readonly provider?: string
       readonly model?: string
     }
+    readonly setup?: (agentCtx: AgentScopedContextLike, agent: LiveAgentLike) => void | Promise<void>
   }): Promise<AgentHandleLike>
 }
 
@@ -152,39 +227,136 @@ interface PendingToolApprovalResolver {
 
 const SEND_BACK_MARKER_RE = /\[SEND_BACK:\s*([a-zA-Z][a-zA-Z0-9_-]{0,47})\s*\]([^\n]*)/i
 
-export function extractAssistantTextFromSession(agent: LiveAgentLike): string {
-  const events: readonly AgentSessionEventLike[] =
-    typeof agent.session?.getEvents === 'function'
-      ? agent.session.getEvents()
-      : Array.isArray(agent.session?.events)
-        ? agent.session.events
-        : []
+/**
+ * Incremental assistant output accumulator mirroring upstream
+ * `@deepseek-ai/dsh-subagent/assistant-output` (`AssistantOutputFold`).
+ */
+export class WorkflowAssistantOutputFold {
+  private lastMessageText = ''
+  private readonly streamedParts: string[] = []
 
-  let lastAssistantText = ''
-  const streamedParts: string[] = []
-  for (const ev of events) {
-    if (ev?.type === 'assistant/message') {
-      const blocks = ev.data?.message?.content
+  push(event: AgentSessionEventLike | undefined): void {
+    if (!event || typeof event !== 'object') return
+    if (event.type === 'assistant/message') {
+      const blocks = event.data?.message?.content
       if (Array.isArray(blocks)) {
         const text = blocks
           .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
           .map((b) => b.text as string)
           .join('')
           .trim()
-        if (text) lastAssistantText = text
+        if (text) this.lastMessageText = text
       }
     }
-    if (ev?.type === 'assistant/message' || ev?.type === 'assistant/attempt') {
-      const stream = ev.data?.stream
+    if (event.type === 'assistant/message' || event.type === 'assistant/attempt') {
+      const stream = event.data?.stream
       if (Array.isArray(stream)) {
         for (const chunk of stream) {
-          if (typeof chunk?.text === 'string') streamedParts.push(chunk.text)
-          else if (typeof chunk?.delta === 'string') streamedParts.push(chunk.delta)
+          if (typeof chunk?.text === 'string') this.streamedParts.push(chunk.text)
+          else if (typeof chunk?.delta === 'string') this.streamedParts.push(chunk.delta)
         }
       }
     }
   }
-  return lastAssistantText || streamedParts.join('').trim()
+
+  collect(): string {
+    return this.lastMessageText || this.streamedParts.join('').trim()
+  }
+}
+
+/**
+ * Read assistant output from a real upstream DSH v0.2.2-rc.5 `Session` using
+ * its actual public API (`ownEvents()`, `snapshotEvents()`, `deriveMessages()`,
+ * or `seq` + `eventAt(i)`), never relying on nonexistent `.events`/`.getEvents()`.
+ */
+export function extractAssistantTextFromSession(
+  agent: LiveAgentLike,
+  liveFold?: WorkflowAssistantOutputFold,
+): string {
+  const fromLive = liveFold?.collect()
+  if (fromLive) return fromLive
+
+  const session = agent.session
+  if (!session) return ''
+
+  let events: readonly AgentSessionEventLike[] | undefined
+  if (typeof session.ownEvents === 'function') {
+    events = session.ownEvents()
+  } else if (typeof session.snapshotEvents === 'function') {
+    events = session.snapshotEvents()
+  } else if (typeof session.seq === 'number' && typeof session.eventAt === 'function') {
+    const collected: AgentSessionEventLike[] = []
+    for (let i = 0; i < session.seq; i += 1) {
+      const ev = session.eventAt(i)
+      if (ev) collected.push(ev)
+    }
+    events = collected
+  }
+
+  if (Array.isArray(events) && events.length > 0) {
+    const fold = new WorkflowAssistantOutputFold()
+    for (const ev of events) fold.push(ev)
+    const folded = fold.collect()
+    if (folded) return folded
+  }
+
+  if (typeof session.deriveMessages === 'function') {
+    const messages = session.deriveMessages()
+    if (Array.isArray(messages)) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const msg = messages[i]
+        if (!msg || msg.role !== 'assistant') continue
+        if (typeof msg.content === 'string' && msg.content.trim()) {
+          return msg.content.trim()
+        }
+        if (Array.isArray(msg.content)) {
+          const blocks = msg.content as readonly { readonly type?: string; readonly text?: string }[]
+          const text = blocks
+            .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+            .map((b) => b.text as string)
+            .join('')
+            .trim()
+          if (text) return text
+        }
+      }
+    }
+  }
+
+  return ''
+}
+
+/**
+ * Apply real upstream DSH v0.2.2-rc.5 per-session sandbox & approval policy
+ * onto an agent session (`sandbox/mode` + `approval/policy` events) and restrict
+ * registered write tools when running in `read-only` mode.
+ */
+export function applyWorkflowStepPolicy(
+  agentCtx: AgentScopedContextLike | undefined,
+  agent: LiveAgentLike | undefined,
+  nodeMode: WorkflowNode['mode'],
+): WorkflowStepRuntimePolicy {
+  const policy = resolveWorkflowStepPolicy(nodeMode)
+  if (agent?.session && typeof agent.session.append === 'function') {
+    agent.session.append('sandbox/mode', { mode: policy.sandboxMode })
+    agent.session.append('approval/policy', { policy: policy.approvalPolicy })
+  }
+  if (policy.denyWriteTools && agentCtx?.tools && typeof agentCtx.tools.restrict === 'function') {
+    try {
+      const registered =
+        typeof agentCtx.tools.definitions === 'function'
+          ? agentCtx.tools
+              .definitions()
+              .map((d) => (typeof d?.name === 'string' ? d.name : ''))
+              .filter((n) => n.length > 0 && READ_ONLY_DENIED_WRITE_TOOLS.has(n))
+          : []
+      if (registered.length > 0) {
+        agentCtx.tools.restrict({ deny: registered })
+      }
+    } catch {
+      // Non-fatal: `sandbox/mode: 'read-only'` + `approval/policy: 'never'` still hard-enforces read-only confinement
+    }
+  }
+  return policy
 }
 
 export function parseStepHandoff(rawText: string, outgoingSendBackEdges: readonly WorkflowEdge[]): WorkflowStepHandoff {
@@ -299,6 +471,17 @@ export class WorkflowEngine {
         }
         this.store.saveRun(updated)
         recovered += 1
+      }
+    }
+
+    // Also roll back any suggestions stranded in transient `'starting'` state across restart
+    for (const sug of this.store.listSuggestions()) {
+      if (sug.status === 'starting') {
+        this.store.saveSuggestion({
+          ...sug,
+          status: 'pending',
+          updatedAt: now,
+        })
       }
     }
 
@@ -616,14 +799,86 @@ export class WorkflowEngine {
     }
 
     // `decision === 'send_back'` from a gate or circuit breaker
-    const targetStepId =
-      input.targetStepId?.trim() ||
-      approval.targetStepId ||
-      run.definition.edges.find((e) => e.kind === 'send-back' && e.from === approval.stepId)?.to ||
-      run.definition.edges.find((e) => e.kind === 'forward' && e.to === approval.stepId)?.from
+    // Strict guardrail: circuit_breaker approvals already hit edge limit or global maxRounds
+    if (approval.kind === 'circuit_breaker') {
+      throw new WorkflowError(
+        'SEND_BACK_LIMIT_EXCEEDED',
+        '该步骤已触发打回超限熔断，不能继续退回；请批准继续或中止工作流。',
+        409,
+      )
+    }
+
+    const declaredSendBacks = run.definition.edges.filter(
+      (e) => e.kind === 'send-back' && e.from === approval.stepId,
+    )
+    const requestedTarget = input.targetStepId?.trim() || ''
+
+    let matchedEdge: WorkflowEdge | undefined
+    let targetStepId: string | undefined
+
+    if (declaredSendBacks.length > 0) {
+      if (requestedTarget) {
+        matchedEdge = declaredSendBacks.find((e) => e.to === requestedTarget)
+        if (!matchedEdge) {
+          throw new WorkflowError(
+            'INVALID_SEND_BACK_TARGET',
+            `目标步骤「${requestedTarget}」未在步骤「${approval.stepId}」的受控打回边中声明。`,
+            400,
+          )
+        }
+      } else {
+        matchedEdge =
+          (approval.targetStepId
+            ? declaredSendBacks.find((e) => e.to === approval.targetStepId)
+            : undefined) ?? declaredSendBacks[0]
+      }
+      targetStepId = matchedEdge?.to
+    } else {
+      // Gate with no explicit send-back edge: restrict strictly to forward topological upstream ancestors
+      targetStepId =
+        requestedTarget ||
+        approval.targetStepId ||
+        run.definition.edges.find((e) => e.kind === 'forward' && e.to === approval.stepId)?.from
+    }
 
     if (!targetStepId || !run.steps[targetStepId]) {
-      throw new WorkflowError('NO_SEND_BACK_TARGET', '当前门禁缺少可退回的上游步骤。', 400)
+      throw new WorkflowError('INVALID_SEND_BACK_TARGET', '当前审批缺少可退回的合法上游步骤。', 400)
+    }
+
+    // Strict topological upstream check: forbid self, downstream, or unrelated sibling targets
+    const forwardEdges = run.definition.edges.filter((e) => e.kind === 'forward')
+    const ancestors = computeForwardAncestors(
+      run.definition.nodes.map((n) => n.id),
+      forwardEdges,
+    )
+    if (!ancestors.get(approval.stepId)?.has(targetStepId)) {
+      throw new WorkflowError(
+        'INVALID_SEND_BACK_TARGET',
+        `目标步骤「${targetStepId}」不是「${approval.stepId}」的前向拓扑上游祖先节点，禁止越界重置。`,
+        400,
+      )
+    }
+
+    const edgeKey = matchedEdge
+      ? edgeStableKey(matchedEdge)
+      : edgeStableKey({ from: approval.stepId, to: targetStepId, kind: 'send-back' })
+    const used = run.edgeUsage[edgeKey] ?? 0
+    const effectiveLimit = matchedEdge?.limit ?? run.definition.limits.sendBack
+    const maxRounds = run.definition.limits.maxRounds
+
+    if (used >= effectiveLimit) {
+      throw new WorkflowError(
+        'SEND_BACK_LIMIT_EXCEEDED',
+        `打回边「${approval.stepId} → ${targetStepId}」已达上限（${used}/${effectiveLimit} 次），禁止继续退回。`,
+        409,
+      )
+    }
+    if (run.roundCount >= maxRounds) {
+      throw new WorkflowError(
+        'MAX_ROUNDS_EXCEEDED',
+        `全局工作流总打回轮次已达上限（${run.roundCount}/${maxRounds} 轮），禁止继续退回。`,
+        409,
+      )
     }
 
     this.updateRun(runId, (r) => {
@@ -644,10 +899,9 @@ export class WorkflowEngine {
           ...(nid === targetStepId && feedback ? { lastFeedback: feedback } : {}),
         }
       }
-      const edgeKey = approval.edgeKey ?? edgeStableKey({ from: approval.stepId, to: targetStepId, kind: 'send-back' })
       const nextEdgeUsage = {
         ...r.edgeUsage,
-        [edgeKey]: (r.edgeUsage[edgeKey] ?? 0) + 1,
+        [edgeKey]: used + 1,
       }
       return {
         ...r,
@@ -660,7 +914,7 @@ export class WorkflowEngine {
         events: this.appendEvent(
           r,
           'approval/sent-back',
-          `人工附意见退回至步骤「${targetStepId}」${feedback ? `：${feedback}` : ''}。`,
+          `人工附意见退回至步骤「${targetStepId}」（${used + 1}/${effectiveLimit}）${feedback ? `：${feedback}` : ''}。`,
           approval.stepId,
         ),
       }
@@ -1032,32 +1286,68 @@ export class WorkflowEngine {
         if (!agents || typeof agents.create !== 'function') {
           throw new WorkflowError('AGENTS_UNAVAILABLE', '当前环境未挂载 Agent 执行器（ctx.agents）。', 503)
         }
-        // CRITICAL: Root Session invariant — NEVER pass `origin: 'subagent'`!
+
+        const liveFold = new WorkflowAssistantOutputFold()
+        let policyApplied = false
+        let unsubscribeSessionEvent: (() => void) | undefined
+
+        const attachSessionObserver = (agentCtx: AgentScopedContextLike | undefined): void => {
+          if (unsubscribeSessionEvent || !agentCtx || typeof agentCtx.on !== 'function') return
+          const off = agentCtx.on('session/event', (_sess: unknown, event: unknown) => {
+            liveFold.push(event as AgentSessionEventLike)
+          })
+          if (typeof off === 'function') unsubscribeSessionEvent = off
+        }
+
+        // CRITICAL:
+        // 1. Root Session invariant — NEVER pass `origin: 'subagent'`.
+        // 2. Map `node.mode` onto real upstream `sandbox/mode` + `approval/policy`
+        //    inside `setup(agentCtx, agent)` (which runs AFTER `session/created`
+        //    and BEFORE `agent/created`, overriding any host default preset).
+        // 3. Subscribe to live `session/event` inside `setup` before first turn.
         handle = await agents.create({
           sessionId,
           meta: {
             cwd: stepCwd,
           },
           ...(node.model ? { agentOptions: { model: node.model } } : {}),
+          setup: (agentCtx, agent) => {
+            applyWorkflowStepPolicy(agentCtx, agent, node.mode)
+            policyApplied = true
+            attachSessionObserver(agentCtx)
+          },
         })
         this.activeHandlesByStep.set(stepKey, handle)
 
-        const msg = {
-          id: `msg_${randomUUID()}`,
-          role: 'user' as const,
-          content: [{ type: 'text' as const, text: renderedPrompt }],
-          source: { kind: 'workflow' },
-          createdAt: Date.now(),
+        // Fallback if a custom AgentRegistry implementation did not invoke `setup`
+        if (!policyApplied) {
+          applyWorkflowStepPolicy(handle.agent.ctx, handle.agent, node.mode)
+          policyApplied = true
         }
-        if (typeof handle.agent.followup === 'function') {
-          handle.agent.followup(msg)
-        } else if (typeof handle.agent.send === 'function') {
-          handle.agent.send(msg, 'next-turn', true)
+        attachSessionObserver(handle.agent.ctx)
+
+        try {
+          const msg = {
+            id: `msg_${randomUUID()}`,
+            role: 'user' as const,
+            content: [{ type: 'text' as const, text: renderedPrompt }],
+            source: { kind: 'workflow' },
+            createdAt: Date.now(),
+          }
+          if (typeof handle.agent.followup === 'function') {
+            handle.agent.followup(msg)
+          } else if (typeof handle.agent.send === 'function') {
+            handle.agent.send(msg, 'next-turn', true)
+          }
+          if (typeof handle.agent.whenIdle === 'function') {
+            await handle.agent.whenIdle()
+          }
+          outputText = extractAssistantTextFromSession(handle.agent, liveFold)
+        } finally {
+          if (unsubscribeSessionEvent) {
+            try { unsubscribeSessionEvent() } catch { /* ignore */ }
+          }
         }
-        if (typeof handle.agent.whenIdle === 'function') {
-          await handle.agent.whenIdle()
-        }
-        outputText = extractAssistantTextFromSession(handle.agent)
       }
 
       const afterRun = this.store.getRun(runId)

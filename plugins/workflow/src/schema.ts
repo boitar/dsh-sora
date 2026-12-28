@@ -224,7 +224,7 @@ export interface WorkflowRun {
   readonly error?: string
 }
 
-export type WorkflowSuggestionStatus = 'pending' | 'started' | 'saved' | 'revoked'
+export type WorkflowSuggestionStatus = 'pending' | 'starting' | 'started' | 'saved' | 'revoked'
 
 export interface WorkflowSuggestionTraceItem {
   readonly step: string
