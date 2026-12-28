@@ -1272,4 +1272,59 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
       delete globalThis.__DSH_TEST_REACT__
     }
   })
+
+  it('invokes browser Window.fetch without Illegal invocation this-binding errors in GitWorkbenchClientHub', async () => {
+    const { createGitWorkbenchClientHub } = await import('../src/client/api.ts')
+    const seen = []
+    function strictWindowFetch(input, init) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+      }
+      seen.push({ url: String(input), method: init?.method ?? 'GET' })
+      if (String(input).endsWith('/csrf')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, csrfToken: 'tok-strict-1' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            isGitRepo: true,
+            cwd: '/tmp/strict-repo',
+            currentBranch: 'main',
+            conflictKind: 'none',
+            conflictFiles: [],
+            remoteType: 'local',
+            ghAvailable: false,
+            totalChanged: 0,
+            isClean: true,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+    }
+
+    const origFetch = globalThis.fetch
+    try {
+      // 1. Default constructor reading globalThis.fetch (matches real Chromium / WKWebView / WebView2)
+      globalThis.fetch = strictWindowFetch
+      const defaultHub = createGitWorkbenchClientHub()
+      const info1 = await defaultHub.inspect('/tmp/strict-repo')
+      assert.equal(info1.currentBranch, 'main')
+      await defaultHub.stage('/tmp/strict-repo', ['a.txt'])
+
+      // 2. Explicit fetchImpl constructor also invokes as free function, never with hub as `this`
+      const explicitHub = createGitWorkbenchClientHub(strictWindowFetch)
+      const info2 = await explicitHub.inspect('/tmp/strict-repo')
+      assert.equal(info2.currentBranch, 'main')
+
+      assert.equal(seen.filter((c) => c.url.includes('/inspect')).length, 2)
+      assert.equal(seen.filter((c) => c.url.includes('/stage')).length, 1)
+    } finally {
+      globalThis.fetch = origFetch
+    }
+  })
 })

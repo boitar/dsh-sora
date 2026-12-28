@@ -315,8 +315,10 @@ export class GitWorkbenchClientHub {
   private activeCwd: string = ''
   private cwdOverride: string = ''
 
-  constructor(fetchImpl: FetchLike = globalThis.fetch) {
+  constructor(fetchImpl?: FetchLike) {
     this.fetchImpl = fetchImpl
+      ? (input, init) => fetchImpl(input, init)
+      : (input, init) => globalThis.fetch(input, init)
   }
 
   subscribe(listener: () => void): () => void {

@@ -192,6 +192,10 @@ export function computeTrayActivityStatus(sources: TrayActivitySources): TraySta
   }
 }
 
+function invokeFetch(fetchImpl: FetchLike, input: string, init?: RequestInit): Promise<Response> {
+  return fetchImpl === globalThis.fetch ? globalThis.fetch(input, init) : fetchImpl(input, init)
+}
+
 export async function fetchTraySettings(
   fetchImpl: FetchLike = globalThis.fetch,
 ): Promise<TraySettingsState> {
@@ -202,7 +206,7 @@ export async function fetchTraySettings(
   }
   if (typeof fetchImpl !== 'function') return unavailable
   try {
-    const resp = await fetchImpl(TRAY_SETTINGS_PATH, {
+    const resp = await invokeFetch(fetchImpl, TRAY_SETTINGS_PATH, {
       method: 'GET',
       headers: { [BRIDGE_HEADER_NAME]: '1' },
       cache: 'no-store',
@@ -230,7 +234,7 @@ export async function updateTrayPolicy(
   policy: WindowClosePolicy,
   fetchImpl: FetchLike = globalThis.fetch,
 ): Promise<TraySettingsState> {
-  const resp = await fetchImpl(TRAY_SETTINGS_PATH, {
+  const resp = await invokeFetch(fetchImpl, TRAY_SETTINGS_PATH, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -263,7 +267,7 @@ export async function syncTrayStatus(
 ): Promise<boolean> {
   if (!csrfToken || typeof fetchImpl !== 'function') return false
   try {
-    const resp = await fetchImpl(TRAY_STATUS_PATH, {
+    const resp = await invokeFetch(fetchImpl, TRAY_STATUS_PATH, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
