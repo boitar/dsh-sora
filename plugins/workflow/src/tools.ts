@@ -317,17 +317,21 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
         sessionId?: string
       }
 
-      // CRITICAL: Always bind to the real calling agent's session ID first so an LLM
-      // hallucinating `args.sessionId = "current"` or `"default"` can NEVER hijack the
-      // card away from the user's real conversation session!
+      // CRITICAL: Fail-closed caller session binding — `suggest_workflow` MUST run
+      // inside a real calling agent (`exec.agent.id` / `exec.agent.session.id`).
+      // NEVER fall back to model-supplied `args.sessionId` or `'default'`.
       const callerSessionId =
-        (typeof exec.agent?.id === 'string' && exec.agent.id.trim()) ||
-        (typeof exec.agent?.session?.id === 'string' && exec.agent.session.id.trim()) ||
+        (typeof exec?.agent?.id === 'string' && exec.agent.id.trim()) ||
+        (typeof exec?.agent?.session?.id === 'string' && exec.agent.session.id.trim()) ||
         ''
-      const sessionId =
-        callerSessionId ||
-        (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
-        'default'
+      if (!callerSessionId) {
+        return {
+          ok: false,
+          error: 'CALLER_SESSION_REQUIRED',
+          message: 'suggest_workflow 必须在真实会话上下文（exec.agent）中调用，禁止使用外部传入的 sessionId。',
+        }
+      }
+      const sessionId = callerSessionId
 
       let def: WorkflowDefinition | undefined
       if (args.workflow) {
@@ -413,10 +417,29 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
         suggestionId?: string
         sessionId?: string
       }
+      const callerSessionId =
+        (typeof exec?.agent?.id === 'string' && exec.agent.id.trim()) ||
+        (typeof exec?.agent?.session?.id === 'string' && exec.agent.session.id.trim()) ||
+        ''
+      if (!callerSessionId) {
+        return {
+          ok: false,
+          error: 'CALLER_SESSION_REQUIRED',
+          message: 'revoke_workflow_suggestion 必须在真实会话上下文（exec.agent）中调用。',
+        }
+      }
+
       if (typeof args.suggestionId === 'string' && args.suggestionId.trim()) {
         const existing = deps.store.getSuggestion(args.suggestionId.trim())
         if (!existing) {
           return { ok: false, error: 'SUGGESTION_NOT_FOUND', message: `未找到建议卡 '${args.suggestionId}'。` }
+        }
+        if (existing.sessionId !== callerSessionId) {
+          return {
+            ok: false,
+            error: 'CROSS_SESSION_FORBIDDEN',
+            message: '禁止跨会话撤回其他会话的工作流建议卡。',
+          }
         }
         if (existing.status === 'pending') {
           deps.store.saveSuggestion({
@@ -427,20 +450,18 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
           deps.onSuggestionChanged?.()
           return { ok: true, revokedCount: 1, suggestionId: existing.id }
         }
-        return { ok: true, revokedCount: 0, suggestionId: existing.id, status: existing.status }
+        return {
+          ok: false,
+          error: 'SUGGESTION_NOT_PENDING',
+          revokedCount: 0,
+          suggestionId: existing.id,
+          status: existing.status,
+        }
       }
 
-      const callerSessionId =
-        (typeof exec.agent?.id === 'string' && exec.agent.id.trim()) ||
-        (typeof exec.agent?.session?.id === 'string' && exec.agent.session.id.trim()) ||
-        ''
-      const sessionId =
-        callerSessionId ||
-        (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
-        'default'
-      const revokedCount = deps.store.revokePendingSuggestionsForSession(sessionId)
+      const revokedCount = deps.store.revokePendingSuggestionsForSession(callerSessionId)
       if (revokedCount > 0) deps.onSuggestionChanged?.()
-      return { ok: true, revokedCount, sessionId }
+      return { ok: true, revokedCount, sessionId: callerSessionId }
     },
   }
 

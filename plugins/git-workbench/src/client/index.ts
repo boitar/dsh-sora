@@ -22,6 +22,13 @@ import {
   type WorkspaceSnapshotLike,
 } from './api.ts'
 import {
+  COMPOSER_BRANCH_PILL_ID,
+  COMPOSER_BRANCH_PILL_ORDER,
+  COMPOSER_LEFT_SLOT,
+  createGitComposerBranchPill,
+  type ReactDomPortalLike,
+} from './composer-branch-pill.ts'
+import {
   createGitWorkbenchPane,
   createGitWorkbenchPaneTitle,
   type ReactHooksLike,
@@ -42,6 +49,7 @@ export * from './styles.ts'
 export * from './icons.ts'
 export * from './git-pane.ts'
 export * from './header-pill.ts'
+export * from './composer-branch-pill.ts'
 
 declare const __dshRequire: ((id: string) => unknown) | undefined
 
@@ -62,6 +70,20 @@ function getReact(): ReactHooksLike {
   const g = globalThis as { __DSH_TEST_REACT__?: ReactHooksLike }
   if (g.__DSH_TEST_REACT__) return g.__DSH_TEST_REACT__
   throw new Error('React runtime unavailable outside DSH client bundle')
+}
+
+function getReactDom(): ReactDomPortalLike | undefined {
+  if (typeof __dshRequire === 'function') {
+    try {
+      const dom = __dshRequire('react-dom') as ReactDomPortalLike | undefined
+      if (dom && typeof dom.createPortal === 'function') return dom
+    } catch { /* fall through */ }
+  }
+  const g = globalThis as { __DSH_TEST_REACT_DOM__?: ReactDomPortalLike }
+  if (g.__DSH_TEST_REACT_DOM__ && typeof g.__DSH_TEST_REACT_DOM__.createPortal === 'function') {
+    return g.__DSH_TEST_REACT_DOM__
+  }
+  return undefined
 }
 
 interface LocaleServiceLike {
@@ -276,15 +298,28 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
     sr.openTab?.(GIT_TAB_KIND)
   }
 
+  const openGitPane = (subTab?: 'changes' | 'merge' | 'worktrees', targetCwd?: string): void => {
+    if (targetCwd && targetCwd.trim()) {
+      hub.setCwdOverride(targetCwd.trim())
+    }
+    if (subTab) {
+      hub.requestSubTab(subTab)
+    }
+    const sr = sidebarRightRef ?? safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight')
+    sr?.openTab?.(GIT_TAB_KIND)
+  }
+
   // Listen for Phase 2 workflow worktree focus events to open Git Workbench rightbar on that worktree
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     const onFocusWorktree = (ev: Event): void => {
-      const detail = (ev as CustomEvent<{ readonly cwd?: string }>).detail
+      const detail = (ev as CustomEvent<{ readonly cwd?: string; readonly subTab?: 'changes' | 'merge' | 'worktrees' }>).detail
       const targetCwd = typeof detail?.cwd === 'string' ? detail.cwd.trim() : ''
       if (!targetCwd) return
-      hub.setCwdOverride(targetCwd)
-      const sr = sidebarRightRef ?? safeGetService<SidebarRightControllerLike>(ctx, 'sidebarRight')
-      sr?.openTab?.(GIT_TAB_KIND)
+      const tab =
+        detail?.subTab === 'changes' || detail?.subTab === 'merge' || detail?.subTab === 'worktrees'
+          ? detail.subTab
+          : 'changes'
+      openGitPane(tab, targetCwd)
     }
     window.addEventListener('dsh-sora:git-focus-worktree', onFocusWorktree)
     addDisposer(() => window.removeEventListener('dsh-sora:git-focus-worktree', onFocusWorktree))
@@ -302,6 +337,31 @@ export function apply(ctx: GitWorkbenchClientContext): () => void {
           inject: injectSessionId,
         },
         ComposerBridge,
+      ),
+    ),
+  )
+
+  // 1b. T3 Code-inspired Persistent Composer Environment & Branch Pill (`conversation.input.left`, `order: 62`)
+  const ComposerBranchPill = createGitComposerBranchPill({
+    getReact,
+    getReactDom,
+    readLocale,
+    subscribeLocale,
+    hub,
+    readFallbackCwd,
+    onOpenGitPane: openGitPane,
+  })
+  addDisposer(
+    ctx.slots.inject(COMPOSER_LEFT_SLOT, () =>
+      ctx.slots.register(
+        {
+          name: COMPOSER_LEFT_SLOT,
+          id: COMPOSER_BRANCH_PILL_ID,
+          order: COMPOSER_BRANCH_PILL_ORDER,
+          locale: LOCALE_NAMESPACE,
+          inject: injectSessionId,
+        },
+        ComposerBranchPill,
       ),
     ),
   )

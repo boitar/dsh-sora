@@ -21,6 +21,8 @@ import {
 } from './locales.ts'
 import {
   ensureModelPopoverStylesInjected,
+  markGuideDismissed,
+  readGuideDismissed,
   registerUnifiedModelPopover,
 } from './model-popover.ts'
 
@@ -78,6 +80,9 @@ export const COMPOSER_TOGGLE_SLOT_ID = 'dsh-sora-turbo-mode-toggle'
 export const COMPOSER_TOGGLE_SLOT_ORDER = 100
 export const TURBO_STATE_EVENT = 'dsh-sora:turbo-mode-state'
 export const API_STATUS_URL = './api/dsh-sora/turbo-mode/status'
+export const API_ONBOARDING_DISMISS_URL = './api/dsh-sora/turbo-mode/onboarding/dismiss'
+export const TURBO_CLIENT_CUSTOM_HEADER = 'X-DSH-Sora-Turbo-Mode'
+export const TURBO_CLIENT_CSRF_HEADER = 'X-DSH-Sora-Turbo-Mode-CSRF'
 export const COMPOSER_STYLE_TAG_ID = '@dsh-sora/dsh-turbo-mode/composer-toggle'
 
 export interface TurboModeSettingsValues {
@@ -161,6 +166,8 @@ function detectActiveLocale(localeSvc?: LocaleServiceLike): SupportedLocale {
 
 export interface HelperStatusResponse {
   readonly ok?: boolean
+  readonly onboardingDismissed?: boolean
+  readonly csrfToken?: string
   readonly config?: {
     readonly enabled?: boolean
     readonly maxParallel?: number
@@ -193,9 +200,12 @@ export interface TurboHelperState {
   readonly error: string | null
 }
 
+export type TurboOnboardingState = 'loading' | 'show' | 'dismissed'
+
 export interface TurboSyncStateSnapshot {
   readonly form: ConfigFormSnapshotLike<TurboModeSettingsValues>
   readonly helper: TurboHelperState
+  readonly onboardingState: TurboOnboardingState
   readonly toggleInFlight: boolean
   readonly generation: number
 }
@@ -213,9 +223,14 @@ export interface TurboModeSyncHub {
   subscribe(listener: () => void): () => void
   ensureStatusLoaded(): void
   refreshStatus(): Promise<void>
+  dismissOnboarding(): Promise<void>
   setField(field: keyof TurboModeSettingsValues, nextValue: unknown): Promise<boolean>
   toggleEnabled(): Promise<boolean>
   dispose(): void
+}
+
+function invokeBrowserFetch(input: string, init?: RequestInit): Promise<Response> {
+  return globalThis.fetch(input, init)
 }
 
 let hubCounter = 0
@@ -229,6 +244,8 @@ export function createTurboModeSyncHub(
   let fetchGen = 0
   let stateGen = 0
   let toggleInFlight = false
+  let csrfToken = ''
+  let onboardingState: TurboOnboardingState = readGuideDismissed() ? 'dismissed' : 'loading'
   let formSnap: ConfigFormSnapshotLike<TurboModeSettingsValues> = form.getSnapshot()
   let helperState: TurboHelperState = {
     loading: false,
@@ -325,8 +342,9 @@ export function createTurboModeSyncHub(
   const refreshStatus = async (): Promise<void> => {
     if (disposed) return
     const reqGen = ++fetchGen
-    if (typeof fetch !== 'function') {
+    if (typeof globalThis.fetch !== 'function') {
       helperState = { loading: false, checked: true, data: null, error: null }
+      if (onboardingState === 'loading') onboardingState = 'dismissed'
       stateGen += 1
       notifyLocal()
       return
@@ -336,8 +354,14 @@ export function createTurboModeSyncHub(
     notifyLocal()
 
     try {
-      const resp = await fetch(API_STATUS_URL, { credentials: 'same-origin' })
+      const resp = await invokeBrowserFetch(API_STATUS_URL, { credentials: 'same-origin', cache: 'no-store' })
       if (disposed || reqGen !== fetchGen) return
+      const hdrCsrf =
+        resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER) ??
+        resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER.toLowerCase())
+      if (typeof hdrCsrf === 'string' && hdrCsrf.length > 0) {
+        csrfToken = hdrCsrf
+      }
       if (!resp.ok) {
         helperState = {
           loading: false,
@@ -345,6 +369,7 @@ export function createTurboModeSyncHub(
           data: { ...(helperState.data ?? {}), online: false },
           error: `HTTP ${resp.status}`,
         }
+        if (onboardingState === 'loading') onboardingState = 'dismissed'
         stateGen += 1
         notifyLocal()
         dispatchStateEvent()
@@ -352,6 +377,18 @@ export function createTurboModeSyncHub(
       }
       const body = (await resp.json()) as HelperStatusResponse
       if (disposed || reqGen !== fetchGen) return
+      if (typeof body.csrfToken === 'string' && body.csrfToken.length > 0) {
+        csrfToken = body.csrfToken
+      }
+      if (onboardingState !== 'dismissed') {
+        if (body.onboardingDismissed === true || readGuideDismissed()) {
+          onboardingState = 'dismissed'
+        } else if (body.onboardingDismissed === false) {
+          onboardingState = 'show'
+        } else {
+          onboardingState = 'dismissed'
+        }
+      }
       helperState = {
         loading: false,
         checked: true,
@@ -369,9 +406,34 @@ export function createTurboModeSyncHub(
         data: { ...(helperState.data ?? {}), online: false },
         error: err instanceof Error ? err.message : String(err),
       }
+      if (onboardingState === 'loading') onboardingState = 'dismissed'
       stateGen += 1
       notifyLocal()
       dispatchStateEvent()
+    }
+  }
+
+  const dismissOnboarding = async (): Promise<void> => {
+    onboardingState = 'dismissed'
+    markGuideDismissed()
+    stateGen += 1
+    notifyLocal()
+    if (disposed || typeof globalThis.fetch !== 'function') return
+    try {
+      if (!csrfToken) {
+        await refreshStatus()
+      }
+      if (disposed) return
+      await invokeBrowserFetch(API_ONBOARDING_DISMISS_URL, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          [TURBO_CLIENT_CUSTOM_HEADER]: '1',
+          ...(csrfToken ? { [TURBO_CLIENT_CSRF_HEADER]: csrfToken } : {}),
+        },
+      })
+    } catch {
+      // Non-fatal: local state & localStorage already dismissed
     }
   }
 
@@ -434,6 +496,7 @@ export function createTurboModeSyncHub(
     getState: () => ({
       form: unsubForm ? formSnap : form.getSnapshot(),
       helper: helperState,
+      onboardingState,
       toggleInFlight,
       generation: stateGen,
     }),
@@ -449,6 +512,7 @@ export function createTurboModeSyncHub(
     },
     ensureStatusLoaded,
     refreshStatus,
+    dismissOnboarding,
     setField,
     toggleEnabled,
     dispose: () => {

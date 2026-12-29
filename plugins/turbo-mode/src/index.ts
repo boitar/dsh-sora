@@ -14,10 +14,15 @@
  * @module @dsh-sora/dsh-turbo-mode
  */
 
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { homedir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { Config, DEFAULT_TURBO_CONFIG, readLiveConfig, type TurboModeConfigValues, type TurboModePluginConfig } from './config.ts'
 import {
   resolveService,
+  type AdmittedPeerLike,
   type ConnectionAdmissionResult,
   type ConnectionServiceLike,
   type HostHttpHandler,
@@ -54,10 +59,212 @@ export * from './tools.ts'
 export const name = 'dsh-sora-turbo-mode'
 export const inject = ['tools', 'systemPrompt'] as const
 export const API_STATUS_PATH = '/api/dsh-sora/turbo-mode/status'
+export const API_ONBOARDING_DISMISS_PATH = '/api/dsh-sora/turbo-mode/onboarding/dismiss'
+export const TURBO_CUSTOM_HEADER = 'x-dsh-sora-turbo-mode'
+export const TURBO_CSRF_HEADER = 'x-dsh-sora-turbo-mode-csrf'
 export const PROMPT_SECTION_NAME = 'sora:turbo'
 export const PROMPT_SECTION_ORDER = 1510
 export const PROMPT_CONTEXT_NAME = 'sora:turbo-policy'
 export const PROMPT_CONTEXT_ORDER = 118
+
+export interface TurboUiState {
+  readonly schemaVersion: 1
+  readonly onboardingDismissed: boolean
+  readonly onboardingDismissedAt?: string
+}
+
+export function resolveDefaultTurboStateDir(): string {
+  const dshHome = process.env.DSH_HOME?.trim()
+  const base = dshHome ? resolve(dshHome) : join(homedir(), '.dsh')
+  return join(base, 'storages', 'dsh-sora-turbo-mode')
+}
+
+export class TurboUiStateStore {
+  private readonly filePath: string
+  private state: TurboUiState
+
+  constructor(stateDir?: string) {
+    const dir = stateDir ? resolve(stateDir) : resolveDefaultTurboStateDir()
+    this.filePath = join(dir, 'ui-state.json')
+    this.state = this.loadFromDisk()
+  }
+
+  private loadFromDisk(): TurboUiState {
+    if (!existsSync(this.filePath)) {
+      return { schemaVersion: 1, onboardingDismissed: false }
+    }
+    try {
+      const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<TurboUiState> | null
+      return {
+        schemaVersion: 1,
+        onboardingDismissed: raw?.onboardingDismissed === true,
+        ...(typeof raw?.onboardingDismissedAt === 'string' && raw.onboardingDismissedAt.trim()
+          ? { onboardingDismissedAt: raw.onboardingDismissedAt.trim() }
+          : {}),
+      }
+    } catch {
+      return { schemaVersion: 1, onboardingDismissed: false }
+    }
+  }
+
+  private persistAtomic(next: TurboUiState): void {
+    const dir = resolve(this.filePath, '..')
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    const tmp = `${this.filePath}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
+    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, this.filePath)
+  }
+
+  getState(): TurboUiState {
+    return this.state
+  }
+
+  markOnboardingDismissed(): TurboUiState {
+    if (this.state.onboardingDismissed && existsSync(this.filePath)) {
+      return this.state
+    }
+    const next: TurboUiState = {
+      schemaVersion: 1,
+      onboardingDismissed: true,
+      onboardingDismissedAt: new Date().toISOString(),
+    }
+    this.persistAtomic(next)
+    this.state = next
+    return this.state
+  }
+}
+
+export class TurboCsrfStore {
+  private readonly generation = randomUUID()
+  private readonly secret = randomBytes(32)
+  private readonly tokensByPeer = new WeakMap<object, string>()
+  private disposed = false
+
+  tokenForPeer(peer: AdmittedPeerLike | undefined): string | null {
+    if (this.disposed || !peer || typeof peer !== 'object') return null
+    if (peer.signal?.aborted) {
+      this.tokensByPeer.delete(peer)
+      return null
+    }
+    let token = this.tokensByPeer.get(peer)
+    if (token === undefined) {
+      const nonce = randomBytes(16).toString('hex')
+      const peerId = typeof peer.id === 'string' && peer.id.length > 0 ? peer.id : 'owner-peer'
+      token = createHmac('sha256', this.secret)
+        .update(`${this.generation}:${peerId}:${nonce}`)
+        .digest('base64url')
+      this.tokensByPeer.set(peer, token)
+      if (peer.signal) {
+        peer.signal.addEventListener(
+          'abort',
+          () => {
+            this.tokensByPeer.delete(peer)
+          },
+          { once: true },
+        )
+      }
+    }
+    return token
+  }
+
+  verifyForPeer(peer: AdmittedPeerLike | undefined, candidate: string | undefined): boolean {
+    if (this.disposed || !peer || typeof peer !== 'object') return false
+    if (peer.signal?.aborted) {
+      this.tokensByPeer.delete(peer)
+      return false
+    }
+    if (typeof candidate !== 'string' || candidate.length === 0) return false
+    const expected = this.tokensByPeer.get(peer)
+    if (expected === undefined) return false
+    const a = Buffer.from(expected, 'utf8')
+    const b = Buffer.from(candidate, 'utf8')
+    if (a.length !== b.length) return false
+    return timingSafeEqual(a, b)
+  }
+
+  dispose(): void {
+    this.disposed = true
+  }
+}
+
+function singleHeaderValue(raw: string | string[] | undefined): string | null | undefined {
+  if (raw === undefined) return undefined
+  if (Array.isArray(raw)) return raw.length === 1 ? raw[0] : null
+  return raw
+}
+
+const VALID_HOST_HEADER_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/
+
+function validateTurboWriteOrigin(
+  req: IncomingMessage,
+  expectedProtocol: 'http:' | 'https:',
+): { readonly ok: true } | { readonly ok: false; readonly status: 403; readonly error: string } {
+  const host = singleHeaderValue(req.headers.host)
+  if (!host || !VALID_HOST_HEADER_RE.test(host)) {
+    return { ok: false, status: 403, error: 'invalid_host' }
+  }
+  const customHdr = singleHeaderValue(req.headers[TURBO_CUSTOM_HEADER])
+  if (customHdr !== '1') {
+    return { ok: false, status: 403, error: 'missing_turbo_header' }
+  }
+  const fetchSite = singleHeaderValue(req.headers['sec-fetch-site'])
+  if (fetchSite === null) {
+    return { ok: false, status: 403, error: 'invalid_fetch_site' }
+  }
+  if (fetchSite !== undefined) {
+    const low = fetchSite.trim().toLowerCase()
+    if (low !== 'same-origin' && low !== 'none') {
+      return { ok: false, status: 403, error: 'cross_site_forbidden' }
+    }
+  }
+  const origin = singleHeaderValue(req.headers.origin)
+  if (origin === null || origin === undefined) {
+    return { ok: false, status: 403, error: 'origin_required' }
+  }
+  try {
+    const parsed = new URL(origin)
+    if (parsed.protocol !== expectedProtocol || parsed.host.toLowerCase() !== host.toLowerCase()) {
+      return { ok: false, status: 403, error: 'origin_mismatch' }
+    }
+  } catch {
+    return { ok: false, status: 403, error: 'invalid_origin' }
+  }
+  return { ok: true }
+}
+
+function admitTurboOwnerPeer(
+  conn: ConnectionServiceLike | undefined,
+  req: IncomingMessage,
+):
+  | { readonly ok: true; readonly peer: AdmittedPeerLike }
+  | { readonly ok: false; readonly status: number; readonly error: string } {
+  if (!conn || typeof conn.admit !== 'function') {
+    return { ok: false, status: 503, error: 'Authentication service unavailable' }
+  }
+  let admission: ConnectionAdmissionResult
+  try {
+    admission = conn.admit(req)
+  } catch {
+    return { ok: false, status: 503, error: 'Authentication service unavailable' }
+  }
+  if (!admission || typeof admission !== 'object') {
+    return { ok: false, status: 403, error: 'Forbidden' }
+  }
+  if ('rejection' in admission && typeof admission.rejection === 'number') {
+    return {
+      ok: false,
+      status: admission.rejection,
+      error: admission.rejection === 401 ? 'Unauthorized' : 'Forbidden',
+    }
+  }
+  if (!admission.peer || admission.peer.principal?.kind !== 'owner') {
+    return { ok: false, status: 403, error: 'Owner privilege required' }
+  }
+  if (admission.peer.signal?.aborted) {
+    return { ok: false, status: 401, error: 'Peer disposed' }
+  }
+  return { ok: true, peer: admission.peer }
+}
 
 /**
  * Strict synchronous fail-closed owner authentication guard aligned with DSH v0.2.2-rc.5:
@@ -117,12 +324,14 @@ export function createTurboStatusHandler(
   getConnection: () => ConnectionServiceLike | undefined,
   readConfig: () => TurboModeConfigValues,
   helperClient: TurboHelperClient,
+  uiStateStore?: TurboUiStateStore,
+  csrfStore?: TurboCsrfStore,
 ): HostHttpHandler {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
-      const denied = enforceTurboOwnerAdmission(getConnection(), req)
-      if (denied) {
-        sendJson(res, denied.status, { ok: false, error: denied.error })
+      const admitted = admitTurboOwnerPeer(getConnection(), req)
+      if (!admitted.ok) {
+        sendJson(res, admitted.status, { ok: false, error: admitted.error })
         return
       }
 
@@ -132,12 +341,16 @@ export function createTurboStatusHandler(
         return
       }
 
+      const csrfToken = csrfStore ? csrfStore.tokenForPeer(admitted.peer) : null
+      const extraHeaders = csrfToken ? { [TURBO_CSRF_HEADER]: csrfToken } : undefined
+
       const cfg = readConfig()
       if (method === 'HEAD') {
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
           'x-content-type-options': 'nosniff',
+          ...(extraHeaders ?? {}),
         })
         res.end()
         return
@@ -147,19 +360,86 @@ export function createTurboStatusHandler(
         cacheMaxMb: cfg.cacheMaxMb,
         maxParallel: cfg.maxParallel,
       })
-      sendJson(res, 200, {
-        ok: true,
-        config: {
-          enabled: cfg.enabled,
-          maxParallel: cfg.maxParallel,
-          cacheMaxMb: cfg.cacheMaxMb,
-          maxOutputBytes: cfg.maxOutputBytes,
-          allowDirectExec: cfg.allowDirectExec,
-          allowWebDigest: cfg.allowWebDigest,
-          guardReadonlyShell: cfg.guardReadonlyShell,
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          onboardingDismissed: uiStateStore ? uiStateStore.getState().onboardingDismissed : false,
+          ...(csrfToken ? { csrfToken } : {}),
+          config: {
+            enabled: cfg.enabled,
+            maxParallel: cfg.maxParallel,
+            cacheMaxMb: cfg.cacheMaxMb,
+            maxOutputBytes: cfg.maxOutputBytes,
+            allowDirectExec: cfg.allowDirectExec,
+            allowWebDigest: cfg.allowWebDigest,
+            guardReadonlyShell: cfg.guardReadonlyShell,
+          },
+          helper,
         },
-        helper,
+        extraHeaders,
+      )
+    } catch (err) {
+      sendJson(res, 500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
       })
+    }
+  }
+}
+
+/**
+ * Create the fail-closed Owner + Same-Origin + CSRF HTTP handler for
+ * `POST /api/dsh-sora/turbo-mode/onboarding/dismiss`, persisting permanent
+ * dismissal into `$DSH_HOME/storages/dsh-sora-turbo-mode/ui-state.json`.
+ */
+export function createTurboOnboardingDismissHandler(
+  getConnection: () => ConnectionServiceLike | undefined,
+  uiStateStore: TurboUiStateStore,
+  csrfStore: TurboCsrfStore,
+  expectedProtocol: 'http:' | 'https:' = 'http:',
+): HostHttpHandler {
+  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    try {
+      const admitted = admitTurboOwnerPeer(getConnection(), req)
+      if (!admitted.ok) {
+        sendJson(res, admitted.status, { ok: false, error: admitted.error })
+        return
+      }
+
+      const method = (req.method ?? 'GET').toUpperCase()
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, { allow: 'POST' })
+        return
+      }
+
+      const originCheck = validateTurboWriteOrigin(req, expectedProtocol)
+      if (!originCheck.ok) {
+        sendJson(res, originCheck.status, { ok: false, error: originCheck.error })
+        return
+      }
+
+      const providedCsrf = singleHeaderValue(req.headers[TURBO_CSRF_HEADER]) ?? undefined
+      if (!csrfStore.verifyForPeer(admitted.peer, providedCsrf)) {
+        sendJson(res, 403, { ok: false, error: 'invalid_csrf_token' })
+        return
+      }
+
+      const nextState = uiStateStore.markOnboardingDismissed()
+      const freshToken = csrfStore.tokenForPeer(admitted.peer)
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          onboardingDismissed: nextState.onboardingDismissed,
+          ...(nextState.onboardingDismissedAt
+            ? { onboardingDismissedAt: nextState.onboardingDismissedAt }
+            : {}),
+        },
+        freshToken ? { [TURBO_CSRF_HEADER]: freshToken } : undefined,
+      )
     } catch (err) {
       sendJson(res, 500, {
         ok: false,
@@ -196,7 +476,9 @@ export function apply(
   const spillManager = new PrivateSpillManager(config.spillDir)
   const webDigest = new WebDigestService()
   const concurrencyPool = new GlobalConcurrencyPool(initial.maxParallel)
-  const cleanups: Array<() => void> = []
+  const uiStateStore = new TurboUiStateStore(config.stateDir)
+  const csrfStore = new TurboCsrfStore()
+  const cleanups: Array<() => void> = [() => csrfStore.dispose()]
   let disposePromise: Promise<void> | null = null
 
   const runDispose = (): Promise<void> => {
@@ -345,18 +627,30 @@ export function apply(
     const getConn = (): ConnectionServiceLike | undefined =>
       resolveService<ConnectionServiceLike>(wsCtx, 'connection') ?? resolveService<ConnectionServiceLike>(ctx, 'connection')
 
-    const handler = createTurboStatusHandler(getConn, readConfig, helperClient)
-    const registerRoute = (): (() => void) =>
-      webServer.register({
+    const expectedProtocol: 'http:' | 'https:' = webServer.protocol === 'https:' ? 'https:' : 'http:'
+    const statusHandler = createTurboStatusHandler(getConn, readConfig, helperClient, uiStateStore, csrfStore)
+    const dismissHandler = createTurboOnboardingDismissHandler(getConn, uiStateStore, csrfStore, expectedProtocol)
+    const registerRoutes = (): (() => void) => {
+      const offStatus = webServer.register({
         kind: 'exact',
         path: API_STATUS_PATH,
-        handler,
+        handler: statusHandler,
       })
+      const offDismiss = webServer.register({
+        kind: 'exact',
+        path: API_ONBOARDING_DISMISS_PATH,
+        handler: dismissHandler,
+      })
+      return () => {
+        try { offDismiss() } catch { /* ignore */ }
+        try { offStatus() } catch { /* ignore */ }
+      }
+    }
 
     if (typeof wsCtx.effect === 'function') {
-      wsCtx.effect(registerRoute, 'dsh-sora-turbo-mode:status-route')
+      wsCtx.effect(registerRoutes, 'dsh-sora-turbo-mode:http-routes')
     } else {
-      cleanups.push(registerRoute())
+      cleanups.push(registerRoutes())
     }
   }
 

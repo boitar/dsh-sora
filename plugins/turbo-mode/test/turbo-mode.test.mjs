@@ -1377,10 +1377,12 @@ test('I16: Read-only status HTTP route injects ONLY webServer, stays mounted whe
   // Verify inject(['webServer']) was used WITHOUT gating on 'connection'!
   const statusInject = host.injectedDeps.find((deps) => deps.includes('webServer'))
   assert.deepEqual(statusInject, ['webServer'], 'status route must inject ONLY [webServer] (I16)')
-  assert.deepEqual(host.registerCallArgLengths, [1], 'webServer.register MUST be called with exactly 1 argument')
-  assert.equal(host.routes.length, 1)
+  assert.deepEqual(host.registerCallArgLengths, [1, 1], 'each webServer.register call MUST receive exactly 1 argument')
+  assert.equal(host.routes.length, 2)
   assert.equal(host.routes[0].kind, 'exact')
   assert.equal(host.routes[0].path, API_STATUS_PATH)
+  assert.equal(host.routes[1].kind, 'exact')
+  assert.equal(host.routes[1].path, '/api/dsh-sora/turbo-mode/onboarding/dismiss')
 
   const routeHandler = host.routes[0].handler
   const server = createServer((req, res) => {
@@ -1403,9 +1405,9 @@ test('I16: Read-only status HTTP route injects ONLY webServer, stays mounted whe
     assert.equal(body.config.enabled, true)
     assert.equal(body.helper.online, true)
 
-    // 3. Dynamically REMOVE connection service -> route stays mounted and fails closed with 503 (I16)!
+    // 3. Dynamically REMOVE connection service -> routes stay mounted and fail closed with 503 (I16)!
     host.setConnection(undefined)
-    assert.equal(host.routes.length, 1)
+    assert.equal(host.routes.length, 2)
     r = await fetch(baseUrl)
     assert.equal(r.status, 503)
 
@@ -3275,5 +3277,164 @@ test('Composer quick-toggle lightning button: 3 states, in-flight anti-double-cl
     else globalThis.__DSH_TEST_REACT__ = prevReact
     if (prevWindow === undefined) delete globalThis.window
     else globalThis.window = prevWindow
+  }
+})
+
+test('Onboarding dismissal persists across restarts in $DSH_HOME even when localStorage is empty (fail-closed CSRF + no first-frame flash)', async () => {
+  const {
+    API_ONBOARDING_DISMISS_PATH,
+    API_STATUS_PATH,
+    TURBO_CSRF_HEADER,
+    TURBO_CUSTOM_HEADER,
+    TurboCsrfStore,
+    TurboUiStateStore,
+    createTurboOnboardingDismissHandler,
+    createTurboStatusHandler,
+  } = await import('../src/index.ts')
+  const { createTurboModeSyncHub } = await import('../src/client/index.ts')
+
+  const stateDir = await mkdtemp(join(tmpdir(), 'turbo-onboard-state-'))
+  const prevFetch = globalThis.fetch
+  const prevLocalStorage = globalThis.localStorage
+  try {
+    const uiStore = new TurboUiStateStore(stateDir)
+    const csrfStore = new TurboCsrfStore()
+    const ownerPeer = { id: 'owner-onboard-1', principal: { kind: 'owner' } }
+    const helperStub = { getStatus: async () => ({ configured: true, online: true }) }
+    const statusHandler = createTurboStatusHandler(
+      () => ({ admit: () => ({ peer: ownerPeer }) }),
+      () => ({
+        enabled: false,
+        maxParallel: 4,
+        cacheMaxMb: 16,
+        maxOutputBytes: 12288,
+        allowDirectExec: false,
+        allowWebDigest: false,
+        webAllowedCidrs: '',
+        guardReadonlyShell: false,
+      }),
+      helperStub,
+      uiStore,
+      csrfStore,
+    )
+    const dismissHandler = createTurboOnboardingDismissHandler(
+      () => ({ admit: () => ({ peer: ownerPeer }) }),
+      uiStore,
+      csrfStore,
+      'http:',
+    )
+
+    const callHandler = async (handler, { method = 'GET', headers = {} } = {}) => {
+      let statusCode = 200
+      const respHeaders = {}
+      let bodyText = ''
+      const req = { method, headers: { host: '127.0.0.1:41234', ...headers } }
+      const res = {
+        writableEnded: false,
+        writeHead(s, h) {
+          statusCode = s
+          for (const [k, v] of Object.entries(h ?? {})) respHeaders[k.toLowerCase()] = v
+        },
+        end(p) {
+          bodyText = p ? String(p) : ''
+          res.writableEnded = true
+        },
+      }
+      await handler(req, res)
+      return { status: statusCode, headers: respHeaders, json: bodyText ? JSON.parse(bodyText) : null }
+    }
+
+    // 1. Fresh install: GET /status reports onboardingDismissed=false and issues CSRF token
+    const st1 = await callHandler(statusHandler)
+    assert.equal(st1.status, 200)
+    assert.equal(st1.json.onboardingDismissed, false)
+    const csrfToken = st1.json.csrfToken
+    assert.ok(typeof csrfToken === 'string' && csrfToken.length > 10)
+
+    // 2. Fail-closed checks on POST /onboarding/dismiss (missing CSRF / Origin / custom header -> 403)
+    const badNoOrigin = await callHandler(dismissHandler, {
+      method: 'POST',
+      headers: { [TURBO_CUSTOM_HEADER]: '1', [TURBO_CSRF_HEADER]: csrfToken },
+    })
+    assert.equal(badNoOrigin.status, 403)
+    const badNoCsrf = await callHandler(dismissHandler, {
+      method: 'POST',
+      headers: { [TURBO_CUSTOM_HEADER]: '1', origin: 'http://127.0.0.1:41234' },
+    })
+    assert.equal(badNoCsrf.status, 403)
+    assert.equal(uiStore.getState().onboardingDismissed, false)
+
+    // 3. Valid POST /onboarding/dismiss persists atomically to disk
+    const okDismiss = await callHandler(dismissHandler, {
+      method: 'POST',
+      headers: {
+        [TURBO_CUSTOM_HEADER]: '1',
+        [TURBO_CSRF_HEADER]: csrfToken,
+        origin: 'http://127.0.0.1:41234',
+      },
+    })
+    assert.equal(okDismiss.status, 200)
+    assert.equal(okDismiss.json.onboardingDismissed, true)
+
+    // 4. Simulated app restart: brand new TurboUiStateStore reading same $DSH_HOME dir + brand new empty localStorage!
+    const restartedStore = new TurboUiStateStore(stateDir)
+    assert.equal(restartedStore.getState().onboardingDismissed, true, 'must persist across restarts on disk')
+
+    const emptyStorage = new Map()
+    globalThis.localStorage = {
+      getItem: (k) => (emptyStorage.has(k) ? emptyStorage.get(k) : null),
+      setItem: (k, v) => emptyStorage.set(k, String(v)),
+      removeItem: (k) => emptyStorage.delete(k),
+    }
+
+    // Client hub starts in 'loading' (zero first-frame flash!) and resolves to 'dismissed' from backend even with empty localStorage!
+    const restartedStatusHandler = createTurboStatusHandler(
+      () => ({ admit: () => ({ peer: ownerPeer }) }),
+      () => ({
+        enabled: false,
+        maxParallel: 4,
+        cacheMaxMb: 16,
+        maxOutputBytes: 12288,
+        allowDirectExec: false,
+        allowWebDigest: false,
+        webAllowedCidrs: '',
+        guardReadonlyShell: false,
+      }),
+      helperStub,
+      restartedStore,
+      csrfStore,
+    )
+
+    function strictFetch(input) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+      }
+      assert.ok(String(input).includes(API_STATUS_PATH) || String(input).includes(API_ONBOARDING_DISMISS_PATH))
+      return callHandler(restartedStatusHandler).then(
+        (r) => new Response(JSON.stringify(r.json), { status: r.status, headers: r.headers }),
+      )
+    }
+    globalThis.fetch = strictFetch
+
+    const mockForm = {
+      getSnapshot: () => ({ status: 'ready', writable: true, value: { enabled: false, maxParallel: 4 } }),
+      subscribe: () => () => {},
+      set: async () => true,
+    }
+    const hub = createTurboModeSyncHub(mockForm)
+    assert.equal(hub.getState().onboardingState, 'loading', 'must stay hidden (loading) before backend confirms')
+    await hub.refreshStatus()
+    assert.equal(
+      hub.getState().onboardingState,
+      'dismissed',
+      'must remain permanently dismissed after restart even when localStorage is wiped on a new ephemeral port',
+    )
+    hub.dispose()
+    csrfStore.dispose()
+  } finally {
+    globalThis.fetch = prevFetch
+    if (prevLocalStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = prevLocalStorage
+    await rm(stateDir, { recursive: true, force: true })
   }
 })

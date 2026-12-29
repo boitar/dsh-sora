@@ -202,6 +202,7 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       await defaultHub.updateSettings({ autoSuggestInChat: false })
       const patched = await defaultHub.updateSuggestion('wfsug_strict_1', {
         title: 'Strict PATCH Title',
+        expectedUpdatedAt: '2026-12-29T00:00:00.000Z',
         definition: BUILTIN_WORKFLOW_TEMPLATES[0],
       })
       assert.equal(patched.title, 'Strict PATCH Title')
@@ -489,14 +490,50 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       assert.ok(dockBlankJson.includes('data-workflow-dock-layout'), 'HITL card must declare flow dock layout')
       assert.ok(dockBlankJson.includes('data-dsh-sora-workflow-dock-cards'), 'blank session with 0 turnTails must show fallback cards in dock')
 
-      // ── Test Bug #4: Multi-turn numeric `turn: 1` & `turn: 2` deduplicates so ONLY latest turn renders cards ──
-      tail1Harness.render(tailEntry.component, { ...baseSessionProps, turn: 1 })
-      tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: 2 })
-      const turn1ReRender = tail1Harness.render(tailEntry.component, { ...baseSessionProps, turn: 1 })
-      const turn2ReRender = tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: 2 })
-      assert.equal(turn1ReRender, null, 'older turn 1 MUST NOT duplicate workflow cards')
-      assert.ok(JSON.stringify(turn2ReRender).includes('data-workflow-suggestion-card'), 'latest turn 2 MUST render suggestion card')
-      assert.ok(JSON.stringify(turn2ReRender).includes('data-workflow-run-card'), 'latest turn 2 MUST render run card')
+      // ── Test Bug #4 (Real Upstream TurnLocation { turn: 0..3, start, end, status, steps }):
+      // Render 4 turns -> ONLY latest turn (turn 3) renders 1 suggestion card + 1 run card;
+      // unmounting turn 3 cleanly promotes turn 2; duplicate same-turn instances also dedup to 1!
+      const tail0Harness = createHookHarness()
+      const tail3Harness = createHookHarness()
+      const tail3DupHarness = createHookHarness()
+      const makeTurnLocation = (turnIdx) => ({
+        turn: turnIdx,
+        start: { seq: turnIdx * 4 + 1 },
+        end: { seq: turnIdx * 4 + 4 },
+        status: 'completed',
+        steps: [],
+        data: new Map(),
+      })
+      tail0Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(0) })
+      tail1Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(1) })
+      tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(2) })
+      tail3Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(3) })
+      tail3DupHarness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(3) })
+
+      const t0 = tail0Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(0) })
+      const t1 = tail1Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(1) })
+      const t2 = tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(2) })
+      const t3 = tail3Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(3) })
+      const t3Dup = tail3DupHarness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(3) })
+
+      const renderedTurns = [t0, t1, t2, t3, t3Dup].filter((x) => x !== null)
+      assert.equal(renderedTurns.length, 1, '4-turn TurnLocation conversation (even with duplicate latest mount) MUST render exactly 1 card instance')
+      assert.equal(t0, null)
+      assert.equal(t1, null)
+      assert.equal(t2, null)
+      const activeTailTree = renderedTurns[0]
+      const activeTailJson = JSON.stringify(activeTailTree)
+      assert.ok(activeTailJson.includes('data-workflow-suggestion-card'), 'latest TurnLocation MUST render suggestion card')
+      assert.ok(activeTailJson.includes('data-workflow-run-card'), 'latest TurnLocation MUST render run card')
+      assert.ok(activeTailJson.includes('data-workflow-run-branch'), 'run card MUST show worktree branch badge')
+      assert.ok(activeTailJson.includes('merge-run-worktree'), 'run card MUST offer Merge & Clean Worktree button')
+
+      // Unmounting turn 3 instances promotes turn 2 cleanly without leaving stale max turn!
+      tail3Harness.unmount()
+      tail3DupHarness.unmount()
+      const turn2ReRender = tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: makeTurnLocation(2) })
+      assert.ok(turn2ReRender !== null && JSON.stringify(turn2ReRender).includes('data-workflow-suggestion-card'))
+      tail0Harness.unmount()
 
       // Once turnTail is mounted, dock no longer duplicates suggestion cards while keeping HITL card!
       const dockWithTailTree = dockHarness.render(dockEntry.component, baseSessionProps)
@@ -550,9 +587,12 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       assert.ok(applyBackBtn)
       applyBackBtn.props.onClick()
       await new Promise((r) => setTimeout(r, 20))
-      assert.ok(
-        apiCalls.some((c) => c.method === 'PATCH' && c.url.includes(`/suggestions/${currentSuggestion.id}`)),
-        'Apply to Original Card must call PATCH /suggestions/:id',
+      const patchCall = apiCalls.find((c) => c.method === 'PATCH' && c.url.includes(`/suggestions/${currentSuggestion.id}`))
+      assert.ok(patchCall, 'Apply to Original Card must call PATCH /suggestions/:id')
+      assert.equal(
+        patchCall.body?.expectedUpdatedAt,
+        currentSuggestion.updatedAt,
+        'Canvas PATCH must send optimistic concurrency expectedUpdatedAt',
       )
       assert.ok(openedSessions.includes('sess-ui-1'), 'must navigate back to original session via uiWorkspace.openSession')
       assert.equal(selectedPanels[selectedPanels.length - 1], null, 'must close top-level canvas panel to return to chat')

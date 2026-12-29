@@ -47,17 +47,25 @@ export interface SessionCardsDeps {
 }
 
 export interface TurnTailSlotProps extends SessionScopedSlotProps {
-  readonly turn?: number | { readonly isLast?: boolean; readonly index?: number }
+  readonly turn?:
+    | number
+    | {
+        readonly turn?: number
+        readonly isLast?: boolean
+        readonly index?: number
+      }
   readonly seq?: number
 }
 
-function resolveTurnNumber(turn: TurnTailSlotProps['turn'], seq?: number): number {
+export function resolveTurnNumber(turn: TurnTailSlotProps['turn'], seq?: number): number | null {
   if (typeof turn === 'number' && Number.isFinite(turn)) return turn
-  if (turn && typeof turn === 'object' && typeof turn.index === 'number' && Number.isFinite(turn.index)) {
-    return turn.index
+  if (turn && typeof turn === 'object') {
+    // Real upstream `@deepseek-ai/dsh-client-ui-chat` passes `TurnLocation { turn: number, start, end, ... }`
+    if (typeof turn.turn === 'number' && Number.isFinite(turn.turn)) return turn.turn
+    if (typeof turn.index === 'number' && Number.isFinite(turn.index)) return turn.index
   }
   if (typeof seq === 'number' && Number.isFinite(seq)) return seq
-  return 0
+  return null
 }
 
 function renderSessionWorkflowCardsBlock(params: {
@@ -330,6 +338,28 @@ function renderSessionWorkflowCardsBlock(params: {
           onFocusWorktree: (wtPath) => focusGitWorkbenchWorktree(wtPath, 'changes'),
         }),
       ),
+      worktreeStep?.worktreePath
+        ? h(
+            'div',
+            {
+              style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+              'data-workflow-run-worktree': worktreeStep.worktreePath,
+            },
+            h('span', { className: 'dsh-wf-pill dsh-wf-pill--green' }, t(locale, 'canvas.worktreeBadge')),
+            worktreeStep.branch
+              ? h(
+                  'span',
+                  {
+                    className: 'dsh-wf-pill',
+                    style: { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' },
+                    'data-workflow-run-branch': worktreeStep.branch,
+                  },
+                  GitBranchMiniIcon(React, 12),
+                  worktreeStep.branch,
+                )
+              : null,
+          )
+        : null,
       h(
         'div',
         { className: 'dsh-wf-chat-actions' },
@@ -356,10 +386,23 @@ function renderSessionWorkflowCardsBlock(params: {
               {
                 type: 'button',
                 className: 'dsh-wf-btn',
+                'data-action': 'inspect-run-diff',
                 onClick: () => focusGitWorkbenchWorktree(worktreeStep.worktreePath!, 'changes'),
               },
               GitBranchMiniIcon(React, 13),
               t(locale, 'run.openWorktree'),
+            )
+          : null,
+        worktreeStep?.worktreePath
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsh-wf-btn',
+                'data-action': 'merge-run-worktree',
+                onClick: () => focusGitWorkbenchWorktree(worktreeStep.worktreePath!, 'merge'),
+              },
+              t(locale, 'card.run.mergeCleanup'),
             )
           : null,
         h(
@@ -412,20 +455,30 @@ export function createWorkflowTurnTailCards(deps: SessionCardsDeps): (props?: Tu
     const [busyId, setBusyId] = React.useState<string | null>(null)
     const [cardError, setCardError] = React.useState<string | null>(null)
 
+    const instanceTokenRef = React.useRef<symbol | null>(null)
+    if (instanceTokenRef.current === null) {
+      instanceTokenRef.current = Symbol('turnTail')
+    }
+    const instanceToken = instanceTokenRef.current
+    const effectiveTurnIndex = turnNum ?? 0
+
     React.useEffect(() => deps.subscribeLocale(() => setLocale(deps.readLocale())), [])
     React.useEffect(() => {
       if (sessionId || cwd) deps.hub.setActiveSessionContext(sessionId, cwd)
     }, [sessionId, cwd])
     React.useEffect(() => deps.hub.subscribe(() => setTick((v) => v + 1)), [])
-    React.useEffect(() => deps.hub.registerTurnTail(sessionId, turnNum), [sessionId, turnNum])
+    React.useEffect(
+      () => deps.hub.registerTurnTail(sessionId, effectiveTurnIndex, instanceToken),
+      [sessionId, effectiveTurnIndex, instanceToken],
+    )
 
     // Legacy object shape (`turn.isLast === false`) explicitly skips non-last turns
     if (props?.turn && typeof props.turn === 'object' && props.turn.isLast === false) return null
 
-    // Real upstream numeric `turn`: render ONLY on the latest mounted turn for this session
-    if (typeof props?.turn === 'number') {
-      const latestTurn = deps.hub.getLatestTurnForSession(sessionId)
-      if (latestTurn !== null && props.turn < latestTurn) return null
+    // Deduplicate across ALL turn shapes (`TurnLocation { turn }`, bare `number`, `turn.index`, or `seq`)
+    // AND tie-break duplicate same-turn instances via stable per-instance `token`.
+    if (!deps.hub.isLatestTurnTail(sessionId, instanceToken, effectiveTurnIndex)) {
+      return null
     }
 
     const state = deps.hub.getState()

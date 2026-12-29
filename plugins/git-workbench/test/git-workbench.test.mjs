@@ -1327,4 +1327,258 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
       globalThis.fetch = origFetch
     }
   })
+
+  it('mounts T3 Code-style persistent Composer Environment & Branch Pill (incl. 0-turn blank Hero), Portaled quick switcher, and worktree finish actions', async () => {
+    const {
+      apply: applyClient,
+      COMPOSER_BRANCH_PILL_ID,
+      COMPOSER_LEFT_SLOT,
+      computeGitPopoverBox,
+      GIT_TAB_KIND,
+      GIT_WORKBENCH_CSS,
+    } = await import('../src/client/index.ts')
+
+    // Verify CSS compliance: zero backdrop-filter, zero data-platform, opaque popover in light & dark
+    assert.equal(GIT_WORKBENCH_CSS.includes('backdrop-filter'), false)
+    assert.equal(GIT_WORKBENCH_CSS.includes('data-platform'), false)
+    assert.ok(GIT_WORKBENCH_CSS.includes('.dsh-gw-composer-pill'))
+    assert.ok(GIT_WORKBENCH_CSS.includes('body[data-ds-dark-theme] .dsh-gw-popover'))
+
+    // Viewport-clamped auto-flip geometry (Hero flips below; bottom chat composer flips above)
+    const heroBox = computeGitPopoverBox(
+      { left: 260, top: 360, bottom: 388, width: 140, height: 28 },
+      { width: 1280, height: 800 },
+      { preferBelow: true },
+    )
+    assert.equal(heroBox.placement, 'bottom')
+    const chatBox = computeGitPopoverBox(
+      { left: 920, top: 730, bottom: 758, width: 140, height: 28 },
+      { width: 1280, height: 800 },
+      { preferBelow: false },
+    )
+    assert.equal(chatBox.placement, 'top')
+    assert.ok(chatBox.left + chatBox.width <= 1280 - 12)
+
+    const findNode = (node, predicate) => {
+      if (!node || typeof node !== 'object') return null
+      if (predicate(node)) return node
+      if (Array.isArray(node.children)) {
+        for (const c of node.children) {
+          const hit = findNode(c, predicate)
+          if (hit) return hit
+        }
+      }
+      return null
+    }
+
+    const makeHarness = () => {
+      const states = []
+      const refs = []
+      const effects = []
+      let si = 0
+      let ri = 0
+      let ei = 0
+      const react = {
+        createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+        useState: (init) => {
+          const idx = si++
+          if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+          return [states[idx], (n) => { states[idx] = typeof n === 'function' ? n(states[idx]) : n }]
+        },
+        useEffect: (fn, deps) => {
+          const idx = ei++
+          const prev = effects[idx]
+          const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, i) => !Object.is(d, prev.deps[i]))
+          if (changed) effects[idx] = { fn, deps, pending: true, cleanup: prev?.cleanup }
+        },
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
+        useRef: (init) => {
+          const idx = ri++
+          if (!(idx in refs)) refs[idx] = { current: init }
+          return refs[idx]
+        },
+      }
+      return {
+        render(comp, props) {
+          globalThis.__DSH_TEST_REACT__ = react
+          si = 0; ri = 0; ei = 0
+          const tree = comp(props)
+          for (const eff of effects) {
+            if (eff?.pending) {
+              eff.pending = false
+              if (typeof eff.cleanup === 'function') eff.cleanup()
+              eff.cleanup = eff.fn()
+            }
+          }
+          return tree
+        },
+        unmount() {
+          for (const eff of effects) if (typeof eff?.cleanup === 'function') eff.cleanup()
+        },
+      }
+    }
+
+    let inspectMode = 'local'
+    const calls = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = function strictGitFetch(input, init) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+      }
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      calls.push({ method, url, body })
+      if (url.includes('/csrf')) {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, csrfToken: 'gw-t3-tok' }), { status: 200 }))
+      }
+      if (url.includes('/inspect')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              isGitRepo: true,
+              cwd: inspectMode === 'worktree' ? '/repo/.agents/worktrees/wf-task-1' : '/repo',
+              repoRoot: inspectMode === 'worktree' ? '/repo/.agents/worktrees/wf-task-1' : '/repo',
+              mainRepoRoot: '/repo',
+              currentBranch: inspectMode === 'worktree' ? 'wf/task-1' : 'main',
+              baseBranch: 'main',
+              ahead: inspectMode === 'worktree' ? 2 : 0,
+              behind: 0,
+              isWorktree: inspectMode === 'worktree',
+              conflictKind: 'none',
+              conflictFiles: [],
+              remoteType: 'local',
+              ghAvailable: false,
+              totalChanged: inspectMode === 'worktree' ? 3 : 2,
+              isClean: false,
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (url.includes('/branches')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              currentBranch: inspectMode === 'worktree' ? 'wf/task-1' : 'main',
+              branches: [
+                { name: 'main', current: inspectMode !== 'worktree', headSha: 'abc1234', subject: 'init' },
+                { name: 'feat/payments', current: false, headSha: 'def5678', subject: 'pay' },
+              ],
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (url.includes('/switch-branch')) {
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, branch: body.branch }), { status: 200 }))
+      }
+      if (url.includes('/create-worktree')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ ok: true, path: '/repo/.agents/worktrees/feat-new-wt', branch: body.branch }),
+            { status: 200 },
+          ),
+        )
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    }
+
+    const slots = []
+    const openedTabs = []
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }), register: () => () => {} },
+      sidebarRightTabs: { register: () => () => {} },
+      sidebarRight: { openTab: (k) => openedTabs.push(k) },
+      slots: {
+        inject: (_s, fn) => fn(),
+        register: (spec, component) => {
+          slots.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    const pillHarness = makeHarness()
+    const wtHarness = makeHarness()
+    let dispose
+    try {
+      dispose = applyClient(ctx)
+      const entry = slots.find((s) => s.spec.name === COMPOSER_LEFT_SLOT && s.spec.id === COMPOSER_BRANCH_PILL_ID)
+      assert.ok(entry && typeof entry.spec.inject === 'function', 'Composer Branch/Worktree pill must mount on conversation.input.left')
+
+      // 1. Blank 0-turn Hero session on Local Main Repo -> STILL renders visible「本地目录 · main +2」!
+      const heroProps = {
+        ...entry.spec.inject('sess-hero-git'),
+        useSession: (sel) => sel({ sessionId: 'sess-hero-git', blank: true }),
+        useSessions: (sel) => sel({ byId: { 'sess-hero-git': { id: 'sess-hero-git', cwd: '/repo', blank: true } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+      pillHarness.render(entry.component, heroProps)
+      await new Promise((r) => setTimeout(r, 15))
+      const heroTree = pillHarness.render(entry.component, heroProps)
+      const heroJson = JSON.stringify(heroTree)
+      assert.ok(heroJson.includes('本地目录'), 'Hero session in main repo MUST display 本地目录 badge')
+      assert.ok(heroJson.includes('"main"'), 'Hero session MUST display current branch')
+      assert.ok(heroJson.includes('"+2"'), 'Hero session MUST display dirty change count')
+
+      // 2. Click pill -> opens Portaled quick menu, switch branch + create worktree
+      const pillBtn = findNode(heroTree, (n) => n.props?.['data-gw-composer-pill'] === 'true')
+      pillBtn.props.onClick()
+      pillHarness.render(entry.component, heroProps)
+      await new Promise((r) => setTimeout(r, 15))
+      const openTree = pillHarness.render(entry.component, heroProps)
+      assert.ok(JSON.stringify(openTree).includes('data-gw-composer-popover'))
+
+      const switchBtn = findNode(openTree, (n) => n.props?.['data-gw-switch-branch'] === 'feat/payments')
+      assert.ok(switchBtn)
+      switchBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(calls.some((c) => c.url.includes('/switch-branch') && c.body?.branch === 'feat/payments'))
+
+      // Re-open & create isolated worktree
+      pillBtn.props.onClick()
+      const openForWt = pillHarness.render(entry.component, heroProps)
+      const createWtBtn = findNode(openForWt, (n) => n.props?.['data-gw-create-wt-btn'] === 'true')
+      assert.ok(createWtBtn)
+      createWtBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(calls.some((c) => c.url.includes('/create-worktree')))
+
+      // 3. Isolated worktree session -> shows highlighted「隔离工作树」+ branch + quick finish buttons!
+      inspectMode = 'worktree'
+      const wtProps = {
+        ...entry.spec.inject('sess-wt-active'),
+        useSession: (sel) => sel({ sessionId: 'sess-wt-active', blank: false }),
+        useSessions: (sel) =>
+          sel({ byId: { 'sess-wt-active': { id: 'sess-wt-active', cwd: '/repo/.agents/worktrees/wf-task-1', blank: false } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+      wtHarness.render(entry.component, wtProps)
+      await new Promise((r) => setTimeout(r, 15))
+      const wtTree = wtHarness.render(entry.component, wtProps)
+      const wtJson = JSON.stringify(wtTree)
+      assert.ok(wtJson.includes('隔离工作树'), 'worktree session MUST display highlighted 隔离工作树 badge')
+      assert.ok(wtJson.includes('wf/task-1'))
+
+      const wtBtn = findNode(wtTree, (n) => n.props?.['data-gw-composer-pill'] === 'true')
+      wtBtn.props.onClick()
+      const wtOpenTree = wtHarness.render(entry.component, wtProps)
+      const wtOpenJson = JSON.stringify(wtOpenTree)
+      assert.ok(wtOpenJson.includes('data-gw-pop-finish-actions'), 'worktree popover MUST show quick finish actions')
+      const mergeCleanBtn = findNode(wtOpenTree, (n) => n.props?.['data-gw-quick-action'] === 'merge-clean')
+      assert.ok(mergeCleanBtn)
+      mergeCleanBtn.props.onClick()
+      assert.ok(openedTabs.includes(GIT_TAB_KIND), 'clicking Merge & Clean MUST open rightbar Git Workbench')
+    } finally {
+      pillHarness.unmount()
+      wtHarness.unmount()
+      if (dispose) dispose()
+      globalThis.fetch = origFetch
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
 })

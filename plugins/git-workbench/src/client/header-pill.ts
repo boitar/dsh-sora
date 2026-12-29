@@ -83,7 +83,7 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
           return
         }
         void deps.hub
-          .inspect(effectiveCwd)
+          .inspectCached(effectiveCwd)
           .then((res) => {
             if (!cancelled && mountedRef.current) setInspect(res)
           })

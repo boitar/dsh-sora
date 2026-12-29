@@ -1611,17 +1611,20 @@ export function createUnifiedModelPopover(
       return next
     }, [])
 
+    // Effective dismissal: NEVER render coachmark until backend confirms `onboardingState === 'show'`
+    const effectiveGuideDismissed = guideDismissed || turboSnap.onboardingState !== 'show'
+
     // Measure trigger anchor for coachmark, hover card, and open popover
     React.useEffect(() => {
       if (!available) return
-      const needsTracking = open || !guideDismissed || hoverVisible
+      const needsTracking = open || !effectiveGuideDismissed || hoverVisible
       if (!needsTracking) return
       const update = () => {
         measureAnchor()
       }
       update()
       const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(update) : null
-      const settleTimer = !guideDismissed && !open ? setTimeout(update, 180) : null
+      const settleTimer = !effectiveGuideDismissed && !open ? setTimeout(update, 180) : null
       let ro: ResizeObserver | null = null
       if (typeof ResizeObserver === 'function' && triggerRef.current) {
         ro = new ResizeObserver(update)
@@ -1640,7 +1643,7 @@ export function createUnifiedModelPopover(
           window.removeEventListener('scroll', update, true)
         }
       }
-    }, [available, open, guideDismissed, hoverVisible, measureAnchor])
+    }, [available, open, effectiveGuideDismissed, hoverVisible, measureAnchor])
 
     // Close popover on outside mousedown or Escape
     React.useEffect(() => {
@@ -1766,9 +1769,9 @@ export function createUnifiedModelPopover(
         : 'on'
 
     const dismissGuide = () => {
-      if (!guideDismissed) {
+      if (!guideDismissed || turboSnap.onboardingState !== 'dismissed') {
         setGuideDismissed(true)
-        markGuideDismissed()
+        void hub.dismissOnboarding()
       }
     }
 
@@ -1798,7 +1801,7 @@ export function createUnifiedModelPopover(
     }
 
     const handlePointerEnterTrigger = () => {
-      if (open || !guideDismissed || locked) return
+      if (open || !effectiveGuideDismissed || locked) return
       if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current)
       hoverTimerRef.current = setTimeout(() => {
         hoverTimerRef.current = null
@@ -1941,8 +1944,8 @@ export function createUnifiedModelPopover(
     const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1440
     const viewportH = typeof window !== 'undefined' ? window.innerHeight : 900
     const canShowFloating = anchorRect !== null && anchorRect.width > 0 && anchorRect.height > 0
-    const showGuide = !open && !guideDismissed && !locked && canShowFloating
-    const showHoverCard = !open && guideDismissed && hoverVisible && !locked && canShowFloating
+    const showGuide = !open && !effectiveGuideDismissed && !locked && canShowFloating
+    const showHoverCard = !open && effectiveGuideDismissed && hoverVisible && !locked && canShowFloating
 
     const hoverEffortSummary =
       effortChoices.length > 0 && activeEffortChoice

@@ -121,7 +121,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const [locale, setLocale] = React.useState<SupportedLocale>(() => deps.readLocale())
     const [cwd, setCwd] = React.useState<string>(() => deps.hub.getEffectiveCwd() || sessionCwd)
-    const [subTab, setSubTab] = React.useState<GitSubTab>('changes')
+    const [subTab, setSubTab] = React.useState<GitSubTab>(() => deps.hub.consumeRequestedSubTab() ?? 'changes')
     const [loading, setLoading] = React.useState<boolean>(false)
     const [inspect, setInspect] = React.useState<ClientGitInspect | null>(null)
     const [status, setStatus] = React.useState<ClientGitStatus | null>(null)
@@ -252,6 +252,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     React.useEffect(() => {
       const syncFromHub = () => {
         if (!mountedRef.current) return
+        const requestedTab = deps.hub.consumeRequestedSubTab()
+        if (requestedTab) setSubTab(requestedTab)
         const nextCwd = deps.hub.getEffectiveCwd() || sessionCwd
         setCwd(nextCwd)
         if (nextCwd) {

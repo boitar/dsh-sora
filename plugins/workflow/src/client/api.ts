@@ -93,7 +93,20 @@ export interface WorkflowSuggestionEditContext {
   readonly title: string
   readonly rationale: string
   readonly task: string
+  readonly updatedAt: string
   readonly definition: WorkflowDefinition
+}
+
+export class WorkflowHttpClientError extends Error {
+  readonly status: number
+  readonly code?: string
+
+  constructor(message: string, status: number, code?: string) {
+    super(message)
+    this.name = 'WorkflowHttpClientError'
+    this.status = status
+    this.code = code
+  }
 }
 
 function nonEmptyTrimmed(val: unknown): string {
@@ -303,25 +316,32 @@ export class WorkflowClientHub {
 
   /**
    * Track mounted `conversation.chat.turnTail` instances per session so multi-turn
-   * chats render cards ONLY on the latest turn (no duplication) while blank/Hero
-   * sessions with 0 mounted turn-tails fall back to `conversation.input.dock`.
+   * chats render cards ONLY on the latest turn (no duplication even when upstream
+   * passes `TurnLocation` objects `{ turn, start, end, status, steps }`) while
+   * blank/Hero sessions with 0 mounted turn-tails fall back to `conversation.input.dock`.
    */
-  registerTurnTail(sessionId: string | undefined, turnIndex: number): () => void {
+  registerTurnTail(sessionId: string | undefined, turnIndex: number, token?: symbol): () => void {
     const key = sessionId || '__default__'
-    const token = Symbol('turnTail')
+    const entryToken = token ?? Symbol('turnTail')
     let bucket = this.mountedTurnTails.get(key)
     if (!bucket) {
       bucket = new Map()
       this.mountedTurnTails.set(key, bucket)
     }
-    bucket.set(token, turnIndex)
-    this.notify()
+    const prev = bucket.get(entryToken)
+    if (prev !== turnIndex) {
+      // Refresh insertion order so the latest mounted token wins ties deterministically
+      bucket.delete(entryToken)
+      bucket.set(entryToken, turnIndex)
+      this.notify()
+    }
     return () => {
       const current = this.mountedTurnTails.get(key)
       if (!current) return
-      current.delete(token)
-      if (current.size === 0) this.mountedTurnTails.delete(key)
-      this.notify()
+      if (current.delete(entryToken)) {
+        if (current.size === 0) this.mountedTurnTails.delete(key)
+        this.notify()
+      }
     }
   }
 
@@ -340,6 +360,34 @@ export class WorkflowClientHub {
       if (v > maxTurn) maxTurn = v
     }
     return Number.isFinite(maxTurn) ? maxTurn : null
+  }
+
+  /**
+   * Determine whether a specific `turnTail` instance (identified by stable `token`
+   * and resolved `turnIndex`) is the single authoritative latest turn for `sessionId`.
+   * Resolves both strict turn-number ordering (`turnIndex < maxTurn => false`) AND
+   * same-turn duplicate instances (only the latest registered token wins).
+   */
+  isLatestTurnTail(sessionId: string | undefined, token: symbol, turnIndex: number): boolean {
+    const key = sessionId || '__default__'
+    const bucket = this.mountedTurnTails.get(key)
+    if (!bucket || bucket.size === 0) return true
+    let maxTurn = -Infinity
+    let winnerToken: symbol | null = null
+    for (const [tok, idx] of bucket.entries()) {
+      if (idx >= maxTurn) {
+        maxTurn = idx
+        winnerToken = tok
+      }
+    }
+    if (turnIndex < maxTurn) return false
+    if (turnIndex > maxTurn) return true
+    if (bucket.has(token)) {
+      return winnerToken === token
+    }
+    // Unregistered first-render instance with same turnIndex as an already-mounted turn:
+    // wait for effect registration or yield to existing winner to avoid transient duplicates.
+    return winnerToken === null
   }
 
   queueDraftForCanvas(def: WorkflowDefinition): void {
@@ -361,6 +409,7 @@ export class WorkflowClientHub {
       title: sug.title,
       rationale: sug.rationale,
       task: sug.task,
+      updatedAt: sug.updatedAt,
       definition: sug.definition,
     }
     this.draftToOpen = null
@@ -436,7 +485,11 @@ export class WorkflowClientHub {
     const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>
     this.captureCsrf(resp, data)
     if (!resp.ok && path !== '/ai-author') {
-      throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`)
+      throw new WorkflowHttpClientError(
+        typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`,
+        resp.status,
+        typeof data.code === 'string' ? data.code : undefined,
+      )
     }
     return data as unknown as T
   }
@@ -584,6 +637,7 @@ export class WorkflowClientHub {
     suggestionId: string,
     params: {
       readonly definition: WorkflowDefinition
+      readonly expectedUpdatedAt: string
       readonly title?: string
       readonly rationale?: string
       readonly task?: string

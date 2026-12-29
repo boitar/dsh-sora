@@ -311,9 +311,12 @@ export class GitWorkbenchClientHub {
   private readonly fetchImpl: FetchLike
   private readonly listeners = new Set<() => void>()
   private readonly composerInjectors = new Map<string, (text: string) => boolean>()
+  private readonly inspectCache = new Map<string, { readonly data: ClientGitInspect; readonly at: number }>()
+  private readonly inspectInFlight = new Map<string, Promise<ClientGitInspect>>()
   private activeSessionId: string | undefined
   private activeCwd: string = ''
   private cwdOverride: string = ''
+  private requestedSubTab: 'changes' | 'merge' | 'worktrees' | null = null
 
   constructor(fetchImpl?: FetchLike) {
     this.fetchImpl = fetchImpl
@@ -328,10 +331,30 @@ export class GitWorkbenchClientHub {
     }
   }
 
+  invalidateInspectCache(cwd?: string): void {
+    if (cwd) {
+      this.inspectCache.delete(cwd)
+    } else {
+      this.inspectCache.clear()
+    }
+  }
+
   notify(): void {
+    this.inspectCache.clear()
     for (const fn of this.listeners) {
       try { fn() } catch { /* ignore */ }
     }
+  }
+
+  requestSubTab(tab: 'changes' | 'merge' | 'worktrees'): void {
+    this.requestedSubTab = tab
+    this.notify()
+  }
+
+  consumeRequestedSubTab(): 'changes' | 'merge' | 'worktrees' | null {
+    const next = this.requestedSubTab
+    this.requestedSubTab = null
+    return next
   }
 
   setActiveSessionContext(sessionId: string | undefined, cwd: string | undefined): boolean {
@@ -450,7 +473,30 @@ export class GitWorkbenchClientHub {
   }
 
   inspect(cwd: string): Promise<ClientGitInspect> {
-    return this.getJson<ClientGitInspect>(`/inspect?cwd=${encodeURIComponent(cwd)}`)
+    return this.getJson<ClientGitInspect>(`/inspect?cwd=${encodeURIComponent(cwd)}`).then((res) => {
+      this.inspectCache.set(cwd, { data: res, at: Date.now() })
+      return res
+    })
+  }
+
+  /**
+   * Shared short-TTL + in-flight coalesced inspect so Header Pill & Composer
+   * Branch/Worktree Pill never trigger duplicate HTTP calls for the same `cwd`.
+   */
+  inspectCached(cwd: string, ttlMs: number = 2500): Promise<ClientGitInspect> {
+    const cached = this.inspectCache.get(cwd)
+    if (cached && Date.now() - cached.at < ttlMs) {
+      return Promise.resolve(cached.data)
+    }
+    const existing = this.inspectInFlight.get(cwd)
+    if (existing) return existing
+    const req = this.inspect(cwd).finally(() => {
+      if (this.inspectInFlight.get(cwd) === req) {
+        this.inspectInFlight.delete(cwd)
+      }
+    })
+    this.inspectInFlight.set(cwd, req)
+    return req
   }
 
   status(cwd: string): Promise<ClientGitStatus> {

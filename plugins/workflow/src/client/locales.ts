@@ -70,6 +70,7 @@ export const WORKFLOW_MESSAGES = {
     'canvas.saveAsMyTemplateBtn': '另存为我的模板',
     'canvas.exitSuggestionEditBtn': '退出卡片编辑',
     'canvas.suggestionUpdatedToast': '已将最新修改同步回原会话的工作流建议卡',
+    'canvas.suggestionConflictError': '该建议卡已在别处更新，已为您刷新最新版本，请确认后再保存回写。',
 
     'launch.modalTitle': '在会话中使用「{name}」',
     'launch.workspaceLabel': '目标工作区',
@@ -201,6 +202,7 @@ export const WORKFLOW_MESSAGES = {
     'card.run.stepCount': '{done}/{total} 步完成',
     'card.run.errorPrefix': '执行失败：{msg}',
     'card.run.retryBtn': '一键重试',
+    'card.run.mergeCleanup': '合入并清理工作树',
 
     'hitl.badge': '工作流人工审批',
     'hitl.kind.gate': '人工门禁',
@@ -275,6 +277,7 @@ export const WORKFLOW_MESSAGES = {
     'canvas.saveAsMyTemplateBtn': 'Save as My Template',
     'canvas.exitSuggestionEditBtn': 'Exit Card Edit',
     'canvas.suggestionUpdatedToast': 'Synced latest edits back to the original workflow suggestion card',
+    'canvas.suggestionConflictError': 'This suggestion card was modified elsewhere. The latest version has been reloaded—please review before saving again.',
 
     'launch.modalTitle': 'Use "{name}" in Session',
     'launch.workspaceLabel': 'Target Workspace',
@@ -406,6 +409,7 @@ export const WORKFLOW_MESSAGES = {
     'card.run.stepCount': '{done}/{total} steps done',
     'card.run.errorPrefix': 'Run failed: {msg}',
     'card.run.retryBtn': 'Retry',
+    'card.run.mergeCleanup': 'Merge & Clean Worktree',
 
     'hitl.badge': 'Workflow HITL Approval',
     'hitl.kind.gate': 'Approval Gate',

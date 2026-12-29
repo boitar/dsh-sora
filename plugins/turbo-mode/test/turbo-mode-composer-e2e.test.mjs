@@ -510,14 +510,21 @@ boot().catch((err) => {
 })
 `
 
+      let guideDismissedBackend = false
+      let dismissPostCount = 0
       server = http.createServer(async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         if (url.pathname === '/api/dsh-sora/turbo-mode/status') {
           statusFetchCount += 1
-          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'x-dsh-sora-turbo-mode-csrf': 'e2e-turbo-csrf',
+          })
           res.end(
             JSON.stringify({
               ok: true,
+              onboardingDismissed: guideDismissedBackend,
+              csrfToken: 'e2e-turbo-csrf',
               helper: {
                 configured: true,
                 online: helperOnline,
@@ -530,6 +537,13 @@ boot().catch((err) => {
               },
             }),
           )
+          return
+        }
+        if (url.pathname === '/api/dsh-sora/turbo-mode/onboarding/dismiss' && req.method === 'POST') {
+          dismissPostCount += 1
+          guideDismissedBackend = true
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: true, onboardingDismissed: true }))
           return
         }
         if (url.pathname === '/api/dsh-sora/prompt-stash/items' && req.method === 'GET') {
@@ -691,6 +705,8 @@ boot().catch((err) => {
       }))
       assert.equal(afterGuide.guideGone, true)
       assert.equal(afterGuide.stored, '1')
+      assert.ok(dismissPostCount >= 1, 'clicking try button MUST persist dismissal to backend POST /onboarding/dismiss')
+      assert.equal(guideDismissedBackend, true)
       assert.equal(afterGuide.popoverBg, 'rgb(255, 255, 255)')
       assert.equal(afterGuide.ratio, '2/4')
       assert.equal(afterGuide.majorTicks, 4)

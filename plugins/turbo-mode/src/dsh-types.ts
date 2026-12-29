@@ -158,13 +158,17 @@ export interface SettingsServiceLike {
   configure?(options: { readonly auto?: boolean }, fiber?: unknown): (() => void) | void
 }
 
+export interface AdmittedPeerLike {
+  readonly id?: string
+  readonly principal?: {
+    readonly kind?: string
+  }
+  readonly signal?: AbortSignal
+}
+
 export interface ConnectionAdmissionResult {
   readonly rejection?: 401 | 403 | number
-  readonly peer?: {
-    readonly principal?: {
-      readonly kind?: string
-    }
-  }
+  readonly peer?: AdmittedPeerLike
 }
 
 export interface ConnectionServiceLike {
@@ -174,6 +178,7 @@ export interface ConnectionServiceLike {
 export type HostHttpHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
 
 export interface WebServerLike {
+  readonly protocol?: string
   register(route: {
     readonly kind: 'exact' | 'prefix'
     readonly path: string

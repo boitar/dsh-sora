@@ -820,6 +820,15 @@ export function createWorkflowHttpHandler(
             const suggestionId = typeof body.suggestionId === 'string' ? body.suggestionId.trim() : ''
             const sug = options.store.getSuggestion(suggestionId)
             if (!sug) throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
+            // Strictly allow revoking ONLY `pending` suggestions that are not concurrently starting;
+            // reject `starting` and all terminal states (`started` / `revoked` / `saved`) with 409 Conflict!
+            if (sug.status !== 'pending' || startingSuggestions.has(suggestionId)) {
+              throw new WorkflowError(
+                'SUGGESTION_NOT_PENDING',
+                '该工作流建议卡正在启动或已处于终态，不能撤回。',
+                409,
+              )
+            }
             const updated = options.store.saveSuggestion({
               ...sug,
               status: 'revoked',
@@ -839,9 +848,32 @@ export function createWorkflowHttpHandler(
             sendJson(res, 200, { ok: true, settings }, csrfHeaders)
             return
           }
-          default:
+          default: {
+            // Also support RESTful `POST /suggestions/:id/revoke` with identical 409 state guard
+            const revokeMatch = /^\/suggestions\/([^/]+)\/revoke$/.exec(subPath)
+            if (revokeMatch) {
+              const suggestionId = decodeURIComponent(revokeMatch[1]!).trim()
+              const sug = options.store.getSuggestion(suggestionId)
+              if (!sug) throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
+              if (sug.status !== 'pending' || startingSuggestions.has(suggestionId)) {
+                throw new WorkflowError(
+                  'SUGGESTION_NOT_PENDING',
+                  '该工作流建议卡正在启动或已处于终态，不能撤回。',
+                  409,
+                )
+              }
+              const updated = options.store.saveSuggestion({
+                ...sug,
+                status: 'revoked',
+                updatedAt: new Date().toISOString(),
+              })
+              options.onStateChange?.()
+              sendJson(res, 200, { ok: true, suggestion: updated }, csrfHeaders)
+              return
+            }
             sendJson(res, 404, { ok: false, error: 'not_found' }, csrfHeaders)
             return
+          }
         }
       }
 
@@ -857,11 +889,33 @@ export function createWorkflowHttpHandler(
             throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
           }
           // Strictly forbid mutating terminal or in-flight suggestions (`started` / `revoked` / `saved` / `starting`)
-          if (existing.status !== 'pending') {
+          if (existing.status !== 'pending' || startingSuggestions.has(suggestionId)) {
             throw new WorkflowError(
               'SUGGESTION_NOT_PENDING',
               '该工作流建议卡已启动或已作废，禁止回写修改。',
               409,
+            )
+          }
+          // Optimistic concurrency guard: require matching `expectedUpdatedAt` (or `version`)
+          const expectedUpdatedAt =
+            typeof body.expectedUpdatedAt === 'string' && body.expectedUpdatedAt.trim()
+              ? body.expectedUpdatedAt.trim()
+              : typeof body.version === 'string' && body.version.trim()
+                ? body.version.trim()
+                : ''
+          if (!expectedUpdatedAt) {
+            throw new WorkflowError(
+              'MISSING_EXPECTED_VERSION',
+              '缺少乐观并发版本字段 expectedUpdatedAt，请刷新建议卡后重试。',
+              400,
+            )
+          }
+          if (expectedUpdatedAt !== existing.updatedAt) {
+            throw new WorkflowError(
+              'SUGGESTION_VERSION_CONFLICT',
+              '该工作流建议卡已被更新，请刷新最新内容后再保存，避免覆盖较新修改。',
+              409,
+              { currentUpdatedAt: existing.updatedAt },
             )
           }
 

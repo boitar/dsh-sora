@@ -1316,8 +1316,8 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(recoveredStore.getSuggestion(sug.id).runId, existingRunId)
       assert.equal(recoveredStore.listRuns().length, 1)
 
-      // Terminal-state preservation: start -> revoke -> start MUST return 409 and keep status === 'revoked'
-      const revokeReq = createMockReqRes({
+      // Terminal-state guard: revoking an already `started` suggestion MUST return 409 and preserve `started`
+      const revokeStartedReq = createMockReqRes({
         method: 'POST',
         url: `${API_PREFIX_PATH}/suggestions/revoke`,
         headers: {
@@ -1328,12 +1328,14 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
         },
         body: { suggestionId: sug.id },
       })
-      const revokeP = handler(revokeReq.req, revokeReq.res)
-      revokeReq.pushBody()
-      await revokeP
-      assert.equal(revokeReq.result().status, 200)
-      assert.equal(recoveredStore.getSuggestion(sug.id).status, 'revoked')
+      const revokeStartedP = handler(revokeStartedReq.req, revokeStartedReq.res)
+      revokeStartedReq.pushBody()
+      await revokeStartedP
+      assert.equal(revokeStartedReq.result().status, 409)
+      assert.equal(recoveredStore.getSuggestion(sug.id).status, 'started')
 
+      // Terminal-state preservation: starting a `revoked` suggestion (even if linked) MUST return 409 and keep `revoked`
+      recoveredStore.saveSuggestion({ ...recoveredStore.getSuggestion(sug.id), status: 'revoked' })
       const afterRevokeStartReq = createMockReqRes({
         method: 'POST',
         url: `${API_PREFIX_PATH}/suggestions/start`,
@@ -1724,9 +1726,23 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
         getTrustedRoots: () => [tmpDir],
       })
 
-      // 1. suggest_workflow: even if LLM hallucinates `args.sessionId: "current"`, real `exec.agent.id` MUST win!
+      // 1a. Fail-closed: `suggest_workflow` WITHOUT real `exec.agent` MUST be rejected (NEVER fallback to args.sessionId!)
       const tools = createWorkflowToolDefinitions({ store })
       const suggestTool = tools.find((t) => t.name === 'suggest_workflow')
+      const revokeTool = tools.find((t) => t.name === 'revoke_workflow_suggestion')
+      const noAgentSuggest = await suggestTool.execute(
+        {
+          workflowId: 'wf-bugfix',
+          task: '试图伪造 sessionId',
+          rationale: '测试无 caller 拒绝',
+          sessionId: 'sess-spoofed',
+        },
+        {},
+      )
+      assert.equal(noAgentSuggest.ok, false)
+      assert.equal(noAgentSuggest.error, 'CALLER_SESSION_REQUIRED')
+
+      // 1b. suggest_workflow with real `exec.agent.id`: ignores hallucinated `args.sessionId`
       const toolRes = await suggestTool.execute(
         {
           workflowId: 'wf-bugfix',
@@ -1739,6 +1755,20 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(toolRes.ok, true)
       assert.equal(toolRes.sessionId, 'sess-real-88', 'exec.agent.id MUST override hallucinated args.sessionId')
       const sugId = toolRes.suggestionId
+      const initialUpdatedAt = store.getSuggestion(sugId).updatedAt
+
+      // 1c. Fail-closed: `revoke_workflow_suggestion` rejects missing caller AND cross-session suggestionId!
+      const noAgentRevoke = await revokeTool.execute({ suggestionId: sugId }, {})
+      assert.equal(noAgentRevoke.ok, false)
+      assert.equal(noAgentRevoke.error, 'CALLER_SESSION_REQUIRED')
+
+      const crossSessionRevoke = await revokeTool.execute(
+        { suggestionId: sugId },
+        { agent: { id: 'sess-other-99' } },
+      )
+      assert.equal(crossSessionRevoke.ok, false)
+      assert.equal(crossSessionRevoke.error, 'CROSS_SESSION_FORBIDDEN')
+      assert.equal(store.getSuggestion(sugId).status, 'pending', 'cross-session revoke MUST NOT mutate target suggestion')
 
       const invoke = async (opts) => {
         const ctx = createMockReqRes(opts)
@@ -1769,7 +1799,40 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       })
       assert.equal(noCsrf.status, 403)
 
-      // 3. PATCH /suggestions/:id with invalid workflow (privilege escalation) -> 400
+      // 3a. PATCH /suggestions/:id missing expectedUpdatedAt -> 400 MISSING_EXPECTED_VERSION
+      const missingVersionPatch = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { title: '缺版本号修改' },
+      })
+      assert.equal(missingVersionPatch.status, 400)
+      assert.equal(missingVersionPatch.json.code, 'MISSING_EXPECTED_VERSION')
+
+      // 3b. PATCH /suggestions/:id stale expectedUpdatedAt -> 409 SUGGESTION_VERSION_CONFLICT
+      const staleVersionPatch = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: {
+          title: '旧草稿覆盖',
+          expectedUpdatedAt: '2020-01-01T00:00:00.000Z',
+        },
+      })
+      assert.equal(staleVersionPatch.status, 409)
+      assert.equal(staleVersionPatch.json.code, 'SUGGESTION_VERSION_CONFLICT')
+
+      // 3c. PATCH /suggestions/:id with invalid workflow (privilege escalation) -> 400
       const invalidPatch = await invoke({
         method: 'PATCH',
         url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
@@ -1780,6 +1843,7 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
           'content-type': 'application/json',
         },
         body: {
+          expectedUpdatedAt: initialUpdatedAt,
           definition: {
             format: 2,
             id: 'wf-bad-patch',
@@ -1793,7 +1857,7 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(invalidPatch.status, 400)
       assert.equal(invalidPatch.json.code, 'INVALID_WORKFLOW')
 
-      // 4. Valid PATCH /suggestions/:id on `pending` suggestion -> 200 & persisted!
+      // 4. Valid PATCH /suggestions/:id on `pending` suggestion with matching expectedUpdatedAt -> 200 & persisted!
       const updatedDef = {
         format: 2,
         id: 'wf-bugfix-edited',
@@ -1819,6 +1883,7 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
           'content-type': 'application/json',
         },
         body: {
+          expectedUpdatedAt: initialUpdatedAt,
           title: '微调后的缺陷修复流',
           task: '修复账务对账超时（补充回归测试）',
           definition: updatedDef,
@@ -1830,6 +1895,22 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(patchedSug.definition.nodes.length, 3)
       assert.deepEqual(patchedSug.guardrails.gateNodes, ['人工审批门禁'])
       assert.deepEqual(patchedSug.guardrails.worktreeNodes, ['隔离分支修复'])
+
+      // Replaying same old `initialUpdatedAt` after update -> 409 conflict (never overwrites newer version!)
+      if (patchedSug.updatedAt !== initialUpdatedAt) {
+        const replayStale = await invoke({
+          method: 'PATCH',
+          url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+          headers: {
+            [WORKFLOW_CUSTOM_HEADER]: '1',
+            [WORKFLOW_CSRF_HEADER]: token,
+            origin: 'http://127.0.0.1:3000',
+            'content-type': 'application/json',
+          },
+          body: { expectedUpdatedAt: initialUpdatedAt, title: '旧版本重放', definition: updatedDef },
+        })
+        assert.equal(replayStale.status, 409)
+      }
 
       // Start the edited suggestion -> executes the UPDATED definition!
       const startEdited = await invoke({
@@ -1846,7 +1927,44 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(startEdited.status, 200)
       assert.equal(startEdited.json.run.definition.nodes.length, 3)
 
-      // 5. PATCH on terminal `started` suggestion -> 409 SUGGESTION_NOT_PENDING
+      // 5a. POST /suggestions/revoke AND POST /suggestions/:id/revoke on `started` or `starting` -> 409 Conflict!
+      const revokeStarted = await invoke({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/revoke`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sugId },
+      })
+      assert.equal(revokeStarted.status, 409)
+      assert.equal(store.getSuggestion(sugId).status, 'started', 'started suggestion MUST remain started')
+
+      const startingSug = buildWorkflowSuggestionRecord({
+        sessionId: 'sess-real-88',
+        title: '正在并发启动中的卡片',
+        rationale: '测试并发撤回',
+        task: '测试',
+        definition: BUILTIN_WORKFLOW_TEMPLATES[0],
+      })
+      store.saveSuggestion({ ...startingSug, status: 'starting' })
+      const revokeStarting = await invoke({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/${startingSug.id}/revoke`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: {},
+      })
+      assert.equal(revokeStarting.status, 409)
+      assert.equal(store.getSuggestion(startingSug.id).status, 'starting', 'starting suggestion MUST NOT be revoked mid-start')
+
+      // 5b. PATCH on terminal `started` suggestion -> 409 SUGGESTION_NOT_PENDING
       const terminalPatch = await invoke({
         method: 'PATCH',
         url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
@@ -1856,7 +1974,7 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
           origin: 'http://127.0.0.1:3000',
           'content-type': 'application/json',
         },
-        body: { title: '试图篡改已启动卡片', definition: updatedDef },
+        body: { expectedUpdatedAt: patchedSug.updatedAt, title: '试图篡改已启动卡片', definition: updatedDef },
       })
       assert.equal(terminalPatch.status, 409)
       assert.equal(terminalPatch.json.code, 'SUGGESTION_NOT_PENDING')
@@ -1879,7 +1997,7 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
           origin: 'http://127.0.0.1:3000',
           'content-type': 'application/json',
         },
-        body: { title: '试图篡改已作废卡片', definition: updatedDef },
+        body: { expectedUpdatedAt: revokedSug.updatedAt, title: '试图篡改已作废卡片', definition: updatedDef },
       })
       assert.equal(revokedPatch.status, 409)
 

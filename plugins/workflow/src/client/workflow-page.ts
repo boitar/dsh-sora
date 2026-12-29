@@ -39,6 +39,7 @@ import { validateWorkflowDefinition } from '../validator.ts'
 import { serializeWorkflowToYaml } from '../yaml.ts'
 import {
   focusGitWorkbenchWorktree,
+  WorkflowHttpClientError,
   type WorkflowClientHub,
   type WorkflowSuggestionEditContext,
   type WorkspaceOptionItem,
@@ -402,6 +403,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
       try {
         await deps.hub.updateSuggestion(editingSuggestion.suggestionId, {
           definition: draft,
+          expectedUpdatedAt: editingSuggestion.updatedAt,
           title: draft.name || editingSuggestion.title,
           rationale: editingSuggestion.rationale,
           task: taskInput.trim() || editingSuggestion.task,
@@ -411,7 +413,31 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         setToastMsg(t(locale, 'canvas.suggestionUpdatedToast'))
         await deps.onReturnToSession?.(returnSid)
       } catch (err) {
-        setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
+        const isConflict =
+          err instanceof WorkflowHttpClientError &&
+          (err.status === 409 || err.code === 'SUGGESTION_VERSION_CONFLICT')
+        if (isConflict) {
+          const freshState = await deps.hub.refreshState().catch(() => null)
+          const latestSug = freshState?.suggestions.find((s) => s.id === editingSuggestion.suggestionId)
+          if (latestSug && latestSug.status === 'pending') {
+            setEditingSuggestion({
+              suggestionId: latestSug.id,
+              sessionId: latestSug.sessionId,
+              title: latestSug.title,
+              rationale: latestSug.rationale,
+              task: latestSug.task,
+              updatedAt: latestSug.updatedAt,
+              definition: latestSug.definition,
+            })
+            setDraft(cloneWorkflowDefinition(latestSug.definition))
+            setTaskInput(latestSug.task)
+          } else {
+            setEditingSuggestion(null)
+          }
+          setErrorMsg(t(locale, 'canvas.suggestionConflictError'))
+        } else {
+          setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
+        }
       } finally {
         setApplyingSuggestion(false)
       }
