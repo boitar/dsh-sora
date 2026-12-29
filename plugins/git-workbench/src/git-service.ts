@@ -747,18 +747,38 @@ function discoverGitMetadataFast(
 
         let gitCommonDir = gitDir
         const commonDirPath = join(gitDir, 'commondir')
+        let commonSt: ReturnType<typeof lstatSync> | null = null
         try {
-          if (existsSync(commonDirPath) && statSync(commonDirPath).isFile()) {
-            const relCommon = readFileSync(commonDirPath, 'utf8').trim()
-            if (relCommon) {
-              const resolvedCommon = isAbsolute(relCommon) ? relCommon : resolve(gitDir, relCommon)
-              if (statSync(resolvedCommon).isDirectory()) {
-                gitCommonDir = realpathSync(resolvedCommon)
-              }
-            }
+          commonSt = lstatSync(commonDirPath)
+        } catch (err) {
+          if (isMissingEntryError(err)) {
+            commonSt = null
+          } else {
+            return { kind: 'error', error: formatFsError(err, `failed to stat ${commonDirPath}`) }
           }
-        } catch {
-          // Keep gitCommonDir = gitDir if commondir is unreadable
+        }
+        if (commonSt !== null) {
+          if (!commonSt.isFile() || commonSt.isSymbolicLink() || commonSt.size > MAX_DOT_GIT_FILE_BYTES) {
+            return { kind: 'error', error: `invalid commondir metadata entry: ${commonDirPath}` }
+          }
+          let relCommon: string
+          try {
+            relCommon = readFileSync(commonDirPath, 'utf8').trim()
+          } catch (err) {
+            return { kind: 'error', error: formatFsError(err, `failed to read ${commonDirPath}`) }
+          }
+          if (!relCommon) {
+            return { kind: 'error', error: `empty commondir metadata file: ${commonDirPath}` }
+          }
+          try {
+            const resolvedCommon = isAbsolute(relCommon) ? relCommon : resolve(gitDir, relCommon)
+            if (!statSync(resolvedCommon).isDirectory()) {
+              return { kind: 'error', error: `commondir target is not a directory: ${resolvedCommon}` }
+            }
+            gitCommonDir = realpathSync(resolvedCommon)
+          } catch (err) {
+            return { kind: 'error', error: formatFsError(err, `failed to resolve commondir in ${commonDirPath}`) }
+          }
         }
 
         const isWorktree = gitDir !== gitCommonDir

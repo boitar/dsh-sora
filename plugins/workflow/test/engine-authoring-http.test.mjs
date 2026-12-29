@@ -2248,6 +2248,73 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       } finally {
         chmodSync(headPath, 0o644)
       }
+
+      // ── Counterexample 3 (Codex commondir detail): linked-worktree `commondir` unreadable (0o000) or empty -> error / GIT_METADATA_UNREADABLE! ──
+      const { readFileSync } = await import('node:fs')
+      const wtDir = join(realGitRepo, '.agents', 'worktrees', 'wt-commondir-check')
+      execFileSync('git', ['worktree', 'add', '-b', 'feat/commondir-check', wtDir, 'main'], {
+        cwd: realGitRepo,
+        stdio: 'ignore',
+      })
+      const commonDirPath = join(realGitRepo, '.git', 'worktrees', 'wt-commondir-check', 'commondir')
+      const origCommonDirContent = readFileSync(commonDirPath, 'utf8')
+      const brokenCommonEngine = new WorkflowEngine({
+        store,
+        getGitWorkbench: () => realGitSvc,
+        customStepExecutor: async () => '[SUMMARY]should not run on broken commondir[/SUMMARY]',
+      })
+      try {
+        // 3a. Unreadable commondir (0o000)
+        chmodSync(commonDirPath, 0o000)
+        const fastUnreadableCommon = realGitSvc.inspectHeadFast(wtDir)
+        assert.equal(fastUnreadableCommon.isGitRepo, false)
+        assert.equal(fastUnreadableCommon.confirmedNotGitRepo, false)
+        assert.ok(typeof fastUnreadableCommon.error === 'string' && fastUnreadableCommon.error.length > 0)
+        await assert.rejects(
+          () => realGitSvc.status(wtDir),
+          (err) => err && err.code === 'GIT_METADATA_UNREADABLE',
+        )
+        const runUnreadableCommon = await brokenCommonEngine.startRun({
+          definition: singleWtDef,
+          task: '不可读 commondir 必须报错',
+          cwd: wtDir,
+        })
+        const failedUnreadableCommon = await waitUntil(
+          () => store.getRun(runUnreadableCommon.id),
+          (r) => r && r.status === 'failed',
+        )
+        assert.equal(failedUnreadableCommon.status, 'failed')
+        assert.equal(failedUnreadableCommon.steps.code?.worktreeFallbackReason, undefined)
+        assert.ok(failedUnreadableCommon.steps.code?.error)
+
+        // 3b. Empty commondir content
+        chmodSync(commonDirPath, 0o644)
+        writeFileSync(commonDirPath, '   \n', 'utf8')
+        const fastEmptyCommon = realGitSvc.inspectHeadFast(wtDir)
+        assert.equal(fastEmptyCommon.isGitRepo, false)
+        assert.equal(fastEmptyCommon.confirmedNotGitRepo, false)
+        assert.match(fastEmptyCommon.error ?? '', /empty commondir/i)
+        await assert.rejects(
+          () => realGitSvc.status(wtDir),
+          (err) => err && err.code === 'GIT_METADATA_UNREADABLE',
+        )
+        const runEmptyCommon = await brokenCommonEngine.startRun({
+          definition: singleWtDef,
+          task: '空 commondir 必须报错',
+          cwd: wtDir,
+        })
+        const failedEmptyCommon = await waitUntil(
+          () => store.getRun(runEmptyCommon.id),
+          (r) => r && r.status === 'failed',
+        )
+        assert.equal(failedEmptyCommon.status, 'failed')
+        assert.equal(failedEmptyCommon.steps.code?.worktreeFallbackReason, undefined)
+        assert.match(failedEmptyCommon.steps.code?.error ?? '', /empty commondir/i)
+      } finally {
+        try { chmodSync(commonDirPath, 0o644) } catch { /* ignore */ }
+        try { writeFileSync(commonDirPath, origCommonDirContent, 'utf8') } catch { /* ignore */ }
+        await brokenCommonEngine.dispose()
+      }
     } finally {
       rmSync(nonGitWorkspace, { recursive: true, force: true })
       rmSync(storeDir, { recursive: true, force: true })
