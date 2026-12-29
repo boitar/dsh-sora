@@ -9,6 +9,7 @@
 export const API_BASE = './api/dsh-sora/git-workbench'
 export const CUSTOM_HEADER = 'X-DSH-Sora-Git-Workbench'
 export const CSRF_HEADER = 'X-DSH-Sora-Git-Workbench-CSRF'
+export const GIT_WORKBENCH_CHANGED_EVENT = 'dsh-sora/git-workbench-changed'
 
 export type ConflictKind = 'none' | 'merging' | 'rebasing' | 'cherry-picking'
 export type RemoteType = 'github' | 'gitlab' | 'other' | 'local'
@@ -26,6 +27,7 @@ export interface ClientGitInspect {
   readonly ahead?: number
   readonly behind?: number
   readonly isWorktree?: boolean
+  readonly worktreeName?: string
   readonly conflictKind: ConflictKind
   readonly conflictFiles: readonly string[]
   readonly remoteType: RemoteType
@@ -33,6 +35,42 @@ export interface ClientGitInspect {
   readonly ghAvailable: boolean
   readonly totalChanged: number
   readonly isClean: boolean
+  readonly partial?: boolean
+}
+
+export interface ClientGitFastInspect {
+  readonly isGitRepo: boolean
+  readonly cwd: string
+  readonly repoRoot?: string
+  readonly mainRepoRoot?: string
+  readonly currentBranch?: string
+  readonly detached?: boolean
+  readonly isWorktree?: boolean
+  readonly worktreeName?: string
+  readonly conflictKind: ConflictKind
+  readonly partial: true
+}
+
+export function fastInspectToPartialInspect(fast: ClientGitFastInspect): ClientGitInspect {
+  return {
+    isGitRepo: fast.isGitRepo,
+    cwd: fast.cwd,
+    ...(fast.repoRoot ? { repoRoot: fast.repoRoot } : {}),
+    ...(fast.mainRepoRoot ? { mainRepoRoot: fast.mainRepoRoot } : {}),
+    ...(fast.currentBranch !== undefined ? { currentBranch: fast.currentBranch } : {}),
+    ...(fast.detached !== undefined ? { detached: fast.detached } : {}),
+    ...(fast.isWorktree !== undefined ? { isWorktree: fast.isWorktree } : {}),
+    ...(fast.worktreeName ? { worktreeName: fast.worktreeName } : {}),
+    ahead: 0,
+    behind: 0,
+    conflictKind: fast.conflictKind,
+    conflictFiles: [],
+    remoteType: 'local',
+    ghAvailable: false,
+    totalChanged: 0,
+    isClean: true,
+    partial: true,
+  }
 }
 
 export interface ClientGitFileEntry {
@@ -312,7 +350,9 @@ export class GitWorkbenchClientHub {
   private readonly listeners = new Set<() => void>()
   private readonly composerInjectors = new Map<string, (text: string) => boolean>()
   private readonly inspectCache = new Map<string, { readonly data: ClientGitInspect; readonly at: number }>()
+  private readonly fastInspectCache = new Map<string, { readonly data: ClientGitFastInspect; readonly at: number }>()
   private readonly inspectInFlight = new Map<string, Promise<ClientGitInspect>>()
+  private readonly fastInspectInFlight = new Map<string, Promise<ClientGitFastInspect | null>>()
   private activeSessionId: string | undefined
   private activeCwd: string = ''
   private cwdOverride: string = ''
@@ -331,24 +371,43 @@ export class GitWorkbenchClientHub {
     }
   }
 
-  invalidateInspectCache(cwd?: string): void {
-    if (cwd) {
-      this.inspectCache.delete(cwd)
-    } else {
-      this.inspectCache.clear()
-    }
-  }
-
-  notify(): void {
-    this.inspectCache.clear()
+  private emitListeners(): void {
     for (const fn of this.listeners) {
       try { fn() } catch { /* ignore */ }
     }
   }
 
+  private dispatchGlobalChangedEvent(cwd?: string): void {
+    if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+    try {
+      const ev =
+        typeof CustomEvent === 'function'
+          ? new CustomEvent(GIT_WORKBENCH_CHANGED_EVENT, { detail: { cwd } })
+          : new Event(GIT_WORKBENCH_CHANGED_EVENT)
+      window.dispatchEvent(ev)
+    } catch { /* ignore */ }
+  }
+
+  invalidateInspectCache(cwd?: string): void {
+    const key = typeof cwd === 'string' ? cwd.trim() : ''
+    if (key) {
+      this.inspectCache.delete(key)
+      this.fastInspectCache.delete(key)
+    } else {
+      this.inspectCache.clear()
+      this.fastInspectCache.clear()
+    }
+  }
+
+  notify(cwd?: string): void {
+    this.invalidateInspectCache(cwd)
+    this.dispatchGlobalChangedEvent(cwd)
+    this.emitListeners()
+  }
+
   requestSubTab(tab: 'changes' | 'merge' | 'worktrees'): void {
     this.requestedSubTab = tab
-    this.notify()
+    this.emitListeners()
   }
 
   consumeRequestedSubTab(): 'changes' | 'merge' | 'worktrees' | null {
@@ -364,15 +423,32 @@ export class GitWorkbenchClientHub {
     }
     this.activeSessionId = sessionId
     this.activeCwd = nextCwd
-    // Reset manual worktree view override only when the session or its backing cwd changed
+    // Reset manual worktree view override only when the session or its backing cwd changed.
+    // Preserve per-cwd SWR inspectCache/fastInspectCache across switches!
     this.cwdOverride = ''
-    this.notify()
+    this.emitListeners()
     return true
   }
 
   setCwdOverride(nextCwd: string): void {
     this.cwdOverride = nextCwd.trim()
-    this.notify()
+    this.emitListeners()
+  }
+
+  getCachedInspect(cwd: string): ClientGitInspect | null {
+    const key = typeof cwd === 'string' ? cwd.trim() : ''
+    if (!key) return null
+    const cached = this.inspectCache.get(key)
+    if (!cached || cached.data.cwd !== key) return null
+    return cached.data
+  }
+
+  getCachedFastInspect(cwd: string): ClientGitFastInspect | null {
+    const key = typeof cwd === 'string' ? cwd.trim() : ''
+    if (!key) return null
+    const cached = this.fastInspectCache.get(key)
+    if (!cached || cached.data.cwd !== key) return null
+    return cached.data
   }
 
   getEffectiveCwd(): string {
@@ -472,30 +548,105 @@ export class GitWorkbenchClientHub {
     return data as unknown as T
   }
 
-  inspect(cwd: string): Promise<ClientGitInspect> {
-    return this.getJson<ClientGitInspect>(`/inspect?cwd=${encodeURIComponent(cwd)}`).then((res) => {
-      this.inspectCache.set(cwd, { data: res, at: Date.now() })
-      return res
+  inspect(cwd: string, options?: { readonly force?: boolean }): Promise<ClientGitInspect> {
+    const key = cwd.trim()
+    if (options?.force) {
+      this.invalidateInspectCache(key)
+    }
+    const forcePart = options?.force ? '&force=1' : ''
+    return this.getJson<ClientGitInspect>(`/inspect?cwd=${encodeURIComponent(key)}${forcePart}`).then((res) => {
+      const normalizedRes: ClientGitInspect = res.cwd ? res : { ...res, cwd: key }
+      this.inspectCache.set(key, { data: normalizedRes, at: Date.now() })
+      return normalizedRes
     })
+  }
+
+  /**
+   * Sub-millisecond pure-FS HEAD/worktree lookup (`GET /inspect-fast`).
+   * Degrades cleanly to `null` if the server does not expose `/inspect-fast`.
+   */
+  async inspectFast(cwd: string): Promise<ClientGitFastInspect | null> {
+    const key = cwd.trim()
+    if (!key) return null
+    try {
+      const resp = await this.fetchImpl(`${API_BASE}/inspect-fast?cwd=${encodeURIComponent(key)}`, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { [CUSTOM_HEADER]: '1' },
+        cache: 'no-store',
+      })
+      const data = (await resp.json().catch(() => null)) as Record<string, unknown> | null
+      if (data) this.captureCsrf(resp, data)
+      if (!resp.ok || !data || data.ok === false || typeof data.isGitRepo !== 'boolean') {
+        return null
+      }
+      const result: ClientGitFastInspect = {
+        isGitRepo: data.isGitRepo,
+        cwd: typeof data.cwd === 'string' && data.cwd ? data.cwd : key,
+        ...(typeof data.repoRoot === 'string' ? { repoRoot: data.repoRoot } : {}),
+        ...(typeof data.mainRepoRoot === 'string' ? { mainRepoRoot: data.mainRepoRoot } : {}),
+        ...(typeof data.currentBranch === 'string' ? { currentBranch: data.currentBranch } : {}),
+        ...(typeof data.detached === 'boolean' ? { detached: data.detached } : {}),
+        ...(typeof data.isWorktree === 'boolean' ? { isWorktree: data.isWorktree } : {}),
+        ...(typeof data.worktreeName === 'string' ? { worktreeName: data.worktreeName } : {}),
+        conflictKind:
+          data.conflictKind === 'merging' ||
+          data.conflictKind === 'rebasing' ||
+          data.conflictKind === 'cherry-picking'
+            ? data.conflictKind
+            : 'none',
+        partial: true,
+      }
+      this.fastInspectCache.set(key, { data: result, at: Date.now() })
+      return result
+    } catch {
+      return null
+    }
+  }
+
+  inspectFastCached(cwd: string, ttlMs: number = 2500): Promise<ClientGitFastInspect | null> {
+    const key = cwd.trim()
+    if (!key) return Promise.resolve(null)
+    const cached = this.fastInspectCache.get(key)
+    if (cached && cached.data.cwd === key && Date.now() - cached.at < ttlMs) {
+      return Promise.resolve(cached.data)
+    }
+    const existing = this.fastInspectInFlight.get(key)
+    if (existing) return existing
+    const req = this.inspectFast(key).finally(() => {
+      if (this.fastInspectInFlight.get(key) === req) {
+        this.fastInspectInFlight.delete(key)
+      }
+    })
+    this.fastInspectInFlight.set(key, req)
+    return req
   }
 
   /**
    * Shared short-TTL + in-flight coalesced inspect so Header Pill & Composer
    * Branch/Worktree Pill never trigger duplicate HTTP calls for the same `cwd`.
    */
-  inspectCached(cwd: string, ttlMs: number = 2500): Promise<ClientGitInspect> {
-    const cached = this.inspectCache.get(cwd)
-    if (cached && Date.now() - cached.at < ttlMs) {
+  inspectCached(
+    cwd: string,
+    ttlMs: number = 2500,
+    options?: { readonly force?: boolean },
+  ): Promise<ClientGitInspect> {
+    const key = cwd.trim()
+    if (options?.force) {
+      return this.inspect(key, { force: true })
+    }
+    const cached = this.inspectCache.get(key)
+    if (cached && cached.data.cwd === key && Date.now() - cached.at < ttlMs) {
       return Promise.resolve(cached.data)
     }
-    const existing = this.inspectInFlight.get(cwd)
+    const existing = this.inspectInFlight.get(key)
     if (existing) return existing
-    const req = this.inspect(cwd).finally(() => {
-      if (this.inspectInFlight.get(cwd) === req) {
-        this.inspectInFlight.delete(cwd)
+    const req = this.inspect(key).finally(() => {
+      if (this.inspectInFlight.get(key) === req) {
+        this.inspectInFlight.delete(key)
       }
     })
-    this.inspectInFlight.set(cwd, req)
+    this.inspectInFlight.set(key, req)
     return req
   }
 
@@ -527,19 +678,35 @@ export class GitWorkbenchClientHub {
   }
 
   stage(cwd: string, files: readonly string[] | 'all'): Promise<ClientGitStatus> {
-    return this.postJson<ClientGitStatus>('/stage', { cwd, files })
+    return this.postJson<ClientGitStatus>('/stage', { cwd, files }).then((res) => {
+      this.invalidateInspectCache(cwd)
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   unstage(cwd: string, files: readonly string[] | 'all'): Promise<ClientGitStatus> {
-    return this.postJson<ClientGitStatus>('/unstage', { cwd, files })
+    return this.postJson<ClientGitStatus>('/unstage', { cwd, files }).then((res) => {
+      this.invalidateInspectCache(cwd)
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   discard(cwd: string, files: readonly string[]): Promise<ClientGitStatus> {
-    return this.postJson<ClientGitStatus>('/discard', { cwd, files })
+    return this.postJson<ClientGitStatus>('/discard', { cwd, files }).then((res) => {
+      this.invalidateInspectCache(cwd)
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   commit(cwd: string, message: string, amend: boolean): Promise<{ readonly ok: boolean; readonly sha: string }> {
-    return this.postJson('/commit', { cwd, message, amend })
+    return this.postJson<{ readonly ok: boolean; readonly sha: string }>('/commit', { cwd, message, amend }).then((res) => {
+      this.invalidateInspectCache(cwd)
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   generateCommitMessage(cwd: string, sessionId?: string): Promise<{ readonly ok: boolean; readonly message?: string; readonly error?: string }> {
@@ -547,11 +714,19 @@ export class GitWorkbenchClientHub {
   }
 
   switchBranch(cwd: string, branch: string): Promise<{ readonly ok: boolean; readonly branch: string }> {
-    return this.postJson('/switch-branch', { cwd, branch })
+    return this.postJson<{ readonly ok: boolean; readonly branch: string }>('/switch-branch', { cwd, branch }).then((res) => {
+      this.invalidateInspectCache(cwd)
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   createWorktree(cwd: string, branch: string, baseBranch?: string): Promise<{ readonly ok: boolean; readonly path: string; readonly branch: string }> {
-    return this.postJson('/create-worktree', { cwd, branch, ...(baseBranch ? { baseBranch } : {}) })
+    return this.postJson<{ readonly ok: boolean; readonly path: string; readonly branch: string }>('/create-worktree', { cwd, branch, ...(baseBranch ? { baseBranch } : {}) }).then((res) => {
+      this.invalidateInspectCache()
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   mergeLocal(
@@ -564,15 +739,27 @@ export class GitWorkbenchClientHub {
       readonly cleanupAfterMerge?: boolean
     },
   ): Promise<ClientMergeResult> {
-    return this.postJson<ClientMergeResult>('/merge-local', { cwd, ...params })
+    return this.postJson<ClientMergeResult>('/merge-local', { cwd, ...params }).then((res) => {
+      this.invalidateInspectCache()
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   abortOperation(cwd: string): Promise<{ readonly ok: boolean; readonly aborted: boolean }> {
-    return this.postJson('/abort', { cwd })
+    return this.postJson<{ readonly ok: boolean; readonly aborted: boolean }>('/abort', { cwd }).then((res) => {
+      this.invalidateInspectCache(cwd)
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   pruneSafeWorktrees(cwd: string): Promise<{ readonly ok: boolean; readonly removed: readonly string[] }> {
-    return this.postJson('/worktrees/prune', { cwd })
+    return this.postJson<{ readonly ok: boolean; readonly removed: readonly string[] }>('/worktrees/prune', { cwd }).then((res) => {
+      this.invalidateInspectCache()
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
+    })
   }
 
   removeWorktree(
@@ -580,11 +767,15 @@ export class GitWorkbenchClientHub {
     worktreePath: string,
     options?: { readonly force?: boolean; readonly deleteBranch?: boolean },
   ): Promise<{ readonly ok: boolean; readonly removed: boolean }> {
-    return this.postJson('/worktrees/remove', {
+    return this.postJson<{ readonly ok: boolean; readonly removed: boolean }>('/worktrees/remove', {
       cwd,
       worktreePath,
       force: Boolean(options?.force),
       deleteBranch: Boolean(options?.deleteBranch),
+    }).then((res) => {
+      this.invalidateInspectCache()
+      this.dispatchGlobalChangedEvent(cwd)
+      return res
     })
   }
 

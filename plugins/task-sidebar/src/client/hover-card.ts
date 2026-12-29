@@ -7,6 +7,7 @@
  */
 
 import { parseIsoMs, type TaskSessionMeta } from '../core/rules.ts'
+import type { SidebarGitHeadInfo } from './git-heads-client.ts'
 import { t, type SupportedLocale } from './locales.ts'
 import {
   formatExactDateTime,
@@ -63,17 +64,27 @@ export interface SessionHoverCardProps {
   readonly statusLabel: string
   readonly anchor: HoverAnchorRect
   readonly locale: SupportedLocale
+  readonly gitHead?: SidebarGitHeadInfo | null
 }
 
 export function SessionHoverCard(props: SessionHoverCardProps): unknown {
   const React = getReact()
-  const { session, meta, statusLabel, anchor, locale } = props
+  const { session, meta, statusLabel, anchor, locale, gitHead } = props
   const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
   const vh = typeof window !== 'undefined' ? window.innerHeight : 800
   const pos = computeHoverCardPosition(anchor, vw, vh)
 
   const settledMs = parseIsoMs(meta?.settledAt)
-  const pathText = session.workspacePath || session.cwd || null
+  // Prefer session.cwd over workspacePath so isolated worktree sessions display their real worktree directory
+  const pathText = session.cwd || session.workspacePath || null
+  const hasGitHead = Boolean(gitHead && gitHead.isGitRepo && (gitHead.currentBranch || gitHead.detached))
+  const branchText = hasGitHead
+    ? t(
+        locale,
+        gitHead!.isWorktree ? 'hover.envWorktreeBranch' : 'hover.envLocalBranch',
+        { branch: gitHead!.currentBranch || t(locale, 'git.detachedShort') },
+      )
+    : null
   const errorText = session.hasError
     ? session.errorSummary || t(locale, 'hover.defaultErrorSummary')
     : null
@@ -113,6 +124,23 @@ export function SessionHoverCard(props: SessionHoverCardProps): unknown {
         React.createElement('span', { className: 'dsh-ts-hover-card-label' }, t(locale, 'hover.workspace')),
         React.createElement('span', { className: 'dsh-ts-hover-card-value' }, session.workspaceTitle),
       ),
+      branchText
+        ? React.createElement(
+            'div',
+            { className: 'dsh-ts-hover-card-row', 'data-dsh-ts-hover-branch-row': 'true' },
+            React.createElement('span', { className: 'dsh-ts-hover-card-label' }, t(locale, 'hover.branchEnv')),
+            React.createElement(
+              'span',
+              {
+                className: 'dsh-ts-hover-card-value dsh-ts-hover-card-branch',
+                'data-dsh-ts-hover-branch': 'true',
+                'data-worktree': gitHead?.isWorktree ? 'true' : 'false',
+                title: branchText,
+              },
+              branchText,
+            ),
+          )
+        : null,
       pathText
         ? React.createElement(
             'div',

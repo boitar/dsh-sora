@@ -10,6 +10,7 @@
  */
 
 import {
+  fastInspectToPartialInspect,
   resolveSessionWorkingContext,
   type ClientGitInspect,
   type GitWorkbenchClientHub,
@@ -87,34 +88,51 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
         activeCwdRef.current = effectiveCwd
         activeSessionIdRef.current = sessionId
         const reqGen = ++requestGenRef.current
-        if (cwdChanged || sessionChanged) {
-          setInspect(null)
-        }
+
+        const isFresh = (): boolean =>
+          !cancelled &&
+          mountedRef.current &&
+          requestGenRef.current === reqGen &&
+          activeCwdRef.current === effectiveCwd &&
+          activeSessionIdRef.current === sessionId
+
         if (!effectiveCwd) {
           if (!cancelled && mountedRef.current) setInspect(null)
           return
         }
-        void deps.hub
-          .inspectCached(effectiveCwd)
+
+        const cachedFull = deps.hub.getCachedInspect(effectiveCwd)
+        if (cwdChanged || sessionChanged) {
+          setInspect(cachedFull ?? null)
+        } else if (cachedFull) {
+          setInspect(cachedFull)
+        }
+
+        let fullResolved = false
+        if (!cachedFull) {
+          void deps.hub
+            .inspectFastCached(effectiveCwd)
+            .then((fast) => {
+              if (!fullResolved && fast && isFresh()) {
+                setInspect(fastInspectToPartialInspect(fast))
+              }
+            })
+            .catch(() => {})
+        }
+
+        const fullPromise = cachedFull
+          ? deps.hub.inspect(effectiveCwd)
+          : deps.hub.inspectCached(effectiveCwd)
+        void fullPromise
           .then((res) => {
-            if (
-              !cancelled &&
-              mountedRef.current &&
-              requestGenRef.current === reqGen &&
-              activeCwdRef.current === effectiveCwd &&
-              activeSessionIdRef.current === sessionId
-            ) {
+            fullResolved = true
+            if (isFresh()) {
               setInspect(res)
             }
           })
           .catch(() => {
-            if (
-              !cancelled &&
-              mountedRef.current &&
-              requestGenRef.current === reqGen &&
-              activeCwdRef.current === effectiveCwd &&
-              activeSessionIdRef.current === sessionId
-            ) {
+            fullResolved = true
+            if (isFresh() && !cachedFull) {
               setInspect(null)
             }
           })
@@ -134,11 +152,20 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       }
     }, [sessionId, sessionCwd])
 
-    const targetCwd = activeCwdRef.current || deps.hub.getEffectiveCwd() || sessionCwd
+    const switchingContext =
+      activeSessionIdRef.current !== sessionId ||
+      (Boolean(sessionCwd) &&
+        Boolean(activeCwdRef.current) &&
+        activeCwdRef.current !== sessionCwd &&
+        deps.hub.getEffectiveCwd() === activeCwdRef.current)
+    const swrCached = switchingContext && sessionCwd ? deps.hub.getCachedInspect(sessionCwd) : null
+    const renderInspect = switchingContext ? swrCached : inspect
+    const targetCwd = switchingContext
+      ? sessionCwd
+      : (activeCwdRef.current || deps.hub.getEffectiveCwd() || sessionCwd)
     const snapshotMatchesCwd = Boolean(
-      inspect &&
-        activeSessionIdRef.current === sessionId &&
-        (!targetCwd || !inspect.cwd || inspect.cwd === targetCwd),
+      renderInspect &&
+        (!targetCwd || !renderInspect.cwd || renderInspect.cwd === targetCwd),
     )
 
     if (
@@ -146,16 +173,20 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       (panelInfo?.activePanelId !== undefined && panelInfo.activePanelId !== null) ||
       !sessionId ||
       resolved.blank === true ||
-      !inspect ||
-      !inspect.isGitRepo ||
+      !renderInspect ||
+      !renderInspect.isGitRepo ||
       !snapshotMatchesCwd
     ) {
       return null
     }
 
-    const branchLabel = inspect.detached ? t(locale, 'pane.detachedHead') : (inspect.currentBranch ?? '')
-    const hasConflict = inspect.conflictKind !== 'none'
-    const hasChanges = inspect.totalChanged > 0
+    const branchLabel = renderInspect.detached
+      ? (renderInspect.currentBranch && renderInspect.currentBranch !== 'HEAD'
+          ? renderInspect.currentBranch
+          : t(locale, 'pane.detachedHead'))
+      : (renderInspect.currentBranch ?? '')
+    const hasConflict = renderInspect.conflictKind !== 'none'
+    const hasChanges = renderInspect.totalChanged > 0
     const active = deps.isGitPaneActive()
 
     return h(
@@ -171,7 +202,7 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       },
       GitBranchIcon(React, 13),
       h('span', { className: 'dsh-gw-header-pill-name' }, branchLabel),
-      inspect.isWorktree
+      renderInspect.isWorktree
         ? h(
             'span',
             {
@@ -188,16 +219,16 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
             {
               className: 'dsh-gw-header-pill-count',
               'data-gw-header-pill-count': 'true',
-              title: t(locale, 'pane.headerPillChanges', { count: inspect.totalChanged }),
+              title: t(locale, 'pane.headerPillChanges', { count: renderInspect.totalChanged }),
             },
-            String(inspect.totalChanged),
+            String(renderInspect.totalChanged),
           )
         : null,
       hasConflict || hasChanges
         ? h('span', {
             className: 'dsh-gw-header-pill-dot',
             'data-conflict': hasConflict ? 'true' : 'false',
-            title: t(locale, 'pane.headerPillChanges', { count: inspect.totalChanged }),
+            title: t(locale, 'pane.headerPillChanges', { count: renderInspect.totalChanged }),
           })
         : null,
     )

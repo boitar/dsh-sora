@@ -168,7 +168,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     const tr = (key: GitWorkbenchLocaleKey, params?: Readonly<Record<string, string | number>>): string =>
       t(locale, key, params)
 
-    const refreshAll = React.useCallback(async (targetCwd: string) => {
+    const refreshAll = React.useCallback(async (targetCwd: string, force: boolean = false) => {
       const reqGen = ++requestGenRef.current
       activeCwdRef.current = targetCwd
       const isStale = (): boolean =>
@@ -188,7 +188,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
       setLoading(true)
       setErrorMsg(null)
       try {
-        const info = await deps.hub.inspect(targetCwd)
+        const info = await deps.hub.inspect(targetCwd, force ? { force: true } : undefined)
         if (isStale()) return
         setInspect(info)
         if (!info.isGitRepo) {
@@ -238,7 +238,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
           setConflictState(null)
         }
 
-        if (info.remoteType === 'github' && info.ghAvailable) {
+        if (info.remoteType === 'github') {
           try {
             const pr = await deps.hub.prStatus(targetCwd)
             if (!isStale()) setPrState(pr)
@@ -816,7 +816,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
             title: tr('pane.refresh'),
             'aria-label': tr('pane.refresh'),
             disabled: loading,
-            onClick: () => { void refreshAll(cwd) },
+            onClick: () => { void refreshAll(cwd, true) },
           },
           RefreshIcon(React, 13),
         ),
@@ -1069,7 +1069,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
               ),
 
               // Optional GitHub PR Card (hidden completely for local / intranet repos)
-              inspect?.remoteType === 'github' && inspect.ghAvailable && prState?.available
+              inspect?.remoteType === 'github' && prState?.available
                 ? h(
                     'div',
                     { className: 'dsh-gw-card', 'data-gw-github-pr': 'true' },

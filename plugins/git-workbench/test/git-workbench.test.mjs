@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events'
 import {
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
@@ -13,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, relative } from 'node:path'
 import { describe, it } from 'node:test'
 
 import {
@@ -2056,6 +2057,655 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
       pillHarness.unmount()
       if (dispose) dispose()
       globalThis.fetch = origFetch
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
+})
+
+describe('@dsh-sora/dsh-git-workbench v0.3.3: 0-git pure FS fast path, bidirectional boundary security, batch resolve-heads & SWR UI', () => {
+  it('inspectHeadFast parses main repo, linked worktree (abs & relative gitdir), detached HEAD short SHA, empty init repo, conflict markers, non-Git dirs, and trustedRoot boundary with 0 git subprocesses', () => {
+    const repo = createTempRepo()
+    const emptyRepo = mkdtempSync(join(tmpdir(), 'dsh-gw-empty-'))
+    const nonGit = mkdtempSync(join(tmpdir(), 'dsh-gw-nongit-'))
+    const extWtBase = mkdtempSync(join(tmpdir(), 'dsh-gw-extwt-'))
+    const nestedTrustedSub = join(repo, 'trusted-non-git-child')
+    const gitCalls = []
+    try {
+      git(emptyRepo, 'init', '-b', 'develop')
+      mkdirSync(join(repo, 'packages', 'sub'), { recursive: true })
+
+      // Linked worktree with absolute gitdir (default git worktree add)
+      const wtAbs = join(extWtBase, 'wt-abs')
+      git(repo, 'worktree', 'add', '-b', 'feat/fast-abs', wtAbs, 'main')
+
+      // Linked worktree with RELATIVE gitdir (manual relative rewrite of `.git` file)
+      const wtRel = join(repo, '.agents', 'worktrees', 'wt-rel')
+      mkdirSync(join(repo, '.agents', 'worktrees'), { recursive: true })
+      git(repo, 'worktree', 'add', '-b', 'feat/fast-rel', wtRel, 'main')
+      const origDotGit = readFileSync(join(wtRel, '.git'), 'utf8').trim()
+      const absTargetGitDir = origDotGit.replace(/^gitdir:\s*/i, '').trim()
+      const relGitDir = relative(realpathSync(wtRel), realpathSync(absTargetGitDir)).replaceAll('\\', '/')
+      writeFileSync(join(wtRel, '.git'), `gitdir: ${relGitDir}\n`, 'utf8')
+
+      // Detached HEAD worktree
+      const wtDetached = join(extWtBase, 'wt-detached')
+      git(repo, 'worktree', 'add', '--detach', wtDetached, 'main')
+      const headShortSha = git(repo, 'rev-parse', '--short=7', 'HEAD')
+
+      const svc = createGitWorkbenchService({
+        probeGh: async () => false,
+        onGitExec: (cwd, args) => gitCalls.push({ cwd, args }),
+      })
+
+      // 1. Main repo & nested subdirectory
+      const fastMain = svc.inspectHeadFast(repo)
+      assert.equal(fastMain.isGitRepo, true)
+      assert.equal(fastMain.partial, true)
+      assert.equal(fastMain.currentBranch, 'main')
+      assert.equal(fastMain.detached, false)
+      assert.equal(fastMain.isWorktree, false)
+      assert.equal(fastMain.conflictKind, 'none')
+      assert.equal(fastMain.repoRoot, realpathSync(repo))
+      assert.equal(fastMain.mainRepoRoot, realpathSync(repo))
+
+      const fastSub = svc.inspectHeadFast(join(repo, 'packages', 'sub'))
+      assert.equal(fastSub.isGitRepo, true)
+      assert.equal(fastSub.repoRoot, realpathSync(repo))
+      assert.equal(fastSub.currentBranch, 'main')
+
+      // 2. Linked worktree (absolute gitdir)
+      const fastWtAbs = svc.inspectHeadFast(wtAbs)
+      assert.equal(fastWtAbs.isGitRepo, true)
+      assert.equal(fastWtAbs.isWorktree, true)
+      assert.equal(fastWtAbs.currentBranch, 'feat/fast-abs')
+      assert.equal(fastWtAbs.worktreeName, 'wt-abs')
+      assert.equal(fastWtAbs.mainRepoRoot, realpathSync(repo))
+
+      // 3. Linked worktree (relative gitdir)
+      const fastWtRel = svc.inspectHeadFast(wtRel)
+      assert.equal(fastWtRel.isGitRepo, true)
+      assert.equal(fastWtRel.isWorktree, true)
+      assert.equal(fastWtRel.currentBranch, 'feat/fast-rel')
+      assert.equal(fastWtRel.mainRepoRoot, realpathSync(repo))
+
+      // 4. Detached HEAD -> 7-char short SHA
+      const fastDetached = svc.inspectHeadFast(wtDetached)
+      assert.equal(fastDetached.isGitRepo, true)
+      assert.equal(fastDetached.detached, true)
+      assert.equal(fastDetached.currentBranch, headShortSha)
+      assert.equal(fastDetached.isWorktree, true)
+
+      // 5. Empty newly initialized repo (0 commits)
+      const fastEmpty = svc.inspectHeadFast(emptyRepo)
+      assert.equal(fastEmpty.isGitRepo, true)
+      assert.equal(fastEmpty.currentBranch, 'develop')
+      assert.equal(fastEmpty.detached, false)
+
+      // 6. Conflict state detection via MERGE_HEAD / CHERRY_PICK_HEAD / REBASE_HEAD
+      writeFileSync(join(repo, '.git', 'MERGE_HEAD'), `${headShortSha}000000000000000000000000000000000\n`, 'utf8')
+      assert.equal(svc.inspectHeadFast(repo).conflictKind, 'merging')
+      rmSync(join(repo, '.git', 'MERGE_HEAD'))
+
+      writeFileSync(join(repo, '.git', 'CHERRY_PICK_HEAD'), `${headShortSha}000000000000000000000000000000000\n`, 'utf8')
+      assert.equal(svc.inspectHeadFast(repo).conflictKind, 'cherry-picking')
+      rmSync(join(repo, '.git', 'CHERRY_PICK_HEAD'))
+
+      writeFileSync(join(repo, '.git', 'REBASE_HEAD'), `${headShortSha}000000000000000000000000000000000\n`, 'utf8')
+      assert.equal(svc.inspectHeadFast(repo).conflictKind, 'rebasing')
+      rmSync(join(repo, '.git', 'REBASE_HEAD'))
+
+      // 7. Non-Git directory
+      const fastNonGit = svc.inspectHeadFast(nonGit)
+      assert.equal(fastNonGit.isGitRepo, false)
+      assert.equal(fastNonGit.conflictKind, 'none')
+      assert.equal(fastNonGit.partial, true)
+
+      // 8. Trusted root boundary: walking stops strictly at trustedRoot and does NOT leak parent `.git`
+      mkdirSync(join(nestedTrustedSub, 'deep'), { recursive: true })
+      const bounded = svc.inspectHeadFast(join(nestedTrustedSub, 'deep'), [nestedTrustedSub])
+      assert.equal(bounded.isGitRepo, false)
+
+      // Strictly 0 git subprocesses spawned across ALL checks!
+      assert.equal(gitCalls.length, 0, `inspectHeadFast MUST spawn 0 git processes, got ${gitCalls.length}`)
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(emptyRepo, { recursive: true, force: true })
+      rmSync(nonGit, { recursive: true, force: true })
+      rmSync(extWtBase, { recursive: true, force: true })
+    }
+  })
+
+  it('assertTrustedCwd fast paths spawn 0 git subprocesses and reject forged one-way / symlink .git escapes', async () => {
+    const repo = createTempRepo()
+    const extWtBase = mkdtempSync(join(tmpdir(), 'dsh-gw-extwt-sec-'))
+    const forgedDir = mkdtempSync(join(tmpdir(), 'dsh-gw-forged-'))
+    const symlinkForgeDir = mkdtempSync(join(tmpdir(), 'dsh-gw-symforge-'))
+    const gitCalls = []
+    try {
+      const realRepo = realpathSync(repo)
+      const subDir = join(repo, 'src', 'nested')
+      mkdirSync(subDir, { recursive: true })
+
+      // Legitimate external linked worktree
+      const extWt = join(extWtBase, 'legit-ext-wt')
+      git(repo, 'worktree', 'add', '-b', 'feat/legit-ext', extWt, 'main')
+
+      // Attack 1: Forged one-way `.git` file pointing at the real worktree admin dir
+      writeFileSync(join(forgedDir, '.git'), `gitdir: ${join(realRepo, '.git', 'worktrees', 'legit-ext-wt')}\n`, 'utf8')
+
+      // Attack 2: Symlink `.git` pointing at the real worktree's `.git` file
+      symlinkSync(join(realpathSync(extWt), '.git'), join(symlinkForgeDir, '.git'))
+
+      const svc = createGitWorkbenchService({
+        probeGh: async () => false,
+        onGitExec: (cwd, args) => gitCalls.push({ cwd, args }),
+      })
+
+      // Fast Path 1: direct trusted root & nested subfolder -> 0 git subprocesses!
+      assert.equal(await svc.assertTrustedCwd(repo, [repo]), realRepo)
+      assert.equal(await svc.assertTrustedCwd(subDir, [repo]), realpathSync(subDir))
+      assert.equal(gitCalls.length, 0, 'Fast Path 1 (direct trusted root/subfolder) MUST spawn 0 git processes')
+
+      // Fast Path 2: legitimate external linked worktree -> bidirectional FS check -> 0 git subprocesses!
+      assert.equal(await svc.assertTrustedCwd(extWt, [repo]), realpathSync(extWt))
+      assert.equal(gitCalls.length, 0, 'Fast Path 2 (bidirectional external worktree) MUST spawn 0 git processes')
+
+      // Attack 1: Forged one-way `.git` MUST be rejected with 403 UNTRUSTED_CWD!
+      await assert.rejects(
+        () => svc.assertTrustedCwd(forgedDir, [repo]),
+        (err) => err && err.status === 403 && err.code === 'UNTRUSTED_CWD',
+      )
+
+      // Attack 2: Symlink `.git` MUST be rejected with 403 UNTRUSTED_CWD!
+      await assert.rejects(
+        () => svc.assertTrustedCwd(symlinkForgeDir, [repo]),
+        (err) => err && err.status === 403 && err.code === 'UNTRUSTED_CWD',
+      )
+
+      // Attack 3: Untrusted parent repo when only nested subfolder is in trustedRoots -> 403 UNTRUSTED_REPO_ROOT!
+      await assert.rejects(
+        () => svc.assertTrustedCwd(subDir, [subDir]),
+        (err) => err && err.status === 403 && err.code === 'UNTRUSTED_REPO_ROOT',
+      )
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(extWtBase, { recursive: true, force: true })
+      rmSync(forgedDir, { recursive: true, force: true })
+      rmSync(symlinkForgeDir, { recursive: true, force: true })
+    }
+  })
+
+  it('defers gh probe out of inspect(), coalesces concurrent inspect() with 3s TTL cache, and invalidates on writes', async () => {
+    const repo = createTempRepo()
+    let ghProbeCalls = 0
+    const gitCalls = []
+    try {
+      git(repo, 'remote', 'add', 'origin', 'https://github.com/example/dsh-sora.git')
+      const svc = createGitWorkbenchService({
+        probeGh: async () => {
+          ghProbeCalls += 1
+          return false
+        },
+        onGitExec: (cwd, args) => gitCalls.push({ cwd, args }),
+      })
+
+      // 1. Concurrent inspect() calls coalesce via in-flight dedup and NEVER invoke gh probe
+      const [i1, i2] = await Promise.all([svc.inspect(repo), svc.inspect(repo)])
+      assert.equal(i1.remoteType, 'github')
+      assert.equal(i2.remoteType, 'github')
+      assert.equal(ghProbeCalls, 0, 'inspect() hot path MUST NOT probe gh --version')
+      const callsAfterFirst = gitCalls.length
+      assert.ok(callsAfterFirst > 0)
+
+      // 2. Immediate subsequent inspect() hits 3s TTL cache with 0 extra git subprocesses
+      const i3 = await svc.inspect(repo)
+      assert.equal(i3.currentBranch, 'main')
+      assert.equal(gitCalls.length, callsAfterFirst, 'cached inspect() MUST spawn 0 extra git processes')
+
+      // 3. Write operation immediately invalidates cache
+      writeFileSync(join(repo, 'app.txt'), 'alpha\nbeta-mod\ngamma\n', 'utf8')
+      await svc.stage(repo, ['app.txt'])
+      const i4 = await svc.inspect(repo)
+      assert.equal(i4.totalChanged, 1)
+      assert.equal(i4.isClean, false)
+
+      // 4. getPrStatus() probes gh on demand
+      const pr = await svc.getPrStatus(repo)
+      assert.equal(pr.available, false)
+      assert.equal(ghProbeCalls, 1, 'getPrStatus() MUST probe gh on demand')
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  it('HTTP GET /inspect-fast & POST /resolve-heads enforce fail-closed auth, CSRF, batch 100-cap, and silent untrusted omission', async () => {
+    const trustedRepo = createTempRepo()
+    const untrustedRepo = createTempRepo()
+    const nonGitTrusted = mkdtempSync(join(tmpdir(), 'dsh-gw-nongit-trusted-'))
+    const forgedUntrusted = mkdtempSync(join(tmpdir(), 'dsh-gw-forged-http-'))
+    const gitCalls = []
+    try {
+      const wtResPath = join(trustedRepo, '.agents', 'worktrees', 'wt-http')
+      mkdirSync(join(trustedRepo, '.agents', 'worktrees'), { recursive: true })
+      git(trustedRepo, 'worktree', 'add', '-b', 'feat/http-batch', wtResPath, 'main')
+      writeFileSync(
+        join(forgedUntrusted, '.git'),
+        `gitdir: ${join(realpathSync(trustedRepo), '.git', 'worktrees', 'wt-http')}\n`,
+        'utf8',
+      )
+
+      const svc = createGitWorkbenchService({
+        probeGh: async () => false,
+        onGitExec: (cwd, args) => gitCalls.push({ cwd, args }),
+      })
+      const csrf = new GitWorkbenchCsrfStore()
+      const ownerPeer = { id: 'peer-fast', principal: { kind: 'owner' }, signal: new AbortController().signal }
+      const handler = createGitWorkbenchHttpHandler({
+        service: svc,
+        csrf,
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+        getTrustedRoots: () => [trustedRepo, nonGitTrusted],
+      })
+
+      const baseGetHeaders = {
+        host: '127.0.0.1:41234',
+        [GIT_WORKBENCH_CUSTOM_HEADER]: '1',
+        'sec-fetch-site': 'same-origin',
+      }
+
+      // 1. GET /inspect-fast returns fast metadata + csrfToken with 0 git subprocesses
+      const fastRes = await invokeHttp(handler, {
+        url: `${API_PREFIX_PATH}/inspect-fast?cwd=${encodeURIComponent(wtResPath)}`,
+        headers: baseGetHeaders,
+      })
+      assert.equal(fastRes.status, 200)
+      assert.equal(fastRes.json?.ok, true)
+      assert.equal(fastRes.json?.partial, true)
+      assert.equal(fastRes.json?.isWorktree, true)
+      assert.equal(fastRes.json?.currentBranch, 'feat/http-batch')
+      assert.ok(typeof fastRes.json?.csrfToken === 'string' && fastRes.json.csrfToken.length > 0)
+      assert.equal(gitCalls.length, 0, 'GET /inspect-fast on trusted worktree MUST spawn 0 git processes')
+
+      // 2. GET /inspect-fast rejects untrusted cwd with 403
+      const fastBlocked = await invokeHttp(handler, {
+        url: `${API_PREFIX_PATH}/inspect-fast?cwd=${encodeURIComponent(untrustedRepo)}`,
+        headers: baseGetHeaders,
+      })
+      assert.equal(fastBlocked.status, 403)
+
+      const csrfToken = fastRes.json.csrfToken
+      const postHeaders = {
+        ...baseGetHeaders,
+        origin: 'http://127.0.0.1:41234',
+        'content-type': 'application/json',
+        [GIT_WORKBENCH_CSRF_HEADER]: csrfToken,
+      }
+
+      // 3. POST /resolve-heads resolves valid dirs & SILENTLY omits untrusted / forged / nonexistent paths
+      const batchRes = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/resolve-heads`,
+        headers: postHeaders,
+        body: {
+          cwds: [
+            trustedRepo,
+            wtResPath,
+            wtResPath, // duplicate
+            nonGitTrusted,
+            untrustedRepo,
+            forgedUntrusted,
+            '/nonexistent/secret-path-xyz',
+          ],
+        },
+      })
+      assert.equal(batchRes.status, 200)
+      assert.equal(batchRes.json?.ok, true)
+      const heads = batchRes.json?.heads ?? {}
+      assert.equal(heads[trustedRepo]?.isGitRepo, true)
+      assert.equal(heads[trustedRepo]?.currentBranch, 'main')
+      assert.equal(heads[trustedRepo]?.isWorktree, false)
+      assert.equal(heads[wtResPath]?.isGitRepo, true)
+      assert.equal(heads[wtResPath]?.isWorktree, true)
+      assert.equal(heads[wtResPath]?.currentBranch, 'feat/http-batch')
+      assert.equal(heads[nonGitTrusted]?.isGitRepo, false)
+      assert.equal(Object.prototype.hasOwnProperty.call(heads, untrustedRepo), false, 'untrusted repo MUST be silently omitted')
+      assert.equal(Object.prototype.hasOwnProperty.call(heads, forgedUntrusted), false, 'forged .git dir MUST be silently omitted')
+      assert.equal(Object.prototype.hasOwnProperty.call(heads, '/nonexistent/secret-path-xyz'), false, 'nonexistent dir MUST be silently omitted')
+
+      // 4. Batch > 100 entries -> 400 TOO_MANY_CWDS; non-array -> 400 INVALID_CWDS
+      const tooMany = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/resolve-heads`,
+        headers: postHeaders,
+        body: { cwds: Array.from({ length: 101 }, (_, i) => `/tmp/dir-${i}`) },
+      })
+      assert.equal(tooMany.status, 400)
+      assert.equal(tooMany.json?.code, 'TOO_MANY_CWDS')
+
+      const badShape = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/resolve-heads`,
+        headers: postHeaders,
+        body: { cwds: 'not-an-array' },
+      })
+      assert.equal(badShape.status, 400)
+      assert.equal(badShape.json?.code, 'INVALID_CWDS')
+
+      // 5. Missing CSRF / Cross-origin / Missing Origin -> 403
+      const noCsrf = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/resolve-heads`,
+        headers: { ...baseGetHeaders, origin: 'http://127.0.0.1:41234', 'content-type': 'application/json' },
+        body: { cwds: [trustedRepo] },
+      })
+      assert.equal(noCsrf.status, 403)
+      assert.equal(noCsrf.json?.error, 'invalid_csrf_token')
+
+      const crossOrigin = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/resolve-heads`,
+        headers: { ...postHeaders, origin: 'https://evil.example.com' },
+        body: { cwds: [trustedRepo] },
+      })
+      assert.equal(crossOrigin.status, 403)
+      assert.equal(crossOrigin.json?.error, 'origin_protocol_mismatch')
+
+      const noOrigin = await invokeHttp(handler, {
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/resolve-heads`,
+        headers: { ...baseGetHeaders, 'content-type': 'application/json', [GIT_WORKBENCH_CSRF_HEADER]: csrfToken },
+        body: { cwds: [trustedRepo] },
+      })
+      assert.equal(noOrigin.status, 403)
+      assert.equal(noOrigin.json?.error, 'origin_required')
+    } finally {
+      rmSync(trustedRepo, { recursive: true, force: true })
+      rmSync(untrustedRepo, { recursive: true, force: true })
+      rmSync(nonGitTrusted, { recursive: true, force: true })
+      rmSync(forgedUntrusted, { recursive: true, force: true })
+    }
+  })
+
+  it('frontend SWR renders cached cwd in 0 ms on switch-back without leaking old cwd, stages <50ms inspect-fast, copies full path, and enforces strict this-checking fetch', async () => {
+    const {
+      apply: applyClient,
+      COMPOSER_BRANCH_PILL_ID,
+      COMPOSER_LEFT_SLOT,
+    } = await import('../src/client/index.ts')
+
+    const findNode = (node, predicate) => {
+      if (!node || typeof node !== 'object') return null
+      if (predicate(node)) return node
+      if (Array.isArray(node.children)) {
+        for (const c of node.children) {
+          const hit = findNode(c, predicate)
+          if (hit) return hit
+        }
+      }
+      return null
+    }
+
+    const makeHarness = () => {
+      const states = []
+      const refs = []
+      const effects = []
+      let si = 0
+      let ri = 0
+      let ei = 0
+      const react = {
+        createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+        useState: (init) => {
+          const idx = si++
+          if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+          return [states[idx], (n) => { states[idx] = typeof n === 'function' ? n(states[idx]) : n }]
+        },
+        useEffect: (fn, deps) => {
+          const idx = ei++
+          const prev = effects[idx]
+          const changed =
+            !prev ||
+            !deps ||
+            !prev.deps ||
+            deps.length !== prev.deps.length ||
+            deps.some((d, i) => !Object.is(d, prev.deps[i]))
+          if (changed) effects[idx] = { fn, deps, pending: true, cleanup: prev?.cleanup }
+        },
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
+        useRef: (init) => {
+          const idx = ri++
+          if (!(idx in refs)) refs[idx] = { current: init }
+          return refs[idx]
+        },
+      }
+      return {
+        render(comp, props) {
+          globalThis.__DSH_TEST_REACT__ = react
+          si = 0; ri = 0; ei = 0
+          const tree = comp(props)
+          for (const eff of effects) {
+            if (eff?.pending) {
+              eff.pending = false
+              if (typeof eff.cleanup === 'function') eff.cleanup()
+              eff.cleanup = eff.fn()
+            }
+          }
+          return tree
+        },
+        unmount() {
+          for (const eff of effects) if (typeof eff?.cleanup === 'function') eff.cleanup()
+        },
+      }
+    }
+
+    const pendingFullBeta = []
+    const pendingFullAlphaRefresh = []
+    let alphaFullCalls = 0
+    const copiedTexts = []
+
+    const origFetch = globalThis.fetch
+    const origNavigator = globalThis.navigator
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        language: 'zh-CN',
+        clipboard: {
+          writeText: async (text) => { copiedTexts.push(text) },
+        },
+      },
+    })
+
+    globalThis.fetch = function strictSwrFetch(input) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+      }
+      const u = new URL(String(input), 'http://127.0.0.1:41234')
+      const cwd = u.searchParams.get('cwd') || ''
+      if (u.pathname.endsWith('/inspect-fast')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              isGitRepo: true,
+              cwd,
+              repoRoot: cwd,
+              mainRepoRoot: '/repo',
+              currentBranch: cwd.includes('beta') ? 'feat/wt-beta' : 'main-alpha',
+              detached: false,
+              isWorktree: cwd.includes('beta'),
+              worktreeName: cwd.includes('beta') ? 'wt-beta' : undefined,
+              conflictKind: 'none',
+              partial: true,
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (u.pathname.endsWith('/inspect')) {
+        if (cwd.includes('beta')) {
+          return new Promise((resolve) => {
+            pendingFullBeta.push(() =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    ok: true,
+                    isGitRepo: true,
+                    cwd,
+                    repoRoot: cwd,
+                    mainRepoRoot: '/repo',
+                    currentBranch: 'feat/wt-beta',
+                    detached: false,
+                    baseBranch: 'main',
+                    ahead: 3,
+                    behind: 0,
+                    isWorktree: true,
+                    conflictKind: 'none',
+                    conflictFiles: [],
+                    remoteType: 'local',
+                    ghAvailable: false,
+                    totalChanged: 5,
+                    isClean: false,
+                  }),
+                  { status: 200 },
+                ),
+              ),
+            )
+          })
+        }
+        alphaFullCalls += 1
+        const payload = {
+          ok: true,
+          isGitRepo: true,
+          cwd,
+          repoRoot: cwd,
+          mainRepoRoot: cwd,
+          currentBranch: 'main-alpha',
+          detached: false,
+          baseBranch: 'main-alpha',
+          ahead: 0,
+          behind: 0,
+          isWorktree: false,
+          conflictKind: 'none',
+          conflictFiles: [],
+          remoteType: 'local',
+          ghAvailable: false,
+          totalChanged: 2,
+          isClean: false,
+        }
+        if (alphaFullCalls === 1) {
+          return Promise.resolve(new Response(JSON.stringify(payload), { status: 200 }))
+        }
+        return new Promise((resolve) => {
+          pendingFullAlphaRefresh.push(() => resolve(new Response(JSON.stringify(payload), { status: 200 })))
+        })
+      }
+      if (u.pathname.endsWith('/branches')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              currentBranch: cwd.includes('beta') ? 'feat/wt-beta' : 'main-alpha',
+              branches: [{ name: cwd.includes('beta') ? 'feat/wt-beta' : 'main-alpha', current: true, headSha: 'abc', subject: 'init' }],
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    }
+
+    const slots = []
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }), register: () => () => {} },
+      sidebarRightTabs: { register: () => () => {} },
+      sidebarRight: { openTab: () => {} },
+      slots: {
+        inject: (_s, fn) => fn(),
+        register: (spec, component) => {
+          slots.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    const harness = makeHarness()
+    let dispose
+    try {
+      dispose = applyClient(ctx)
+      const entry = slots.find((s) => s.spec.name === COMPOSER_LEFT_SLOT && s.spec.id === COMPOSER_BRANCH_PILL_ID)
+      assert.ok(entry)
+
+      const alphaCwd = '/workspace/alpha'
+      const betaCwd = '/workspace/alpha/.agents/worktrees/wt-beta'
+      const propsAlpha = {
+        ...entry.spec.inject('sess-alpha'),
+        useSession: (sel) => sel({ sessionId: 'sess-alpha', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-alpha': { id: 'sess-alpha', cwd: alphaCwd } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+      const propsBeta = {
+        ...entry.spec.inject('sess-beta'),
+        useSession: (sel) => sel({ sessionId: 'sess-beta', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-beta': { id: 'sess-beta', cwd: betaCwd } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+
+      // 1. Load alpha completely -> caches alpha
+      harness.render(entry.component, propsAlpha)
+      await new Promise((r) => setTimeout(r, 15))
+      const alphaTree = harness.render(entry.component, propsAlpha)
+      assert.ok(JSON.stringify(alphaTree).includes('main-alpha'))
+      assert.ok(JSON.stringify(alphaTree).includes('+2'))
+
+      // 2. Switch to uncached beta -> immediately drops alpha (0 leak), then Stage 1 inspect-fast shows 隔离工作树 + feat/wt-beta BEFORE slow full inspect finishes!
+      const betaTransitionTree = harness.render(entry.component, propsBeta)
+      assert.equal(betaTransitionTree, null, 'uncached beta MUST NOT render stale alpha snapshot')
+      await new Promise((r) => setTimeout(r, 15))
+      const betaStage1Tree = harness.render(entry.component, propsBeta)
+      const betaStage1Json = JSON.stringify(betaStage1Tree)
+      assert.ok(betaStage1Json.includes('隔离工作树'), 'Stage 1 fast inspect must immediately render 隔离工作树 badge')
+      assert.ok(betaStage1Json.includes('feat/wt-beta'), 'Stage 1 fast inspect must immediately render branch name')
+      assert.equal(betaStage1Json.includes('+5'), false, 'full inspect has not resolved yet')
+      assert.equal(betaStage1Json.includes('main-alpha'), false, 'must never leak alpha branch')
+
+      // Resolve Stage 2 full inspect for beta -> +5 appears
+      while (pendingFullBeta.length > 0) pendingFullBeta.shift()()
+      await new Promise((r) => setTimeout(r, 15))
+      const betaStage2Tree = harness.render(entry.component, propsBeta)
+      assert.ok(JSON.stringify(betaStage2Tree).includes('+5'), 'Stage 2 full inspect fills dirty count +5')
+
+      // Open beta popover -> verify full worktree path & one-click Copy Path button
+      const betaBtn = findNode(betaStage2Tree, (n) => n.props?.['data-gw-composer-pill'] === 'true')
+      betaBtn.props.onClick()
+      const betaOpenTree = harness.render(entry.component, propsBeta)
+      const pathNode = findNode(betaOpenTree, (n) => n.props?.['data-gw-pop-full-path'] === betaCwd)
+      assert.ok(pathNode, 'popover header MUST display full effectiveCwd path')
+      assert.equal(pathNode.props.title, betaCwd)
+      const copyBtn = findNode(betaOpenTree, (n) => n.props?.['data-gw-copy-current-path'] === 'true')
+      assert.ok(copyBtn, 'popover header MUST provide Copy Path button')
+      copyBtn.props.onClick()
+      assert.deepEqual(copiedTexts, [betaCwd])
+      const betaAfterCopyTree = harness.render(entry.component, propsBeta)
+      assert.ok(JSON.stringify(betaAfterCopyTree).includes('已复制'))
+
+      // 3. Switch BACK to previously cached alpha while background refresh is STILL pending -> 0 ms instant render of alpha (and NEVER beta)!
+      const alphaInstantTree = harness.render(entry.component, propsAlpha)
+      const alphaInstantJson = JSON.stringify(alphaInstantTree)
+      assert.ok(alphaInstantTree !== null, 'switching back to cached alpha MUST render in 0 ms without waiting for network')
+      assert.ok(alphaInstantJson.includes('main-alpha'), '0 ms SWR frame must show alpha branch')
+      assert.ok(alphaInstantJson.includes('+2'), '0 ms SWR frame must show alpha cached count')
+      assert.equal(alphaInstantJson.includes('feat/wt-beta'), false, '0 ms SWR frame must NEVER show beta branch')
+      assert.equal(alphaInstantJson.includes('data-gw-composer-popover'), false, 'beta popover must NOT stay open on alpha transition')
+      assert.ok(pendingFullAlphaRefresh.length >= 1, 'background full inspect refresh should be in flight')
+    } finally {
+      harness.unmount()
+      if (dispose) dispose()
+      globalThis.fetch = origFetch
+      if (origNavigator === undefined) {
+        delete globalThis.navigator
+      } else {
+        Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNavigator })
+      }
       delete globalThis.__DSH_TEST_REACT__
     }
   })

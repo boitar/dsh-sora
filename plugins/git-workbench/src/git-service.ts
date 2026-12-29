@@ -17,10 +17,11 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import {
   assertPathContainedInRoots,
@@ -42,6 +43,9 @@ const DEFAULT_GATE_TIMEOUT_MS = 120_000
 const DEFAULT_DIFF_MAX_LINES = 800
 const DEFAULT_DIFF_MAX_BYTES = 128 * 1024
 const GH_PROBE_TTL_MS = 60_000
+const INSPECT_CACHE_TTL_MS = 3_000
+const WORKTREE_ROOTS_CACHE_TTL_MS = 30_000
+const MAX_DOT_GIT_FILE_BYTES = 8192
 const SIZE_WALK_MAX_ENTRIES = 6000
 
 const CONFLICT_CODES = new Set(['UU', 'AA', 'DD', 'DU', 'UD', 'AU', 'UA'])
@@ -69,6 +73,19 @@ export interface GitInspectResult {
   readonly ghAvailable: boolean
   readonly totalChanged: number
   readonly isClean: boolean
+}
+
+export interface GitFastInspectResult {
+  readonly isGitRepo: boolean
+  readonly cwd: string
+  readonly repoRoot?: string
+  readonly mainRepoRoot?: string
+  readonly currentBranch?: string
+  readonly detached?: boolean
+  readonly isWorktree?: boolean
+  readonly worktreeName?: string
+  readonly conflictKind: ConflictKind
+  readonly partial: true
 }
 
 export interface GitFileStatusEntry {
@@ -203,6 +220,7 @@ export interface LlmServiceLike {
 export interface GitWorkbenchServiceOptions {
   readonly getLlm?: () => LlmServiceLike | undefined
   readonly probeGh?: () => Promise<boolean>
+  readonly onGitExec?: (cwd: string, args: readonly string[]) => void
 }
 
 interface ExecResult {
@@ -584,14 +602,302 @@ function truncateDiff(
   return { diff: text, truncated, lineCount: lines.length }
 }
 
+interface FastGitMetadata {
+  readonly cwd: string
+  readonly repoRoot: string
+  readonly gitDir: string
+  readonly gitCommonDir: string
+  readonly mainRepoRoot: string
+  readonly isWorktree: boolean
+  readonly worktreeName?: string
+  readonly dotGitPath: string
+  readonly isDotGitFile: boolean
+}
+
+function normalizeTrustedRoots(trustedRoots?: readonly string[]): string[] {
+  if (!Array.isArray(trustedRoots) || trustedRoots.length === 0) return []
+  const realTrustedRoots: string[] = []
+  const seen = new Set<string>()
+  for (const candidate of trustedRoots) {
+    if (typeof candidate !== 'string' || !candidate.trim()) continue
+    try {
+      const real = realpathSync(candidate.trim())
+      if (!seen.has(real)) {
+        seen.add(real)
+        realTrustedRoots.push(real)
+      }
+    } catch {
+      // Ignore nonexistent trusted root entries
+    }
+  }
+  return realTrustedRoots
+}
+
+/**
+ * Pure Node `fs` repository discovery (0 `git` child processes).
+ * Walks up from `realCwd` to find `.git` (directory or `gitdir:` file),
+ * stopping strictly at `stopRoots` (when `realCwd` begins inside them)
+ * or at the filesystem root. Compatible with macOS/Linux/Windows separators.
+ */
+function resolveGitMetadataFast(
+  realCwd: string,
+  stopRoots?: readonly string[],
+): FastGitMetadata | null {
+  const boundedRoots =
+    stopRoots && stopRoots.length > 0 && stopRoots.some((r) => isPathInsideRoot(realCwd, r))
+      ? stopRoots
+      : null
+
+  let cursor = realCwd
+  while (true) {
+    const dotGitPath = join(cursor, '.git')
+    let st: ReturnType<typeof lstatSync> | null = null
+    try {
+      st = lstatSync(dotGitPath)
+    } catch {
+      st = null
+    }
+
+    if (st !== null) {
+      if (st.isSymbolicLink()) {
+        // Fail-closed: never trust symlinked `.git` entries on the fast path.
+        return null
+      }
+      if (st.isDirectory()) {
+        let repoRoot: string
+        let gitDir: string
+        try {
+          repoRoot = realpathSync(cursor)
+          gitDir = realpathSync(dotGitPath)
+        } catch {
+          return null
+        }
+        if (isPathInsideRoot(realCwd, gitDir)) {
+          return null
+        }
+        return {
+          cwd: realCwd,
+          repoRoot,
+          gitDir,
+          gitCommonDir: gitDir,
+          mainRepoRoot: repoRoot,
+          isWorktree: false,
+          dotGitPath,
+          isDotGitFile: false,
+        }
+      }
+      if (st.isFile()) {
+        if (st.size > MAX_DOT_GIT_FILE_BYTES) return null
+        let rawContent: string
+        try {
+          rawContent = readFileSync(dotGitPath, 'utf8')
+        } catch {
+          return null
+        }
+        const firstLine = rawContent.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
+        const match = /^gitdir:\s*(.+)$/i.exec(firstLine)
+        if (!match || !match[1]?.trim()) return null
+
+        let repoRoot: string
+        let gitDir: string
+        try {
+          repoRoot = realpathSync(cursor)
+          const rawTarget = match[1].trim()
+          const resolvedGitDir = isAbsolute(rawTarget) ? rawTarget : resolve(repoRoot, rawTarget)
+          if (!statSync(resolvedGitDir).isDirectory()) return null
+          gitDir = realpathSync(resolvedGitDir)
+        } catch {
+          return null
+        }
+        if (isPathInsideRoot(realCwd, gitDir)) {
+          return null
+        }
+
+        let gitCommonDir = gitDir
+        const commonDirPath = join(gitDir, 'commondir')
+        try {
+          if (existsSync(commonDirPath) && statSync(commonDirPath).isFile()) {
+            const relCommon = readFileSync(commonDirPath, 'utf8').trim()
+            if (relCommon) {
+              const resolvedCommon = isAbsolute(relCommon) ? relCommon : resolve(gitDir, relCommon)
+              if (statSync(resolvedCommon).isDirectory()) {
+                gitCommonDir = realpathSync(resolvedCommon)
+              }
+            }
+          }
+        } catch {
+          // Keep gitCommonDir = gitDir if commondir is unreadable
+        }
+
+        const isWorktree = gitDir !== gitCommonDir
+        const worktreeName = isWorktree ? basename(gitDir) : undefined
+        const mainRepoRoot = isWorktree
+          ? (basename(gitCommonDir) === '.git' ? dirname(gitCommonDir) : gitCommonDir)
+          : repoRoot
+
+        return {
+          cwd: realCwd,
+          repoRoot,
+          gitDir,
+          gitCommonDir,
+          mainRepoRoot,
+          isWorktree,
+          ...(worktreeName ? { worktreeName } : {}),
+          dotGitPath,
+          isDotGitFile: true,
+        }
+      }
+      return null
+    }
+
+    const parent = dirname(cursor)
+    if (parent === cursor) break
+    if (boundedRoots && !boundedRoots.some((r) => isPathInsideRoot(parent, r))) {
+      break
+    }
+    cursor = parent
+  }
+
+  return null
+}
+
+/**
+ * Pure-FS bidirectional verification for external linked worktrees.
+ * Defeats one-way forged `.git` pointer files and symlink `.git` attacks:
+ * 1. `meta.dotGitPath` MUST be a regular file (not a symlink).
+ * 2. `meta.mainRepoRoot` MUST reside inside `realTrustedRoots`.
+ * 3. `meta.gitDir` MUST reside inside `<gitCommonDir>/worktrees/<name>`.
+ * 4. `<meta.gitDir>/gitdir` MUST be a regular file whose resolved path points
+ *    identically back to `meta.dotGitPath` inside `meta.repoRoot`.
+ */
+function verifyBidirectionalWorktreeFast(
+  meta: FastGitMetadata,
+  realTrustedRoots: readonly string[],
+  requireMainInTrustedRoots: boolean = true,
+): boolean {
+  if (!meta.isDotGitFile || !meta.isWorktree) return false
+  if (
+    requireMainInTrustedRoots &&
+    !realTrustedRoots.some((root) => isPathInsideRoot(meta.mainRepoRoot, root))
+  ) {
+    return false
+  }
+  const worktreesAdminRoot = join(meta.gitCommonDir, 'worktrees')
+  if (!isPathInsideRoot(meta.gitDir, worktreesAdminRoot) || meta.gitDir === worktreesAdminRoot) {
+    return false
+  }
+  try {
+    const dotGitStat = lstatSync(meta.dotGitPath)
+    if (!dotGitStat.isFile() || dotGitStat.isSymbolicLink()) return false
+
+    const reversePointerPath = join(meta.gitDir, 'gitdir')
+    const revFileStat = lstatSync(reversePointerPath)
+    if (!revFileStat.isFile() || revFileStat.isSymbolicLink() || revFileStat.size > MAX_DOT_GIT_FILE_BYTES) {
+      return false
+    }
+    const reverseRaw = readFileSync(reversePointerPath, 'utf8').trim()
+    if (!reverseRaw) return false
+    const reverseResolved = isAbsolute(reverseRaw) ? reverseRaw : resolve(meta.gitDir, reverseRaw)
+    const revTargetStat = lstatSync(reverseResolved)
+    if (!revTargetStat.isFile() || revTargetStat.isSymbolicLink()) return false
+
+    const realReverseTarget = realpathSync(reverseResolved)
+    const realDotGit = realpathSync(meta.dotGitPath)
+    return realReverseTarget === realDotGit && dirname(realReverseTarget) === meta.repoRoot
+  } catch {
+    return false
+  }
+}
+
+function detectConflictKindFast(gitDir: string): ConflictKind {
+  if (
+    existsSync(join(gitDir, 'rebase-merge')) ||
+    existsSync(join(gitDir, 'rebase-apply')) ||
+    existsSync(join(gitDir, 'REBASE_HEAD'))
+  ) {
+    return 'rebasing'
+  }
+  if (existsSync(join(gitDir, 'CHERRY_PICK_HEAD'))) {
+    return 'cherry-picking'
+  }
+  if (existsSync(join(gitDir, 'MERGE_HEAD'))) {
+    return 'merging'
+  }
+  return 'none'
+}
+
+function readHeadFast(gitDir: string): { readonly currentBranch: string; readonly detached: boolean } | null {
+  const headPath = join(gitDir, 'HEAD')
+  let raw: string
+  try {
+    raw = readFileSync(headPath, 'utf8').trim()
+  } catch {
+    return null
+  }
+  if (!raw) return null
+  if (raw.startsWith('ref:')) {
+    const refTarget = raw.slice('ref:'.length).trim()
+    if (!refTarget) return null
+    const branch = refTarget.startsWith('refs/heads/')
+      ? refTarget.slice('refs/heads/'.length)
+      : refTarget.replace(/^refs\//, '')
+    return { currentBranch: branch, detached: false }
+  }
+  if (/^[0-9a-fA-F]{7,64}$/.test(raw)) {
+    return { currentBranch: raw.slice(0, 7), detached: true }
+  }
+  return { currentBranch: 'HEAD', detached: true }
+}
+
 export class GitWorkbenchService {
   private readonly getLlm?: () => LlmServiceLike | undefined
   private readonly probeGhOverride?: () => Promise<boolean>
+  private readonly onGitExec?: (cwd: string, args: readonly string[]) => void
   private ghCache: { readonly value: boolean; readonly checkedAt: number } | null = null
+  private readonly inspectCache = new Map<string, { readonly data: GitInspectResult; readonly at: number }>()
+  private readonly inspectInFlight = new Map<string, Promise<GitInspectResult>>()
+  private readonly worktreeRootsCache = new Map<string, { readonly roots: readonly string[]; readonly at: number }>()
+  private readonly worktreeRootsInFlight = new Map<string, Promise<readonly string[]>>()
 
   constructor(options: GitWorkbenchServiceOptions = {}) {
     this.getLlm = options.getLlm
     this.probeGhOverride = options.probeGh
+    this.onGitExec = options.onGitExec
+  }
+
+  private execGit(
+    cwd: string,
+    args: readonly string[],
+    options?: { readonly allowFailure?: boolean; readonly timeoutMs?: number },
+  ): Promise<ExecResult> {
+    this.onGitExec?.(cwd, args)
+    return runGit(cwd, args, options)
+  }
+
+  invalidateInspectCache(cwd?: string, mainRepoRoot?: string): void {
+    if (!cwd && !mainRepoRoot) {
+      this.inspectCache.clear()
+      return
+    }
+    if (cwd) {
+      this.inspectCache.delete(cwd)
+    }
+    if (mainRepoRoot) {
+      for (const [key, entry] of this.inspectCache.entries()) {
+        if (
+          key === mainRepoRoot ||
+          entry.data.mainRepoRoot === mainRepoRoot ||
+          entry.data.repoRoot === mainRepoRoot ||
+          isPathInsideRoot(key, mainRepoRoot)
+        ) {
+          this.inspectCache.delete(key)
+        }
+      }
+    }
+  }
+
+  invalidateWorktreeRootsCache(): void {
+    this.worktreeRootsCache.clear()
   }
 
   private async probeGhAvailable(): Promise<boolean> {
@@ -622,50 +928,145 @@ export class GitWorkbenchService {
   }
 
   /**
+   * Pure Node `fs` sub-millisecond repository HEAD & worktree inspector (0 `git` child processes).
+   */
+  inspectHeadFast(rawCwd: string, trustedRoots?: readonly string[]): GitFastInspectResult {
+    const cwd = validateExistingDirectory(rawCwd, 'cwd')
+    const realTrustedRoots = normalizeTrustedRoots(trustedRoots)
+    const meta = resolveGitMetadataFast(cwd, realTrustedRoots)
+    if (!meta) {
+      return {
+        isGitRepo: false,
+        cwd,
+        conflictKind: 'none',
+        partial: true,
+      }
+    }
+    const head = readHeadFast(meta.gitDir)
+    if (!head) {
+      return {
+        isGitRepo: false,
+        cwd,
+        conflictKind: 'none',
+        partial: true,
+      }
+    }
+    const conflictKind = detectConflictKindFast(meta.gitDir)
+    return {
+      isGitRepo: true,
+      cwd,
+      repoRoot: meta.repoRoot,
+      mainRepoRoot: meta.mainRepoRoot,
+      currentBranch: head.currentBranch,
+      detached: head.detached,
+      isWorktree: meta.isWorktree,
+      ...(meta.worktreeName ? { worktreeName: meta.worktreeName } : {}),
+      conflictKind,
+      partial: true,
+    }
+  }
+
+  private async listRegisteredWorktreeRootsForSingleRoot(root: string): Promise<readonly string[]> {
+    const now = Date.now()
+    const cached = this.worktreeRootsCache.get(root)
+    if (cached && now - cached.at < WORKTREE_ROOTS_CACHE_TTL_MS) {
+      return cached.roots
+    }
+    const existing = this.worktreeRootsInFlight.get(root)
+    if (existing) return existing
+
+    const req = (async (): Promise<readonly string[]> => {
+      // Only query `git worktree list` if `root` itself contains its `.git` root
+      // (never allow a trusted subdirectory inside an untrusted parent repo to
+      // walk up and whitelist the untrusted parent repo!).
+      const rootMeta = resolveGitMetadataFast(root)
+      if (!rootMeta || !isPathInsideRoot(rootMeta.repoRoot, root)) {
+        this.worktreeRootsCache.set(root, { roots: [], at: Date.now() })
+        return []
+      }
+      const wtRes = await this.execGit(root, ['worktree', 'list', '--porcelain'], { allowFailure: true })
+      const roots: string[] = []
+      if (wtRes.exitCode === 0) {
+        for (const wt of parseWorktreeListPorcelain(wtRes.stdout)) {
+          if (wt.bare || !wt.path || !existsSync(wt.path)) continue
+          try {
+            roots.push(realpathSync(wt.path))
+          } catch {
+            // ignore unreadable worktree
+          }
+        }
+      }
+      this.worktreeRootsCache.set(root, { roots, at: Date.now() })
+      return roots
+    })().finally(() => {
+      if (this.worktreeRootsInFlight.get(root) === req) {
+        this.worktreeRootsInFlight.delete(root)
+      }
+    })
+    this.worktreeRootsInFlight.set(root, req)
+    return req
+  }
+
+  private async listRegisteredWorktreeRoots(realTrustedRoots: readonly string[]): Promise<readonly string[]> {
+    const allowed = new Set<string>(realTrustedRoots)
+    const lists = await Promise.all(
+      realTrustedRoots.map((root) => this.listRegisteredWorktreeRootsForSingleRoot(root)),
+    )
+    for (const list of lists) {
+      for (const item of list) allowed.add(item)
+    }
+    return [...allowed]
+  }
+
+  /**
    * Fail-closed server-side workspace boundary enforcement for HTTP requests.
    *
-   * Verifies that `rawCwd` (and, when inside a Git repository, its resolved
-   * `repoRoot`) strictly resides within one of the server-authorized
-   * `trustedRoots` OR within a linked worktree authoritatively registered by
-   * a trusted root (`git worktree list --porcelain` queried from the trusted root).
+   * Fast Path 1 (0 `git` processes): `realCwd` directly inside `realTrustedRoots`,
+   *   and any enclosing `.git` repo root (plus `mainRepoRoot` for linked worktrees)
+   *   also resides within `realTrustedRoots`.
+   * Fast Path 2 (0 `git` processes): External linked worktree verified bidirectionally
+   *   via `<wt>/.git` -> `<main>/.git/worktrees/<name>/gitdir` -> `<wt>/.git` with
+   *   `<main>` strictly inside `realTrustedRoots` (immune to forged `.git` pointers).
+   * Fallback Path 3: Parallel, in-flight deduplicated, 30s TTL cached
+   *   `git worktree list --porcelain` queried strictly from `realTrustedRoots`.
    */
   async assertTrustedCwd(rawCwd: string, trustedRoots: readonly string[]): Promise<string> {
     const realCwd = validateExistingDirectory(rawCwd, 'cwd')
-    const realTrustedRoots: string[] = []
-    const seenRoots = new Set<string>()
-    for (const candidate of trustedRoots) {
-      if (typeof candidate !== 'string' || !candidate.trim()) continue
-      try {
-        const real = realpathSync(candidate.trim())
-        if (!seenRoots.has(real)) {
-          seenRoots.add(real)
-          realTrustedRoots.push(real)
-        }
-      } catch {
-        // Ignore nonexistent trusted root entries
-      }
-    }
+    const realTrustedRoots = normalizeTrustedRoots(trustedRoots)
     if (realTrustedRoots.length === 0) {
       throw new GitValidationError('UNTRUSTED_CWD', '当前没有已授权的服务端工作区边界，拒绝访问', 403)
     }
 
-    // Collect legitimate linked worktree roots queried strictly FROM trusted roots
-    // (immune to forged `.git` pointer files placed in untrusted directories).
-    const allowedWorktreeRoots = new Set<string>(realTrustedRoots)
-    for (const root of realTrustedRoots) {
-      const wtRes = await runGit(root, ['worktree', 'list', '--porcelain'], { allowFailure: true })
-      if (wtRes.exitCode !== 0) continue
-      for (const wt of parseWorktreeListPorcelain(wtRes.stdout)) {
-        if (wt.bare || !wt.path || !existsSync(wt.path)) continue
-        try {
-          allowedWorktreeRoots.add(realpathSync(wt.path))
-        } catch {
-          // ignore unreadable worktree
+    const fsMeta = resolveGitMetadataFast(realCwd)
+
+    // Fast Path 1: directly inside trusted roots (0 git subprocesses!)
+    const directTrusted = realTrustedRoots.some((root) => isPathInsideRoot(realCwd, root))
+    if (directTrusted) {
+      if (!fsMeta) {
+        return realCwd
+      }
+      const repoInsideTrusted = realTrustedRoots.some((root) => isPathInsideRoot(fsMeta.repoRoot, root))
+      if (repoInsideTrusted) {
+        if (!fsMeta.isDotGitFile) {
+          return realCwd
+        }
+        if (fsMeta.isWorktree) {
+          if (verifyBidirectionalWorktreeFast(fsMeta, realTrustedRoots, false)) {
+            return realCwd
+          }
+        } else if (realTrustedRoots.some((root) => isPathInsideRoot(fsMeta.mainRepoRoot, root))) {
+          return realCwd
         }
       }
     }
 
-    const allowedList = [...allowedWorktreeRoots]
+    // Fast Path 2: external linked worktree with bidirectional FS verification (0 git subprocesses!)
+    if (!directTrusted && fsMeta && verifyBidirectionalWorktreeFast(fsMeta, realTrustedRoots)) {
+      return realCwd
+    }
+
+    // Fallback Path 3: parallel cached `git worktree list --porcelain` from trusted roots
+    const allowedList = await this.listRegisteredWorktreeRoots(realTrustedRoots)
     const cwdAllowed = allowedList.some((root) => isPathInsideRoot(realCwd, root))
     if (!cwdAllowed) {
       throw new GitValidationError(
@@ -678,7 +1079,7 @@ export class GitWorkbenchService {
     // If `realCwd` is inside a Git repository, its `repoRoot` must ALSO be
     // contained within an authorized root or registered linked worktree so a
     // subdirectory inside a trusted folder cannot walk up to an untrusted parent repo.
-    const repoCtx = await this.resolveRepoContext(realCwd)
+    const repoCtx = fsMeta ?? (await this.resolveRepoContext(realCwd))
     if (repoCtx) {
       const repoAllowed = allowedList.some((root) => isPathInsideRoot(repoCtx.repoRoot, root))
       if (!repoAllowed) {
@@ -702,37 +1103,19 @@ export class GitWorkbenchService {
     readonly isWorktree: boolean
   } | null> {
     const cwd = validateExistingDirectory(rawCwd, 'cwd')
-    const res = await runGit(
-      cwd,
-      ['rev-parse', '--is-inside-work-tree', '--show-toplevel', '--git-dir', '--git-common-dir'],
-      { allowFailure: true },
-    )
-    if (res.exitCode !== 0) return null
-    const lines = res.stdout.trim().split(/\r?\n/)
-    if (lines.length < 4 || lines[0].trim() !== 'true') return null
-
-    const repoRoot = realpathSync(lines[1].trim())
-    const gitDir = realpathSync(resolve(cwd, lines[2].trim()))
-    const gitCommonDir = realpathSync(resolve(cwd, lines[3].trim()))
-    const isWorktree = gitDir !== gitCommonDir
-
-    let mainRepoRoot = repoRoot
-    const wtList = await runGit(repoRoot, ['worktree', 'list', '--porcelain'], { allowFailure: true })
-    if (wtList.exitCode === 0) {
-      const parsed = parseWorktreeListPorcelain(wtList.stdout)
-      const first = parsed.find((w) => !w.bare && existsSync(w.path))
-      if (first) {
-        try {
-          mainRepoRoot = realpathSync(first.path)
-        } catch {
-          mainRepoRoot = dirname(gitCommonDir)
-        }
+    const fsMeta = resolveGitMetadataFast(cwd)
+    if (fsMeta) {
+      return {
+        cwd: fsMeta.cwd,
+        repoRoot: fsMeta.repoRoot,
+        gitDir: fsMeta.gitDir,
+        gitCommonDir: fsMeta.gitCommonDir,
+        mainRepoRoot: fsMeta.mainRepoRoot,
+        isWorktree: fsMeta.isWorktree,
       }
-    } else if (isWorktree) {
-      mainRepoRoot = dirname(gitCommonDir)
     }
-
-    return { cwd, repoRoot, gitDir, gitCommonDir, mainRepoRoot, isWorktree }
+    // Pure-FS already checked every ancestor up to filesystem root; avoid spawning git for plain non-Git dirs.
+    return null
   }
 
   private async requireRepoContext(rawCwd: string) {
@@ -744,15 +1127,8 @@ export class GitWorkbenchService {
   }
 
   private detectConflictKind(gitDir: string, conflictFiles: readonly string[]): ConflictKind {
-    if (existsSync(join(gitDir, 'rebase-merge')) || existsSync(join(gitDir, 'rebase-apply'))) {
-      return 'rebasing'
-    }
-    if (existsSync(join(gitDir, 'CHERRY_PICK_HEAD'))) {
-      return 'cherry-picking'
-    }
-    if (existsSync(join(gitDir, 'MERGE_HEAD'))) {
-      return 'merging'
-    }
+    const fastKind = detectConflictKindFast(gitDir)
+    if (fastKind !== 'none') return fastKind
     if (conflictFiles.length > 0) {
       // `git merge --squash` conflicts leave unmerged index entries without MERGE_HEAD.
       return 'merging'
@@ -760,42 +1136,50 @@ export class GitWorkbenchService {
     return 'none'
   }
 
-  private async resolveDefaultBaseBranch(repoRoot: string): Promise<string> {
-    const branchesRes = await runGit(repoRoot, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
+  private async resolveDefaultBaseBranchWithLocals(repoRoot: string): Promise<{
+    readonly baseBranch: string
+    readonly localBranches: readonly string[]
+  }> {
+    const branchesRes = await this.execGit(repoRoot, ['for-each-ref', '--format=%(refname:short)', 'refs/heads'], {
       allowFailure: true,
     })
     const localBranches = branchesRes.exitCode === 0
       ? branchesRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
       : []
 
-    if (localBranches.includes('main')) return 'main'
-    if (localBranches.includes('master')) return 'master'
+    if (localBranches.includes('main')) return { baseBranch: 'main', localBranches }
+    if (localBranches.includes('master')) return { baseBranch: 'master', localBranches }
 
-    const originHead = await runGit(repoRoot, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], {
+    const originHead = await this.execGit(repoRoot, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], {
       allowFailure: true,
     })
     if (originHead.exitCode === 0) {
       const candidate = originHead.stdout.trim().replace(/^origin\//, '')
-      if (candidate && localBranches.includes(candidate)) return candidate
+      if (candidate && localBranches.includes(candidate)) return { baseBranch: candidate, localBranches }
     }
 
-    return localBranches[0] ?? 'main'
+    return { baseBranch: localBranches[0] ?? 'main', localBranches }
+  }
+
+  private async resolveDefaultBaseBranch(repoRoot: string): Promise<string> {
+    const { baseBranch } = await this.resolveDefaultBaseBranchWithLocals(repoRoot)
+    return baseBranch
   }
 
   private async hasLocalBranch(repoRoot: string, branch: string): Promise<boolean> {
-    const res = await runGit(repoRoot, ['show-ref', '--verify', '--quiet', '--', `refs/heads/${branch}`], {
+    const res = await this.execGit(repoRoot, ['show-ref', '--verify', '--quiet', '--', `refs/heads/${branch}`], {
       allowFailure: true,
     })
     return res.exitCode === 0
   }
 
   private async hasHeadCommit(repoRoot: string): Promise<boolean> {
-    const res = await runGit(repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFailure: true })
+    const res = await this.execGit(repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFailure: true })
     return res.exitCode === 0
   }
 
   private async readStatusInRepo(repoRoot: string): Promise<GitStatusResult> {
-    const res = await runGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall'])
+    const res = await this.execGit(repoRoot, ['status', '--porcelain=v1', '-z', '-uall'])
     const parsed = parsePorcelainStatusZ(res.stdout)
     const uniquePaths = new Set<string>()
     for (const item of [...parsed.staged, ...parsed.unstaged, ...parsed.untracked, ...parsed.conflicts]) {
@@ -812,8 +1196,36 @@ export class GitWorkbenchService {
     }
   }
 
-  async inspect(rawCwd: string): Promise<GitInspectResult> {
+  async inspect(rawCwd: string, options?: { readonly force?: boolean }): Promise<GitInspectResult> {
     const cwd = validateExistingDirectory(rawCwd, 'cwd')
+    const now = Date.now()
+    if (!options?.force) {
+      const cached = this.inspectCache.get(cwd)
+      if (cached && now - cached.at < INSPECT_CACHE_TTL_MS) {
+        return cached.data
+      }
+      const existing = this.inspectInFlight.get(cwd)
+      if (existing) return existing
+    }
+
+    const req = this.computeInspect(cwd)
+      .then((result) => {
+        this.inspectCache.set(cwd, { data: result, at: Date.now() })
+        return result
+      })
+      .finally(() => {
+        if (this.inspectInFlight.get(cwd) === req) {
+          this.inspectInFlight.delete(cwd)
+        }
+      })
+
+    if (!options?.force) {
+      this.inspectInFlight.set(cwd, req)
+    }
+    return req
+  }
+
+  private async computeInspect(cwd: string): Promise<GitInspectResult> {
     const ctx = await this.resolveRepoContext(cwd)
     if (!ctx) {
       return {
@@ -828,43 +1240,42 @@ export class GitWorkbenchService {
       }
     }
 
-    const [symRef, abbrevRef, statusRes, baseBranch, remoteRes] = await Promise.all([
-      runGit(ctx.repoRoot, ['symbolic-ref', '--quiet', '--short', 'HEAD'], { allowFailure: true }),
-      runGit(ctx.repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFailure: true }),
+    const headFast = readHeadFast(ctx.gitDir)
+    const [statusRes, baseInfo, remoteRes, upstreamRes] = await Promise.all([
       this.readStatusInRepo(ctx.repoRoot),
-      this.resolveDefaultBaseBranch(ctx.repoRoot),
-      runGit(ctx.repoRoot, ['remote', 'get-url', 'origin'], { allowFailure: true }),
+      this.resolveDefaultBaseBranchWithLocals(ctx.repoRoot),
+      this.execGit(ctx.repoRoot, ['remote', 'get-url', 'origin'], { allowFailure: true }),
+      this.execGit(ctx.repoRoot, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+        allowFailure: true,
+      }),
     ])
 
-    const detached = symRef.exitCode !== 0 && abbrevRef.stdout.trim() === 'HEAD'
-    const currentBranch = symRef.exitCode === 0
-      ? symRef.stdout.trim()
-      : (detached ? 'HEAD' : (abbrevRef.stdout.trim() || baseBranch))
+    const baseBranch = baseInfo.baseBranch
+    const detached = headFast ? headFast.detached : false
+    const currentBranch = headFast
+      ? (headFast.detached ? 'HEAD' : headFast.currentBranch)
+      : baseBranch
 
     let ahead = 0
     let behind = 0
-    if (await this.hasHeadCommit(ctx.repoRoot)) {
-      const upstreamRes = await runGit(ctx.repoRoot, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+    const compareRef = upstreamRes.exitCode === 0
+      ? upstreamRes.stdout.trim()
+      : (currentBranch !== baseBranch && baseInfo.localBranches.includes(baseBranch) ? baseBranch : '')
+    if (compareRef) {
+      const countRes = await this.execGit(ctx.repoRoot, ['rev-list', '--left-right', '--count', `${compareRef}...HEAD`], {
         allowFailure: true,
       })
-      const compareRef = upstreamRes.exitCode === 0
-        ? upstreamRes.stdout.trim()
-        : (currentBranch !== baseBranch && (await this.hasLocalBranch(ctx.repoRoot, baseBranch)) ? baseBranch : '')
-      if (compareRef) {
-        const countRes = await runGit(ctx.repoRoot, ['rev-list', '--left-right', '--count', `${compareRef}...HEAD`], {
-          allowFailure: true,
-        })
-        if (countRes.exitCode === 0) {
-          const [bStr, aStr] = countRes.stdout.trim().split(/\s+/)
-          behind = Number.parseInt(bStr ?? '0', 10) || 0
-          ahead = Number.parseInt(aStr ?? '0', 10) || 0
-        }
+      if (countRes.exitCode === 0) {
+        const [bStr, aStr] = countRes.stdout.trim().split(/\s+/)
+        behind = Number.parseInt(bStr ?? '0', 10) || 0
+        ahead = Number.parseInt(aStr ?? '0', 10) || 0
       }
     }
 
     const remoteUrl = remoteRes.exitCode === 0 ? remoteRes.stdout.trim() : undefined
     const remoteType = detectRemoteType(remoteUrl)
-    const ghAvailable = remoteType === 'github' ? await this.probeGhAvailable() : false
+    // Never probe `gh --version` on the inspect() hot path; `getPrStatus()` / `createPr()` probe on demand.
+    const ghAvailable = remoteType === 'github' ? (this.ghCache?.value ?? false) : false
     const conflictFiles = statusRes.conflicts.map((c) => c.path)
     const conflictKind = this.detectConflictKind(ctx.gitDir, conflictFiles)
 
@@ -961,7 +1372,8 @@ export class GitWorkbenchService {
   async stage(rawCwd: string, files: readonly string[] | 'all'): Promise<GitStatusResult> {
     const ctx = await this.requireRepoContext(rawCwd)
     if (files === 'all') {
-      await runGit(ctx.repoRoot, ['add', '-A'])
+      await this.execGit(ctx.repoRoot, ['add', '-A'])
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
       return this.readStatusInRepo(ctx.repoRoot)
     }
     if (!Array.isArray(files) || files.length === 0) {
@@ -972,7 +1384,8 @@ export class GitWorkbenchService {
       assertPathContainedInRoots(resolve(ctx.repoRoot, rel), [ctx.repoRoot], true)
       return rel
     })
-    await runGit(ctx.repoRoot, ['add', '--', ...cleanFiles])
+    await this.execGit(ctx.repoRoot, ['add', '--', ...cleanFiles])
+    this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
     return this.readStatusInRepo(ctx.repoRoot)
   }
 
@@ -981,10 +1394,11 @@ export class GitWorkbenchService {
     const hasHead = await this.hasHeadCommit(ctx.repoRoot)
     if (files === 'all') {
       if (hasHead) {
-        await runGit(ctx.repoRoot, ['reset', '-q', 'HEAD'])
+        await this.execGit(ctx.repoRoot, ['reset', '-q', 'HEAD'])
       } else {
-        await runGit(ctx.repoRoot, ['rm', '-r', '--cached', '--ignore-unmatch', '.'], { allowFailure: true })
+        await this.execGit(ctx.repoRoot, ['rm', '-r', '--cached', '--ignore-unmatch', '.'], { allowFailure: true })
       }
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
       return this.readStatusInRepo(ctx.repoRoot)
     }
     if (!Array.isArray(files) || files.length === 0) {
@@ -996,10 +1410,11 @@ export class GitWorkbenchService {
       return rel
     })
     if (hasHead) {
-      await runGit(ctx.repoRoot, ['reset', '-q', 'HEAD', '--', ...cleanFiles])
+      await this.execGit(ctx.repoRoot, ['reset', '-q', 'HEAD', '--', ...cleanFiles])
     } else {
-      await runGit(ctx.repoRoot, ['rm', '--cached', '--ignore-unmatch', '--', ...cleanFiles])
+      await this.execGit(ctx.repoRoot, ['rm', '--cached', '--ignore-unmatch', '--', ...cleanFiles])
     }
+    this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
     return this.readStatusInRepo(ctx.repoRoot)
   }
 
@@ -1028,7 +1443,7 @@ export class GitWorkbenchService {
     }
 
     if (trackedToRestore.length > 0) {
-      await runGit(ctx.repoRoot, ['checkout', '--', ...trackedToRestore])
+      await this.execGit(ctx.repoRoot, ['checkout', '--', ...trackedToRestore])
     }
     for (const safePath of untrackedToRemove) {
       let st
@@ -1046,6 +1461,7 @@ export class GitWorkbenchService {
         unlinkSync(safePath)
       }
     }
+    this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
     return this.readStatusInRepo(ctx.repoRoot)
   }
 
@@ -1063,7 +1479,8 @@ export class GitWorkbenchService {
       args.push('--amend')
     }
     await runGitWithStdin(ctx.repoRoot, args, `${message}\n`)
-    const rev = await runGit(ctx.repoRoot, ['rev-parse', '--short', 'HEAD'])
+    this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
+    const rev = await this.execGit(ctx.repoRoot, ['rev-parse', '--short', 'HEAD'])
     return { sha: rev.stdout.trim(), message }
   }
 
@@ -1194,7 +1611,8 @@ export class GitWorkbenchService {
     if (!(await this.hasLocalBranch(ctx.repoRoot, branch))) {
       throw new GitValidationError('BRANCH_NOT_FOUND', `本地分支 '${branch}' 不存在`, 404)
     }
-    await runGit(ctx.repoRoot, ['checkout', branch])
+    await this.execGit(ctx.repoRoot, ['checkout', branch])
+    this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
     return { branch }
   }
 
@@ -1278,12 +1696,14 @@ export class GitWorkbenchService {
 
     const branchExists = await this.hasLocalBranch(ctx.mainRepoRoot, branch)
     if (branchExists) {
-      await runGit(ctx.mainRepoRoot, ['worktree', 'add', targetPath, branch])
+      await this.execGit(ctx.mainRepoRoot, ['worktree', 'add', targetPath, branch])
     } else {
-      await runGit(ctx.mainRepoRoot, ['worktree', 'add', '-b', branch, targetPath, baseBranch])
+      await this.execGit(ctx.mainRepoRoot, ['worktree', 'add', '-b', branch, targetPath, baseBranch])
     }
 
     const realTarget = assertPathContainedInRoots(targetPath, [worktreesParent], false)
+    this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
+    this.invalidateWorktreeRootsCache()
     return { path: realTarget, branch, baseBranch }
   }
 
@@ -1439,7 +1859,9 @@ export class GitWorkbenchService {
       }
     }
 
-    await runGit(list.mainRepoRoot, ['worktree', 'prune'], { allowFailure: true })
+    await this.execGit(list.mainRepoRoot, ['worktree', 'prune'], { allowFailure: true })
+    this.invalidateInspectCache(rawCwd, list.mainRepoRoot)
+    this.invalidateWorktreeRootsCache()
     return { removed, skipped, prunedMetadata: true }
   }
 
@@ -1513,6 +1935,8 @@ export class GitWorkbenchService {
       }
     }
 
+    this.invalidateInspectCache(rawCwd, list.mainRepoRoot)
+    this.invalidateWorktreeRootsCache()
     return {
       removed: true,
       path: registered.path,
@@ -1530,20 +1954,24 @@ export class GitWorkbenchService {
     )
 
     if (existsSync(join(ctx.gitDir, 'rebase-merge')) || existsSync(join(ctx.gitDir, 'rebase-apply'))) {
-      await runGit(ctx.repoRoot, ['rebase', '--abort'])
+      await this.execGit(ctx.repoRoot, ['rebase', '--abort'])
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
       return { aborted: true, previousKind: 'rebasing' }
     }
     if (existsSync(join(ctx.gitDir, 'MERGE_HEAD'))) {
-      await runGit(ctx.repoRoot, ['merge', '--abort'])
+      await this.execGit(ctx.repoRoot, ['merge', '--abort'])
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
       return { aborted: true, previousKind: 'merging' }
     }
     if (existsSync(join(ctx.gitDir, 'CHERRY_PICK_HEAD'))) {
-      await runGit(ctx.repoRoot, ['cherry-pick', '--abort'])
+      await this.execGit(ctx.repoRoot, ['cherry-pick', '--abort'])
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
       return { aborted: true, previousKind: 'cherry-picking' }
     }
     if (status.conflicts.length > 0) {
       // Cleanly restore index & worktree from `git merge --squash` conflict state.
-      await runGit(ctx.repoRoot, ['reset', '--merge'])
+      await this.execGit(ctx.repoRoot, ['reset', '--merge'])
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
       return { aborted: true, previousKind: conflictKind }
     }
     return { aborted: false, previousKind: 'none' }
@@ -1617,6 +2045,7 @@ export class GitWorkbenchService {
     }
 
     // 3. Execute selected strategy
+    try {
     if (strategy === 'squash') {
       const mergeRes = await runGit(targetWt.path, ['merge', '--squash', sourceBranch], { allowFailure: true })
       if (mergeRes.exitCode !== 0) {
@@ -1794,11 +2223,19 @@ export class GitWorkbenchService {
       branchDeleted,
       ...(branchDeleteSkippedReason ? { branchDeleteSkippedReason } : {}),
     }
+    } finally {
+      this.invalidateInspectCache(ctx.cwd, ctx.mainRepoRoot)
+      this.invalidateWorktreeRootsCache()
+    }
   }
 
   async getPrStatus(rawCwd: string): Promise<PrStatusResult> {
     const info = await this.inspect(rawCwd)
-    if (!info.isGitRepo || info.remoteType !== 'github' || !info.ghAvailable || !info.repoRoot) {
+    if (!info.isGitRepo || info.remoteType !== 'github' || !info.repoRoot) {
+      return { available: false, remoteType: info.remoteType, pr: null }
+    }
+    const ghAvailable = await this.probeGhAvailable()
+    if (!ghAvailable) {
       return { available: false, remoteType: info.remoteType, pr: null }
     }
     try {
@@ -1841,7 +2278,8 @@ export class GitWorkbenchService {
     options: { readonly title: string; readonly body?: string; readonly baseBranch?: string; readonly draft?: boolean },
   ): Promise<{ readonly url: string }> {
     const info = await this.inspect(rawCwd)
-    if (!info.isGitRepo || !info.repoRoot || info.remoteType !== 'github' || !info.ghAvailable) {
+    const ghAvailable = info.isGitRepo && info.remoteType === 'github' ? await this.probeGhAvailable() : false
+    if (!info.isGitRepo || !info.repoRoot || info.remoteType !== 'github' || !ghAvailable) {
       throw new GitValidationError('GH_UNAVAILABLE', '当前仓库未连接 GitHub 远端或本机未安装 gh CLI', 400)
     }
     const title = validateCommitMessage(options.title).split(/\r?\n/)[0] ?? ''

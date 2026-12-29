@@ -72,6 +72,13 @@ import { CommandSearchModal } from './command-search.ts'
 import { ExternalRowSlot } from './external-slot.ts'
 import { registerFleetOverview } from './fleet-overview.ts'
 import {
+  GIT_WORKBENCH_CHANGED_EVENT,
+  collectVisibleSessionCwds,
+  createSidebarGitHeadsClient,
+  type SidebarGitHeadInfo,
+  type SidebarGitHeadsClient,
+} from './git-heads-client.ts'
+import {
   registerHeaderPanelButtons,
   type SidebarRightControllerLike,
 } from './header-panel-buttons.ts'
@@ -323,6 +330,20 @@ export {
   type HoverAnchorRect,
   type HoverCardPosition,
 } from './hover-card.ts'
+export {
+  DEFAULT_GIT_HEADS_TTL_MS,
+  GIT_WORKBENCH_API_BASE,
+  GIT_WORKBENCH_CHANGED_EVENT,
+  GIT_WORKBENCH_CSRF_HEADER,
+  GIT_WORKBENCH_CUSTOM_HEADER,
+  MAX_RESOLVE_HEADS_BATCH,
+  SidebarGitHeadsClient,
+  collectVisibleSessionCwds,
+  createSidebarGitHeadsClient,
+  type SidebarGitConflictKind,
+  type SidebarGitHeadInfo,
+  type SidebarGitHeadsClientOptions,
+} from './git-heads-client.ts'
 export { TaskSidebarRail } from './rail-view.ts'
 export {
   API_ADDITIONAL_DIRS_URL,
@@ -978,6 +999,68 @@ export function createTaskSidebarComponent(
     ])
 
     const enrichedSessions = enrichedBundle.sessions
+
+    // 9b. Batch sub-millisecond Git branch & worktree resolver (fail-silent if git-workbench absent)
+    const gitHeadsClientRef = React.useRef<SidebarGitHeadsClient | null>(null)
+    if (!gitHeadsClientRef.current) {
+      gitHeadsClientRef.current = createSidebarGitHeadsClient()
+    }
+    const [gitHeadsByCwd, setGitHeadsByCwd] = React.useState<Readonly<Record<string, SidebarGitHeadInfo>>>(
+      () => gitHeadsClientRef.current!.getSnapshot(),
+    )
+    const visibleSessionCwds = React.useMemo(
+      () => collectVisibleSessionCwds(enrichedSessions),
+      [enrichedSessions],
+    )
+    const visibleSessionCwdsKey = React.useMemo(
+      () => [...visibleSessionCwds].sort().join('\u0000'),
+      [visibleSessionCwds],
+    )
+    const visibleSessionCwdsRef = React.useRef<readonly string[]>(visibleSessionCwds)
+    visibleSessionCwdsRef.current = visibleSessionCwds
+
+    React.useEffect(() => {
+      const client = gitHeadsClientRef.current!
+      const unsub = client.subscribe(() => {
+        setGitHeadsByCwd(client.getSnapshot())
+      })
+      if (typeof window === 'undefined' || typeof document === 'undefined') {
+        return unsub
+      }
+      const onGitWorkbenchChanged = (ev: Event) => {
+        const detail = (ev as CustomEvent<{ readonly cwd?: string }>).detail
+        client.invalidate(typeof detail?.cwd === 'string' ? detail.cwd : undefined)
+        const cwds = visibleSessionCwdsRef.current
+        if (cwds.length > 0) {
+          void client.resolveCwds(cwds, { force: true })
+        }
+      }
+      const onFocusRefresh = () => {
+        const cwds = visibleSessionCwdsRef.current
+        if (cwds.length > 0) {
+          void client.resolveCwds(cwds)
+        }
+      }
+      const onVisibilityRefresh = () => {
+        if (document.visibilityState === 'visible') {
+          onFocusRefresh()
+        }
+      }
+      window.addEventListener(GIT_WORKBENCH_CHANGED_EVENT, onGitWorkbenchChanged)
+      window.addEventListener('focus', onFocusRefresh)
+      document.addEventListener('visibilitychange', onVisibilityRefresh)
+      return () => {
+        unsub()
+        window.removeEventListener(GIT_WORKBENCH_CHANGED_EVENT, onGitWorkbenchChanged)
+        window.removeEventListener('focus', onFocusRefresh)
+        document.removeEventListener('visibilitychange', onVisibilityRefresh)
+      }
+    }, [])
+
+    React.useEffect(() => {
+      if (visibleSessionCwds.length === 0) return
+      void gitHeadsClientRef.current!.resolveCwds(visibleSessionCwds)
+    }, [visibleSessionCwdsKey])
 
     // Track running -> idle completions observed via reactive status/session snapshots
     // (upstream session.updatedAt tracks lastPromptAt rather than turn/end completion time).
@@ -2286,6 +2369,17 @@ export function createTaskSidebarComponent(
         : {}
 
       const trailingLabel = trailingStatus.labelKey ? t(locale, trailingStatus.labelKey) : ''
+      const sessionEffectiveCwd = s.cwd || s.workspacePath || ''
+      const gitHead = sessionEffectiveCwd ? gitHeadsByCwd[sessionEffectiveCwd] : undefined
+      const hasGitMeta = Boolean(gitHead && gitHead.isGitRepo && (gitHead.currentBranch || gitHead.detached))
+      const gitBranchLabel = hasGitMeta ? (gitHead!.currentBranch || t(locale, 'git.detachedShort')) : ''
+      const gitIsWorktree = Boolean(hasGitMeta && gitHead!.isWorktree)
+      const gitTooltip = hasGitMeta
+        ? t(locale, gitIsWorktree ? 'git.tooltipWorktree' : 'git.tooltipLocal', {
+            branch: gitBranchLabel,
+            path: sessionEffectiveCwd,
+          })
+        : undefined
 
       return React.createElement(
         'div',
@@ -2430,12 +2524,42 @@ export function createTaskSidebarComponent(
                   s.title,
                 ),
           ),
-          opts.showProjectTag || opts.snippet || s.archived
+          opts.showProjectTag || hasGitMeta || opts.snippet || s.archived
             ? React.createElement(
                 'div',
                 { className: 'dsh-ts-row-meta' },
                 opts.showProjectTag
                   ? React.createElement('span', { className: 'dsh-ts-project-tag' }, s.workspaceTitle)
+                  : null,
+                hasGitMeta
+                  ? React.createElement(
+                      'span',
+                      {
+                        className: 'dsh-ts-git-meta',
+                        'data-dsh-ts-git-meta': 'true',
+                        'data-worktree': gitIsWorktree ? 'true' : 'false',
+                        title: gitTooltip,
+                      },
+                      gitIsWorktree
+                        ? React.createElement(
+                            'span',
+                            {
+                              className: 'dsh-ts-wt-badge',
+                              'data-dsh-ts-wt-badge': 'true',
+                            },
+                            t(locale, 'git.worktreeShort'),
+                          )
+                        : null,
+                      React.createElement(
+                        'span',
+                        {
+                          className: 'dsh-ts-branch-tag',
+                          'data-dsh-ts-branch-tag': gitBranchLabel,
+                          'data-worktree': gitIsWorktree ? 'true' : 'false',
+                        },
+                        gitBranchLabel,
+                      ),
+                    )
                   : null,
                 opts.snippet
                   ? React.createElement('span', { className: 'dsh-ts-snippet' }, opts.snippet)
@@ -3756,6 +3880,7 @@ export function createTaskSidebarComponent(
             statusLabel: statusTooltipOf(hoverSession, Boolean(wokeIds[hoverSession.id])),
             anchor: hoverCard.anchor,
             locale,
+            gitHead: gitHeadsByCwd[hoverSession.cwd || hoverSession.workspacePath || ''] ?? null,
           })
         : null,
 

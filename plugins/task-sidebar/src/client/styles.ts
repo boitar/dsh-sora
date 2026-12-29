@@ -629,14 +629,18 @@ export const TASK_SIDEBAR_CSS = `
 .dsh-ts-row-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   font-size: 11px;
   color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
 }
 
 .dsh-ts-project-tag {
-  max-width: 120px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 110px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -648,6 +652,79 @@ export const TASK_SIDEBAR_CSS = `
   font-weight: 400;
   color: var(--dsh-fg-3, var(--dsw-alias-label-tertiary, #8c8a83));
   background: transparent;
+}
+
+.dsh-ts-git-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.dsh-ts-wt-badge {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  height: 15px;
+  line-height: 13px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: #ccfbf1;
+  color: #0f766e;
+  border: 1px solid #5eead4;
+  box-sizing: border-box;
+}
+
+body[data-ds-dark-theme] .dsh-ts-wt-badge {
+  background: #115e59;
+  color: #99f6e4;
+  border-color: #14b8a6;
+}
+
+.dsh-ts-branch-tag {
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 108px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  height: 15px;
+  line-height: 13px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 10px;
+  font-weight: 500;
+  background: var(--dsh-sunken, #ebeae6);
+  color: var(--dsh-fg-2, var(--dsw-alias-label-secondary, #5c5a54));
+  border: 1px solid var(--dsh-line, #e0ded8);
+  box-sizing: border-box;
+}
+
+body[data-ds-dark-theme] .dsh-ts-branch-tag {
+  background: #1f2025;
+  color: #b8b8be;
+  border-color: #363840;
+}
+
+.dsh-ts-branch-tag[data-worktree="true"] {
+  background: #f0fdfa;
+  color: #0f766e;
+  border-color: #99f6e4;
+}
+
+body[data-ds-dark-theme] .dsh-ts-branch-tag[data-worktree="true"] {
+  background: #042f2e;
+  color: #99f6e4;
+  border-color: #14b8a6;
 }
 
 .dsh-ts-snippet {
@@ -1248,6 +1325,20 @@ export const TASK_SIDEBAR_CSS = `
 .dsh-ts-hover-card-path {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11px;
+}
+
+.dsh-ts-hover-card-branch {
+  font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 11px;
+}
+
+.dsh-ts-hover-card-branch[data-worktree="true"] {
+  color: #0f766e;
+  font-weight: 600;
+}
+
+body[data-ds-dark-theme] .dsh-ts-hover-card-branch[data-worktree="true"] {
+  color: #5eead4;
 }
 
 .dsh-ts-hover-card-error {

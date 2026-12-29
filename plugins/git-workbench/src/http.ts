@@ -363,8 +363,14 @@ export function createGitWorkbenchHttpHandler(
         const trustedRoots = options.getTrustedRoots ? options.getTrustedRoots() : []
         const cwd = await options.service.assertTrustedCwd(rawCwd, trustedRoots)
         switch (subPath) {
+          case '/inspect-fast': {
+            const data = options.service.inspectHeadFast(cwd, trustedRoots)
+            sendJson(res, 200, { ok: true, csrfToken, ...data }, csrfHeaders)
+            return
+          }
           case '/inspect': {
-            const data = await options.service.inspect(cwd)
+            const force = parsedUrl.searchParams.get('force') === '1' || parsedUrl.searchParams.get('force') === 'true'
+            const data = await options.service.inspect(cwd, force ? { force: true } : undefined)
             sendJson(res, 200, { ok: true, csrfToken, ...data }, csrfHeaders)
             return
           }
@@ -414,8 +420,40 @@ export function createGitWorkbenchHttpHandler(
 
       if (method === 'POST') {
         const body = await readJsonBody(req, maxBodyBytes, bodyTimeoutMs)
-        const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
         const trustedRoots = options.getTrustedRoots ? options.getTrustedRoots() : []
+
+        if (subPath === '/resolve-heads') {
+          if (!Array.isArray(body.cwds)) {
+            throw new GitValidationError('INVALID_CWDS', 'cwds must be an array of directory paths', 400)
+          }
+          if (body.cwds.length > 100) {
+            throw new GitValidationError('TOO_MANY_CWDS', 'cwds exceeds maximum batch size of 100', 400)
+          }
+          const uniqueCwds: string[] = []
+          const seen = new Set<string>()
+          for (const item of body.cwds) {
+            if (typeof item !== 'string') continue
+            const trimmed = item.trim()
+            if (!trimmed || seen.has(trimmed)) continue
+            seen.add(trimmed)
+            uniqueCwds.push(trimmed)
+          }
+          const heads: Record<string, ReturnType<GitWorkbenchService['inspectHeadFast']>> = {}
+          await Promise.all(
+            uniqueCwds.map(async (candidate) => {
+              try {
+                const trustedCwd = await options.service.assertTrustedCwd(candidate, trustedRoots)
+                heads[candidate] = options.service.inspectHeadFast(trustedCwd, trustedRoots)
+              } catch {
+                // Fail-closed: silently omit untrusted or inaccessible paths without leaking existence or Git metadata.
+              }
+            }),
+          )
+          sendJson(res, 200, { ok: true, csrfToken, heads }, csrfHeaders)
+          return
+        }
+
+        const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
         const cwd = await options.service.assertTrustedCwd(rawCwd, trustedRoots)
 
         switch (subPath) {

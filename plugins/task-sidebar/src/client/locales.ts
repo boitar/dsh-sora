@@ -152,6 +152,9 @@ export const TASK_SIDEBAR_MESSAGES = {
     'sweep.wakeCount': '松手批量唤醒 {count} 条（Esc 取消）',
 
     'hover.workspace': '工作区',
+    'hover.branchEnv': '分支 / 环境',
+    'hover.envWorktreeBranch': '隔离工作树 · {branch}',
+    'hover.envLocalBranch': '本地目录 · {branch}',
     'hover.path': '路径',
     'hover.lastActive': '最后活跃',
     'hover.settledAt': '收尾时间',
@@ -159,6 +162,11 @@ export const TASK_SIDEBAR_MESSAGES = {
     'hover.status': '状态',
     'hover.errorSummary': '异常摘要',
     'hover.defaultErrorSummary': '会话发生异常或续写中断，请打开查看详情',
+
+    'git.worktreeShort': '工作树',
+    'git.detachedShort': '游离',
+    'git.tooltipWorktree': '隔离工作树 · {branch} · {path}',
+    'git.tooltipLocal': '本地目录 · {branch} · {path}',
 
     'time.justNow': '刚刚',
 
@@ -416,6 +424,9 @@ export const TASK_SIDEBAR_MESSAGES = {
     'sweep.wakeCount': 'Release to wake {count} tasks (Esc to cancel)',
 
     'hover.workspace': 'Workspace',
+    'hover.branchEnv': 'Branch / Env',
+    'hover.envWorktreeBranch': 'Worktree · {branch}',
+    'hover.envLocalBranch': 'Local · {branch}',
     'hover.path': 'Path',
     'hover.lastActive': 'Last active',
     'hover.settledAt': 'Settled at',
@@ -423,6 +434,11 @@ export const TASK_SIDEBAR_MESSAGES = {
     'hover.status': 'Status',
     'hover.errorSummary': 'Error summary',
     'hover.defaultErrorSummary': 'Session encountered an error or interruption; open to inspect',
+
+    'git.worktreeShort': 'WT',
+    'git.detachedShort': 'HEAD',
+    'git.tooltipWorktree': 'Worktree · {branch} · {path}',
+    'git.tooltipLocal': 'Local · {branch} · {path}',
 
     'time.justNow': 'now',
 

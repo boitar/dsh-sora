@@ -15,6 +15,7 @@
  */
 
 import {
+  fastInspectToPartialInspect,
   resolveSessionWorkingContext,
   type ClientGitBranch,
   type ClientGitInspect,
@@ -146,7 +147,10 @@ export function createGitComposerBranchPill(
     const sessionCwd = resolved.cwd
 
     const [locale, setLocale] = React.useState<SupportedLocale>(() => deps.readLocale())
-    const [inspect, setInspect] = React.useState<ClientGitInspect | null>(null)
+    const [inspect, setInspect] = React.useState<ClientGitInspect | null>(() => {
+      const initialCwd = deps.hub.getEffectiveCwd() || sessionCwd
+      return initialCwd ? deps.hub.getCachedInspect(initialCwd) : null
+    })
     const [open, setOpen] = React.useState<boolean>(false)
     const [box, setBox] = React.useState<GitPopoverGeometry | null>(null)
     const [branches, setBranches] = React.useState<readonly ClientGitBranch[]>([])
@@ -156,12 +160,14 @@ export function createGitComposerBranchPill(
     const [creatingWt, setCreatingWt] = React.useState<boolean>(false)
     const [createdWt, setCreatedWt] = React.useState<{ readonly path: string; readonly branch: string } | null>(null)
     const [copiedPath, setCopiedPath] = React.useState<boolean>(false)
+    const [copiedCurrentPath, setCopiedCurrentPath] = React.useState<boolean>(false)
     const [popError, setPopError] = React.useState<string | null>(null)
 
     const mountedRef = React.useRef<boolean>(true)
     const requestGenRef = React.useRef<number>(0)
     const activeCwdRef = React.useRef<string>(deps.hub.getEffectiveCwd() || sessionCwd)
     const activeSessionIdRef = React.useRef<string | undefined>(sessionId)
+    const copyPathTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
     const triggerRef = React.useRef<HTMLButtonElement | null>(null)
     const popoverRef = React.useRef<HTMLElement | null>(null)
 
@@ -173,14 +179,17 @@ export function createGitComposerBranchPill(
       return () => {
         mountedRef.current = false
         requestGenRef.current += 1
+        if (copyPathTimerRef.current) {
+          clearTimeout(copyPathTimerRef.current)
+          copyPathTimerRef.current = null
+        }
         unsubLocale()
       }
     }, [])
 
     React.useEffect(() => {
       let cancelled = false
-      const resetCwdBoundState = () => {
-        setInspect(null)
+      const resetPopoverState = () => {
         setBranches([])
         setBranchQuery('')
         setOpen(false)
@@ -189,7 +198,12 @@ export function createGitComposerBranchPill(
         setCreatingWt(false)
         setCreatedWt(null)
         setCopiedPath(false)
+        setCopiedCurrentPath(false)
         setPopError(null)
+        if (copyPathTimerRef.current) {
+          clearTimeout(copyPathTimerRef.current)
+          copyPathTimerRef.current = null
+        }
       }
       const run = () => {
         const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
@@ -198,34 +212,62 @@ export function createGitComposerBranchPill(
         activeCwdRef.current = effectiveCwd
         activeSessionIdRef.current = sessionId
         const reqGen = ++requestGenRef.current
-        if (cwdChanged || sessionChanged) {
-          resetCwdBoundState()
-        }
+
+        const isFresh = (): boolean =>
+          !cancelled &&
+          mountedRef.current &&
+          requestGenRef.current === reqGen &&
+          activeCwdRef.current === effectiveCwd &&
+          activeSessionIdRef.current === sessionId
+
         if (!effectiveCwd) {
+          if (cwdChanged || sessionChanged) resetPopoverState()
           if (!cancelled && mountedRef.current) setInspect(null)
           return
         }
-        void deps.hub
-          .inspectCached(effectiveCwd)
+
+        // Strict per-cwd SWR lookup (`cached.cwd === effectiveCwd`) — NEVER shows a stale cwd's snapshot!
+        const cachedFull = deps.hub.getCachedInspect(effectiveCwd)
+        if (cwdChanged || sessionChanged) {
+          resetPopoverState()
+          if (cachedFull) {
+            // 0 ms instant render from newCwd's own cache, followed by silent background full refresh
+            setInspect(cachedFull)
+          } else {
+            // Cache miss: clear previous cwd immediately to prevent cross-workspace bleed
+            setInspect(null)
+          }
+        } else if (cachedFull) {
+          setInspect(cachedFull)
+        }
+
+        let fullResolved = false
+        if (!cachedFull) {
+          // Stage 1 (< 50 ms): pure-FS HEAD/worktree fast path
+          void deps.hub
+            .inspectFastCached(effectiveCwd)
+            .then((fast) => {
+              if (!fullResolved && fast && isFresh()) {
+                setInspect(fastInspectToPartialInspect(fast))
+              }
+            })
+            .catch(() => {})
+        }
+
+        // Stage 2: background full inspect (fills +N dirty count, ahead/behind, baseBranch)
+        const fullPromise = cachedFull
+          ? deps.hub.inspect(effectiveCwd)
+          : deps.hub.inspectCached(effectiveCwd)
+        void fullPromise
           .then((res) => {
-            if (
-              !cancelled &&
-              mountedRef.current &&
-              requestGenRef.current === reqGen &&
-              activeCwdRef.current === effectiveCwd &&
-              activeSessionIdRef.current === sessionId
-            ) {
+            fullResolved = true
+            if (isFresh()) {
               setInspect(res)
             }
           })
           .catch(() => {
-            if (
-              !cancelled &&
-              mountedRef.current &&
-              requestGenRef.current === reqGen &&
-              activeCwdRef.current === effectiveCwd &&
-              activeSessionIdRef.current === sessionId
-            ) {
+            fullResolved = true
+            if (isFresh() && !cachedFull) {
               setInspect(null)
             }
           })
@@ -316,29 +358,46 @@ export function createGitComposerBranchPill(
 
     // Render on BOTH blank Hero welcome sessions and active sessions whenever bound to a Git repo,
     // NEVER rendering a stale snapshot belonging to a previous cwd/session while switching.
-    const targetCwd = activeCwdRef.current || deps.hub.getEffectiveCwd() || sessionCwd
+    // On a transition frame where newCwd ALREADY has its own cached inspect (`cached.cwd === sessionCwd`),
+    // render newCwd's cached pill immediately (0 ms SWR) while keeping any prior popover closed.
     const switchingContext =
       activeSessionIdRef.current !== sessionId ||
-      (Boolean(sessionCwd) && Boolean(activeCwdRef.current) && activeCwdRef.current !== sessionCwd && deps.hub.getEffectiveCwd() === activeCwdRef.current)
+      (Boolean(sessionCwd) &&
+        Boolean(activeCwdRef.current) &&
+        activeCwdRef.current !== sessionCwd &&
+        deps.hub.getEffectiveCwd() === activeCwdRef.current)
+
+    const swrCachedForSession =
+      switchingContext && sessionCwd ? deps.hub.getCachedInspect(sessionCwd) : null
+    const renderInspect: ClientGitInspect | null = switchingContext ? swrCachedForSession : inspect
+    const targetCwd = switchingContext
+      ? sessionCwd
+      : (activeCwdRef.current || deps.hub.getEffectiveCwd() || sessionCwd)
+
     const snapshotMatchesCwd = Boolean(
-      inspect &&
-        (!targetCwd || !inspect.cwd || inspect.cwd === targetCwd) &&
-        (!sessionCwd || !inspect.cwd || inspect.cwd === sessionCwd || deps.hub.getEffectiveCwd() === inspect.cwd),
+      renderInspect &&
+        (!targetCwd || !renderInspect.cwd || renderInspect.cwd === targetCwd) &&
+        (!sessionCwd || !renderInspect.cwd || renderInspect.cwd === sessionCwd || deps.hub.getEffectiveCwd() === renderInspect.cwd),
     )
-    if (switchingContext || !inspect || !inspect.isGitRepo || !snapshotMatchesCwd) {
+    if (!renderInspect || !renderInspect.isGitRepo || !snapshotMatchesCwd) {
       return null
     }
 
-    const effectiveCwd = targetCwd || inspect.cwd
-    const isWorktree = inspect.isWorktree === true
+    const effectiveCwd = targetCwd || renderInspect.cwd
+    const effectiveOpen = open && !switchingContext
+    const isWorktree = renderInspect.isWorktree === true
     const envShort = t(locale, isWorktree ? 'composer.envWorktree' : 'composer.envLocal')
     const envFull = t(locale, isWorktree ? 'composer.envWorktreeFull' : 'composer.envLocalFull')
-    const branchLabel = inspect.detached ? t(locale, 'pane.detachedHead') : (inspect.currentBranch ?? '')
-    const baseBranch = inspect.baseBranch || 'main'
-    const hasConflict = inspect.conflictKind !== 'none'
-    const hasChanges = inspect.totalChanged > 0
-    const ahead = inspect.ahead ?? 0
-    const behind = inspect.behind ?? 0
+    const branchLabel = renderInspect.detached
+      ? (renderInspect.currentBranch && renderInspect.currentBranch !== 'HEAD'
+          ? renderInspect.currentBranch
+          : t(locale, 'pane.detachedHead'))
+      : (renderInspect.currentBranch ?? '')
+    const baseBranch = renderInspect.baseBranch || 'main'
+    const hasConflict = renderInspect.conflictKind !== 'none'
+    const hasChanges = renderInspect.totalChanged > 0
+    const ahead = renderInspect.ahead ?? 0
+    const behind = renderInspect.behind ?? 0
     const showFinishActions = isWorktree && (ahead > 0 || hasChanges)
 
     const filteredBranches = branches.filter((b) => {
@@ -350,13 +409,26 @@ export function createGitComposerBranchPill(
       const opCwd = activeCwdRef.current
       if (!opCwd) return null
       if (activeSessionIdRef.current !== sessionId) return null
-      if (inspect.cwd && inspect.cwd !== opCwd) return null
+      if (renderInspect.cwd && renderInspect.cwd !== opCwd) return null
       return opCwd
+    }
+
+    const handleCopyCurrentPath = (): void => {
+      if (!effectiveCwd) return
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(effectiveCwd).catch(() => {})
+      }
+      setCopiedCurrentPath(true)
+      if (copyPathTimerRef.current) clearTimeout(copyPathTimerRef.current)
+      copyPathTimerRef.current = setTimeout(() => {
+        copyPathTimerRef.current = null
+        if (mountedRef.current) setCopiedCurrentPath(false)
+      }, 1800)
     }
 
     const handleSwitchBranch = async (targetBranch: string): Promise<void> => {
       const opCwd = resolveGuardedOpCwd()
-      if (!opCwd || switchingBranch || targetBranch === inspect.currentBranch) return
+      if (!opCwd || switchingBranch || targetBranch === renderInspect.currentBranch) return
       const opSessionId = sessionId
       setSwitchingBranch(targetBranch)
       setPopError(null)
@@ -365,8 +437,8 @@ export function createGitComposerBranchPill(
         if (!mountedRef.current || activeCwdRef.current !== opCwd || activeSessionIdRef.current !== opSessionId) {
           return
         }
-        deps.hub.notify()
-        const fresh = await deps.hub.inspect(opCwd)
+        deps.hub.notify(opCwd)
+        const fresh = await deps.hub.inspect(opCwd, { force: true })
         if (mountedRef.current && activeCwdRef.current === opCwd && activeSessionIdRef.current === opSessionId) {
           setInspect(fresh)
           setOpen(false)
@@ -422,7 +494,7 @@ export function createGitComposerBranchPill(
           maxHeight: `${POPOVER_MAX_HEIGHT_PX}px`,
         }
 
-    const popoverNode = open
+    const popoverNode = effectiveOpen
       ? h(
           'div',
           {
@@ -464,13 +536,36 @@ export function createGitComposerBranchPill(
                 'span',
                 { className: 'dsh-gw-muted' },
                 hasConflict
-                  ? t(locale, 'composer.conflictStatus', { count: inspect.conflictFiles.length })
+                  ? t(locale, 'composer.conflictStatus', { count: renderInspect.conflictFiles.length })
                   : hasChanges
-                    ? t(locale, 'pane.headerPillChanges', { count: inspect.totalChanged })
+                    ? t(locale, 'pane.headerPillChanges', { count: renderInspect.totalChanged })
                     : t(locale, 'composer.cleanStatus'),
               ),
             ),
-            h('div', { className: 'dsh-gw-muted' }, t(locale, 'composer.dirLabel', { dir: basenameOfPath(effectiveCwd) })),
+            h(
+              'div',
+              { className: 'dsh-gw-pop-path-row', 'data-gw-pop-path-row': 'true' },
+              h(
+                'span',
+                {
+                  className: 'dsh-gw-pop-path-text',
+                  'data-gw-pop-full-path': effectiveCwd,
+                  title: effectiveCwd,
+                },
+                effectiveCwd || basenameOfPath(effectiveCwd),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-gw-btn dsh-gw-btn-sm',
+                  'data-gw-copy-current-path': 'true',
+                  'aria-label': t(locale, 'composer.copyCurrentPathAria'),
+                  onClick: handleCopyCurrentPath,
+                },
+                copiedCurrentPath ? t(locale, 'composer.copiedPath') : t(locale, 'composer.copyPath'),
+              ),
+            ),
           ),
 
           // 2. Body: Switch Branch + Create Isolated Worktree
@@ -663,7 +758,7 @@ export function createGitComposerBranchPill(
           className: 'dsh-gw-composer-pill',
           'data-gw-composer-pill': 'true',
           'data-worktree': isWorktree ? 'true' : 'false',
-          'aria-expanded': open,
+          'aria-expanded': effectiveOpen,
           'aria-haspopup': 'dialog',
           'aria-label': t(locale, 'composer.pillAria', { env: envShort, branch: branchLabel }),
           onClick: () => {
@@ -683,7 +778,7 @@ export function createGitComposerBranchPill(
         GitBranchIcon(React, 12),
         h('span', { className: 'dsh-gw-composer-branch', 'data-gw-composer-branch': branchLabel }, branchLabel),
         hasChanges
-          ? h('span', { className: 'dsh-gw-composer-count', 'data-gw-composer-count': String(inspect.totalChanged) }, `+${inspect.totalChanged}`)
+          ? h('span', { className: 'dsh-gw-composer-count', 'data-gw-composer-count': String(renderInspect.totalChanged) }, `+${renderInspect.totalChanged}`)
           : null,
         hasConflict || hasChanges
           ? h('span', { className: 'dsh-gw-composer-dot', 'data-conflict': hasConflict ? 'true' : 'false' })

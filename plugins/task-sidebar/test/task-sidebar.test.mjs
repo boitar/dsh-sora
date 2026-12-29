@@ -1846,3 +1846,423 @@ test('Command Search pure helpers: multi-token AND matching, highlight spans, pr
   assert.equal(opened, true)
   assert.deepEqual(openedSections, ['dsh-sora-about'])
 })
+
+test('v0.3.3: SidebarGitHeadsClient enforces strict Window.fetch binding, CSRF + batch resolve-heads, 403 retry, and silent 404/network degradation', async () => {
+  const {
+    createSidebarGitHeadsClient,
+    GIT_WORKBENCH_CSRF_HEADER,
+    GIT_WORKBENCH_CUSTOM_HEADER,
+  } = await import('../src/client/git-heads-client.ts')
+
+  const calls = []
+  let failOnceWith403 = true
+  const strictFetch = function strictWindowFetch(input, init) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+    }
+    const url = String(input)
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const headers = init?.headers ?? {}
+    calls.push({ url, method, headers, body: init?.body ? JSON.parse(String(init.body)) : null })
+    assert.equal(headers[GIT_WORKBENCH_CUSTOM_HEADER], '1')
+
+    if (url.endsWith('/csrf')) {
+      const token = failOnceWith403 ? 'stale-tok-1' : 'fresh-tok-2'
+      return Promise.resolve(
+        new Response(JSON.stringify({ ok: true, csrfToken: token }), {
+          status: 200,
+          headers: { [GIT_WORKBENCH_CSRF_HEADER]: token },
+        }),
+      )
+    }
+    if (url.endsWith('/resolve-heads')) {
+      if (failOnceWith403 && headers[GIT_WORKBENCH_CSRF_HEADER] === 'stale-tok-1') {
+        failOnceWith403 = false
+        return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'invalid_csrf_token' }), { status: 403 }))
+      }
+      assert.equal(headers[GIT_WORKBENCH_CSRF_HEADER], 'fresh-tok-2')
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            heads: {
+              '/repo/.agents/worktrees/wt-run': {
+                isGitRepo: true,
+                cwd: '/repo/.agents/worktrees/wt-run',
+                currentBranch: 'feat/wt-run',
+                isWorktree: true,
+                conflictKind: 'none',
+                partial: true,
+              },
+              '/repo': {
+                isGitRepo: true,
+                cwd: '/repo',
+                currentBranch: 'main',
+                isWorktree: false,
+                conflictKind: 'none',
+                partial: true,
+              },
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+    }
+    return Promise.resolve(new Response(JSON.stringify({ ok: false }), { status: 404 }))
+  }
+
+  const client = createSidebarGitHeadsClient({ fetchImpl: strictFetch })
+  let notifyCount = 0
+  client.subscribe(() => { notifyCount += 1 })
+
+  const snap = await client.resolveCwds([
+    '/repo/.agents/worktrees/wt-run',
+    '/repo',
+    '/repo', // duplicate
+    '/non-git',
+  ])
+  assert.equal(snap['/repo/.agents/worktrees/wt-run']?.isWorktree, true)
+  assert.equal(snap['/repo/.agents/worktrees/wt-run']?.currentBranch, 'feat/wt-run')
+  assert.equal(snap['/repo']?.isWorktree, false)
+  assert.equal(snap['/repo']?.currentBranch, 'main')
+  assert.equal(snap['/non-git'], undefined)
+  assert.equal(notifyCount, 1)
+  assert.equal(calls.filter((c) => c.url.endsWith('/resolve-heads')).length, 2, 'must retry once on 403 stale CSRF')
+
+  // Subsequent call within TTL hits cache with 0 extra HTTP requests
+  const prevCallCount = calls.length
+  await client.resolveCwds(['/repo', '/repo/.agents/worktrees/wt-run'])
+  assert.equal(calls.length, prevCallCount)
+
+  // Silent degradation on 404 & network errors (0 throws, 0 console errors)
+  const errLogs = []
+  const origConsoleError = console.error
+  console.error = (...args) => errLogs.push(args)
+  try {
+    const client404 = createSidebarGitHeadsClient({
+      fetchImpl: () => Promise.resolve(new Response('not found', { status: 404 })),
+    })
+    assert.deepEqual(await client404.resolveCwds(['/repo']), {})
+
+    const clientNetErr = createSidebarGitHeadsClient({
+      fetchImpl: () => Promise.reject(new Error('network down')),
+    })
+    assert.deepEqual(await clientNetErr.resolveCwds(['/repo']), {})
+    assert.equal(errLogs.length, 0, 'unavailable git-workbench endpoint must degrade silently with 0 console.error')
+  } finally {
+    console.error = origConsoleError
+  }
+})
+
+test('v0.3.3: TaskSidebar renders 工作树 micro-badge & branch tag for Working/main sessions, compact 256px CSS guardrails, and SessionHoverCard cwd priority + branch/env row', async () => {
+  const {
+    apply: applyClient,
+    createDefaultState,
+    SessionHoverCard,
+  } = await import('../src/client/index.ts')
+  const { TASK_SIDEBAR_CSS } = await import('../src/client/styles.ts')
+
+  // 1. Verify compact 256px CSS guardrails & zero backdrop-filter
+  assert.equal(TASK_SIDEBAR_CSS.includes('backdrop-filter'), false)
+  assert.match(TASK_SIDEBAR_CSS, /\.dsh-ts-wt-badge\s*\{[^}]*white-space:\s*nowrap/)
+  assert.match(TASK_SIDEBAR_CSS, /\.dsh-ts-branch-tag\s*\{[^}]*min-width:\s*0[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap/s)
+
+  // 2. Verify SessionHoverCard prioritizes session.cwd over session.workspacePath AND renders branch/env row
+  const miniReact = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+  }
+  const prevReact = globalThis.__DSH_TEST_REACT__
+  const prevReactDom = globalThis.__DSH_TEST_REACT_DOM__
+  globalThis.__DSH_TEST_REACT__ = miniReact
+  delete globalThis.__DSH_TEST_REACT_DOM__
+
+  try {
+    const wtHoverTree = SessionHoverCard({
+      session: {
+        id: 'sess-wt',
+        title: 'Refactor auth in worktree',
+        workspaceId: 'ws-1',
+        workspaceTitle: 'dsh-sora',
+        workspacePath: '/repo/dsh-sora',
+        cwd: '/repo/dsh-sora/.agents/worktrees/feat-auth',
+        projectKey: 'ws-1',
+        archived: false,
+        pinned: false,
+        running: true,
+        pendingInteraction: null,
+        hasError: false,
+        errorSummary: null,
+        completionUnread: false,
+        lastActivityAt: Date.now(),
+        blank: false,
+        selected: false,
+      },
+      meta: undefined,
+      statusLabel: '运行中',
+      anchor: { left: 0, right: 256, top: 80, bottom: 120 },
+      locale: 'zh',
+      gitHead: {
+        isGitRepo: true,
+        cwd: '/repo/dsh-sora/.agents/worktrees/feat-auth',
+        currentBranch: 'feat/auth',
+        isWorktree: true,
+        conflictKind: 'none',
+        partial: true,
+      },
+    })
+    const wtHoverJson = JSON.stringify(wtHoverTree)
+    assert.ok(wtHoverJson.includes('/repo/dsh-sora/.agents/worktrees/feat-auth'), 'Hover card MUST prioritize session.cwd over workspacePath')
+    assert.equal(wtHoverJson.includes('"/repo/dsh-sora"'), false, 'Hover card MUST NOT display main workspacePath when worktree session.cwd exists')
+    assert.ok(wtHoverJson.includes('分支 / 环境'), 'Hover card MUST render 分支 / 环境 row')
+    assert.ok(wtHoverJson.includes('隔离工作树 · feat/auth'), 'Hover card MUST distinguish worktree branch')
+
+    const localHoverTree = SessionHoverCard({
+      session: {
+        id: 'sess-local',
+        title: 'Main branch task',
+        workspaceId: 'ws-1',
+        workspaceTitle: 'dsh-sora',
+        workspacePath: '/repo/dsh-sora',
+        cwd: null,
+        projectKey: 'ws-1',
+        archived: false,
+        pinned: false,
+        running: false,
+        pendingInteraction: null,
+        hasError: false,
+        errorSummary: null,
+        completionUnread: false,
+        lastActivityAt: Date.now(),
+        blank: false,
+        selected: false,
+      },
+      meta: undefined,
+      statusLabel: '空闲',
+      anchor: { left: 0, right: 256, top: 80, bottom: 120 },
+      locale: 'zh',
+      gitHead: {
+        isGitRepo: true,
+        cwd: '/repo/dsh-sora',
+        currentBranch: 'main',
+        isWorktree: false,
+        conflictKind: 'none',
+        partial: true,
+      },
+    })
+    const localHoverJson = JSON.stringify(localHoverTree)
+    assert.ok(localHoverJson.includes('"/repo/dsh-sora"'), 'Hover card falls back to workspacePath when session.cwd is null')
+    assert.ok(localHoverJson.includes('本地目录 · main'), 'Hover card MUST display 本地目录 · branch for main repo')
+  } finally {
+    if (prevReact === undefined) delete globalThis.__DSH_TEST_REACT__
+    else globalThis.__DSH_TEST_REACT__ = prevReact
+    if (prevReactDom !== undefined) globalThis.__DSH_TEST_REACT_DOM__ = prevReactDom
+  }
+
+  // 3. Full TaskSidebarBrowser render: Working dock + Active list fetch batch resolve-heads & render 工作树 + branch tags
+  const findNodes = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) {
+      for (const item of node) findNodes(item, pred, out)
+      return out
+    }
+    if (pred(node)) out.push(node)
+    if (Array.isArray(node.children)) {
+      for (const c of node.children) findNodes(c, pred, out)
+    }
+    return out
+  }
+
+  const states = []
+  const refs = []
+  const effects = []
+  let si = 0; let ri = 0; let ei = 0
+  const react = {
+    createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+    useState: (init) => {
+      const idx = si++
+      if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+      return [states[idx], (n) => { states[idx] = typeof n === 'function' ? n(states[idx]) : n }]
+    },
+    useEffect: (fn, deps) => {
+      const idx = ei++
+      const prev = effects[idx]
+      const changed =
+        !prev || !deps || !prev.deps || deps.length !== prev.deps.length ||
+        deps.some((d, i) => !Object.is(d, prev.deps[i]))
+      if (changed) effects[idx] = { fn, deps, pending: true, cleanup: prev?.cleanup }
+    },
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+    useRef: (init) => {
+      const idx = ri++
+      if (!(idx in refs)) refs[idx] = { current: init }
+      return refs[idx]
+    },
+  }
+
+  const origFetch = globalThis.fetch
+  const origTestReact = globalThis.__DSH_TEST_REACT__
+  let resolveBatchCalls = 0
+  globalThis.fetch = function sidebarTestFetch(input, init) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+    }
+    const url = String(input)
+    if (url.includes('/api/dsh-sora/task-sidebar/state')) {
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ...createDefaultState('status'),
+            revision: 1,
+          }),
+          { status: 200 },
+        ),
+      )
+    }
+    if (url.includes('/api/dsh-sora/git-workbench/csrf')) {
+      return Promise.resolve(new Response(JSON.stringify({ ok: true, csrfToken: 'ts-csrf-1' }), { status: 200 }))
+    }
+    if (url.includes('/api/dsh-sora/git-workbench/resolve-heads')) {
+      resolveBatchCalls += 1
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            heads: {
+              '/repo/.agents/worktrees/feat-wt-run': {
+                isGitRepo: true,
+                cwd: '/repo/.agents/worktrees/feat-wt-run',
+                currentBranch: 'feat/wt-run',
+                isWorktree: true,
+                conflictKind: 'none',
+                partial: true,
+              },
+              '/repo': {
+                isGitRepo: true,
+                cwd: '/repo',
+                currentBranch: 'main',
+                isWorktree: false,
+                conflictKind: 'none',
+                partial: true,
+              },
+            },
+          }),
+          { status: 200 },
+        ),
+      )
+    }
+    return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+  }
+
+  let registeredSidebar = null
+  try {
+    globalThis.__DSH_TEST_REACT__ = react
+    applyClient({
+      locale: { current: 'zh', register: () => () => {} },
+      slots: {
+        inject: (_slot, fn) => fn(),
+        register: (spec, comp) => {
+          if (spec.name === 'sidebar.workspaces') registeredSidebar = comp
+          return () => {}
+        },
+        entriesOfSlot: () => [],
+      },
+    })
+    assert.ok(registeredSidebar)
+
+    const now = Date.now()
+    const slotProps = {
+      wide: true,
+      useSessions: (sel) =>
+        sel({
+          ids: ['sess-active-main', 'sess-working-wt'],
+          byId: {
+            'sess-active-main': {
+              id: 'sess-active-main',
+              title: 'Local main task',
+              cwd: '/repo',
+              running: false,
+              updatedAt: now - 5_000,
+            },
+            'sess-working-wt': {
+              id: 'sess-working-wt',
+              title: 'Worktree running task',
+              cwd: '/repo/.agents/worktrees/feat-wt-run',
+              running: true,
+              updatedAt: now - 1_000,
+            },
+          },
+        }),
+      useSessionStatus: (sel) =>
+        sel(
+          new Map([
+            ['sess-active-main', { running: false, completionUnread: true }],
+            ['sess-working-wt', { running: true }],
+          ]),
+        ),
+      useWorkspaces: (sel) =>
+        sel({
+          items: [
+            {
+              workspaceId: 'ws-repo',
+              path: '/repo',
+              title: 'dsh-sora',
+              sessionIds: ['sess-active-main', 'sess-working-wt'],
+            },
+          ],
+          archivedSessionIds: [],
+          pinnedSessionIds: [],
+        }),
+      usePanelInfo: (sel) => sel({ activePanelId: null }),
+    }
+
+    const renderOnce = () => {
+      si = 0; ri = 0; ei = 0
+      const tree = registeredSidebar(slotProps)
+      for (const eff of effects) {
+        if (eff?.pending) {
+          eff.pending = false
+          if (typeof eff.cleanup === 'function') eff.cleanup()
+          eff.cleanup = eff.fn()
+        }
+      }
+      return tree
+    }
+
+    renderOnce()
+    await new Promise((r) => setTimeout(r, 25))
+    const tree1 = renderOnce()
+
+    // Expand bottom Working dock section so Working row renders
+    const workingTrigger = findNodes(tree1, (n) => n.props?.['data-dock-trigger'] === 'working')[0]
+    assert.ok(workingTrigger, 'expected bottom dock working trigger')
+    workingTrigger.props.onClick()
+    const tree2 = renderOnce()
+    assert.ok(resolveBatchCalls >= 1, 'TaskSidebar MUST batch-call POST /resolve-heads')
+
+    const rows = findNodes(tree2, (n) => n.props?.['data-row-session-id'])
+    const mainRow = rows.find((r) => r.props['data-row-session-id'] === 'sess-active-main')
+    const workingRow = rows.find((r) => r.props['data-row-session-id'] === 'sess-working-wt')
+    assert.ok(mainRow, 'active local session row must render')
+    assert.ok(workingRow, 'working worktree session row must render in 进行中 dock')
+
+    const mainGitMeta = findNodes(mainRow, (n) => n.props?.['data-dsh-ts-git-meta'] === 'true')
+    assert.equal(mainGitMeta.length, 1)
+    assert.equal(mainGitMeta[0].props['data-worktree'], 'false')
+    assert.ok(JSON.stringify(mainGitMeta[0]).includes('"main"'))
+    assert.equal(findNodes(mainRow, (n) => n.props?.['data-dsh-ts-wt-badge'] === 'true').length, 0)
+
+    const wtGitMeta = findNodes(workingRow, (n) => n.props?.['data-dsh-ts-git-meta'] === 'true')
+    assert.equal(wtGitMeta.length, 1)
+    assert.equal(wtGitMeta[0].props['data-worktree'], 'true')
+    assert.ok(String(wtGitMeta[0].props.title).includes('隔离工作树 · feat/wt-run · /repo/.agents/worktrees/feat-wt-run'))
+    assert.equal(findNodes(workingRow, (n) => n.props?.['data-dsh-ts-wt-badge'] === 'true').length, 1)
+    assert.ok(JSON.stringify(wtGitMeta[0]).includes('工作树'))
+    assert.ok(JSON.stringify(wtGitMeta[0]).includes('feat/wt-run'))
+  } finally {
+    for (const eff of effects) if (typeof eff?.cleanup === 'function') eff.cleanup()
+    globalThis.fetch = origFetch
+    if (origTestReact === undefined) delete globalThis.__DSH_TEST_REACT__
+    else globalThis.__DSH_TEST_REACT__ = origTestReact
+  }
+})
