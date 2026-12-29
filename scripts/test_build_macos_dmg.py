@@ -28,30 +28,30 @@ class BuildMacosDmgTests(unittest.TestCase):
         parsed = plistlib.loads(raw)
         self.assertEqual(parsed["CFBundleExecutable"], "DSH-Sora")
         self.assertEqual(parsed["CFBundleIdentifier"], "io.github.dsh-sora.app")
-        self.assertEqual(parsed["CFBundleShortVersionString"], "0.3.2")
-        self.assertEqual(parsed["CFBundleVersion"], "30200")
+        self.assertEqual(parsed["CFBundleShortVersionString"], "0.3.3")
+        self.assertEqual(parsed["CFBundleVersion"], "30300")
         self.assertRegex(parsed["CFBundleShortVersionString"], r"^\d+\.\d+\.\d+$")
         self.assertRegex(parsed["CFBundleVersion"], r"^\d+(?:\.\d+){0,2}$")
-        self.assertEqual(parsed["DSHSoraReleaseVersion"], "0.3.2")
-        self.assertEqual(parsed["CFBundleGetInfoString"], "DSH Sora 0.3.2")
+        self.assertEqual(parsed["DSHSoraReleaseVersion"], "0.3.3")
+        self.assertEqual(parsed["CFBundleGetInfoString"], "DSH Sora 0.3.3")
         self.assertEqual(parsed["LSArchitecturePriority"], ["arm64"])
         self.assertTrue(parsed["NSHighResolutionCapable"])
 
     def test_normalize_apple_bundle_versions_ordering_and_validation(self) -> None:
-        rel_rc, short_rc, build_rc = normalize_apple_bundle_versions("0.3.2-rc")
-        rel_rc2, short_rc2, build_rc2 = normalize_apple_bundle_versions("0.3.2-rc.2")
-        rel_final, short_final, build_final = normalize_apple_bundle_versions("0.3.2")
-        self.assertEqual((rel_rc, short_rc), ("0.3.2-rc", "0.3.2"))
-        self.assertEqual((rel_rc2, short_rc2), ("0.3.2-rc.2", "0.3.2"))
-        self.assertEqual((rel_final, short_final, build_final), ("0.3.2", "0.3.2", "30200"))
+        rel_rc, short_rc, build_rc = normalize_apple_bundle_versions("0.3.3-rc")
+        rel_rc2, short_rc2, build_rc2 = normalize_apple_bundle_versions("0.3.3-rc.2")
+        rel_final, short_final, build_final = normalize_apple_bundle_versions("0.3.3")
+        self.assertEqual((rel_rc, short_rc), ("0.3.3-rc", "0.3.3"))
+        self.assertEqual((rel_rc2, short_rc2), ("0.3.3-rc.2", "0.3.3"))
+        self.assertEqual((rel_final, short_final, build_final), ("0.3.3", "0.3.3", "30300"))
         self.assertLess(int(build_rc), int(build_rc2))
         self.assertLess(int(build_rc2), int(build_final))
         self.assertEqual(
-            normalize_apple_bundle_versions("0.3.2-rc", build_version="0.3.2")[2],
-            "0.3.2",
+            normalize_apple_bundle_versions("0.3.3-rc", build_version="0.3.3")[2],
+            "0.3.3",
         )
         with self.assertRaises(ValueError):
-            normalize_apple_bundle_versions("0.3.2-rc", build_version="0.3.2-rc")
+            normalize_apple_bundle_versions("0.3.3-rc", build_version="0.3.3-rc")
         with self.assertRaises(ValueError):
             normalize_apple_bundle_versions("not-a-version")
 
