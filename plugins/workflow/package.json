@@ -1,6 +1,6 @@
 {
   "name": "@dsh-sora/dsh-workflow",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Visual durable workflow orchestration and natural-language authoring engine for DSH Sora.",
   "license": "MIT",
   "type": "module",
