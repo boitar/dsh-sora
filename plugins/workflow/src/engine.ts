@@ -29,7 +29,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import {
   edgeStableKey,
@@ -205,6 +205,8 @@ export interface GitWorkbenchServiceLike {
     trustedRoots?: readonly string[],
   ): {
     readonly isGitRepo: boolean
+    readonly confirmedNotGitRepo?: boolean
+    readonly error?: string
     readonly cwd: string
     readonly repoRoot?: string
     readonly currentBranch?: string
@@ -238,39 +240,68 @@ function isNotAGitRepoError(err: unknown): boolean {
   return (err as { readonly code?: unknown }).code === 'NOT_A_GIT_REPO'
 }
 
-function hasGitMarkerInAncestors(dir: string): boolean {
+type GitRepoProbeResult =
+  | { readonly state: 'git' }
+  | { readonly state: 'confirmed_not_git' }
+  | { readonly state: 'error'; readonly error: string }
+  | { readonly state: 'unknown' }
+
+function probeGitMarkerInAncestors(dir: string): GitRepoProbeResult {
   let cursor = dir
   while (true) {
-    if (existsSync(join(cursor, '.git'))) return true
+    const dotGitPath = join(cursor, '.git')
+    try {
+      lstatSync(dotGitPath)
+      return { state: 'git' }
+    } catch (err) {
+      const code = (err as { readonly code?: unknown } | null)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return {
+          state: 'error',
+          error: err instanceof Error && err.message ? err.message : `failed to stat ${dotGitPath}`,
+        }
+      }
+    }
     const parent = dirname(cursor)
-    if (parent === cursor) return false
+    if (parent === cursor) return { state: 'confirmed_not_git' }
     cursor = parent
   }
 }
 
-async function detectIsGitRepo(
+async function probeGitRepoState(
   gitSvc: GitWorkbenchServiceLike | undefined,
   cwd: string,
-): Promise<boolean | null> {
+): Promise<GitRepoProbeResult> {
   if (gitSvc && typeof gitSvc.inspectHeadFast === 'function') {
     try {
-      return gitSvc.inspectHeadFast(cwd).isGitRepo === true
-    } catch {
-      // Fall through to inspect() / createWorktree() error path
+      const fast = gitSvc.inspectHeadFast(cwd)
+      if (fast.isGitRepo === true) return { state: 'git' }
+      if (fast.confirmedNotGitRepo === true) return { state: 'confirmed_not_git' }
+      if (fast.confirmedNotGitRepo === false) {
+        return {
+          state: 'error',
+          error: fast.error || '检测到 .git 标记但元数据/HEAD 读取失败，无法确认 Git 仓库状态。',
+        }
+      }
+    } catch (err) {
+      return {
+        state: 'error',
+        error: err instanceof Error && err.message ? err.message : 'Git 仓库状态检测失败。',
+      }
     }
   }
   if (gitSvc && typeof gitSvc.inspect === 'function') {
     try {
       const res = await gitSvc.inspect(cwd)
-      return res.isGitRepo === true
+      if (res.isGitRepo === true) return { state: 'git' }
     } catch {
-      // Fall through
+      // Fall through to authoritative createWorktree/status error handling
     }
   }
   if (!gitSvc && cwd && existsSync(cwd)) {
-    return hasGitMarkerInAncestors(cwd)
+    return probeGitMarkerInAncestors(cwd)
   }
-  return null
+  return { state: 'unknown' }
 }
 
 export interface StartRunInput {
@@ -1588,10 +1619,12 @@ export class WorkflowEngine {
           stepCwd = initialRun.cwd
         } else {
           const gitSvc = this.getGitWorkbench?.()
-          const isGitRepo = await detectIsGitRepo(gitSvc, initialRun.cwd)
-          if (isGitRepo === false) {
+          const gitProbe = await probeGitRepoState(gitSvc, initialRun.cwd)
+          if (gitProbe.state === 'confirmed_not_git') {
             worktreeFallbackReason = 'NOT_A_GIT_REPO'
             stepCwd = initialRun.cwd
+          } else if (gitProbe.state === 'error') {
+            throw new WorkflowError('GIT_METADATA_UNREADABLE', gitProbe.error, 500)
           } else {
             if (!gitSvc) {
               throw new WorkflowError('GIT_WORKBENCH_UNAVAILABLE', 'Git 工作台服务不可用，无法创建隔离工作树。', 503)
@@ -1627,9 +1660,11 @@ export class WorkflowEngine {
           [...Object.values(initialRun.steps)].reverse().find((s) => s.worktreePath)?.worktreePath ||
           initialRun.cwd
         const gitSvc = this.getGitWorkbench?.()
-        const diffIsGitRepo = await detectIsGitRepo(gitSvc, diffTargetCwd)
-        if (diffIsGitRepo === false) {
+        const diffProbe = await probeGitRepoState(gitSvc, diffTargetCwd)
+        if (diffProbe.state === 'confirmed_not_git') {
           gitDiffText = NON_GIT_DIFF_FALLBACK_TEXT
+        } else if (diffProbe.state === 'error') {
+          throw new WorkflowError('GIT_METADATA_UNREADABLE', diffProbe.error, 500)
         } else if (gitSvc?.status && gitSvc?.diff) {
           try {
             const st = await gitSvc.status(diffTargetCwd)
@@ -1641,7 +1676,13 @@ export class WorkflowEngine {
             }
             gitDiffText = parts.join('\n').slice(0, 12_000)
           } catch (err) {
-            gitDiffText = isNotAGitRepoError(err) ? NON_GIT_DIFF_FALLBACK_TEXT : ''
+            if (isNotAGitRepoError(err)) {
+              gitDiffText = NON_GIT_DIFF_FALLBACK_TEXT
+            } else if ((err as { readonly code?: unknown } | null)?.code === 'GIT_METADATA_UNREADABLE') {
+              throw err
+            } else {
+              gitDiffText = ''
+            }
           }
         }
       }

@@ -2184,6 +2184,70 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.match(failedRun.steps.code?.error ?? '', /EACCES|permission denied/i, 'real Git error MUST surface to caller')
 
       await errEngine.dispose()
+
+      // ── Counterexample 2 (Codex edge case): `.git` exists but HEAD is unreadable/corrupt -> MUST NOT fall back to non-Git, MUST fail loudly! ──
+      const { chmodSync } = await import('node:fs')
+      const headPath = join(realGitRepo, '.git', 'HEAD')
+      chmodSync(headPath, 0o000)
+      try {
+        const fastBroken = realGitSvc.inspectHeadFast(realGitRepo)
+        assert.equal(fastBroken.isGitRepo, false)
+        assert.equal(fastBroken.confirmedNotGitRepo, false, 'unreadable .git/HEAD MUST NOT set confirmedNotGitRepo=true')
+        assert.ok(typeof fastBroken.error === 'string' && fastBroken.error.length > 0, 'unreadable .git/HEAD must report error')
+
+        const brokenEngine = new WorkflowEngine({
+          store,
+          getGitWorkbench: () => realGitSvc,
+          customStepExecutor: async () => '[SUMMARY]should not execute on broken .git[/SUMMARY]',
+        })
+
+        // 2a. worktree:true step MUST fail loudly instead of silently falling back to non-Git cwd
+        const brokenWtRun = await brokenEngine.startRun({
+          definition: singleWtDef,
+          task: 'HEAD 不可读时不得误降级',
+          cwd: realGitRepo,
+        })
+        const brokenWtResult = await waitUntil(
+          () => store.getRun(brokenWtRun.id),
+          (r) => r && r.status === 'failed',
+        )
+        assert.equal(brokenWtResult.status, 'failed')
+        assert.equal(brokenWtResult.steps.code?.status, 'failed')
+        assert.equal(
+          brokenWtResult.steps.code?.worktreeFallbackReason,
+          undefined,
+          'unreadable .git/HEAD MUST NOT trigger NOT_A_GIT_REPO fallback',
+        )
+        assert.ok(brokenWtResult.steps.code?.error && brokenWtResult.steps.code.error.length > 0)
+
+        // 2b. {{git.diff}} step MUST also surface the unreadable .git/HEAD error instead of swallowing it as non-Git
+        const brokenDiffDef = {
+          format: 2,
+          id: 'wf-broken-head-diff',
+          name: '损坏 HEAD Diff 检查',
+          limits: { parallel: 1, sendBack: 1, maxRounds: 3 },
+          nodes: [
+            { id: 'review', label: '审查', kind: 'agent', mode: 'read-only', prompt: 'Diff: {{git.diff}}' },
+          ],
+          edges: [],
+        }
+        const brokenDiffRun = await brokenEngine.startRun({
+          definition: brokenDiffDef,
+          task: '检查损坏 HEAD 的 diff 报错',
+          cwd: realGitRepo,
+        })
+        const brokenDiffResult = await waitUntil(
+          () => store.getRun(brokenDiffRun.id),
+          (r) => r && r.status === 'failed',
+        )
+        assert.equal(brokenDiffResult.status, 'failed')
+        assert.equal(brokenDiffResult.steps.review?.status, 'failed')
+        assert.ok(brokenDiffResult.steps.review?.error && brokenDiffResult.steps.review.error.length > 0)
+
+        await brokenEngine.dispose()
+      } finally {
+        chmodSync(headPath, 0o644)
+      }
     } finally {
       rmSync(nonGitWorkspace, { recursive: true, force: true })
       rmSync(storeDir, { recursive: true, force: true })

@@ -77,6 +77,8 @@ export interface GitInspectResult {
 
 export interface GitFastInspectResult {
   readonly isGitRepo: boolean
+  readonly confirmedNotGitRepo?: boolean
+  readonly error?: string
   readonly cwd: string
   readonly repoRoot?: string
   readonly mainRepoRoot?: string
@@ -634,16 +636,32 @@ function normalizeTrustedRoots(trustedRoots?: readonly string[]): string[] {
   return realTrustedRoots
 }
 
+type FastGitDiscoveryResult =
+  | { readonly kind: 'found'; readonly meta: FastGitMetadata }
+  | { readonly kind: 'not_git' }
+  | { readonly kind: 'error'; readonly error: string }
+
+function isMissingEntryError(err: unknown): boolean {
+  const code = (err as { readonly code?: unknown } | null)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+function formatFsError(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message) return err.message
+  return fallback
+}
+
 /**
- * Pure Node `fs` repository discovery (0 `git` child processes).
- * Walks up from `realCwd` to find `.git` (directory or `gitdir:` file),
- * stopping strictly at `stopRoots` (when `realCwd` begins inside them)
- * or at the filesystem root. Compatible with macOS/Linux/Windows separators.
+ * Pure Node `fs` repository discovery (0 `git` child processes) that strictly
+ * distinguishes:
+ * - `'found'`: valid `.git` directory or `gitdir:` file resolved cleanly
+ * - `'not_git'`: walked to trusted boundary / filesystem root with ONLY missing-entry (`ENOENT`/`ENOTDIR`) probes
+ * - `'error'`: `.git` marker exists or ancestor probe hit I/O, permission, symlink, or corrupt metadata error
  */
-function resolveGitMetadataFast(
+function discoverGitMetadataFast(
   realCwd: string,
   stopRoots?: readonly string[],
-): FastGitMetadata | null {
+): FastGitDiscoveryResult {
   const boundedRoots =
     stopRoots && stopRoots.length > 0 && stopRoots.some((r) => isPathInsideRoot(realCwd, r))
       ? stopRoots
@@ -655,14 +673,18 @@ function resolveGitMetadataFast(
     let st: ReturnType<typeof lstatSync> | null = null
     try {
       st = lstatSync(dotGitPath)
-    } catch {
-      st = null
+    } catch (err) {
+      if (isMissingEntryError(err)) {
+        st = null
+      } else {
+        return { kind: 'error', error: formatFsError(err, `failed to stat ${dotGitPath}`) }
+      }
     }
 
     if (st !== null) {
       if (st.isSymbolicLink()) {
         // Fail-closed: never trust symlinked `.git` entries on the fast path.
-        return null
+        return { kind: 'error', error: `symlinked .git entry is not permitted: ${dotGitPath}` }
       }
       if (st.isDirectory()) {
         let repoRoot: string
@@ -670,34 +692,41 @@ function resolveGitMetadataFast(
         try {
           repoRoot = realpathSync(cursor)
           gitDir = realpathSync(dotGitPath)
-        } catch {
-          return null
+        } catch (err) {
+          return { kind: 'error', error: formatFsError(err, `failed to resolve ${dotGitPath}`) }
         }
         if (isPathInsideRoot(realCwd, gitDir)) {
-          return null
+          return { kind: 'error', error: `cwd is inside .git metadata directory: ${realCwd}` }
         }
         return {
-          cwd: realCwd,
-          repoRoot,
-          gitDir,
-          gitCommonDir: gitDir,
-          mainRepoRoot: repoRoot,
-          isWorktree: false,
-          dotGitPath,
-          isDotGitFile: false,
+          kind: 'found',
+          meta: {
+            cwd: realCwd,
+            repoRoot,
+            gitDir,
+            gitCommonDir: gitDir,
+            mainRepoRoot: repoRoot,
+            isWorktree: false,
+            dotGitPath,
+            isDotGitFile: false,
+          },
         }
       }
       if (st.isFile()) {
-        if (st.size > MAX_DOT_GIT_FILE_BYTES) return null
+        if (st.size > MAX_DOT_GIT_FILE_BYTES) {
+          return { kind: 'error', error: `.git pointer file exceeds ${MAX_DOT_GIT_FILE_BYTES} bytes` }
+        }
         let rawContent: string
         try {
           rawContent = readFileSync(dotGitPath, 'utf8')
-        } catch {
-          return null
+        } catch (err) {
+          return { kind: 'error', error: formatFsError(err, `failed to read ${dotGitPath}`) }
         }
         const firstLine = rawContent.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim() ?? ''
         const match = /^gitdir:\s*(.+)$/i.exec(firstLine)
-        if (!match || !match[1]?.trim()) return null
+        if (!match || !match[1]?.trim()) {
+          return { kind: 'error', error: `malformed .git pointer file: ${dotGitPath}` }
+        }
 
         let repoRoot: string
         let gitDir: string
@@ -705,13 +734,15 @@ function resolveGitMetadataFast(
           repoRoot = realpathSync(cursor)
           const rawTarget = match[1].trim()
           const resolvedGitDir = isAbsolute(rawTarget) ? rawTarget : resolve(repoRoot, rawTarget)
-          if (!statSync(resolvedGitDir).isDirectory()) return null
+          if (!statSync(resolvedGitDir).isDirectory()) {
+            return { kind: 'error', error: `gitdir target is not a directory: ${resolvedGitDir}` }
+          }
           gitDir = realpathSync(resolvedGitDir)
-        } catch {
-          return null
+        } catch (err) {
+          return { kind: 'error', error: formatFsError(err, `failed to resolve gitdir in ${dotGitPath}`) }
         }
         if (isPathInsideRoot(realCwd, gitDir)) {
-          return null
+          return { kind: 'error', error: `cwd is inside .git metadata directory: ${realCwd}` }
         }
 
         let gitCommonDir = gitDir
@@ -737,18 +768,21 @@ function resolveGitMetadataFast(
           : repoRoot
 
         return {
-          cwd: realCwd,
-          repoRoot,
-          gitDir,
-          gitCommonDir,
-          mainRepoRoot,
-          isWorktree,
-          ...(worktreeName ? { worktreeName } : {}),
-          dotGitPath,
-          isDotGitFile: true,
+          kind: 'found',
+          meta: {
+            cwd: realCwd,
+            repoRoot,
+            gitDir,
+            gitCommonDir,
+            mainRepoRoot,
+            isWorktree,
+            ...(worktreeName ? { worktreeName } : {}),
+            dotGitPath,
+            isDotGitFile: true,
+          },
         }
       }
-      return null
+      return { kind: 'error', error: `unsupported .git entry type: ${dotGitPath}` }
     }
 
     const parent = dirname(cursor)
@@ -759,7 +793,15 @@ function resolveGitMetadataFast(
     cursor = parent
   }
 
-  return null
+  return { kind: 'not_git' }
+}
+
+function resolveGitMetadataFast(
+  realCwd: string,
+  stopRoots?: readonly string[],
+): FastGitMetadata | null {
+  const discovered = discoverGitMetadataFast(realCwd, stopRoots)
+  return discovered.kind === 'found' ? discovered.meta : null
 }
 
 /**
@@ -827,27 +869,36 @@ function detectConflictKindFast(gitDir: string): ConflictKind {
   return 'none'
 }
 
-function readHeadFast(gitDir: string): { readonly currentBranch: string; readonly detached: boolean } | null {
+function readHeadFastDetailed(
+  gitDir: string,
+):
+  | { readonly ok: true; readonly currentBranch: string; readonly detached: boolean }
+  | { readonly ok: false; readonly error: string } {
   const headPath = join(gitDir, 'HEAD')
   let raw: string
   try {
     raw = readFileSync(headPath, 'utf8').trim()
-  } catch {
-    return null
+  } catch (err) {
+    return { ok: false, error: formatFsError(err, `failed to read ${headPath}`) }
   }
-  if (!raw) return null
+  if (!raw) return { ok: false, error: `empty Git HEAD file: ${headPath}` }
   if (raw.startsWith('ref:')) {
     const refTarget = raw.slice('ref:'.length).trim()
-    if (!refTarget) return null
+    if (!refTarget) return { ok: false, error: `malformed Git HEAD ref: ${headPath}` }
     const branch = refTarget.startsWith('refs/heads/')
       ? refTarget.slice('refs/heads/'.length)
       : refTarget.replace(/^refs\//, '')
-    return { currentBranch: branch, detached: false }
+    return { ok: true, currentBranch: branch, detached: false }
   }
   if (/^[0-9a-fA-F]{7,64}$/.test(raw)) {
-    return { currentBranch: raw.slice(0, 7), detached: true }
+    return { ok: true, currentBranch: raw.slice(0, 7), detached: true }
   }
-  return { currentBranch: 'HEAD', detached: true }
+  return { ok: true, currentBranch: 'HEAD', detached: true }
+}
+
+function readHeadFast(gitDir: string): { readonly currentBranch: string; readonly detached: boolean } | null {
+  const res = readHeadFastDetailed(gitDir)
+  return res.ok ? { currentBranch: res.currentBranch, detached: res.detached } : null
 }
 
 export class GitWorkbenchService {
@@ -982,20 +1033,35 @@ export class GitWorkbenchService {
   inspectHeadFast(rawCwd: string, trustedRoots?: readonly string[]): GitFastInspectResult {
     const cwd = validateExistingDirectory(rawCwd, 'cwd')
     const realTrustedRoots = normalizeTrustedRoots(trustedRoots)
-    const meta = resolveGitMetadataFast(cwd, realTrustedRoots)
-    if (!meta) {
+    const discovery = discoverGitMetadataFast(cwd, realTrustedRoots)
+    if (discovery.kind === 'not_git') {
       return {
         isGitRepo: false,
+        confirmedNotGitRepo: true,
         cwd,
         conflictKind: 'none',
         partial: true,
       }
     }
-    const head = readHeadFast(meta.gitDir)
-    if (!head) {
+    if (discovery.kind === 'error') {
       return {
         isGitRepo: false,
+        confirmedNotGitRepo: false,
+        error: discovery.error,
         cwd,
+        conflictKind: 'none',
+        partial: true,
+      }
+    }
+    const meta = discovery.meta
+    const head = readHeadFastDetailed(meta.gitDir)
+    if (!head.ok) {
+      return {
+        isGitRepo: false,
+        confirmedNotGitRepo: false,
+        error: head.error,
+        cwd,
+        repoRoot: meta.repoRoot,
         conflictKind: 'none',
         partial: true,
       }
@@ -1003,6 +1069,7 @@ export class GitWorkbenchService {
     const conflictKind = detectConflictKindFast(meta.gitDir)
     return {
       isGitRepo: true,
+      confirmedNotGitRepo: false,
       cwd,
       repoRoot: meta.repoRoot,
       mainRepoRoot: meta.mainRepoRoot,
@@ -1173,11 +1240,22 @@ export class GitWorkbenchService {
   }
 
   private async requireRepoContext(rawCwd: string) {
-    const info = await this.resolveRepoContext(rawCwd)
-    if (!info) {
+    const cwd = validateExistingDirectory(rawCwd, 'cwd')
+    const discovery = discoverGitMetadataFast(cwd)
+    if (discovery.kind === 'error') {
+      throw new GitValidationError('GIT_METADATA_UNREADABLE', discovery.error, 500)
+    }
+    if (discovery.kind === 'not_git') {
       throw new GitValidationError('NOT_A_GIT_REPO', '当前目录不是 Git 仓库', 400)
     }
-    return info
+    return {
+      cwd: discovery.meta.cwd,
+      repoRoot: discovery.meta.repoRoot,
+      gitDir: discovery.meta.gitDir,
+      gitCommonDir: discovery.meta.gitCommonDir,
+      mainRepoRoot: discovery.meta.mainRepoRoot,
+      isWorktree: discovery.meta.isWorktree,
+    }
   }
 
   private detectConflictKind(gitDir: string, conflictFiles: readonly string[]): ConflictKind {
