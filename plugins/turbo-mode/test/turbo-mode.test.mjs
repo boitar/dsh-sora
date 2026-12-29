@@ -1393,47 +1393,67 @@ test('I16: Read-only status HTTP route injects ONLY webServer, stays mounted whe
 
   try {
     // 1. Missing connection service at startup -> route STILL mounted and returns 503!
-    let r = await fetch(baseUrl)
+    const validStatusHeaders = {
+      'x-dsh-sora-turbo-mode': '1',
+      'sec-fetch-site': 'same-origin',
+    }
+    let r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 503)
 
-    // 2. Dynamically attach owner connection -> 200
+    // 2. Dynamically attach owner connection -> 200 with valid custom header & same-origin metadata
     host.setConnection({ admit: () => ({ peer: { principal: { kind: 'owner' } } }) })
-    r = await fetch(baseUrl)
+    r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 200)
     const body = await r.json()
     assert.equal(body.ok, true)
     assert.equal(body.config.enabled, true)
     assert.equal(body.helper.online, true)
 
+    // 2b. Missing custom header / cross-site / cross-origin / cross-referer GET -> 403!
+    r = await fetch(baseUrl)
+    assert.equal(r.status, 403, 'GET /status without custom header must be rejected with 403')
+    r = await fetch(baseUrl, {
+      headers: { 'x-dsh-sora-turbo-mode': '1', 'sec-fetch-site': 'cross-site' },
+    })
+    assert.equal(r.status, 403, 'cross-site GET /status must be rejected with 403')
+    r = await fetch(baseUrl, {
+      headers: { 'x-dsh-sora-turbo-mode': '1', origin: 'http://evil.example' },
+    })
+    assert.equal(r.status, 403, 'cross-origin GET /status must be rejected with 403')
+    r = await fetch(baseUrl, {
+      headers: { 'x-dsh-sora-turbo-mode': '1', referer: 'http://evil.example/probe' },
+    })
+    assert.equal(r.status, 403, 'cross-referer GET /status must be rejected with 403')
+
     // 3. Dynamically REMOVE connection service -> routes stay mounted and fail closed with 503 (I16)!
     host.setConnection(undefined)
     assert.equal(host.routes.length, 2)
-    r = await fetch(baseUrl)
+    r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 503)
 
     // 4. Throwing connection.admit -> 503
     host.setConnection({ admit() { throw new Error('boom') } })
-    r = await fetch(baseUrl)
+    r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 503)
 
     // 5. Rejection 401 -> 401
     host.setConnection({ admit: () => ({ rejection: 401 }) })
-    r = await fetch(baseUrl)
+    r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 401)
 
     // 6. Rejection 403 -> 403
     host.setConnection({ admit: () => ({ rejection: 403 }) })
-    r = await fetch(baseUrl)
+    r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 403)
 
     // 7. Non-owner principal -> 403
     host.setConnection({ admit: () => ({ peer: { principal: { kind: 'guest' } } }) })
-    r = await fetch(baseUrl)
+    r = await fetch(baseUrl, { headers: validStatusHeaders })
     assert.equal(r.status, 403)
 
     // 8. POST -> 405 (strictly read-only!)
     host.setConnection({ admit: () => ({ peer: { principal: { kind: 'owner' } } }) })
-    r = await fetch(baseUrl, { method: 'POST' })
+    r = await fetch(baseUrl, { method: 'POST', headers: validStatusHeaders })
     assert.equal(r.status, 405)
   } finally {
     server.close()
@@ -3344,8 +3364,21 @@ test('Onboarding dismissal persists across restarts in $DSH_HOME even when local
       return { status: statusCode, headers: respHeaders, json: bodyText ? JSON.parse(bodyText) : null }
     }
 
-    // 1. Fresh install: GET /status reports onboardingDismissed=false and issues CSRF token
-    const st1 = await callHandler(statusHandler)
+    // 1. Fresh install: GET /status requires custom header + same-origin metadata and issues CSRF token
+    const badStatusNoHdr = await callHandler(statusHandler)
+    assert.equal(badStatusNoHdr.status, 403)
+    const badStatusCrossOrigin = await callHandler(statusHandler, {
+      headers: { [TURBO_CUSTOM_HEADER]: '1', origin: 'http://evil.example' },
+    })
+    assert.equal(badStatusCrossOrigin.status, 403)
+    const badStatusInvalidHost = await callHandler(statusHandler, {
+      headers: { host: 'bad host!!', [TURBO_CUSTOM_HEADER]: '1' },
+    })
+    assert.equal(badStatusInvalidHost.status, 403)
+
+    const st1 = await callHandler(statusHandler, {
+      headers: { [TURBO_CUSTOM_HEADER]: '1', 'sec-fetch-site': 'same-origin' },
+    })
     assert.equal(st1.status, 200)
     assert.equal(st1.json.onboardingDismissed, false)
     const csrfToken = st1.json.csrfToken
@@ -3405,12 +3438,16 @@ test('Onboarding dismissal persists across restarts in $DSH_HOME even when local
       csrfStore,
     )
 
-    function strictFetch(input) {
+    function strictFetch(input, init) {
       if (this !== undefined && this !== globalThis) {
         throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
       }
       assert.ok(String(input).includes(API_STATUS_PATH) || String(input).includes(API_ONBOARDING_DISMISS_PATH))
-      return callHandler(restartedStatusHandler).then(
+      const rawHeaders = init?.headers ?? {}
+      const lowerHeaders = {}
+      for (const [k, v] of Object.entries(rawHeaders)) lowerHeaders[k.toLowerCase()] = v
+      assert.equal(lowerHeaders[TURBO_CUSTOM_HEADER], '1', 'client GET /status must carry custom header')
+      return callHandler(restartedStatusHandler, { headers: lowerHeaders }).then(
         (r) => new Response(JSON.stringify(r.json), { status: r.status, headers: r.headers }),
       )
     }
@@ -3430,6 +3467,115 @@ test('Onboarding dismissal persists across restarts in $DSH_HOME even when local
       'must remain permanently dismissed after restart even when localStorage is wiped on a new ephemeral port',
     )
     hub.dispose()
+
+    // 5. Concurrent refreshStatus() + first POST 403 CSRF rotation auto-retry & resp.ok gating
+    const retryStorage = new Map()
+    globalThis.localStorage = {
+      getItem: (k) => (retryStorage.has(k) ? retryStorage.get(k) : null),
+      setItem: (k, v) => retryStorage.set(k, String(v)),
+      removeItem: (k) => retryStorage.delete(k),
+    }
+    const deferredStatus = []
+    let statusSeq = 0
+    const postTokens = []
+    let failDismissWith500 = false
+
+    globalThis.fetch = function concurrentFetch(input, init) {
+      if (this !== undefined && this !== globalThis) {
+        throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation")
+      }
+      const url = String(input)
+      const hdrs = {}
+      for (const [k, v] of Object.entries(init?.headers ?? {})) hdrs[k.toLowerCase()] = v
+      assert.equal(hdrs[TURBO_CUSTOM_HEADER], '1')
+      if (url.includes(API_STATUS_PATH)) {
+        const idx = ++statusSeq
+        return new Promise((resolve) => {
+          deferredStatus.push({
+            idx,
+            resolve: (tok) =>
+              resolve(
+                new Response(
+                  JSON.stringify({
+                    ok: true,
+                    onboardingDismissed: false,
+                    csrfToken: tok,
+                    helper: { configured: true, online: true },
+                  }),
+                  { status: 200, headers: { 'content-type': 'application/json', [TURBO_CSRF_HEADER]: tok } },
+                ),
+              ),
+          })
+        })
+      }
+      if (url.includes(API_ONBOARDING_DISMISS_PATH)) {
+        const sentTok = hdrs[TURBO_CSRF_HEADER] ?? ''
+        postTokens.push(sentTok)
+        if (failDismissWith500) {
+          return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'disk_full' }), { status: 500 }))
+        }
+        if (sentTok !== 'csrf-rotated-3') {
+          return Promise.resolve(new Response(JSON.stringify({ ok: false, error: 'invalid_csrf_token' }), { status: 403 }))
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, onboardingDismissed: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json', [TURBO_CSRF_HEADER]: 'csrf-rotated-4' },
+          }),
+        )
+      }
+      throw new Error(`Unexpected URL: ${url}`)
+    }
+
+    const raceHub = createTurboModeSyncHub(mockForm)
+    // Start initial refresh (gen 1), then dismissOnboarding() awaits it while a second concurrent refreshStatus() (gen 2) supersedes gen 1!
+    const pRefresh1 = raceHub.refreshStatus()
+    const pDismiss = raceHub.dismissOnboarding()
+    const pRefresh2 = raceHub.refreshStatus()
+    assert.equal(deferredStatus.length, 2, 'two concurrent status fetches should be in flight')
+    // Resolve superseded gen 1 first, then gen 2 with token 'csrf-gen-2'
+    deferredStatus[0].resolve('csrf-stale-1')
+    deferredStatus[1].resolve('csrf-gen-2')
+    await Promise.all([pRefresh1, pRefresh2])
+    // First POST used 'csrf-gen-2', got 403, and triggered a 3rd forced refresh for rotated token!
+    await new Promise((r) => setImmediate(r))
+    await new Promise((r) => setImmediate(r))
+    assert.equal(deferredStatus.length, 3, '403 on POST dismiss must force a fresh GET /status for rotated CSRF')
+    deferredStatus[2].resolve('csrf-rotated-3')
+    await pDismiss
+
+    assert.deepEqual(
+      postTokens,
+      ['csrf-gen-2', 'csrf-rotated-3'],
+      'dismissOnboarding must await latest concurrent CSRF and auto-retry once on 403',
+    )
+    assert.equal(
+      retryStorage.size,
+      1,
+      'localStorage dismissal must be persisted once backend confirms resp.ok',
+    )
+    raceHub.dispose()
+
+    // Non-ok (500) backend failure must NOT persist localStorage flag
+    const failStorage = new Map()
+    globalThis.localStorage = {
+      getItem: (k) => (failStorage.has(k) ? failStorage.get(k) : null),
+      setItem: (k, v) => failStorage.set(k, String(v)),
+      removeItem: (k) => failStorage.delete(k),
+    }
+    failDismissWith500 = true
+    const failHub = createTurboModeSyncHub(mockForm)
+    const pFailDismiss = failHub.dismissOnboarding()
+    await new Promise((r) => setImmediate(r))
+    deferredStatus[deferredStatus.length - 1].resolve('csrf-500-tok')
+    await pFailDismiss
+    assert.equal(
+      failStorage.size,
+      0,
+      'must NOT persist localStorage dismissed flag when POST /onboarding/dismiss returns !resp.ok',
+    )
+    failHub.dispose()
+
     csrfStore.dispose()
   } finally {
     globalThis.fetch = prevFetch

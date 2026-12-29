@@ -261,6 +261,7 @@ export class WorkflowClientHub {
   private suggestionEditToOpen: WorkflowSuggestionEditContext | null = null
   private focusAiAuthorPending = false
   private refreshInFlight: Promise<ClientWorkflowStatePayload> | null = null
+  private refreshGen = 0
   private readonly mountedTurnTails = new Map<string, Map<symbol, number>>()
   private state: ClientWorkflowStatePayload = {
     templates: [],
@@ -502,13 +503,21 @@ export class WorkflowClientHub {
     return this.writeJson<T>('PATCH', path, body)
   }
 
-  async refreshState(sessionId?: string): Promise<ClientWorkflowStatePayload> {
-    if (!sessionId && this.refreshInFlight) {
+  async refreshState(
+    sessionId?: string,
+    options?: { readonly forceFresh?: boolean },
+  ): Promise<ClientWorkflowStatePayload> {
+    const forceFresh = options?.forceFresh === true
+    if (!sessionId && !forceFresh && this.refreshInFlight) {
       return this.refreshInFlight
     }
+    const reqGen = ++this.refreshGen
     const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
     const task = this.getJson<ClientWorkflowStatePayload & { readonly ok: boolean }>(`/state${query}`)
       .then((data) => {
+        if (reqGen < this.refreshGen) {
+          return this.state
+        }
         this.state = {
           templates: Array.isArray(data.templates) ? data.templates : [],
           runs: Array.isArray(data.runs) ? data.runs : [],
@@ -521,7 +530,9 @@ export class WorkflowClientHub {
         return this.state
       })
       .finally(() => {
-        if (!sessionId) this.refreshInFlight = null
+        if (!sessionId && this.refreshInFlight === task) {
+          this.refreshInFlight = null
+        }
       })
 
     if (!sessionId) this.refreshInFlight = task

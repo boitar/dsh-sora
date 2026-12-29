@@ -32,18 +32,22 @@ export interface WorkflowPopoverGeometry {
   readonly top?: number
   readonly bottom?: number
   readonly width: number
+  readonly maxHeight: number
 }
 
 const POPOVER_GAP_PX = 8
 const VIEWPORT_MARGIN_PX = 12
 const POPOVER_PREFERRED_WIDTH_PX = 356
 const POPOVER_ESTIMATED_HEIGHT_PX = 340
+const POPOVER_MAX_HEIGHT_PX = 460
+const POPOVER_MIN_HEIGHT_PX = 180
 
 /**
  * Compute viewport-clamped fixed geometry for the portaled workflow quick menu.
  * Automatically flips below the trigger when centered in the Hero welcome screen
  * (sufficient vertical room below and limited room above, or centered hero) so it
- * never covers the Hero prompt input or gets clipped off-screen.
+ * never covers the Hero prompt input or gets clipped off-screen, and computes a
+ * dynamic `maxHeight` so the footer actions never overflow tight viewports (e.g. 1280×800).
  */
 export function computeWorkflowPopoverBox(
   rect: {
@@ -72,19 +76,29 @@ export function computeWorkflowPopoverBox(
       : rect.top + rect.height
   const spaceBelow = viewport.height - rectBottom
   const spaceAbove = rect.top
+  const viewportInnerHeight = Math.max(120, viewport.height - VIEWPORT_MARGIN_PX * 2)
 
   const flipBelow =
     (options?.preferBelow === true && spaceBelow >= 200) ||
     (spaceAbove < POPOVER_ESTIMATED_HEIGHT_PX && spaceBelow > spaceAbove && spaceBelow >= 180)
 
   if (flipBelow) {
-    const maxTop = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - 120)
+    const minVisible = Math.min(POPOVER_MIN_HEIGHT_PX, viewportInnerHeight)
+    const maxTop = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - minVisible)
     const top = Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(rectBottom + POPOVER_GAP_PX, maxTop)))
-    return { placement: 'bottom', left, top, width: Math.round(width) }
+    const availableBelow = Math.max(minVisible, viewport.height - top - VIEWPORT_MARGIN_PX)
+    const maxHeight = Math.round(Math.min(POPOVER_MAX_HEIGHT_PX, availableBelow, viewportInnerHeight))
+    return { placement: 'bottom', left, top, width: Math.round(width), maxHeight }
   }
 
-  const bottom = Math.round(Math.max(VIEWPORT_MARGIN_PX, viewport.height - rect.top + POPOVER_GAP_PX))
-  return { placement: 'top', left, bottom, width: Math.round(width) }
+  const minVisible = Math.min(POPOVER_MIN_HEIGHT_PX, viewportInnerHeight)
+  const maxBottom = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - minVisible)
+  const bottom = Math.round(
+    Math.max(VIEWPORT_MARGIN_PX, Math.min(viewport.height - rect.top + POPOVER_GAP_PX, maxBottom)),
+  )
+  const availableAbove = Math.max(minVisible, viewport.height - bottom - VIEWPORT_MARGIN_PX)
+  const maxHeight = Math.round(Math.min(POPOVER_MAX_HEIGHT_PX, availableAbove, viewportInnerHeight))
+  return { placement: 'top', left, bottom, width: Math.round(width), maxHeight }
 }
 
 export interface WorkflowComposerEntryDeps {
@@ -307,6 +321,7 @@ export function createWorkflowComposerEntry(
       ? {
           left: `${box.left}px`,
           width: `${box.width}px`,
+          maxHeight: `${box.maxHeight}px`,
           ...(box.placement === 'bottom' && box.top !== undefined
             ? { top: `${box.top}px` }
             : { bottom: `${box.bottom ?? 56}px` }),
@@ -315,6 +330,7 @@ export function createWorkflowComposerEntry(
           left: '16px',
           bottom: '56px',
           width: `${POPOVER_PREFERRED_WIDTH_PX}px`,
+          maxHeight: `${POPOVER_MAX_HEIGHT_PX}px`,
         }
 
     const menuNode = open

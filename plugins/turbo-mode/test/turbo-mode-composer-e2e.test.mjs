@@ -515,6 +515,11 @@ boot().catch((err) => {
       server = http.createServer(async (req, res) => {
         const url = new URL(req.url ?? '/', 'http://127.0.0.1')
         if (url.pathname === '/api/dsh-sora/turbo-mode/status') {
+          if (req.headers['x-dsh-sora-turbo-mode'] !== '1') {
+            res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+            res.end(JSON.stringify({ ok: false, error: 'missing_turbo_header' }))
+            return
+          }
           statusFetchCount += 1
           res.writeHead(200, {
             'content-type': 'application/json; charset=utf-8',
@@ -692,9 +697,10 @@ boot().catch((err) => {
       assert.equal(initCheck.guideInViewport, true)
       assert.equal(initCheck.datasetPlatform, undefined)
 
-      // 2. Click "打开试试" -> Coachmark dismissed permanently + unified popover opens!
+      // 2. Click "打开试试" -> Coachmark dismissed permanently (after POST resp.ok) + unified popover opens!
       await page.click('[data-model-guide-try="true"]')
       await page.waitForSelector('[data-unified-model-popover="true"]')
+      await page.waitForFunction(() => localStorage.getItem('dsh-sora:model-popover-guide-v1') === '1')
       const afterGuide = await page.evaluate(() => ({
         guideGone: document.querySelector('[data-model-guide-bubble="true"]') === null,
         stored: localStorage.getItem('dsh-sora:model-popover-guide-v1'),

@@ -39,17 +39,22 @@ export interface GitPopoverGeometry {
   readonly top?: number
   readonly bottom?: number
   readonly width: number
+  readonly maxHeight: number
 }
 
 const POPOVER_GAP_PX = 8
 const VIEWPORT_MARGIN_PX = 12
 const POPOVER_PREFERRED_WIDTH_PX = 352
 const POPOVER_ESTIMATED_HEIGHT_PX = 360
+const POPOVER_MAX_HEIGHT_PX = 480
+const POPOVER_MIN_HEIGHT_PX = 180
 
 /**
  * Compute viewport-clamped fixed geometry for the portaled Git branch/worktree
  * quick panel. Automatically flips below on centered Hero screens so it never
- * obscures the welcome composer input, and flips above on bottom chat composers.
+ * obscures the welcome composer input, flips above on bottom chat composers,
+ * and computes a dynamic `maxHeight` so footer quick actions stay strictly
+ * inside the viewport (e.g. 1280×800 Hero) while the middle body scrolls.
  */
 export function computeGitPopoverBox(
   rect: {
@@ -78,19 +83,29 @@ export function computeGitPopoverBox(
       : rect.top + rect.height
   const spaceBelow = viewport.height - rectBottom
   const spaceAbove = rect.top
+  const viewportInnerHeight = Math.max(120, viewport.height - VIEWPORT_MARGIN_PX * 2)
 
   const flipBelow =
     (options?.preferBelow === true && spaceBelow >= 200) ||
     (spaceAbove < POPOVER_ESTIMATED_HEIGHT_PX && spaceBelow > spaceAbove && spaceBelow >= 180)
 
   if (flipBelow) {
-    const maxTop = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - 120)
+    const minVisible = Math.min(POPOVER_MIN_HEIGHT_PX, viewportInnerHeight)
+    const maxTop = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - minVisible)
     const top = Math.round(Math.max(VIEWPORT_MARGIN_PX, Math.min(rectBottom + POPOVER_GAP_PX, maxTop)))
-    return { placement: 'bottom', left, top, width: Math.round(width) }
+    const availableBelow = Math.max(minVisible, viewport.height - top - VIEWPORT_MARGIN_PX)
+    const maxHeight = Math.round(Math.min(POPOVER_MAX_HEIGHT_PX, availableBelow, viewportInnerHeight))
+    return { placement: 'bottom', left, top, width: Math.round(width), maxHeight }
   }
 
-  const bottom = Math.round(Math.max(VIEWPORT_MARGIN_PX, viewport.height - rect.top + POPOVER_GAP_PX))
-  return { placement: 'top', left, bottom, width: Math.round(width) }
+  const minVisible = Math.min(POPOVER_MIN_HEIGHT_PX, viewportInnerHeight)
+  const maxBottom = Math.max(VIEWPORT_MARGIN_PX, viewport.height - VIEWPORT_MARGIN_PX - minVisible)
+  const bottom = Math.round(
+    Math.max(VIEWPORT_MARGIN_PX, Math.min(viewport.height - rect.top + POPOVER_GAP_PX, maxBottom)),
+  )
+  const availableAbove = Math.max(minVisible, viewport.height - bottom - VIEWPORT_MARGIN_PX)
+  const maxHeight = Math.round(Math.min(POPOVER_MAX_HEIGHT_PX, availableAbove, viewportInnerHeight))
+  return { placement: 'top', left, bottom, width: Math.round(width), maxHeight }
 }
 
 function basenameOfPath(raw: string): string {
@@ -144,6 +159,9 @@ export function createGitComposerBranchPill(
     const [popError, setPopError] = React.useState<string | null>(null)
 
     const mountedRef = React.useRef<boolean>(true)
+    const requestGenRef = React.useRef<number>(0)
+    const activeCwdRef = React.useRef<string>(deps.hub.getEffectiveCwd() || sessionCwd)
+    const activeSessionIdRef = React.useRef<string | undefined>(sessionId)
     const triggerRef = React.useRef<HTMLButtonElement | null>(null)
     const popoverRef = React.useRef<HTMLElement | null>(null)
 
@@ -154,14 +172,24 @@ export function createGitComposerBranchPill(
       })
       return () => {
         mountedRef.current = false
+        requestGenRef.current += 1
         unsubLocale()
       }
     }, [])
 
     React.useEffect(() => {
       let cancelled = false
+      activeSessionIdRef.current = sessionId
       const run = () => {
         const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
+        const cwdChanged = activeCwdRef.current !== effectiveCwd
+        activeCwdRef.current = effectiveCwd
+        const reqGen = ++requestGenRef.current
+        if (cwdChanged) {
+          setBranches([])
+          setPopError(null)
+          setCreatedWt(null)
+        }
         if (!effectiveCwd) {
           if (!cancelled && mountedRef.current) setInspect(null)
           return
@@ -169,10 +197,26 @@ export function createGitComposerBranchPill(
         void deps.hub
           .inspectCached(effectiveCwd)
           .then((res) => {
-            if (!cancelled && mountedRef.current) setInspect(res)
+            if (
+              !cancelled &&
+              mountedRef.current &&
+              requestGenRef.current === reqGen &&
+              activeCwdRef.current === effectiveCwd &&
+              activeSessionIdRef.current === sessionId
+            ) {
+              setInspect(res)
+            }
           })
           .catch(() => {
-            if (!cancelled && mountedRef.current) setInspect(null)
+            if (
+              !cancelled &&
+              mountedRef.current &&
+              requestGenRef.current === reqGen &&
+              activeCwdRef.current === effectiveCwd &&
+              activeSessionIdRef.current === sessionId
+            ) {
+              setInspect(null)
+            }
           })
       }
       const unsubHub = deps.hub.subscribe(run)
@@ -183,6 +227,7 @@ export function createGitComposerBranchPill(
       if (!notified) run()
       return () => {
         cancelled = true
+        requestGenRef.current += 1
         unsubHub()
       }
     }, [sessionId, sessionCwd])
@@ -200,23 +245,39 @@ export function createGitComposerBranchPill(
 
     React.useEffect(() => {
       if (!open) return
+      let cancelled = false
       measure()
       const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
+      const openSessionId = sessionId
+      activeCwdRef.current = effectiveCwd
+      activeSessionIdRef.current = openSessionId
+      const reqGen = ++requestGenRef.current
+      const isFresh = (): boolean =>
+        !cancelled &&
+        mountedRef.current &&
+        requestGenRef.current === reqGen &&
+        activeCwdRef.current === effectiveCwd &&
+        activeSessionIdRef.current === openSessionId
+
       if (effectiveCwd) {
         void deps.hub
           .inspect(effectiveCwd)
           .then((res) => {
-            if (mountedRef.current) setInspect(res)
+            if (isFresh()) setInspect(res)
           })
           .catch(() => {})
         void deps.hub
           .branches(effectiveCwd)
           .then((res) => {
-            if (mountedRef.current) setBranches(Array.isArray(res.branches) ? res.branches : [])
+            if (isFresh()) setBranches(Array.isArray(res.branches) ? res.branches : [])
           })
           .catch(() => {})
       }
-      if (typeof window === 'undefined' || typeof document === 'undefined') return
+      if (typeof window === 'undefined' || typeof document === 'undefined') {
+        return () => {
+          cancelled = true
+        }
+      }
 
       const onRelayout = (): void => measure()
       const onPointerDown = (ev: MouseEvent): void => {
@@ -234,12 +295,13 @@ export function createGitComposerBranchPill(
       document.addEventListener('mousedown', onPointerDown, true)
       document.addEventListener('keydown', onKeyDown)
       return () => {
+        cancelled = true
         window.removeEventListener('resize', onRelayout)
         window.removeEventListener('scroll', onRelayout, true)
         document.removeEventListener('mousedown', onPointerDown, true)
         document.removeEventListener('keydown', onKeyDown)
       }
-    }, [open, measure, sessionCwd])
+    }, [open, measure, sessionId, sessionCwd])
 
     // Render on BOTH blank Hero welcome sessions and active sessions whenever bound to a Git repo
     if (!inspect || !inspect.isGitRepo) {
@@ -265,16 +327,23 @@ export function createGitComposerBranchPill(
 
     const handleSwitchBranch = async (targetBranch: string): Promise<void> => {
       if (!effectiveCwd || switchingBranch || targetBranch === inspect.currentBranch) return
+      const opCwd = effectiveCwd
+      const opSessionId = sessionId
       setSwitchingBranch(targetBranch)
       setPopError(null)
       try {
-        await deps.hub.switchBranch(effectiveCwd, targetBranch)
+        await deps.hub.switchBranch(opCwd, targetBranch)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd || activeSessionIdRef.current !== opSessionId) {
+          return
+        }
         deps.hub.notify()
-        const fresh = await deps.hub.inspect(effectiveCwd)
-        if (mountedRef.current) setInspect(fresh)
-        setOpen(false)
+        const fresh = await deps.hub.inspect(opCwd)
+        if (mountedRef.current && activeCwdRef.current === opCwd && activeSessionIdRef.current === opSessionId) {
+          setInspect(fresh)
+          setOpen(false)
+        }
       } catch (err) {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeCwdRef.current === opCwd && activeSessionIdRef.current === opSessionId) {
           setPopError(err instanceof Error ? err.message : String(err))
         }
       } finally {
@@ -284,20 +353,23 @@ export function createGitComposerBranchPill(
 
     const handleCreateWorktree = async (): Promise<void> => {
       if (!effectiveCwd || creatingWt) return
+      const opCwd = effectiveCwd
+      const opSessionId = sessionId
       const candidate =
         newWtBranch.trim() || `feat/wt-${Date.now().toString(36).slice(-4)}`
       setCreatingWt(true)
       setPopError(null)
       setCopiedPath(false)
       try {
-        const res = await deps.hub.createWorktree(effectiveCwd, candidate, baseBranch)
-        deps.hub.notify()
-        if (mountedRef.current) {
-          setCreatedWt({ path: res.path, branch: res.branch })
-          setNewWtBranch('')
+        const res = await deps.hub.createWorktree(opCwd, candidate, baseBranch)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd || activeSessionIdRef.current !== opSessionId) {
+          return
         }
+        deps.hub.notify()
+        setCreatedWt({ path: res.path, branch: res.branch })
+        setNewWtBranch('')
       } catch (err) {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeCwdRef.current === opCwd && activeSessionIdRef.current === opSessionId) {
           setPopError(err instanceof Error ? err.message : String(err))
         }
       } finally {
@@ -309,6 +381,7 @@ export function createGitComposerBranchPill(
       ? {
           left: `${box.left}px`,
           width: `${box.width}px`,
+          maxHeight: `${box.maxHeight}px`,
           ...(box.placement === 'bottom' && box.top !== undefined
             ? { top: `${box.top}px` }
             : { bottom: `${box.bottom ?? 56}px` }),
@@ -317,6 +390,7 @@ export function createGitComposerBranchPill(
           left: '16px',
           bottom: '56px',
           width: `${POPOVER_PREFERRED_WIDTH_PX}px`,
+          maxHeight: `${POPOVER_MAX_HEIGHT_PX}px`,
         }
 
     const popoverNode = open

@@ -162,20 +162,34 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     const [toastMsg, setToastMsg] = React.useState<string | null>(null)
 
     const mountedRef = React.useRef<boolean>(true)
+    const requestGenRef = React.useRef<number>(0)
+    const activeCwdRef = React.useRef<string>(cwd)
+    const activeSessionIdRef = React.useRef<string | undefined>(sessionId)
     const tr = (key: GitWorkbenchLocaleKey, params?: Readonly<Record<string, string | number>>): string =>
       t(locale, key, params)
 
     const refreshAll = React.useCallback(async (targetCwd: string) => {
+      const reqGen = ++requestGenRef.current
+      activeCwdRef.current = targetCwd
+      const isStale = (): boolean =>
+        !mountedRef.current || requestGenRef.current !== reqGen || activeCwdRef.current !== targetCwd
+
       if (!targetCwd) {
         setInspect(null)
         setStatus(null)
+        setBranches([])
+        setCommits([])
+        setWorktrees(null)
+        setPrState(null)
+        setConflictState(null)
+        setLoading(false)
         return
       }
       setLoading(true)
       setErrorMsg(null)
       try {
         const info = await deps.hub.inspect(targetCwd)
-        if (!mountedRef.current) return
+        if (isStale()) return
         setInspect(info)
         if (!info.isGitRepo) {
           setStatus(null)
@@ -183,6 +197,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
           setCommits([])
           setWorktrees(null)
           setPrState(null)
+          setConflictState(null)
           return
         }
 
@@ -192,29 +207,32 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
           deps.hub.commits(targetCwd, info.baseBranch),
           deps.hub.worktrees(targetCwd),
         ])
-        if (!mountedRef.current) return
+        if (isStale()) return
         setStatus(stRes)
         setBranches(brRes.branches)
         setCommits(cmRes.commits)
         setWorktrees(wtRes)
 
+        const branchNames = new Set(brRes.branches.map((b) => b.name))
         if (info.currentBranch && !info.detached) {
-          setMergeSource((prev) => prev || info.currentBranch || '')
+          setMergeSource((prev) => (prev && branchNames.has(prev) ? prev : info.currentBranch || ''))
         }
         if (info.baseBranch) {
-          setMergeTarget((prev) => prev || info.baseBranch || '')
+          setMergeTarget((prev) => (prev && branchNames.has(prev) ? prev : info.baseBranch || ''))
         }
 
         if (info.conflictKind !== 'none' && info.conflictFiles.length > 0) {
           setConflictState((prev) =>
-            prev ?? {
-              kind: info.conflictKind,
-              files: info.conflictFiles,
-              cwd: info.repoRoot ?? targetCwd,
-              sourceBranch: info.currentBranch,
-              targetBranch: info.baseBranch,
-              aiPrompt: `${info.conflictFiles.join('\n')}`,
-            },
+            prev && prev.cwd === (info.repoRoot ?? targetCwd)
+              ? prev
+              : {
+                  kind: info.conflictKind,
+                  files: info.conflictFiles,
+                  cwd: info.repoRoot ?? targetCwd,
+                  sourceBranch: info.currentBranch,
+                  targetBranch: info.baseBranch,
+                  aiPrompt: `${info.conflictFiles.join('\n')}`,
+                },
           )
         } else {
           setConflictState(null)
@@ -223,18 +241,18 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
         if (info.remoteType === 'github' && info.ghAvailable) {
           try {
             const pr = await deps.hub.prStatus(targetCwd)
-            if (mountedRef.current) setPrState(pr)
+            if (!isStale()) setPrState(pr)
           } catch {
-            if (mountedRef.current) setPrState(null)
+            if (!isStale()) setPrState(null)
           }
         } else {
           setPrState(null)
         }
       } catch (err) {
-        if (!mountedRef.current) return
+        if (isStale()) return
         setErrorMsg(err instanceof Error ? err.message : String(err))
       } finally {
-        if (mountedRef.current) setLoading(false)
+        if (!isStale()) setLoading(false)
       }
     }, [])
 
@@ -245,22 +263,37 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
       })
       return () => {
         mountedRef.current = false
+        requestGenRef.current += 1
         unsubLocale()
       }
     }, [])
 
     React.useEffect(() => {
+      activeSessionIdRef.current = sessionId
       const syncFromHub = () => {
         if (!mountedRef.current) return
         const requestedTab = deps.hub.consumeRequestedSubTab()
         if (requestedTab) setSubTab(requestedTab)
         const nextCwd = deps.hub.getEffectiveCwd() || sessionCwd
+        const cwdChanged = nextCwd !== activeCwdRef.current
+        if (cwdChanged) {
+          activeCwdRef.current = nextCwd
+          requestGenRef.current += 1
+          setExpandedDiffKey(null)
+          setDiffMap({})
+          setConfirmDiscard(null)
+          setConflictState(null)
+        }
         setCwd(nextCwd)
         if (nextCwd) {
           void refreshAll(nextCwd)
         } else {
           setInspect(null)
           setStatus(null)
+          setBranches([])
+          setCommits([])
+          setWorktrees(null)
+          setPrState(null)
         }
       }
       const unsubHub = deps.hub.subscribe(syncFromHub)
@@ -272,6 +305,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
         syncFromHub()
       }
       return () => {
+        requestGenRef.current += 1
         unsubHub()
       }
     }, [sessionId, sessionCwd, refreshAll])
@@ -282,39 +316,49 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
         setExpandedDiffKey(null)
         return
       }
+      const opCwd = activeCwdRef.current || cwd
+      const opGen = requestGenRef.current
       setExpandedDiffKey(key)
       setDiffMap((prev) => ({ ...prev, [key]: 'loading' }))
       try {
-        const res = await deps.hub.diff(cwd, filePath, staged)
-        if (mountedRef.current) {
+        const res = await deps.hub.diff(opCwd, filePath, staged)
+        if (mountedRef.current && activeCwdRef.current === opCwd && requestGenRef.current === opGen) {
           setDiffMap((prev) => ({ ...prev, [key]: res }))
         }
       } catch (err) {
-        if (mountedRef.current) {
+        if (mountedRef.current && activeCwdRef.current === opCwd && requestGenRef.current === opGen) {
           setErrorMsg(err instanceof Error ? err.message : String(err))
         }
       }
     }
 
     const handleStage = async (files: readonly string[] | 'all'): Promise<void> => {
+      const opCwd = activeCwdRef.current || cwd
       setErrorMsg(null)
       try {
-        const next = await deps.hub.stage(cwd, files)
-        if (mountedRef.current) setStatus(next)
+        const next = await deps.hub.stage(opCwd, files)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
+        setStatus(next)
         deps.hub.notify()
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       }
     }
 
     const handleUnstage = async (files: readonly string[] | 'all'): Promise<void> => {
+      const opCwd = activeCwdRef.current || cwd
       setErrorMsg(null)
       try {
-        const next = await deps.hub.unstage(cwd, files)
-        if (mountedRef.current) setStatus(next)
+        const next = await deps.hub.unstage(opCwd, files)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
+        setStatus(next)
         deps.hub.notify()
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       }
     }
 
@@ -323,31 +367,39 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
         setConfirmDiscard(filePath)
         return
       }
+      const opCwd = activeCwdRef.current || cwd
       setConfirmDiscard(null)
       setErrorMsg(null)
       try {
-        const next = await deps.hub.discard(cwd, [filePath])
-        if (mountedRef.current) setStatus(next)
+        const next = await deps.hub.discard(opCwd, [filePath])
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
+        setStatus(next)
         deps.hub.notify()
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       }
     }
 
     const handleAiGenerate = async (): Promise<void> => {
       if (aiGenerating) return
+      const opCwd = activeCwdRef.current || cwd
+      const opGen = requestGenRef.current
       setAiGenerating(true)
       setErrorMsg(null)
       try {
-        const res = await deps.hub.generateCommitMessage(cwd, deps.hub.getActiveSessionId())
-        if (!mountedRef.current) return
+        const res = await deps.hub.generateCommitMessage(opCwd, deps.hub.getActiveSessionId())
+        if (!mountedRef.current || activeCwdRef.current !== opCwd || requestGenRef.current !== opGen) return
         if (res.ok && res.message) {
           setCommitMsg(res.message)
         } else {
           setErrorMsg(res.error ?? tr('changes.aiGenerate'))
         }
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd && requestGenRef.current === opGen) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       } finally {
         if (mountedRef.current) setAiGenerating(false)
       }
@@ -355,18 +407,21 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleCommit = async (): Promise<void> => {
       if (committing || !commitMsg.trim()) return
+      const opCwd = activeCwdRef.current || cwd
       setCommitting(true)
       setErrorMsg(null)
       setToastMsg(null)
       try {
-        const res = await deps.hub.commit(cwd, commitMsg.trim(), amend)
-        if (!mountedRef.current) return
+        const res = await deps.hub.commit(opCwd, commitMsg.trim(), amend)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         setCommitMsg('')
         setAmend(false)
         setToastMsg(tr('changes.commitSuccess', { sha: res.sha }))
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       } finally {
         if (mountedRef.current) setCommitting(false)
       }
@@ -374,31 +429,36 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleSwitchBranch = async (branch: string): Promise<void> => {
       if (!branch || branch === inspect?.currentBranch) return
+      const opCwd = activeCwdRef.current || cwd
       setErrorMsg(null)
       setToastMsg(null)
       try {
-        await deps.hub.switchBranch(cwd, branch)
+        await deps.hub.switchBranch(opCwd, branch)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         setMergeSource(branch)
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       }
     }
 
     const handleMergeLocal = async (): Promise<void> => {
       if (merging || !mergeSource || !mergeTarget) return
+      const opCwd = activeCwdRef.current || cwd
       setMerging(true)
       setErrorMsg(null)
       setToastMsg(null)
       try {
-        const res = await deps.hub.mergeLocal(cwd, {
+        const res = await deps.hub.mergeLocal(opCwd, {
           sourceBranch: mergeSource,
           targetBranch: mergeTarget,
           strategy: mergeStrategy,
           ...(useGate && gateCmd.trim() ? { gateCmd: gateCmd.trim() } : {}),
           cleanupAfterMerge,
         })
-        if (!mountedRef.current) return
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         if (!res.ok) {
           if (res.conflict) {
             setConflictState(res.conflict)
@@ -411,9 +471,11 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
         const baseText = tr('merge.success', { target: mergeTarget, sha: res.commitSha ?? '' })
         const suffix = res.worktreeRemoved || res.branchDeleted ? ` ${tr('merge.cleanupDone')}` : ''
         setToastMsg(`${baseText}${suffix}`)
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       } finally {
         if (mountedRef.current) setMerging(false)
       }
@@ -426,37 +488,43 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }
 
     const handleAbortConflict = async (): Promise<void> => {
+      const opCwd = activeCwdRef.current || cwd
       setErrorMsg(null)
       try {
-        const target = conflictState?.cwd || cwd
+        const target = conflictState?.cwd || opCwd
         await deps.hub.abortOperation(target)
-        if (!mountedRef.current) return
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         setConflictState(null)
         setToastMsg(tr('conflict.aborted'))
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       }
     }
 
     const handleCreatePr = async (): Promise<void> => {
       if (creatingPr || !prTitle.trim()) return
+      const opCwd = activeCwdRef.current || cwd
       setCreatingPr(true)
       setErrorMsg(null)
       try {
-        const res = await deps.hub.createPr(cwd, {
+        const res = await deps.hub.createPr(opCwd, {
           title: prTitle.trim(),
           body: prBody.trim(),
           baseBranch: mergeTarget || inspect?.baseBranch,
           draft: prDraft,
         })
-        if (!mountedRef.current) return
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         setPrTitle('')
         setPrBody('')
         setToastMsg(tr('pr.created', { url: res.url }))
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       } finally {
         if (mountedRef.current) setCreatingPr(false)
       }
@@ -464,15 +532,18 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleCreateWorktree = async (): Promise<void> => {
       if (creatingWt || !newWtBranch.trim()) return
+      const opCwd = activeCwdRef.current || cwd
       setCreatingWt(true)
       setErrorMsg(null)
       try {
-        await deps.hub.createWorktree(cwd, newWtBranch.trim(), inspect?.baseBranch)
-        if (!mountedRef.current) return
+        await deps.hub.createWorktree(opCwd, newWtBranch.trim(), inspect?.baseBranch)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         setNewWtBranch('')
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       } finally {
         if (mountedRef.current) setCreatingWt(false)
       }
@@ -480,28 +551,35 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handlePruneWorktrees = async (): Promise<void> => {
       if (pruningWt) return
+      const opCwd = activeCwdRef.current || cwd
       setPruningWt(true)
       setErrorMsg(null)
       try {
-        const res = await deps.hub.pruneSafeWorktrees(cwd)
-        if (!mountedRef.current) return
+        const res = await deps.hub.pruneSafeWorktrees(opCwd)
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
         setToastMsg(tr('worktrees.prunedToast', { count: res.removed.length }))
-        await refreshAll(cwd)
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       } finally {
         if (mountedRef.current) setPruningWt(false)
       }
     }
 
     const handleRemoveWorktree = async (item: ClientWorktreeEntry, force: boolean): Promise<void> => {
+      const opCwd = activeCwdRef.current || cwd
       setErrorMsg(null)
       setConfirmForceWt(null)
       try {
-        await deps.hub.removeWorktree(cwd, item.path, { force, deleteBranch: item.state === 'merged' })
-        await refreshAll(cwd)
+        await deps.hub.removeWorktree(opCwd, item.path, { force, deleteBranch: item.state === 'merged' })
+        if (!mountedRef.current || activeCwdRef.current !== opCwd) return
+        await refreshAll(opCwd)
       } catch (err) {
-        if (mountedRef.current) setErrorMsg(err instanceof Error ? err.message : String(err))
+        if (mountedRef.current && activeCwdRef.current === opCwd) {
+          setErrorMsg(err instanceof Error ? err.message : String(err))
+        }
       }
     }
 

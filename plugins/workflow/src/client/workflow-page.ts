@@ -417,7 +417,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
           err instanceof WorkflowHttpClientError &&
           (err.status === 409 || err.code === 'SUGGESTION_VERSION_CONFLICT')
         if (isConflict) {
-          const freshState = await deps.hub.refreshState().catch(() => null)
+          const freshState = await deps.hub.refreshState(undefined, { forceFresh: true }).catch(() => null)
           const latestSug = freshState?.suggestions.find((s) => s.id === editingSuggestion.suggestionId)
           if (latestSug && latestSug.status === 'pending') {
             setEditingSuggestion({

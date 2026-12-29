@@ -46,6 +46,9 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
     const [locale, setLocale] = React.useState<SupportedLocale>(() => deps.readLocale())
     const [inspect, setInspect] = React.useState<ClientGitInspect | null>(null)
     const mountedRef = React.useRef<boolean>(true)
+    const requestGenRef = React.useRef<number>(0)
+    const activeCwdRef = React.useRef<string>('')
+    const activeSessionIdRef = React.useRef<string | undefined>(undefined)
 
     const panelInfo = typeof props?.usePanelInfo === 'function' ? props.usePanelInfo((info) => info) : undefined
     const sessionSnap = typeof props?.useSession === 'function' ? props.useSession((s) => s) : undefined
@@ -70,14 +73,18 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       })
       return () => {
         mountedRef.current = false
+        requestGenRef.current += 1
         unsubLocale()
       }
     }, [])
 
     React.useEffect(() => {
       let cancelled = false
+      activeSessionIdRef.current = sessionId
       const run = () => {
         const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
+        activeCwdRef.current = effectiveCwd
+        const reqGen = ++requestGenRef.current
         if (!effectiveCwd) {
           if (!cancelled && mountedRef.current) setInspect(null)
           return
@@ -85,10 +92,26 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
         void deps.hub
           .inspectCached(effectiveCwd)
           .then((res) => {
-            if (!cancelled && mountedRef.current) setInspect(res)
+            if (
+              !cancelled &&
+              mountedRef.current &&
+              requestGenRef.current === reqGen &&
+              activeCwdRef.current === effectiveCwd &&
+              activeSessionIdRef.current === sessionId
+            ) {
+              setInspect(res)
+            }
           })
           .catch(() => {
-            if (!cancelled && mountedRef.current) setInspect(null)
+            if (
+              !cancelled &&
+              mountedRef.current &&
+              requestGenRef.current === reqGen &&
+              activeCwdRef.current === effectiveCwd &&
+              activeSessionIdRef.current === sessionId
+            ) {
+              setInspect(null)
+            }
           })
       }
       const unsubHub = deps.hub.subscribe(run)
@@ -101,6 +124,7 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       }
       return () => {
         cancelled = true
+        requestGenRef.current += 1
         unsubHub()
       }
     }, [sessionId, sessionCwd])

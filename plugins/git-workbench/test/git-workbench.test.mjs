@@ -1344,13 +1344,19 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
     assert.ok(GIT_WORKBENCH_CSS.includes('.dsh-gw-composer-pill'))
     assert.ok(GIT_WORKBENCH_CSS.includes('body[data-ds-dark-theme] .dsh-gw-popover'))
 
-    // Viewport-clamped auto-flip geometry (Hero flips below; bottom chat composer flips above)
+    // Viewport-clamped auto-flip geometry (Hero 1280x800 flips below with dynamic maxHeight; bottom chat flips above)
     const heroBox = computeGitPopoverBox(
-      { left: 260, top: 360, bottom: 388, width: 140, height: 28 },
+      { left: 420, top: 449, bottom: 477, width: 156, height: 28 },
       { width: 1280, height: 800 },
       { preferBelow: true },
     )
     assert.equal(heroBox.placement, 'bottom')
+    assert.equal(heroBox.top, 485)
+    assert.equal(heroBox.maxHeight, 303)
+    assert.ok(
+      heroBox.top + heroBox.maxHeight <= 800 - 12,
+      '1280x800 Hero popover MUST clamp top + maxHeight <= 800 - 12 so footer actions never overflow',
+    )
     const chatBox = computeGitPopoverBox(
       { left: 920, top: 730, bottom: 758, width: 140, height: 28 },
       { width: 1280, height: 800 },
@@ -1358,6 +1364,7 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
     )
     assert.equal(chatBox.placement, 'top')
     assert.ok(chatBox.left + chatBox.width <= 1280 - 12)
+    assert.ok(chatBox.bottom + chatBox.maxHeight <= 800 - 12)
 
     const findNode = (node, predicate) => {
       if (!node || typeof node !== 'object') return null
@@ -1576,6 +1583,207 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
     } finally {
       pillHarness.unmount()
       wtHarness.unmount()
+      if (dispose) dispose()
+      globalThis.fetch = origFetch
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
+
+  it('drops stale out-of-order workspace/session responses in GitWorkbenchPane and GitComposerBranchPill', async () => {
+    const {
+      apply: applyClient,
+      COMPOSER_BRANCH_PILL_ID,
+      COMPOSER_LEFT_SLOT,
+      GIT_TAB_ID,
+      RIGHTBAR_TAB_SLOT,
+    } = await import('../src/client/index.ts')
+
+    const makeHarness = () => {
+      const states = []
+      const refs = []
+      const effects = []
+      let si = 0
+      let ri = 0
+      let ei = 0
+      const react = {
+        createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+        useState: (init) => {
+          const idx = si++
+          if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+          return [states[idx], (n) => { states[idx] = typeof n === 'function' ? n(states[idx]) : n }]
+        },
+        useEffect: (fn, deps) => {
+          const idx = ei++
+          const prev = effects[idx]
+          const changed =
+            !prev ||
+            !deps ||
+            !prev.deps ||
+            deps.length !== prev.deps.length ||
+            deps.some((d, i) => !Object.is(d, prev.deps[i]))
+          if (changed) effects[idx] = { fn, deps, pending: true, cleanup: prev?.cleanup }
+        },
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
+        useRef: (init) => {
+          const idx = ri++
+          if (!(idx in refs)) refs[idx] = { current: init }
+          return refs[idx]
+        },
+      }
+      return {
+        render(comp, props) {
+          globalThis.__DSH_TEST_REACT__ = react
+          si = 0; ri = 0; ei = 0
+          const tree = comp(props)
+          for (const eff of effects) {
+            if (eff?.pending) {
+              eff.pending = false
+              if (typeof eff.cleanup === 'function') eff.cleanup()
+              eff.cleanup = eff.fn()
+            }
+          }
+          return tree
+        },
+        unmount() {
+          for (const eff of effects) if (typeof eff?.cleanup === 'function') eff.cleanup()
+        },
+      }
+    }
+
+    const slowRepoADeferreds = []
+    const makeInspectPayload = (cwd, branch) => ({
+      ok: true,
+      isGitRepo: true,
+      cwd,
+      repoRoot: cwd,
+      mainRepoRoot: cwd,
+      currentBranch: branch,
+      detached: false,
+      baseBranch: 'main',
+      ahead: 0,
+      behind: 0,
+      isWorktree: false,
+      conflictKind: 'none',
+      conflictFiles: [],
+      remoteType: 'local',
+      ghAvailable: false,
+      totalChanged: 0,
+      isClean: true,
+    })
+
+    const origFetch = globalThis.fetch
+    globalThis.fetch = function outOfOrderFetch(input) {
+      const u = new URL(String(input), 'http://127.0.0.1:41234')
+      const cwd = u.searchParams.get('cwd') || ''
+      const isRepoA = cwd === '/repo-a'
+      const buildResponse = () => {
+        const branch = isRepoA ? 'feat/stale-repo-a' : 'feat/fresh-repo-b'
+        if (u.pathname.endsWith('/inspect')) {
+          return new Response(JSON.stringify(makeInspectPayload(cwd, branch)), { status: 200 })
+        }
+        if (u.pathname.endsWith('/status')) {
+          return new Response(
+            JSON.stringify({ repoRoot: cwd, staged: [], unstaged: [], untracked: [], conflicts: [], totalChanged: 0, isClean: true }),
+            { status: 200 },
+          )
+        }
+        if (u.pathname.endsWith('/branches')) {
+          return new Response(
+            JSON.stringify({
+              currentBranch: branch,
+              branches: [{ name: branch, current: true, headSha: isRepoA ? 'aaa' : 'bbb', subject: branch }],
+            }),
+            { status: 200 },
+          )
+        }
+        if (u.pathname.endsWith('/commits')) {
+          return new Response(JSON.stringify({ baseBranch: 'main', commits: [] }), { status: 200 })
+        }
+        if (u.pathname.endsWith('/worktrees')) {
+          return new Response(
+            JSON.stringify({ mainRepoRoot: cwd, baseBranch: 'main', items: [], totalCount: 1, totalEstimatedBytes: 0, safeReclaimableCount: 0 }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      }
+
+      if (isRepoA) {
+        return new Promise((resolve) => {
+          slowRepoADeferreds.push(() => resolve(buildResponse()))
+        })
+      }
+      return Promise.resolve(buildResponse())
+    }
+
+    const slots = []
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }), register: () => () => {} },
+      sidebarRightTabs: { register: () => () => {} },
+      sidebarRight: { openTab: () => {} },
+      slots: {
+        inject: (_s, fn) => fn(),
+        register: (spec, component) => {
+          slots.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    const paneHarness = makeHarness()
+    const pillHarness = makeHarness()
+    let dispose
+    try {
+      dispose = applyClient(ctx)
+      const paneEntry = slots.find((s) => s.spec.name === RIGHTBAR_TAB_SLOT && s.spec.key === GIT_TAB_ID)
+      const pillEntry = slots.find((s) => s.spec.name === COMPOSER_LEFT_SLOT && s.spec.id === COMPOSER_BRANCH_PILL_ID)
+      assert.ok(paneEntry && pillEntry)
+
+      const propsA = {
+        ...paneEntry.spec.inject('sess-a'),
+        useSession: (sel) => sel({ sessionId: 'sess-a', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-a': { id: 'sess-a', cwd: '/repo-a' } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+      const propsB = {
+        ...paneEntry.spec.inject('sess-b'),
+        useSession: (sel) => sel({ sessionId: 'sess-b', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-b': { id: 'sess-b', cwd: '/repo-b' } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+
+      // 1. Mount on /repo-a (slow responses stay pending)
+      paneHarness.render(paneEntry.component, propsA)
+      pillHarness.render(pillEntry.component, propsA)
+      assert.ok(slowRepoADeferreds.length >= 1, 'slow /repo-a requests must be in flight')
+
+      // 2. Switch rapidly to /repo-b (fast responses resolve immediately)
+      paneHarness.render(paneEntry.component, propsB)
+      pillHarness.render(pillEntry.component, propsB)
+      await new Promise((r) => setTimeout(r, 20))
+
+      let paneJson = JSON.stringify(paneHarness.render(paneEntry.component, propsB))
+      let pillJson = JSON.stringify(pillHarness.render(pillEntry.component, propsB))
+      assert.ok(paneJson.includes('feat/fresh-repo-b'))
+      assert.ok(pillJson.includes('feat/fresh-repo-b'))
+
+      // 3. Now resolve the delayed /repo-a responses out of order!
+      while (slowRepoADeferreds.length > 0) {
+        slowRepoADeferreds.shift()()
+      }
+      await new Promise((r) => setTimeout(r, 20))
+
+      // 4. Both GitWorkbenchPane and GitComposerBranchPill MUST ignore stale /repo-a data!
+      paneJson = JSON.stringify(paneHarness.render(paneEntry.component, propsB))
+      pillJson = JSON.stringify(pillHarness.render(pillEntry.component, propsB))
+      assert.ok(paneJson.includes('feat/fresh-repo-b'), 'pane must keep /repo-b branch')
+      assert.equal(paneJson.includes('feat/stale-repo-a'), false, 'stale /repo-a response must NOT overwrite pane')
+      assert.ok(pillJson.includes('feat/fresh-repo-b'), 'composer pill must keep /repo-b branch')
+      assert.equal(pillJson.includes('feat/stale-repo-a'), false, 'stale /repo-a response must NOT overwrite composer pill')
+    } finally {
+      paneHarness.unmount()
+      pillHarness.unmount()
       if (dispose) dispose()
       globalThis.fetch = origFetch
       delete globalThis.__DSH_TEST_REACT__

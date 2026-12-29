@@ -636,4 +636,150 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       delete globalThis.__DSH_TEST_REACT__
     }
   })
+
+  it('clamps Hero 1280x800 workflow quick menu maxHeight inside viewport without bottom overflow', () => {
+    const heroBox = computeWorkflowPopoverBox(
+      { left: 320, top: 449, bottom: 477, width: 88, height: 28 },
+      { width: 1280, height: 800 },
+      { preferBelow: true },
+    )
+    assert.ok(heroBox)
+    assert.equal(heroBox.placement, 'bottom')
+    assert.equal(heroBox.top, 485)
+    assert.equal(heroBox.maxHeight, 303)
+    assert.ok(heroBox.top + heroBox.maxHeight <= 800 - 12, 'Hero bottom popover must stay strictly within 800px viewport')
+
+    const chatBox = computeWorkflowPopoverBox(
+      { left: 320, top: 730, bottom: 758, width: 88, height: 28 },
+      { width: 1280, height: 800 },
+      { preferBelow: false },
+    )
+    assert.ok(chatBox)
+    assert.equal(chatBox.placement, 'top')
+    assert.ok(chatBox.bottom + chatBox.maxHeight <= 800 - 12, 'Top popover must stay strictly within viewport')
+  })
+
+  it('409 SUGGESTION_VERSION_CONFLICT recovery forces a fresh /state fetch and discards stale in-flight responses', async () => {
+    const baseDef = BUILTIN_WORKFLOW_TEMPLATES[0]
+    const staleSug = {
+      ...buildWorkflowSuggestionRecord({
+        sessionId: 'sess-race-1',
+        title: '并发冲突测试建议',
+        rationale: '测试 409 刷新竞态',
+        task: 'stale task',
+        definition: baseDef,
+      }),
+      id: 'wfsug_race_409',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    }
+    const freshSug = {
+      ...staleSug,
+      task: 'fresh updated task',
+      updatedAt: '2026-01-01T00:05:00.000Z',
+    }
+
+    const stateDeferreds = []
+    const patchExpected = []
+    let patchCount = 0
+
+    const hub = createWorkflowClientHub(async (input, init) => {
+      const url = String(input)
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (url.includes('/csrf')) {
+        return new Response(JSON.stringify({ ok: true, csrfToken: 'wf-race-tok' }), { status: 200 })
+      }
+      if (url.includes('/state')) {
+        return new Promise((resolve) => {
+          stateDeferreds.push((sug) =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ok: true,
+                  templates: BUILTIN_WORKFLOW_TEMPLATES,
+                  runs: [],
+                  suggestions: [sug],
+                  settings: { autoSuggestInChat: true },
+                  trayMetrics: { activeWorkflows: 0, pendingApprovals: 0 },
+                }),
+                { status: 200 },
+              ),
+            ),
+          )
+        })
+      }
+      if (method === 'PATCH' && url.includes('/suggestions/wfsug_race_409')) {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        patchExpected.push(body.expectedUpdatedAt)
+        patchCount += 1
+        if (patchCount === 1) {
+          return new Response(
+            JSON.stringify({ ok: false, code: 'SUGGESTION_VERSION_CONFLICT', error: 'conflict' }),
+            { status: 409 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            suggestion: { ...freshSug, updatedAt: '2026-01-01T00:06:00.000Z' },
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+
+    // 1. Mount real WorkflowMainPage with queued suggestion & start a slow background GET /state (gen 1) BEFORE 409
+    const { createWorkflowMainPage } = await import('../src/client/workflow-page.ts')
+    hub.queueSuggestionForCanvas(staleSug)
+    const Page = createWorkflowMainPage({
+      getReact: () => globalThis.__DSH_TEST_REACT__,
+      readLocale: () => 'zh',
+      subscribeLocale: () => () => {},
+      hub,
+      onReturnToSession: () => {},
+    })
+    const harness = createHookHarness()
+    try {
+      const tree1 = harness.render(Page)
+      assert.equal(stateDeferreds.length, 1, 'initial mount leaves a slow background /state request in flight')
+
+      // 2. Click "保存并应用到原卡片" -> server returns 409 -> canvas MUST invoke refreshState(undefined, { forceFresh: true })!
+      const applyBtn1 = findInTree(tree1, (n) => n.props?.['data-action'] === 'apply-to-suggestion')
+      assert.ok(applyBtn1)
+      applyBtn1.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(stateDeferreds.length, 2, '409 recovery MUST bypass stale in-flight /state and fire a fresh request')
+
+      // 3. Resolve fresh gen 2 response FIRST, then resolve older gen 1 slow response AFTERWARDS!
+      stateDeferreds[1](freshSug)
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(hub.getState().suggestions[0].updatedAt, freshSug.updatedAt)
+
+      stateDeferreds[0](staleSug)
+      await new Promise((r) => setTimeout(r, 15))
+
+      // 4. Stale gen 1 response MUST have been discarded; hub & canvas retain freshSug.updatedAt!
+      assert.equal(
+        hub.getState().suggestions[0].updatedAt,
+        freshSug.updatedAt,
+        'stale in-flight /state response MUST NOT overwrite newer forceFresh state',
+      )
+
+      // 5. Re-render canvas and click Apply again -> sends fresh updatedAt and succeeds with 200!
+      const tree2 = harness.render(Page)
+      const applyBtn2 = findInTree(tree2, (n) => n.props?.['data-action'] === 'apply-to-suggestion')
+      assert.ok(applyBtn2)
+      applyBtn2.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      // Complete post-PATCH refreshState triggered inside updateSuggestion
+      while (stateDeferreds.length > 2) {
+        stateDeferreds.pop()({ ...freshSug, updatedAt: '2026-01-01T00:06:00.000Z' })
+      }
+      await new Promise((r) => setTimeout(r, 15))
+      assert.deepEqual(patchExpected, [staleSug.updatedAt, freshSug.updatedAt])
+    } finally {
+      harness.unmount()
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
 })

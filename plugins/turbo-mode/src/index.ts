@@ -195,8 +195,9 @@ function singleHeaderValue(raw: string | string[] | undefined): string | null | 
 
 const VALID_HOST_HEADER_RE = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9.-]+)(?::\d{1,5})?$/
 
-function validateTurboWriteOrigin(
+function validateTurboOriginAndHeaders(
   req: IncomingMessage,
+  requireOrigin: boolean,
   expectedProtocol: 'http:' | 'https:',
 ): { readonly ok: true } | { readonly ok: false; readonly status: 403; readonly error: string } {
   const host = singleHeaderValue(req.headers.host)
@@ -218,17 +219,39 @@ function validateTurboWriteOrigin(
     }
   }
   const origin = singleHeaderValue(req.headers.origin)
-  if (origin === null || origin === undefined) {
-    return { ok: false, status: 403, error: 'origin_required' }
-  }
-  try {
-    const parsed = new URL(origin)
-    if (parsed.protocol !== expectedProtocol || parsed.host.toLowerCase() !== host.toLowerCase()) {
-      return { ok: false, status: 403, error: 'origin_mismatch' }
-    }
-  } catch {
+  if (origin === null) {
     return { ok: false, status: 403, error: 'invalid_origin' }
   }
+  if (origin !== undefined) {
+    try {
+      const parsed = new URL(origin)
+      if (parsed.protocol !== expectedProtocol || parsed.host.toLowerCase() !== host.toLowerCase()) {
+        return { ok: false, status: 403, error: 'origin_mismatch' }
+      }
+    } catch {
+      return { ok: false, status: 403, error: 'invalid_origin' }
+    }
+  } else if (requireOrigin) {
+    return { ok: false, status: 403, error: 'origin_required' }
+  }
+
+  if (origin === undefined) {
+    const referer = singleHeaderValue(req.headers.referer)
+    if (referer === null) {
+      return { ok: false, status: 403, error: 'invalid_referer' }
+    }
+    if (referer !== undefined) {
+      try {
+        const parsed = new URL(referer)
+        if (parsed.protocol !== expectedProtocol || parsed.host.toLowerCase() !== host.toLowerCase()) {
+          return { ok: false, status: 403, error: 'referer_mismatch' }
+        }
+      } catch {
+        return { ok: false, status: 403, error: 'invalid_referer' }
+      }
+    }
+  }
+
   return { ok: true }
 }
 
@@ -326,6 +349,7 @@ export function createTurboStatusHandler(
   helperClient: TurboHelperClient,
   uiStateStore?: TurboUiStateStore,
   csrfStore?: TurboCsrfStore,
+  expectedProtocol: 'http:' | 'https:' = 'http:',
 ): HostHttpHandler {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     try {
@@ -338,6 +362,12 @@ export function createTurboStatusHandler(
       const method = (req.method ?? 'GET').toUpperCase()
       if (method !== 'GET' && method !== 'HEAD') {
         sendJson(res, 405, { ok: false, error: 'Method Not Allowed' }, { allow: 'GET, HEAD' })
+        return
+      }
+
+      const originCheck = validateTurboOriginAndHeaders(req, false, expectedProtocol)
+      if (!originCheck.ok) {
+        sendJson(res, originCheck.status, { ok: false, error: originCheck.error })
         return
       }
 
@@ -414,7 +444,7 @@ export function createTurboOnboardingDismissHandler(
         return
       }
 
-      const originCheck = validateTurboWriteOrigin(req, expectedProtocol)
+      const originCheck = validateTurboOriginAndHeaders(req, true, expectedProtocol)
       if (!originCheck.ok) {
         sendJson(res, originCheck.status, { ok: false, error: originCheck.error })
         return
@@ -628,7 +658,14 @@ export function apply(
       resolveService<ConnectionServiceLike>(wsCtx, 'connection') ?? resolveService<ConnectionServiceLike>(ctx, 'connection')
 
     const expectedProtocol: 'http:' | 'https:' = webServer.protocol === 'https:' ? 'https:' : 'http:'
-    const statusHandler = createTurboStatusHandler(getConn, readConfig, helperClient, uiStateStore, csrfStore)
+    const statusHandler = createTurboStatusHandler(
+      getConn,
+      readConfig,
+      helperClient,
+      uiStateStore,
+      csrfStore,
+      expectedProtocol,
+    )
     const dismissHandler = createTurboOnboardingDismissHandler(getConn, uiStateStore, csrfStore, expectedProtocol)
     const registerRoutes = (): (() => void) => {
       const offStatus = webServer.register({

@@ -245,7 +245,9 @@ export function createTurboModeSyncHub(
   let stateGen = 0
   let toggleInFlight = false
   let csrfToken = ''
-  let onboardingState: TurboOnboardingState = readGuideDismissed() ? 'dismissed' : 'loading'
+  let statusInFlight: Promise<string> | null = null
+  let onboardingDismissedPersisted = readGuideDismissed()
+  let onboardingState: TurboOnboardingState = onboardingDismissedPersisted ? 'dismissed' : 'loading'
   let formSnap: ConfigFormSnapshotLike<TurboModeSettingsValues> = form.getSnapshot()
   let helperState: TurboHelperState = {
     loading: false,
@@ -339,101 +341,172 @@ export function createTurboModeSyncHub(
     }
   }
 
-  const refreshStatus = async (): Promise<void> => {
-    if (disposed) return
+  const fetchStatusInternal = (forceFresh = false): Promise<string> => {
+    if (disposed) return Promise.resolve('')
+    if (!forceFresh && statusInFlight) {
+      return statusInFlight
+    }
     const reqGen = ++fetchGen
     if (typeof globalThis.fetch !== 'function') {
       helperState = { loading: false, checked: true, data: null, error: null }
       if (onboardingState === 'loading') onboardingState = 'dismissed'
       stateGen += 1
       notifyLocal()
-      return
+      return Promise.resolve('')
     }
     helperState = { ...helperState, loading: true, error: null }
     stateGen += 1
     notifyLocal()
 
-    try {
-      const resp = await invokeBrowserFetch(API_STATUS_URL, { credentials: 'same-origin', cache: 'no-store' })
-      if (disposed || reqGen !== fetchGen) return
-      const hdrCsrf =
-        resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER) ??
-        resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER.toLowerCase())
-      if (typeof hdrCsrf === 'string' && hdrCsrf.length > 0) {
-        csrfToken = hdrCsrf
-      }
-      if (!resp.ok) {
+    let task!: Promise<string>
+    task = (async () => {
+      try {
+        const resp = await invokeBrowserFetch(API_STATUS_URL, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          headers: {
+            [TURBO_CLIENT_CUSTOM_HEADER]: '1',
+          },
+        })
+        if (disposed) return ''
+        const hdrCsrf =
+          resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER) ??
+          resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER.toLowerCase())
+        if (reqGen === fetchGen && typeof hdrCsrf === 'string' && hdrCsrf.length > 0) {
+          csrfToken = hdrCsrf
+        }
+        if (reqGen !== fetchGen) {
+          return statusInFlight && statusInFlight !== task ? await statusInFlight : csrfToken
+        }
+        if (!resp.ok) {
+          helperState = {
+            loading: false,
+            checked: true,
+            data: { ...(helperState.data ?? {}), online: false },
+            error: `HTTP ${resp.status}`,
+          }
+          if (onboardingState === 'loading') onboardingState = 'dismissed'
+          stateGen += 1
+          notifyLocal()
+          dispatchStateEvent()
+          return csrfToken
+        }
+        const body = (await resp.json()) as HelperStatusResponse
+        if (disposed) return ''
+        if (reqGen !== fetchGen) {
+          return statusInFlight && statusInFlight !== task ? await statusInFlight : csrfToken
+        }
+        if (typeof body.csrfToken === 'string' && body.csrfToken.length > 0) {
+          csrfToken = body.csrfToken
+        }
+        if (onboardingDismissedPersisted || body.onboardingDismissed === true || readGuideDismissed()) {
+          onboardingState = 'dismissed'
+          if (body.onboardingDismissed === true) {
+            onboardingDismissedPersisted = true
+          }
+        } else if (onboardingState !== 'dismissed') {
+          onboardingState = body.onboardingDismissed === false ? 'show' : 'dismissed'
+        }
+        helperState = {
+          loading: false,
+          checked: true,
+          data: body.helper ?? null,
+          error: null,
+        }
+        stateGen += 1
+        notifyLocal()
+        dispatchStateEvent()
+        return csrfToken
+      } catch (err) {
+        if (disposed) return ''
+        if (reqGen !== fetchGen) {
+          return statusInFlight && statusInFlight !== task ? await statusInFlight : csrfToken
+        }
         helperState = {
           loading: false,
           checked: true,
           data: { ...(helperState.data ?? {}), online: false },
-          error: `HTTP ${resp.status}`,
+          error: err instanceof Error ? err.message : String(err),
         }
         if (onboardingState === 'loading') onboardingState = 'dismissed'
         stateGen += 1
         notifyLocal()
         dispatchStateEvent()
-        return
-      }
-      const body = (await resp.json()) as HelperStatusResponse
-      if (disposed || reqGen !== fetchGen) return
-      if (typeof body.csrfToken === 'string' && body.csrfToken.length > 0) {
-        csrfToken = body.csrfToken
-      }
-      if (onboardingState !== 'dismissed') {
-        if (body.onboardingDismissed === true || readGuideDismissed()) {
-          onboardingState = 'dismissed'
-        } else if (body.onboardingDismissed === false) {
-          onboardingState = 'show'
-        } else {
-          onboardingState = 'dismissed'
+        return csrfToken
+      } finally {
+        if (statusInFlight === task) {
+          statusInFlight = null
         }
       }
-      helperState = {
-        loading: false,
-        checked: true,
-        data: body.helper ?? null,
-        error: null,
-      }
-      stateGen += 1
-      notifyLocal()
-      dispatchStateEvent()
-    } catch (err) {
-      if (disposed || reqGen !== fetchGen) return
-      helperState = {
-        loading: false,
-        checked: true,
-        data: { ...(helperState.data ?? {}), online: false },
-        error: err instanceof Error ? err.message : String(err),
-      }
-      if (onboardingState === 'loading') onboardingState = 'dismissed'
-      stateGen += 1
-      notifyLocal()
-      dispatchStateEvent()
-    }
+    })()
+
+    statusInFlight = task
+    return task
   }
 
+  const refreshStatus = async (): Promise<void> => {
+    await fetchStatusInternal(true)
+  }
+
+  const ensureCsrfToken = async (forceRefresh: boolean): Promise<string> => {
+    if (!forceRefresh && csrfToken) {
+      return csrfToken
+    }
+    if (forceRefresh) {
+      csrfToken = ''
+      return fetchStatusInternal(true)
+    }
+    const token = await fetchStatusInternal(false)
+    if (token) return token
+    if (csrfToken) return csrfToken
+    return fetchStatusInternal(true)
+  }
+
+  const postOnboardingDismiss = (token: string): Promise<Response> =>
+    invokeBrowserFetch(API_ONBOARDING_DISMISS_URL, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        [TURBO_CLIENT_CUSTOM_HEADER]: '1',
+        ...(token ? { [TURBO_CLIENT_CSRF_HEADER]: token } : {}),
+      },
+    })
+
   const dismissOnboarding = async (): Promise<void> => {
-    onboardingState = 'dismissed'
-    markGuideDismissed()
-    stateGen += 1
-    notifyLocal()
-    if (disposed || typeof globalThis.fetch !== 'function') return
+    if (onboardingState !== 'dismissed') {
+      onboardingState = 'dismissed'
+      stateGen += 1
+      notifyLocal()
+    }
+    if (disposed) return
+    if (typeof globalThis.fetch !== 'function') {
+      onboardingDismissedPersisted = true
+      markGuideDismissed()
+      return
+    }
     try {
-      if (!csrfToken) {
-        await refreshStatus()
-      }
+      let token = await ensureCsrfToken(false)
+      if (disposed || !token) return
+      let resp = await postOnboardingDismiss(token)
       if (disposed) return
-      await invokeBrowserFetch(API_ONBOARDING_DISMISS_URL, {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: {
-          [TURBO_CLIENT_CUSTOM_HEADER]: '1',
-          ...(csrfToken ? { [TURBO_CLIENT_CSRF_HEADER]: csrfToken } : {}),
-        },
-      })
+      if (resp.status === 403) {
+        token = await ensureCsrfToken(true)
+        if (disposed || !token) return
+        resp = await postOnboardingDismiss(token)
+        if (disposed) return
+      }
+      const nextCsrf =
+        resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER) ??
+        resp.headers?.get?.(TURBO_CLIENT_CSRF_HEADER.toLowerCase())
+      if (typeof nextCsrf === 'string' && nextCsrf.length > 0) {
+        csrfToken = nextCsrf
+      }
+      if (resp.ok) {
+        onboardingDismissedPersisted = true
+        markGuideDismissed()
+      }
     } catch {
-      // Non-fatal: local state & localStorage already dismissed
+      // Non-fatal: do not persist localStorage flag until backend confirms persistence
     }
   }
 

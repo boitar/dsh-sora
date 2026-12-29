@@ -137,11 +137,14 @@ body[data-ds-dark-theme] .dsh-wf-entry-popover {
   padding: 10px 12px;
   border-bottom: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   font-weight: 600;
+  flex-shrink: 0;
 }
 body[data-ds-dark-theme] .dsh-wf-pop-head {
   border-bottom-color: var(--dsh-line, var(--dsw-alias-border-l1, #363840));
 }
 .dsh-wf-pop-body {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 8px 10px;
   display: flex;
@@ -209,6 +212,7 @@ body[data-ds-dark-theme] .dsh-wf-pop-row {
   border-top: 1px solid var(--dsh-line, var(--dsw-alias-border-l1, #e6e4df));
   background: var(--dsh-sunken, var(--dsw-alias-bg-layer-1, #f7f6f3));
   flex-wrap: wrap;
+  flex-shrink: 0;
 }
 body[data-ds-dark-theme] .dsh-wf-pop-foot {
   border-top-color: var(--dsh-line, var(--dsw-alias-border-l1, #363840));
