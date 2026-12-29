@@ -442,6 +442,8 @@ export function validateWorkflowDefinition(raw: unknown): WorkflowValidationResu
       }
 
       const role = typeof n.role === 'string' && n.role.trim() ? n.role.trim().slice(0, 64) : undefined
+      const provider =
+        typeof n.provider === 'string' && n.provider.trim() ? n.provider.trim().slice(0, 128) : undefined
       const model = typeof n.model === 'string' && n.model.trim() ? n.model.trim().slice(0, 128) : undefined
 
       if (nodeId && label && kindValid && ALLOWED_NODE_MODES.has(rawMode as WorkflowNodeMode)) {
@@ -450,6 +452,7 @@ export function validateWorkflowDefinition(raw: unknown): WorkflowValidationResu
           label,
           kind: rawKind as WorkflowNodeKind,
           ...(role ? { role } : {}),
+          ...(provider ? { provider } : {}),
           ...(model ? { model } : {}),
           mode: rawMode as WorkflowNodeMode,
           ...(worktree ? { worktree: true } : {}),

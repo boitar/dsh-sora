@@ -2,17 +2,18 @@
  * Top-level `main` page ("工作流") for `@dsh-sora/dsh-workflow`.
  *
  * Includes:
- * - Header: template switcher, inline rename, Author/Runtime mode switch,
- *   VDI concurrency slider (1..4), YAML/JSON modal (view + copy + import),
- *   Save Template & Start Run buttons.
- * - Canvas toolbar: + Agent Step, + Approval Gate, + Parallel Branch,
- *   Auto Layout, Undo/Redo, New Blank, Save Copy.
- * - Minimalist AI Author bar (Author mode only, clean ink/paper chrome, zero
- *   purple gradients): NL prompt + Patch Graph / Generate New + quick chips +
- *   change receipt strip (View YAML + Undo This Edit).
- * - Interactive dot-grid SVG canvas + right-side Node/Edge Inspector (with
- *   one-click upstream variable insert chips) & Runtime Control Panel (with
- *   checkpoint resume, send-back simulation, and Git Workbench worktree focus).
+ * - Suggestion-card editing context banner ("正在编辑会话建议卡片") with one-click
+ *   "保存并应用到原卡片（返回会话）" (`PATCH /suggestions/:id` + navigate back).
+ * - Left Template Library sidebar clearly partitioned into
+ *   「我的模板（已保存）」(with count, active highlight, Use in Session, Delete)
+ *   and 「内置模板」 (4 curated templates with Use in Session).
+ * - Header: inline rename, Author/Runtime mode switch, VDI concurrency slider (1..4),
+ *   YAML/JSON modal (view + copy + import), Save Template (with clear placement &
+ *   usage guidance toast) & Use in Session launch button.
+ * - One-click "在会话中使用 / 立即运行" launch modal (workspace selector, task
+ *   description, choose "Send confirmation card" vs "Start run immediately").
+ * - Minimalist AI Author bar (Author mode only, zero purple gradients) +
+ *   interactive dot-grid SVG canvas + right-side Node/Edge Inspector & Runtime Panel.
  *
  * Strictly zero `node:*` imports, zero bare JSX text literals.
  *
@@ -28,6 +29,7 @@ import {
   WORKFLOW_DSL_FORMAT,
   type WorkflowDefinition,
   type WorkflowEdge,
+  type WorkflowModelSelection,
   type WorkflowNode,
   type WorkflowNodeKind,
   type WorkflowNodeMode,
@@ -38,6 +40,8 @@ import { serializeWorkflowToYaml } from '../yaml.ts'
 import {
   focusGitWorkbenchWorktree,
   type WorkflowClientHub,
+  type WorkflowSuggestionEditContext,
+  type WorkspaceOptionItem,
 } from './api.ts'
 import { t, type SupportedLocale } from './locales.ts'
 import {
@@ -51,6 +55,9 @@ export interface WorkflowPageDeps {
   readonly readLocale: () => SupportedLocale
   readonly subscribeLocale: (listener: () => void) => () => void
   readonly hub: WorkflowClientHub
+  readonly readWorkspaceOptions?: () => readonly WorkspaceOptionItem[]
+  readonly readSessionModelHint?: (sessionId?: string) => Partial<WorkflowModelSelection> | undefined
+  readonly onReturnToSession?: (sessionId?: string, workspaceId?: string) => void | Promise<void>
 }
 
 function nextUniqueNodeId(def: WorkflowDefinition, prefix: string): string {
@@ -71,20 +78,38 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
     const [hubTick, setHubTick] = React.useState<number>(0)
     const [mode, setMode] = React.useState<'edit' | 'run'>('edit')
 
-    const initialTemplate = React.useMemo(
-      () =>
-        deps.hub.consumeDraftForCanvas() ??
+    const initialBootstrap = React.useMemo(() => {
+      const sugCtx = deps.hub.consumeSuggestionForCanvas()
+      if (sugCtx) {
+        return {
+          suggestion: sugCtx,
+          definition: cloneWorkflowDefinition(sugCtx.definition),
+          focusAi: deps.hub.consumeAiGenerateForCanvas(),
+        }
+      }
+      const queued = deps.hub.consumeDraftForCanvas()
+      const fallback =
+        queued ??
         deps.hub.getState().templates[0] ??
-        cloneWorkflowDefinition(BUILTIN_WORKFLOW_TEMPLATES[0]!),
-      [],
-    )
+        cloneWorkflowDefinition(BUILTIN_WORKFLOW_TEMPLATES[0]!)
+      return {
+        suggestion: null as WorkflowSuggestionEditContext | null,
+        definition: cloneWorkflowDefinition(fallback),
+        focusAi: deps.hub.consumeAiGenerateForCanvas(),
+      }
+    }, [])
 
-    const [draft, setDraft] = React.useState<WorkflowDefinition>(() => cloneWorkflowDefinition(initialTemplate))
+    const [editingSuggestion, setEditingSuggestion] = React.useState<WorkflowSuggestionEditContext | null>(
+      () => initialBootstrap.suggestion,
+    )
+    const [draft, setDraft] = React.useState<WorkflowDefinition>(() => initialBootstrap.definition)
     const [history, setHistory] = React.useState<readonly WorkflowDefinition[]>([])
     const [future, setFuture] = React.useState<readonly WorkflowDefinition[]>([])
     const [coordOverrides, setCoordOverrides] = React.useState<Record<string, NodeCoordOverride>>({})
 
-    const [selectedNodeId, setSelectedNodeId] = React.useState<string | null>(initialTemplate.nodes[0]?.id ?? null)
+    const [selectedNodeId, setSelectedNodeId] = React.useState<string | null>(
+      initialBootstrap.definition.nodes[0]?.id ?? null,
+    )
     const [selectedEdgeKey, setSelectedEdgeKey] = React.useState<string | null>(null)
 
     const [aiInput, setAiInput] = React.useState<string>('')
@@ -95,28 +120,59 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
       readonly attempts: number
       readonly previousDraft: WorkflowDefinition
     } | null>(null)
+    const aiInputRef = React.useRef<HTMLInputElement | null>(null)
 
     const [yamlModalOpen, setYamlModalOpen] = React.useState<boolean>(false)
     const [yamlTab, setYamlTab] = React.useState<'yaml' | 'json'>('yaml')
     const [yamlEditorText, setYamlEditorText] = React.useState<string>('')
     const [copiedYaml, setCopiedYaml] = React.useState<boolean>(false)
 
-    const [taskInput, setTaskInput] = React.useState<string>('')
-    const [startingRun, setStartingRun] = React.useState<boolean>(false)
+    const [launchModalDef, setLaunchModalDef] = React.useState<WorkflowDefinition | null>(null)
+    const [launchWorkspacePath, setLaunchWorkspacePath] = React.useState<string>('')
+    const [launchTask, setLaunchTask] = React.useState<string>('')
+    const [launchMode, setLaunchMode] = React.useState<'suggest' | 'start'>('suggest')
+    const [launching, setLaunching] = React.useState<boolean>(false)
+
+    const [taskInput, setTaskInput] = React.useState<string>(() => initialBootstrap.suggestion?.task ?? '')
+    const [applyingSuggestion, setApplyingSuggestion] = React.useState<boolean>(false)
     const [selectedRunId, setSelectedRunId] = React.useState<string | null>(null)
     const [errorMsg, setErrorMsg] = React.useState<string | null>(null)
     const [toastMsg, setToastMsg] = React.useState<string | null>(null)
 
     React.useEffect(() => deps.subscribeLocale(() => setLocale(deps.readLocale())), [])
     React.useEffect(() => {
+      if (initialBootstrap.focusAi) {
+        try { aiInputRef.current?.focus?.() } catch { /* ignore */ }
+      }
+    }, [])
+
+    React.useEffect(() => {
       const unsub = deps.hub.subscribe(() => {
-        const queued = deps.hub.consumeDraftForCanvas()
-        if (queued) {
-          setDraft(cloneWorkflowDefinition(queued))
+        const sugCtx = deps.hub.consumeSuggestionForCanvas()
+        if (sugCtx) {
+          setEditingSuggestion(sugCtx)
+          setDraft(cloneWorkflowDefinition(sugCtx.definition))
+          setTaskInput(sugCtx.task)
           setCoordOverrides({})
           setMode('edit')
-          setSelectedNodeId(queued.nodes[0]?.id ?? null)
+          setSelectedNodeId(sugCtx.definition.nodes[0]?.id ?? null)
           setSelectedEdgeKey(null)
+          setErrorMsg(null)
+          setToastMsg(null)
+        } else {
+          const queued = deps.hub.consumeDraftForCanvas()
+          if (queued) {
+            setEditingSuggestion(null)
+            setDraft(cloneWorkflowDefinition(queued))
+            setCoordOverrides({})
+            setMode('edit')
+            setSelectedNodeId(queued.nodes[0]?.id ?? null)
+            setSelectedEdgeKey(null)
+          }
+        }
+        if (deps.hub.consumeAiGenerateForCanvas()) {
+          setMode('edit')
+          try { aiInputRef.current?.focus?.() } catch { /* ignore */ }
         }
         setHubTick((v) => v + 1)
       })
@@ -124,15 +180,30 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
       return unsub
     }, [])
 
-    // Poll while viewing runtime mode with active runs
     const state = deps.hub.getState()
     const templates = state.templates.length > 0 ? state.templates : BUILTIN_WORKFLOW_TEMPLATES
+    const myTemplates = templates.filter((tpl) => !tpl.builtin)
+    const builtinTemplates = templates.filter((tpl) => Boolean(tpl.builtin))
     const runs = state.runs
     const activeRun =
       runs.find((r) => r.id === selectedRunId) ??
       runs.find((r) => r.status === 'running' || r.status === 'waiting_approval' || r.status === 'paused_interrupted') ??
       runs[0] ??
       null
+
+    const workspaceOptions: readonly WorkspaceOptionItem[] = React.useMemo(() => {
+      const collected = deps.readWorkspaceOptions ? [...deps.readWorkspaceOptions()] : []
+      const activeCwd = deps.hub.getActiveCwd()
+      const activeSid = deps.hub.getActiveSessionId()
+      if (activeCwd && !collected.some((w) => w.path === activeCwd)) {
+        collected.unshift({
+          title: activeCwd.split(/[/\\]/).filter(Boolean).pop() || activeCwd,
+          path: activeCwd,
+          sessionId: activeSid,
+        })
+      }
+      return collected
+    }, [hubTick])
 
     React.useEffect(() => {
       if (mode !== 'run') return
@@ -170,6 +241,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
     const handleSwitchTemplate = (templateId: string): void => {
       const found = templates.find((item) => item.id === templateId)
       if (!found) return
+      setEditingSuggestion(null)
       commitDraft(found)
       setCoordOverrides({})
       setSelectedNodeId(found.nodes[0]?.id ?? null)
@@ -212,7 +284,10 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
     const handleAddParallelBranch = (): void => {
       const forkSource = selectedNodeId ?? draft.nodes[0]?.id
       const branchA = nextUniqueNodeId(draft, 'branch_a')
-      const branchB = nextUniqueNodeId({ ...draft, nodes: [...draft.nodes, { id: branchA, label: 'A', kind: 'agent', mode: 'read-only' }] }, 'branch_b')
+      const branchB = nextUniqueNodeId(
+        { ...draft, nodes: [...draft.nodes, { id: branchA, label: 'A', kind: 'agent', mode: 'read-only' }] },
+        'branch_b',
+      )
       const joinId = nextUniqueNodeId(
         {
           ...draft,
@@ -237,7 +312,12 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         },
       ]
       const addedEdges: WorkflowEdge[] = [
-        ...(forkSource ? [{ from: forkSource, to: branchA, kind: 'forward' as const }, { from: forkSource, to: branchB, kind: 'forward' as const }] : []),
+        ...(forkSource
+          ? [
+              { from: forkSource, to: branchA, kind: 'forward' as const },
+              { from: forkSource, to: branchB, kind: 'forward' as const },
+            ]
+          : []),
         { from: branchA, to: joinId, kind: 'forward' },
         { from: branchB, to: joinId, kind: 'forward' },
       ]
@@ -257,6 +337,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         id: `wf-custom-${Date.now().toString(36)}`,
         builtin: false,
       }
+      setEditingSuggestion(null)
       commitDraft(fresh)
       setCoordOverrides({})
       setSelectedNodeId(fresh.nodes[0]?.id ?? null)
@@ -272,7 +353,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
       try {
         const saved = await deps.hub.saveTemplate(copyDef)
         setDraft(cloneWorkflowDefinition(saved.template))
-        setToastMsg(t(locale, 'header.savedToast'))
+        setToastMsg(t(locale, 'sidebar.savedGuidanceToast'))
       } catch (err) {
         setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
       }
@@ -285,14 +366,129 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         return
       }
       try {
-        const target: WorkflowDefinition = draft.builtin
-          ? { ...draft, id: `wf-${Date.now().toString(36)}`, builtin: false }
-          : draft
+        const target: WorkflowDefinition =
+          draft.builtin || editingSuggestion
+            ? { ...draft, id: `wf-${Date.now().toString(36)}`, builtin: false }
+            : draft
         const res = await deps.hub.saveTemplate(target)
         setDraft(cloneWorkflowDefinition(res.template))
-        setToastMsg(t(locale, 'header.savedToast'))
+        setToastMsg(t(locale, 'sidebar.savedGuidanceToast'))
       } catch (err) {
         setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
+      }
+    }
+
+    const handleDeleteTemplate = async (tplId: string): Promise<void> => {
+      try {
+        await deps.hub.deleteTemplate(tplId)
+        if (draft.id === tplId) {
+          const fallback = BUILTIN_WORKFLOW_TEMPLATES[0]!
+          setDraft(cloneWorkflowDefinition(fallback))
+        }
+      } catch (err) {
+        setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
+      }
+    }
+
+    const handleApplyToSuggestion = async (): Promise<void> => {
+      if (!editingSuggestion || applyingSuggestion) return
+      const check = validateWorkflowDefinition(draft)
+      if (!check.ok) {
+        setErrorMsg(check.issues.map((i) => `[${i.code}] ${i.message}`).join(' ; '))
+        return
+      }
+      setApplyingSuggestion(true)
+      setErrorMsg(null)
+      try {
+        await deps.hub.updateSuggestion(editingSuggestion.suggestionId, {
+          definition: draft,
+          title: draft.name || editingSuggestion.title,
+          rationale: editingSuggestion.rationale,
+          task: taskInput.trim() || editingSuggestion.task,
+        })
+        const returnSid = editingSuggestion.sessionId
+        setEditingSuggestion(null)
+        setToastMsg(t(locale, 'canvas.suggestionUpdatedToast'))
+        await deps.onReturnToSession?.(returnSid)
+      } catch (err) {
+        setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setApplyingSuggestion(false)
+      }
+    }
+
+    const openLaunchModal = (targetDef: WorkflowDefinition): void => {
+      const check = validateWorkflowDefinition(targetDef)
+      if (!check.ok) {
+        setErrorMsg(check.issues.map((i) => `[${i.code}] ${i.message}`).join(' ; '))
+        return
+      }
+      setErrorMsg(null)
+      setLaunchModalDef(cloneWorkflowDefinition(targetDef))
+      const defaultPath = deps.hub.getActiveCwd() || workspaceOptions[0]?.path || ''
+      setLaunchWorkspacePath(defaultPath)
+      setLaunchTask(taskInput.trim() || targetDef.description || targetDef.name)
+      setLaunchMode('suggest')
+    }
+
+    const handleConfirmLaunch = async (): Promise<void> => {
+      if (!launchModalDef || launching) return
+      const selectedWs = workspaceOptions.find((w) => w.path === launchWorkspacePath)
+      const targetCwd = launchWorkspacePath.trim() || deps.hub.getActiveCwd()
+      const targetSessionId =
+        selectedWs?.sessionId || deps.hub.getActiveSessionId() || 'default'
+      const finalTask = launchTask.trim() || launchModalDef.name
+
+      if (launchMode === 'start' && !targetCwd) {
+        setErrorMsg(t(locale, 'run.cwdMissing'))
+        return
+      }
+
+      setLaunching(true)
+      setErrorMsg(null)
+      try {
+        if (launchMode === 'suggest') {
+          await deps.hub.createSuggestion({
+            sessionId: targetSessionId,
+            workflowId: launchModalDef.id,
+            workflow: launchModalDef,
+            title: launchModalDef.name,
+            rationale: launchModalDef.description || launchModalDef.name,
+            task: finalTask,
+          })
+          setLaunchModalDef(null)
+          setToastMsg(t(locale, 'launch.sentSuggestionToast'))
+          await deps.onReturnToSession?.(
+            targetSessionId !== 'default' ? targetSessionId : undefined,
+            selectedWs?.workspaceId,
+          )
+        } else {
+          const modelHint = deps.readSessionModelHint?.(
+            targetSessionId !== 'default' ? targetSessionId : undefined,
+          )
+          const run = await deps.hub.startRun({
+            workflowId: launchModalDef.id,
+            definition: launchModalDef,
+            task: finalTask,
+            cwd: targetCwd,
+            sessionId: targetSessionId !== 'default' ? targetSessionId : undefined,
+            ...(modelHint ? { modelHint } : {}),
+          })
+          setSelectedRunId(run.id)
+          setLaunchModalDef(null)
+          if (deps.onReturnToSession && (targetSessionId !== 'default' || selectedWs?.workspaceId)) {
+            await deps.onReturnToSession(
+              targetSessionId !== 'default' ? targetSessionId : undefined,
+              selectedWs?.workspaceId,
+            )
+          } else {
+            setMode('run')
+          }
+        }
+      } catch (err) {
+        setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
+      } finally {
+        setLaunching(false)
       }
     }
 
@@ -349,41 +545,11 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
       }
     }
 
-    const handleStartRun = async (): Promise<void> => {
-      const cwd = deps.hub.getActiveCwd()
-      if (!cwd) {
-        setErrorMsg(t(locale, 'run.cwdMissing'))
-        return
-      }
-      const check = validateWorkflowDefinition(draft)
-      if (!check.ok) {
-        setErrorMsg(check.issues.map((i) => `[${i.code}] ${i.message}`).join(' ; '))
-        return
-      }
-      setStartingRun(true)
-      setErrorMsg(null)
-      try {
-        const run = await deps.hub.startRun({
-          definition: draft,
-          task: taskInput.trim() || draft.name,
-          cwd,
-          sessionId: deps.hub.getActiveSessionId(),
-        })
-        setSelectedRunId(run.id)
-        setMode('run')
-      } catch (err) {
-        setErrorMsg(t(locale, 'error.prefix', { msg: err instanceof Error ? err.message : String(err) }))
-      } finally {
-        setStartingRun(false)
-      }
-    }
-
     const updateSelectedNode = (patch: Partial<WorkflowNode>): void => {
       if (!selectedNodeId) return
       const nextNodes = draft.nodes.map((n) => {
         if (n.id !== selectedNodeId) return n
         const merged: WorkflowNode = { ...n, ...patch }
-        // Enforce privilege non-escalation right in the editor too
         if (merged.kind === 'gate' || merged.mode === 'read-only' || merged.mode === 'gate') {
           return {
             ...merged,
@@ -434,7 +600,6 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
     const selectedNode = draft.nodes.find((n) => n.id === selectedNodeId) ?? null
     const selectedEdge = draft.edges.find((e) => edgeStableKey(e) === selectedEdgeKey) ?? null
 
-    // Upstream variable chips for selected node prompt editing
     const variableChips = React.useMemo(() => {
       const chips = ['{{task}}', '{{git.diff}}', '{{feedback}}']
       if (selectedNode) {
@@ -449,9 +614,110 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
 
     const displayDef = mode === 'run' && activeRun ? activeRun.definition : draft
 
+    const renderTemplateLibItem = (tpl: WorkflowDefinition, removable: boolean): unknown => {
+      const isSelected = !editingSuggestion && draft.id === tpl.id
+      return h(
+        'div',
+        {
+          key: tpl.id,
+          className: `dsh-wf-lib-item ${isSelected ? 'dsh-wf-lib-item--active' : ''}`,
+          'data-library-template': tpl.id,
+          'data-selected': isSelected ? 'true' : 'false',
+          onClick: () => handleSwitchTemplate(tpl.id),
+        },
+        h('div', { className: 'dsh-wf-lib-item-name', title: tpl.name }, tpl.name),
+        h(
+          'div',
+          { className: 'dsh-wf-lib-item-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsh-wf-mini-btn dsh-wf-mini-btn--primary',
+              'data-template-action': 'launch',
+              onClick: (ev: { stopPropagation(): void }) => {
+                ev.stopPropagation()
+                openLaunchModal(tpl)
+              },
+            },
+            t(locale, 'sidebar.useInSession'),
+          ),
+          removable
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-wf-mini-btn',
+                  'data-template-action': 'delete',
+                  onClick: (ev: { stopPropagation(): void }) => {
+                    ev.stopPropagation()
+                    void handleDeleteTemplate(tpl.id)
+                  },
+                },
+                t(locale, 'sidebar.deleteTemplate'),
+              )
+            : null,
+        ),
+      )
+    }
+
     return h(
       'div',
       { className: 'dsh-wf-page', 'data-dsh-sora-workflow-page': '1' },
+      // ── 0. Session Suggestion Editing Context Banner ────────────────────────
+      editingSuggestion
+        ? h(
+            'div',
+            {
+              className: 'dsh-wf-suggest-banner',
+              'data-workflow-editing-suggestion': editingSuggestion.suggestionId,
+            },
+            h(
+              'div',
+              { className: 'dsh-wf-suggest-banner-text' },
+              h('strong', null, t(locale, 'canvas.editingSuggestionBanner', { title: editingSuggestion.title })),
+              h('span', { style: { fontSize: '11px', opacity: 0.85 } }, t(locale, 'canvas.editingSuggestionSub')),
+            ),
+            h(
+              'div',
+              { className: 'dsh-wf-suggest-banner-actions' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-wf-btn dsh-wf-btn--primary',
+                  disabled: applyingSuggestion,
+                  'data-action': 'apply-to-suggestion',
+                  onClick: () => void handleApplyToSuggestion(),
+                },
+                applyingSuggestion
+                  ? t(locale, 'canvas.savingSuggestionBtn')
+                  : t(locale, 'canvas.applyToSuggestionBtn'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-wf-btn',
+                  'data-action': 'save-suggestion-as-template',
+                  onClick: () => void handleSaveTemplate(),
+                },
+                t(locale, 'canvas.saveAsMyTemplateBtn'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsh-wf-btn',
+                  'data-action': 'exit-suggestion-edit',
+                  onClick: () => setEditingSuggestion(null),
+                },
+                t(locale, 'canvas.exitSuggestionEditBtn'),
+              ),
+            ),
+          )
+        : null,
+
       // ── 1. Top Header ───────────────────────────────────────────────────────
       h(
         'div',
@@ -459,16 +725,6 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         h(
           'div',
           { className: 'dsh-wf-header-left' },
-          h(
-            'select',
-            {
-              className: 'dsh-wf-select',
-              'aria-label': t(locale, 'header.templateSelect'),
-              value: templates.some((item) => item.id === draft.id) ? draft.id : '',
-              onChange: (ev: { target: { value: string } }) => handleSwitchTemplate(ev.target.value),
-            },
-            ...templates.map((tpl) => h('option', { key: tpl.id, value: tpl.id }, tpl.name)),
-          ),
           h('input', {
             className: 'dsh-wf-input dsh-wf-name-input',
             value: draft.name,
@@ -525,7 +781,12 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
           ),
           h(
             'button',
-            { type: 'button', className: 'dsh-wf-btn', onClick: () => void handleSaveTemplate() },
+            {
+              type: 'button',
+              className: 'dsh-wf-btn',
+              'data-action': 'save-template',
+              onClick: () => void handleSaveTemplate(),
+            },
             t(locale, 'header.saveBtn'),
           ),
           h(
@@ -533,10 +794,10 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
             {
               type: 'button',
               className: 'dsh-wf-btn dsh-wf-btn--primary',
-              disabled: startingRun,
-              onClick: () => void handleStartRun(),
+              'data-action': 'open-launch-modal',
+              onClick: () => openLaunchModal(draft),
             },
-            startingRun ? t(locale, 'header.runningBtn') : t(locale, 'header.runBtn'),
+            t(locale, 'header.runBtn'),
           ),
         ),
       ),
@@ -567,6 +828,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
               { className: 'dsh-wf-ai-row' },
               h('span', { className: 'dsh-wf-ai-badge' }, t(locale, 'ai.badge')),
               h('input', {
+                ref: aiInputRef,
                 className: 'dsh-wf-input dsh-wf-ai-input',
                 value: aiInput,
                 placeholder: t(locale, 'ai.placeholder'),
@@ -655,12 +917,41 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         : null,
 
       errorMsg ? h('div', { className: 'dsh-wf-error-banner', role: 'alert' }, errorMsg) : null,
-      toastMsg ? h('div', { className: 'dsh-wf-toast' }, toastMsg) : null,
+      toastMsg ? h('div', { className: 'dsh-wf-toast', 'data-workflow-toast': '1' }, toastMsg) : null,
 
-      // ── 4. Split Canvas + Right Inspector / Runtime Panel ───────────────────
+      // ── 4. 3-Pane Split: Template Library + Canvas + Inspector / Runtime ───
       h(
         'div',
         { className: 'dsh-wf-body' },
+        // Left Template Library Sidebar
+        h(
+          'aside',
+          { className: 'dsh-wf-lib-pane', 'data-workflow-template-library': '1' },
+          h(
+            'div',
+            { className: 'dsh-wf-lib-section', 'data-template-group': 'mine' },
+            h('div', { className: 'dsh-wf-lib-title' }, t(locale, 'sidebar.myTemplates', { count: myTemplates.length })),
+            myTemplates.length === 0
+              ? h('div', { className: 'dsh-wf-muted' }, t(locale, 'sidebar.myTemplatesEmpty'))
+              : h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                  ...myTemplates.map((tpl) => renderTemplateLibItem(tpl, true)),
+                ),
+          ),
+          h(
+            'div',
+            { className: 'dsh-wf-lib-section', 'data-template-group': 'builtin' },
+            h('div', { className: 'dsh-wf-lib-title' }, t(locale, 'sidebar.builtinTemplates', { count: builtinTemplates.length })),
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+              ...builtinTemplates.map((tpl) => renderTemplateLibItem(tpl, false)),
+            ),
+          ),
+        ),
+
+        // Center Canvas Pane
         h(
           'div',
           { className: 'dsh-wf-canvas-pane' },
@@ -960,6 +1251,9 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
                           max: activeRun.definition.limits.maxRounds,
                         })}`,
                       ),
+                      activeRun.status === 'failed' && activeRun.error
+                        ? h('div', { className: 'dsh-wf-error-banner', style: { margin: 0 }, role: 'alert' }, activeRun.error)
+                        : null,
                       h(
                         'div',
                         { className: 'dsh-wf-chat-actions' },
@@ -971,7 +1265,7 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
                                 className: 'dsh-wf-btn dsh-wf-btn--primary',
                                 onClick: () => void deps.hub.resumeRun(activeRun.id),
                               },
-                              t(locale, 'run.resumeBtn'),
+                              t(locale, activeRun.status === 'failed' ? 'run.retryBtn' : 'run.resumeBtn'),
                             )
                           : null,
                         activeRun.status === 'running' ||
@@ -988,7 +1282,6 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
                             )
                           : null,
                       ),
-                      // Worktree quick focus buttons
                       ...Object.values(activeRun.steps)
                         .filter((st) => Boolean(st.worktreePath))
                         .map((st) =>
@@ -1003,7 +1296,6 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
                             `${t(locale, 'run.openWorktree')} · ${st.branch ?? st.nodeId}`,
                           ),
                         ),
-                      // Execution event trace
                       h('strong', { style: { fontSize: '12px' } }, t(locale, 'run.eventsTitle')),
                       h(
                         'div',
@@ -1022,7 +1314,105 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
         ),
       ),
 
-      // ── 5. YAML / JSON Dual-Format Modal ────────────────────────────────────
+      // ── 5. Lightweight "Use in Session" Launch Modal ────────────────────────
+      launchModalDef
+        ? h(
+            'div',
+            { className: 'dsh-wf-modal-mask', onClick: () => setLaunchModalDef(null) },
+            h(
+              'div',
+              {
+                className: 'dsh-wf-modal dsh-wf-modal--compact',
+                'data-workflow-launch-modal': '1',
+                onClick: (ev: { stopPropagation(): void }) => ev.stopPropagation(),
+              },
+              h('strong', null, t(locale, 'launch.modalTitle', { name: launchModalDef.name })),
+              h(
+                'div',
+                { className: 'dsh-wf-field' },
+                h('label', null, t(locale, 'launch.workspaceLabel')),
+                workspaceOptions.length > 0
+                  ? h(
+                      'select',
+                      {
+                        className: 'dsh-wf-select',
+                        value: launchWorkspacePath,
+                        onChange: (ev: { target: { value: string } }) => setLaunchWorkspacePath(ev.target.value),
+                      },
+                      ...workspaceOptions.map((ws) =>
+                        h('option', { key: ws.path, value: ws.path }, `${ws.title} (${ws.path})`),
+                      ),
+                    )
+                  : h('div', { className: 'dsh-wf-muted' }, t(locale, 'launch.workspaceEmpty')),
+              ),
+              h(
+                'div',
+                { className: 'dsh-wf-field' },
+                h('label', null, t(locale, 'launch.taskLabel')),
+                h('textarea', {
+                  className: 'dsh-wf-textarea',
+                  rows: 3,
+                  value: launchTask,
+                  placeholder: t(locale, 'launch.taskPlaceholder'),
+                  onChange: (ev: { target: { value: string } }) => setLaunchTask(ev.target.value),
+                }),
+              ),
+              h(
+                'div',
+                { className: 'dsh-wf-field' },
+                h('label', null, t(locale, 'launch.modeLabel')),
+                h(
+                  'label',
+                  { className: 'dsh-wf-checkbox-row' },
+                  h('input', {
+                    type: 'radio',
+                    name: 'dsh-wf-launch-mode',
+                    checked: launchMode === 'suggest',
+                    onChange: () => setLaunchMode('suggest'),
+                  }),
+                  h('span', null, t(locale, 'launch.modeSuggest')),
+                ),
+                h(
+                  'label',
+                  { className: 'dsh-wf-checkbox-row' },
+                  h('input', {
+                    type: 'radio',
+                    name: 'dsh-wf-launch-mode',
+                    checked: launchMode === 'start',
+                    onChange: () => setLaunchMode('start'),
+                  }),
+                  h('span', null, t(locale, 'launch.modeStart')),
+                ),
+              ),
+              h(
+                'div',
+                { className: 'dsh-wf-chat-actions' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-wf-btn dsh-wf-btn--primary',
+                    disabled: launching,
+                    'data-launch-action': 'confirm',
+                    onClick: () => void handleConfirmLaunch(),
+                  },
+                  t(locale, launchMode === 'suggest' ? 'launch.submitSuggest' : 'launch.submitStart'),
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsh-wf-btn',
+                    onClick: () => setLaunchModalDef(null),
+                  },
+                  t(locale, 'launch.cancel'),
+                ),
+              ),
+            ),
+          )
+        : null,
+
+      // ── 6. YAML / JSON Dual-Format Modal ────────────────────────────────────
       yamlModalOpen
         ? h(
             'div',

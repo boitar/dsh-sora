@@ -68,6 +68,7 @@ export function serializeWorkflowToYaml(def: WorkflowDefinition): string {
     lines.push(`    label: ${formatScalar(node.label)}`)
     lines.push(`    kind: ${node.kind}`)
     if (node.role) lines.push(`    role: ${formatScalar(node.role)}`)
+    if (node.provider) lines.push(`    provider: ${formatScalar(node.provider)}`)
     if (node.model) lines.push(`    model: ${formatScalar(node.model)}`)
     lines.push(`    mode: ${node.mode}`)
     if (node.worktree) lines.push('    worktree: true')

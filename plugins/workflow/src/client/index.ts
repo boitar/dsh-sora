@@ -1,17 +1,24 @@
 /**
  * DSH v0.2.2-rc.5 client plugin entrypoint for `@dsh-sora/dsh-workflow`.
  *
- * Mounts cleanly with zero left-sidebar pollution:
+ * Mounts cleanly with zero left-sidebar pollution and instant proactive discovery:
  * 1. Single `sidebar.panellist` entry ("工作流" + live running/approval status dot)
  *    paired with top-level `main` page (`key: 'dsh-sora-workflow'`).
- * 2. Session-scoped Kettu suggestion & run progress cards (`conversation.chat.turnTail`,
- *    explicit `inject: (sessionId) => ({ sessionId, injectedSessionId: sessionId })`).
- * 3. Session-scoped HITL approval takeover overlay (`conversation.input.overlay`,
- *    explicit `inject: (sessionId) => ({ sessionId, injectedSessionId: sessionId })`).
- * 4. Settings › General row (`settings.general.item`, `order: 75`) for
+ * 2. Proactive Composer Left "工作流" pill (`conversation.input.left`, `order: 58`)
+ *    with portaled auto-flip quick menu (My Templates, Built-in Templates, AI Generate,
+ *    Open Canvas) visible on both Hero welcome page and active sessions.
+ * 3. Session-scoped Kettu suggestion & run progress cards (`conversation.chat.turnTail`,
+ *    deduplicated to the latest mounted turn, `inject: (sessionId) => ...`).
+ * 4. Flow-layout Composer Dock (`conversation.input.dock`, `order: 15`) hosting
+ *    100% opaque non-overlapping HITL approval gate cards directly above InputBar
+ *    (plus blank-session card fallback when no `turnTail` exists yet).
+ * 5. Settings › General row (`settings.general.item`, `order: 75`) for
  *    「对话自动建议工作流」.
- * 5. `/workflow` command via `ctx.commandUi.register(...)` (`kind: 'popupSelect'`)
- *    for quick template selection inside any session.
+ * 6. `/workflow` command via `ctx.commandUi.register(...)` (`kind: 'popupSelect'`).
+ *
+ * Reactive multi-signal synchronization (`api-session/status`, `dsh-sora/workflow-changed`,
+ * `sessions.list`, window `focus`/`visibilitychange`, and adaptive 1.5s/10s polling)
+ * ensures cards appear within seconds without manual reloads.
  *
  * Strictly zero `node:*` imports, zero blur filters, zero root platform overrides,
  * zero bare JSX text literals, and safe free-function `fetch` wrapper.
@@ -19,19 +26,22 @@
  * @module @dsh-sora/dsh-workflow/client
  */
 
+import type { WorkflowModelSelection } from '../schema.ts'
 import { BUILTIN_WORKFLOW_TEMPLATES } from '../templates.ts'
 import {
   createWorkflowClientHub,
   resolveSessionWorkingContext,
   type SessionListSnapshotLike,
   type WorkflowClientHub,
+  type WorkspaceOptionItem,
   type WorkspaceSnapshotLike,
 } from './api.ts'
+import { createWorkflowComposerEntry, type ReactDomPortalLike } from './composer-entry.ts'
 import { WorkflowPanelIconSvg } from './icons.ts'
 import { resolveLocale, t, WORKFLOW_MESSAGES, type SupportedLocale } from './locales.ts'
 import {
   createAutoSuggestSettingRow,
-  createWorkflowComposerOverlay,
+  createWorkflowComposerDock,
   createWorkflowTurnTailCards,
 } from './session-cards.ts'
 import { ensureWorkflowStylesInjected } from './styles.ts'
@@ -43,6 +53,7 @@ export * from './api.ts'
 export * from './styles.ts'
 export * from './icons.ts'
 export * from './svg-canvas.ts'
+export * from './composer-entry.ts'
 export * from './workflow-page.ts'
 export * from './session-cards.ts'
 
@@ -53,9 +64,14 @@ export const LOCALE_NAMESPACE = 'dshSoraWorkflow'
 export const WORKFLOW_PANEL_ID = 'dsh-sora-workflow'
 export const WORKFLOW_PANELLIST_ORDER = 25
 export const WORKFLOW_TURN_TAIL_ID = 'dsh-sora-workflow-cards'
-export const WORKFLOW_OVERLAY_ID = 'dsh-sora-workflow-overlay'
+export const WORKFLOW_DOCK_ID = 'dsh-sora-workflow-dock'
+/** Backward-compatible export pointing to the non-overlapping dock slot id. */
+export const WORKFLOW_OVERLAY_ID = WORKFLOW_DOCK_ID
+export const WORKFLOW_COMPOSER_PILL_ID = 'dsh-sora-workflow-entry'
+export const WORKFLOW_COMPOSER_PILL_ORDER = 58
 export const WORKFLOW_SETTING_ID = 'dsh-sora-workflow-auto-suggest'
 export const WORKFLOW_SETTING_ORDER = 75
+export const WORKFLOW_CHANGED_EVENT = 'dsh-sora/workflow-changed'
 
 function getReact(): ReactHooksLike {
   if (typeof __dshRequire === 'function') {
@@ -64,6 +80,20 @@ function getReact(): ReactHooksLike {
   const g = globalThis as { __DSH_TEST_REACT__?: ReactHooksLike }
   if (g.__DSH_TEST_REACT__) return g.__DSH_TEST_REACT__
   throw new Error('React runtime unavailable outside DSH client bundle')
+}
+
+function getReactDom(): ReactDomPortalLike | undefined {
+  if (typeof __dshRequire === 'function') {
+    try {
+      const dom = __dshRequire('react-dom') as ReactDomPortalLike | undefined
+      if (dom && typeof dom.createPortal === 'function') return dom
+    } catch { /* fall through */ }
+  }
+  const g = globalThis as { __DSH_TEST_REACT_DOM__?: ReactDomPortalLike }
+  if (g.__DSH_TEST_REACT_DOM__ && typeof g.__DSH_TEST_REACT_DOM__.createPortal === 'function') {
+    return g.__DSH_TEST_REACT_DOM__
+  }
+  return undefined
 }
 
 interface LocaleServiceLike {
@@ -87,6 +117,16 @@ interface LayoutServiceLike {
   selectPanel?(panelId: string | null): void
 }
 
+interface UiWorkspaceServiceLike {
+  openSession?(sessionId: string): unknown
+  openWorkspace?(workspaceId: string): Promise<unknown> | unknown
+  startSession?(workspaceId?: string): unknown
+}
+
+interface RemoteServiceLike {
+  $on?(event: string, listener: (...args: unknown[]) => void): (() => void) | void
+}
+
 interface CommandUiServiceLike {
   register?(contribution: {
     readonly name: string
@@ -104,11 +144,24 @@ interface CommandUiServiceLike {
 }
 
 interface SessionsServiceLike {
-  readonly list?: { getSnapshot?(): SessionListSnapshotLike }
+  readonly list?: {
+    getSnapshot?(): SessionListSnapshotLike
+    subscribe?(listener: () => void): () => void
+  }
+  binding?(sessionId: string): {
+    readonly session?: {
+      readonly projections?: {
+        faceOf?(key: string): { getSnapshot?(): unknown } | undefined
+      }
+    }
+  } | undefined
 }
 
 interface WorkspacesServiceLike {
-  readonly list?: { getSnapshot?(): WorkspaceSnapshotLike }
+  readonly list?: {
+    getSnapshot?(): WorkspaceSnapshotLike
+    subscribe?(listener: () => void): () => void
+  }
   getSnapshot?(): WorkspaceSnapshotLike
 }
 
@@ -116,6 +169,8 @@ export interface WorkflowClientContext {
   readonly slots: SlotRegistryLike
   readonly locale?: LocaleServiceLike
   readonly layout?: LayoutServiceLike
+  readonly uiWorkspace?: UiWorkspaceServiceLike
+  readonly remote?: RemoteServiceLike
   readonly commandUi?: CommandUiServiceLike
   readonly get?: (serviceName: string) => unknown
   readonly reflect?: { get?(serviceName: string): unknown }
@@ -228,6 +283,70 @@ export function apply(ctx: WorkflowClientContext): () => void {
     }
   }
 
+  const readWorkspaceOptions = (): readonly WorkspaceOptionItem[] => {
+    const out: WorkspaceOptionItem[] = []
+    const seen = new Set<string>()
+    try {
+      const workspacesSvc = safeGetService<WorkspacesServiceLike>(ctx, 'workspaces')
+      const wsSnap = workspacesSvc?.list?.getSnapshot?.() ?? workspacesSvc?.getSnapshot?.()
+      const list = Array.isArray(wsSnap?.items)
+        ? wsSnap.items
+        : wsSnap?.byId
+          ? Object.values(wsSnap.byId)
+          : []
+      for (const ws of list) {
+        const p = typeof ws?.path === 'string' ? ws.path.trim() : ''
+        if (!p || seen.has(p)) continue
+        seen.add(p)
+        const title =
+          (typeof ws?.title === 'string' && ws.title.trim()) ||
+          p.split(/[/\\]/).filter(Boolean).pop() ||
+          p
+        const sid =
+          Array.isArray(ws?.sessionIds) && ws.sessionIds.length > 0
+            ? ws.sessionIds[0]
+            : undefined
+        out.push({
+          workspaceId: ws?.workspaceId,
+          title,
+          path: p,
+          sessionId: sid,
+        })
+      }
+    } catch { /* ignore */ }
+    return out
+  }
+
+  const readSessionModelHint = (sessionId?: string): Partial<WorkflowModelSelection> | undefined => {
+    try {
+      const sid = sessionId || hub.getActiveSessionId()
+      if (sid) {
+        const sessionsSvc = safeGetService<SessionsServiceLike>(ctx, 'sessions')
+        const face = sessionsSvc?.binding?.(sid)?.session?.projections?.faceOf?.('modelSelection')
+        const snap = face?.getSnapshot?.() as
+          | { readonly next?: { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | null }
+          | undefined
+        const sel = snap?.next
+        if (sel?.provider && sel?.model) {
+          return {
+            provider: sel.provider,
+            model: sel.model,
+            ...(sel.reasoningEffort ? { reasoningEffort: sel.reasoningEffort } : {}),
+          }
+        }
+      }
+      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+        const el = document.querySelector<HTMLElement>('[data-provider-id][data-model-id]')
+        const provider = el?.getAttribute('data-provider-id')?.trim()
+        const model = el?.getAttribute('data-model-id')?.trim()
+        if (provider && model) {
+          return { provider, model }
+        }
+      }
+    } catch { /* ignore */ }
+    return undefined
+  }
+
   const injectSessionId = (sessionId?: string): Record<string, unknown> =>
     typeof sessionId === 'string' && sessionId.length > 0
       ? { sessionId, injectedSessionId: sessionId }
@@ -240,21 +359,125 @@ export function apply(ctx: WorkflowClientContext): () => void {
     } catch { /* ignore if layout unavailable */ }
   }
 
-  // Initial background sync + gentle heartbeat to keep tray metrics & sidebar dot fresh
-  void hub.refreshState().catch(() => {})
-  if (typeof setInterval === 'function') {
-    const timer = setInterval(() => {
+  const returnToSession = async (sessionId?: string, workspaceId?: string): Promise<void> => {
+    const uiWs = safeGetService<UiWorkspaceServiceLike>(ctx, 'uiWorkspace')
+    const layout = safeGetService<LayoutServiceLike>(ctx, 'layout')
+    try {
+      if (sessionId && typeof uiWs?.openSession === 'function') {
+        uiWs.openSession(sessionId)
+      } else if (workspaceId && typeof uiWs?.openWorkspace === 'function') {
+        await uiWs.openWorkspace(workspaceId)
+      }
+    } catch { /* ignore */ }
+    try {
+      layout?.selectPanel?.(null)
+    } catch { /* ignore */ }
+    void hub.refreshState().catch(() => {})
+  }
+
+  // ── Reactive real-time synchronization ────────────────────────────────────
+  const runningSessions = new Set<string>()
+  const followUpTimers = new Set<ReturnType<typeof setTimeout>>()
+
+  const scheduleFollowUpRefresh = (delayMs: number): void => {
+    const timer = setTimeout(() => {
+      followUpTimers.delete(timer)
       void hub.refreshState().catch(() => {})
-    }, 15_000)
+    }, delayMs)
+    followUpTimers.add(timer)
+  }
+
+  addDisposer(() => {
+    for (const timer of followUpTimers) clearTimeout(timer)
+    followUpTimers.clear()
+  })
+
+  // Initial sync
+  void hub.refreshState().catch(() => {})
+
+  // Listen to upstream session turn start/end & backend workflow mutations
+  const remoteSvc = safeGetService<RemoteServiceLike>(ctx, 'remote')
+  if (remoteSvc && typeof remoteSvc.$on === 'function') {
+    addDisposer(
+      remoteSvc.$on('api-session/status', (rawSid: unknown, rawRunning: unknown) => {
+        const sid = typeof rawSid === 'string' ? rawSid : ''
+        const isRunning = rawRunning === true
+        if (sid) {
+          if (isRunning) runningSessions.add(sid)
+          else runningSessions.delete(sid)
+        }
+        void hub.refreshState().catch(() => {})
+        if (!isRunning) {
+          // Catch final tool calls (`suggest_workflow`) right as a turn settles
+          scheduleFollowUpRefresh(400)
+        }
+      }),
+    )
+    addDisposer(
+      remoteSvc.$on(WORKFLOW_CHANGED_EVENT, () => {
+        void hub.refreshState().catch(() => {})
+      }),
+    )
+  }
+
+  // Refresh when sessions list mutates (e.g. Hero -> real session creation or switch)
+  const sessionsSvc = safeGetService<SessionsServiceLike>(ctx, 'sessions')
+  if (typeof sessionsSvc?.list?.subscribe === 'function') {
+    let lastListSync = 0
+    addDisposer(
+      sessionsSvc.list.subscribe(() => {
+        const now = Date.now()
+        if (now - lastListSync < 600) return
+        lastListSync = now
+        void hub.refreshState().catch(() => {})
+      }),
+    )
+  }
+
+  // Refresh immediately when window regains focus or becomes visible
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    const onFocus = (): void => {
+      void hub.refreshState().catch(() => {})
+    }
+    window.addEventListener('focus', onFocus)
+    addDisposer(() => window.removeEventListener('focus', onFocus))
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    const onVis = (): void => {
+      if (document.visibilityState === 'visible') {
+        void hub.refreshState().catch(() => {})
+      }
+    }
+    document.addEventListener('visibilitychange', onVis)
+    addDisposer(() => document.removeEventListener('visibilitychange', onVis))
+  }
+
+  // Adaptive polling: 1.5s while any session is running or any workflow is active/waiting approval;
+  // 10s gentle heartbeat while idle (paused while tab hidden).
+  if (typeof setInterval === 'function') {
+    let ticks = 0
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      ticks += 1
+      const metrics = hub.getState().trayMetrics
+      const fastMode =
+        runningSessions.size > 0 || metrics.activeWorkflows > 0 || metrics.pendingApprovals > 0
+      if (fastMode || ticks % 7 === 0) {
+        void hub.refreshState().catch(() => {})
+      }
+    }, 1500)
     addDisposer(() => clearInterval(timer))
   }
 
-  // 1. Top-level `main` page + single `sidebar.panellist` entry (zero sidebar pollution)
+  // 1. Top-level `main` page + single `sidebar.panellist` entry
   const WorkflowMainPage = createWorkflowMainPage({
     getReact,
     readLocale,
     subscribeLocale,
     hub,
+    readWorkspaceOptions,
+    readSessionModelHint,
+    onReturnToSession: returnToSession,
   })
   const SidebarWorkflowIcon = createSidebarWorkflowIcon(hub)
 
@@ -286,13 +509,40 @@ export function apply(ctx: WorkflowClientContext): () => void {
     ),
   )
 
-  // 2. Session-scoped TurnTail Cards (Suggestion Card + Inline SVG Run Card)
+  // 2. Proactive Composer Left "工作流" Pill (`conversation.input.left`, `order: 58`)
+  const ComposerEntry = createWorkflowComposerEntry({
+    getReact,
+    getReactDom,
+    readLocale,
+    subscribeLocale,
+    hub,
+    readFallbackCwd,
+    readSessionModelHint,
+    onOpenWorkflowCanvas: openWorkflowCanvas,
+  })
+  addDisposer(
+    ctx.slots.inject('conversation.input.left', () =>
+      ctx.slots.register(
+        {
+          name: 'conversation.input.left',
+          id: WORKFLOW_COMPOSER_PILL_ID,
+          order: WORKFLOW_COMPOSER_PILL_ORDER,
+          locale: LOCALE_NAMESPACE,
+          inject: injectSessionId,
+        },
+        ComposerEntry,
+      ),
+    ),
+  )
+
+  // 3. Session-scoped TurnTail Cards (Suggestion Card + Inline SVG Run Card)
   const TurnTailCards = createWorkflowTurnTailCards({
     getReact,
     readLocale,
     subscribeLocale,
     hub,
     readFallbackCwd,
+    readSessionModelHint,
     onOpenWorkflowCanvas: openWorkflowCanvas,
   })
   addDisposer(
@@ -310,31 +560,34 @@ export function apply(ctx: WorkflowClientContext): () => void {
     ),
   )
 
-  // 3. Session-scoped Bottom HITL Approval Overlay
-  const ComposerOverlay = createWorkflowComposerOverlay({
+  // 4. Flow-layout Composer Dock (`conversation.input.dock`, `order: 15`)
+  //    Hosts 100% opaque HITL Approval Card directly ABOVE InputBar (zero overlap!)
+  //    plus blank-session card fallback when no `turnTail` is mounted yet.
+  const ComposerDock = createWorkflowComposerDock({
     getReact,
     readLocale,
     subscribeLocale,
     hub,
     readFallbackCwd,
+    readSessionModelHint,
     onOpenWorkflowCanvas: openWorkflowCanvas,
   })
   addDisposer(
-    ctx.slots.inject('conversation.input.overlay', () =>
+    ctx.slots.inject('conversation.input.dock', () =>
       ctx.slots.register(
         {
-          name: 'conversation.input.overlay',
-          id: WORKFLOW_OVERLAY_ID,
+          name: 'conversation.input.dock',
+          id: WORKFLOW_DOCK_ID,
           order: 15,
           locale: LOCALE_NAMESPACE,
           inject: injectSessionId,
         },
-        ComposerOverlay,
+        ComposerDock,
       ),
     ),
   )
 
-  // 4. Settings › General › Auto-suggest workflows in chat toggle
+  // 5. Settings › General › Auto-suggest workflows in chat toggle
   const AutoSuggestSettingRow = createAutoSuggestSettingRow({
     getReact,
     readLocale,
@@ -355,7 +608,7 @@ export function apply(ctx: WorkflowClientContext): () => void {
     ),
   )
 
-  // 5. `/workflow` slash command via native `ctx.commandUi.register`
+  // 6. `/workflow` slash command via native `ctx.commandUi.register`
   const registerSlashCommand = (cmdSvc: CommandUiServiceLike | undefined): (() => void) | undefined => {
     if (!cmdSvc || typeof cmdSvc.register !== 'function') return undefined
     try {

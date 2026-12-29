@@ -36,7 +36,10 @@ export interface DshToolOutputDefinition {
 }
 
 export interface DshToolRunContextLike {
-  readonly agent?: { readonly id?: string }
+  readonly agent?: {
+    readonly id?: string
+    readonly session?: { readonly id?: string }
+  }
   readonly signal?: AbortSignal
 }
 
@@ -69,7 +72,7 @@ export interface WorkflowToolsDeps {
 
 const WORKFLOW_DEFINITION_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
-  additionalProperties: false,
+  additionalProperties: true,
   required: ['id', 'name', 'nodes', 'edges'],
   properties: {
     format: { type: 'integer', const: WORKFLOW_DSL_FORMAT },
@@ -78,7 +81,7 @@ const WORKFLOW_DEFINITION_JSON_SCHEMA: Record<string, unknown> = {
     description: { type: 'string', description: 'Brief explanation of what the workflow achieves.' },
     limits: {
       type: 'object',
-      additionalProperties: false,
+      additionalProperties: true,
       properties: {
         parallel: { type: 'integer', minimum: MIN_PARALLEL_LIMIT, maximum: MAX_PARALLEL_LIMIT },
         sendBack: { type: 'integer', minimum: MIN_SEND_BACK_LIMIT, maximum: MAX_SEND_BACK_LIMIT },
@@ -90,13 +93,14 @@ const WORKFLOW_DEFINITION_JSON_SCHEMA: Record<string, unknown> = {
       minItems: 1,
       items: {
         type: 'object',
-        additionalProperties: false,
+        additionalProperties: true,
         required: ['id', 'label', 'kind', 'mode'],
         properties: {
           id: { type: 'string' },
           label: { type: 'string' },
           kind: { type: 'string', enum: ['agent', 'gate'] },
           role: { type: 'string' },
+          provider: { type: 'string' },
           model: { type: 'string' },
           mode: { type: 'string', enum: ['read-only', 'workspace-write', 'approval', 'gate'] },
           worktree: { type: 'boolean' },
@@ -109,9 +113,10 @@ const WORKFLOW_DEFINITION_JSON_SCHEMA: Record<string, unknown> = {
       type: 'array',
       items: {
         type: 'object',
-        additionalProperties: false,
+        additionalProperties: true,
         required: ['from', 'to', 'kind'],
         properties: {
+          id: { type: 'string' },
           from: { type: 'string' },
           to: { type: 'string' },
           kind: { type: 'string', enum: ['forward', 'send-back'] },
@@ -283,11 +288,11 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
   const suggestWorkflowTool: DshToolDefinitionLike = {
     name: 'suggest_workflow',
     description:
-      '在当前会话中向用户展示一张结构化「工作流建议卡」（自动作废同会话旧的未启动建议卡，绝不私自启动）。可传入已有 workflowId 或完整 workflow JSON 定义。',
+      '在当前会话中向用户展示一张结构化「工作流建议卡」（自动作废同会话旧的未启动建议卡，绝不私自启动）。可传入已有 workflowId 或完整 workflow JSON 定义。无需传 sessionId，系统自动绑定当前会话。',
     parameters: {
       type: 'object',
-      additionalProperties: false,
-      required: ['task', 'rationale'],
+      additionalProperties: true,
+      required: ['task'],
       properties: {
         workflowId: { type: 'string', description: 'Existing template id from list_workflows.' },
         workflow: WORKFLOW_DEFINITION_JSON_SCHEMA,
@@ -295,7 +300,6 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
         rationale: { type: 'string', description: 'Why a multi-stage workflow fits this task.' },
         task: { type: 'string', description: 'Concrete task prompt that will feed {{task}} when the user clicks Start.' },
         keep: { type: 'boolean', description: 'Whether the user is also recommended to save this custom workflow.' },
-        sessionId: { type: 'string', description: 'Optional explicit session id (defaults to calling agent session).' },
       },
     },
     output: {
@@ -313,9 +317,17 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
         sessionId?: string
       }
 
-      const sessionId = (typeof args.sessionId === 'string' && args.sessionId.trim())
-        || (typeof exec.agent?.id === 'string' && exec.agent.id.trim())
-        || 'default'
+      // CRITICAL: Always bind to the real calling agent's session ID first so an LLM
+      // hallucinating `args.sessionId = "current"` or `"default"` can NEVER hijack the
+      // card away from the user's real conversation session!
+      const callerSessionId =
+        (typeof exec.agent?.id === 'string' && exec.agent.id.trim()) ||
+        (typeof exec.agent?.session?.id === 'string' && exec.agent.session.id.trim()) ||
+        ''
+      const sessionId =
+        callerSessionId ||
+        (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
+        'default'
 
       let def: WorkflowDefinition | undefined
       if (args.workflow) {
@@ -359,7 +371,9 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
       const suggestion = buildWorkflowSuggestionRecord({
         sessionId,
         title: typeof args.title === 'string' && args.title.trim() ? args.title : def.name,
-        rationale: typeof args.rationale === 'string' ? args.rationale : '',
+        rationale: typeof args.rationale === 'string' && args.rationale.trim()
+          ? args.rationale
+          : def.description || '多阶段编排建议',
         task,
         definition: def,
         keep: Boolean(args.keep),
@@ -371,9 +385,11 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
         ok: true,
         suggestionId: suggestion.id,
         sessionId,
+        title: suggestion.title,
+        nodeCount: def.nodes.length,
         revokedPreviousCount: revokedCount,
         status: suggestion.status,
-        note: '建议卡已呈现在会话中，等待用户确认启动，切勿自动执行。',
+        note: '工作流建议卡已呈现在当前会话中，等待用户确认点击「立即启动」或在画布中微调，切勿自动执行。',
       }
     },
   }
@@ -383,10 +399,9 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
     description: '撤回/作废当前会话中尚未启动的工作流建议卡。',
     parameters: {
       type: 'object',
-      additionalProperties: false,
+      additionalProperties: true,
       properties: {
         suggestionId: { type: 'string', description: 'Specific suggestion id to revoke; omit to revoke all pending in session.' },
-        sessionId: { type: 'string', description: 'Optional session id.' },
       },
     },
     output: {
@@ -415,9 +430,14 @@ export function createWorkflowToolDefinitions(deps: WorkflowToolsDeps): readonly
         return { ok: true, revokedCount: 0, suggestionId: existing.id, status: existing.status }
       }
 
-      const sessionId = (typeof args.sessionId === 'string' && args.sessionId.trim())
-        || (typeof exec.agent?.id === 'string' && exec.agent.id.trim())
-        || 'default'
+      const callerSessionId =
+        (typeof exec.agent?.id === 'string' && exec.agent.id.trim()) ||
+        (typeof exec.agent?.session?.id === 'string' && exec.agent.session.id.trim()) ||
+        ''
+      const sessionId =
+        callerSessionId ||
+        (typeof args.sessionId === 'string' && args.sessionId.trim()) ||
+        'default'
       const revokedCount = deps.store.revokePendingSuggestionsForSession(sessionId)
       if (revokedCount > 0) deps.onSuggestionChanged?.()
       return { ok: true, revokedCount, sessionId }

@@ -16,6 +16,7 @@
 
 import type {
   WorkflowDefinition,
+  WorkflowModelSelection,
   WorkflowRun,
   WorkflowSettings,
   WorkflowSuggestion,
@@ -48,6 +49,7 @@ export interface SessionListSnapshotLike {
 
 export interface WorkspaceViewLike {
   readonly workspaceId?: string
+  readonly title?: string
   readonly path?: string
   readonly sessionIds?: readonly string[]
 }
@@ -76,6 +78,22 @@ export interface ResolvedSessionContext {
   readonly sessionId: string | undefined
   readonly cwd: string
   readonly blank: boolean
+}
+
+export interface WorkspaceOptionItem {
+  readonly workspaceId?: string
+  readonly title: string
+  readonly path: string
+  readonly sessionId?: string
+}
+
+export interface WorkflowSuggestionEditContext {
+  readonly suggestionId: string
+  readonly sessionId: string
+  readonly title: string
+  readonly rationale: string
+  readonly task: string
+  readonly definition: WorkflowDefinition
 }
 
 function nonEmptyTrimmed(val: unknown): string {
@@ -227,6 +245,10 @@ export class WorkflowClientHub {
   private activeSessionId: string | undefined
   private activeCwd: string = ''
   private draftToOpen: WorkflowDefinition | null = null
+  private suggestionEditToOpen: WorkflowSuggestionEditContext | null = null
+  private focusAiAuthorPending = false
+  private refreshInFlight: Promise<ClientWorkflowStatePayload> | null = null
+  private readonly mountedTurnTails = new Map<string, Map<symbol, number>>()
   private state: ClientWorkflowStatePayload = {
     templates: [],
     runs: [],
@@ -262,9 +284,13 @@ export class WorkflowClientHub {
   setActiveSessionContext(sessionId: string | undefined, cwd: string | undefined): void {
     const nextCwd = typeof cwd === 'string' ? cwd.trim() : ''
     if (this.activeSessionId === sessionId && this.activeCwd === nextCwd) return
+    const sessionChanged = this.activeSessionId !== sessionId
     this.activeSessionId = sessionId
     this.activeCwd = nextCwd
     this.notify()
+    if (sessionChanged && sessionId) {
+      void this.refreshState().catch(() => {})
+    }
   }
 
   getActiveSessionId(): string | undefined {
@@ -275,8 +301,50 @@ export class WorkflowClientHub {
     return this.activeCwd
   }
 
+  /**
+   * Track mounted `conversation.chat.turnTail` instances per session so multi-turn
+   * chats render cards ONLY on the latest turn (no duplication) while blank/Hero
+   * sessions with 0 mounted turn-tails fall back to `conversation.input.dock`.
+   */
+  registerTurnTail(sessionId: string | undefined, turnIndex: number): () => void {
+    const key = sessionId || '__default__'
+    const token = Symbol('turnTail')
+    let bucket = this.mountedTurnTails.get(key)
+    if (!bucket) {
+      bucket = new Map()
+      this.mountedTurnTails.set(key, bucket)
+    }
+    bucket.set(token, turnIndex)
+    this.notify()
+    return () => {
+      const current = this.mountedTurnTails.get(key)
+      if (!current) return
+      current.delete(token)
+      if (current.size === 0) this.mountedTurnTails.delete(key)
+      this.notify()
+    }
+  }
+
+  hasMountedTurnTail(sessionId: string | undefined): boolean {
+    const key = sessionId || '__default__'
+    const bucket = this.mountedTurnTails.get(key)
+    return Boolean(bucket && bucket.size > 0)
+  }
+
+  getLatestTurnForSession(sessionId: string | undefined): number | null {
+    const key = sessionId || '__default__'
+    const bucket = this.mountedTurnTails.get(key)
+    if (!bucket || bucket.size === 0) return null
+    let maxTurn = -Infinity
+    for (const v of bucket.values()) {
+      if (v > maxTurn) maxTurn = v
+    }
+    return Number.isFinite(maxTurn) ? maxTurn : null
+  }
+
   queueDraftForCanvas(def: WorkflowDefinition): void {
     this.draftToOpen = def
+    this.suggestionEditToOpen = null
     this.notify()
   }
 
@@ -284,6 +352,36 @@ export class WorkflowClientHub {
     const d = this.draftToOpen
     this.draftToOpen = null
     return d
+  }
+
+  queueSuggestionForCanvas(sug: WorkflowSuggestion): void {
+    this.suggestionEditToOpen = {
+      suggestionId: sug.id,
+      sessionId: sug.sessionId,
+      title: sug.title,
+      rationale: sug.rationale,
+      task: sug.task,
+      definition: sug.definition,
+    }
+    this.draftToOpen = null
+    this.notify()
+  }
+
+  consumeSuggestionForCanvas(): WorkflowSuggestionEditContext | null {
+    const ctx = this.suggestionEditToOpen
+    this.suggestionEditToOpen = null
+    return ctx
+  }
+
+  queueAiGenerateForCanvas(): void {
+    this.focusAiAuthorPending = true
+    this.notify()
+  }
+
+  consumeAiGenerateForCanvas(): boolean {
+    const val = this.focusAiAuthorPending
+    this.focusAiAuthorPending = false
+    return val
   }
 
   private captureCsrf(resp: Response, data: Record<string, unknown> | null): void {
@@ -323,10 +421,10 @@ export class WorkflowClientHub {
     return data as unknown as T
   }
 
-  private async postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
+  private async writeJson<T>(method: 'POST' | 'PATCH', path: string, body: Record<string, unknown>): Promise<T> {
     const token = await this.ensureCsrf()
     const resp = await this.invokeFetch(`${API_BASE}${path}`, {
-      method: 'POST',
+      method,
       credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
@@ -343,19 +441,38 @@ export class WorkflowClientHub {
     return data as unknown as T
   }
 
+  private async postJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
+    return this.writeJson<T>('POST', path, body)
+  }
+
+  private async patchJson<T>(path: string, body: Record<string, unknown>): Promise<T> {
+    return this.writeJson<T>('PATCH', path, body)
+  }
+
   async refreshState(sessionId?: string): Promise<ClientWorkflowStatePayload> {
-    const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
-    const data = await this.getJson<ClientWorkflowStatePayload & { readonly ok: boolean }>(`/state${query}`)
-    this.state = {
-      templates: Array.isArray(data.templates) ? data.templates : [],
-      runs: Array.isArray(data.runs) ? data.runs : [],
-      suggestions: Array.isArray(data.suggestions) ? data.suggestions : [],
-      settings: data.settings ?? { autoSuggestInChat: true },
-      trayMetrics: data.trayMetrics ?? { activeWorkflows: 0, pendingApprovals: 0 },
+    if (!sessionId && this.refreshInFlight) {
+      return this.refreshInFlight
     }
-    emitWorkflowTrayMetrics(this.state.trayMetrics)
-    this.notify()
-    return this.state
+    const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
+    const task = this.getJson<ClientWorkflowStatePayload & { readonly ok: boolean }>(`/state${query}`)
+      .then((data) => {
+        this.state = {
+          templates: Array.isArray(data.templates) ? data.templates : [],
+          runs: Array.isArray(data.runs) ? data.runs : [],
+          suggestions: Array.isArray(data.suggestions) ? data.suggestions : [],
+          settings: data.settings ?? { autoSuggestInChat: true },
+          trayMetrics: data.trayMetrics ?? { activeWorkflows: 0, pendingApprovals: 0 },
+        }
+        emitWorkflowTrayMetrics(this.state.trayMetrics)
+        this.notify()
+        return this.state
+      })
+      .finally(() => {
+        if (!sessionId) this.refreshInFlight = null
+      })
+
+    if (!sessionId) this.refreshInFlight = task
+    return task
   }
 
   async saveTemplate(workflow: WorkflowDefinition): Promise<{ readonly template: WorkflowDefinition; readonly yaml: string }> {
@@ -388,6 +505,7 @@ export class WorkflowClientHub {
     readonly task: string
     readonly cwd: string
     readonly sessionId?: string
+    readonly modelHint?: Partial<WorkflowModelSelection>
   }): Promise<WorkflowRun> {
     const res = await this.postJson<{ readonly run: WorkflowRun; readonly trayMetrics?: WorkflowTrayMetrics }>('/runs/start', params)
     if (res.trayMetrics) emitWorkflowTrayMetrics(res.trayMetrics)
@@ -438,10 +556,65 @@ export class WorkflowClientHub {
     return res.run
   }
 
-  async startSuggestion(suggestionId: string, cwd: string): Promise<WorkflowRun> {
+  async createSuggestion(params: {
+    readonly sessionId: string
+    readonly workflowId?: string
+    readonly workflow?: WorkflowDefinition
+    readonly title?: string
+    readonly rationale?: string
+    readonly task: string
+    readonly keep?: boolean
+  }): Promise<WorkflowSuggestion> {
+    const res = await this.postJson<{ readonly suggestion: WorkflowSuggestion }>('/suggestions/create', params)
+    if (res.suggestion) {
+      this.state = {
+        ...this.state,
+        suggestions: [
+          res.suggestion,
+          ...this.state.suggestions.filter((s) => s.id !== res.suggestion.id),
+        ],
+      }
+      this.notify()
+    }
+    await this.refreshState()
+    return res.suggestion
+  }
+
+  async updateSuggestion(
+    suggestionId: string,
+    params: {
+      readonly definition: WorkflowDefinition
+      readonly title?: string
+      readonly rationale?: string
+      readonly task?: string
+    },
+  ): Promise<WorkflowSuggestion> {
+    const res = await this.patchJson<{ readonly suggestion: WorkflowSuggestion }>(
+      `/suggestions/${encodeURIComponent(suggestionId)}`,
+      params,
+    )
+    if (res.suggestion) {
+      this.state = {
+        ...this.state,
+        suggestions: this.state.suggestions.map((s) =>
+          s.id === res.suggestion.id ? res.suggestion : s,
+        ),
+      }
+      this.notify()
+    }
+    await this.refreshState()
+    return res.suggestion
+  }
+
+  async startSuggestion(
+    suggestionId: string,
+    cwd: string,
+    modelHint?: Partial<WorkflowModelSelection>,
+  ): Promise<WorkflowRun> {
     const res = await this.postJson<{ readonly run: WorkflowRun; readonly trayMetrics?: WorkflowTrayMetrics }>('/suggestions/start', {
       suggestionId,
       cwd,
+      ...(modelHint ? { modelHint } : {}),
     })
     if (res.trayMetrics) emitWorkflowTrayMetrics(res.trayMetrics)
     await this.refreshState()

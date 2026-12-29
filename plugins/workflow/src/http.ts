@@ -33,6 +33,7 @@ import {
   WORKFLOW_DSL_FORMAT,
   WorkflowError,
   type WorkflowDefinition,
+  type WorkflowModelSelection,
 } from './schema.ts'
 import type { WorkflowStore } from './store.ts'
 import { buildWorkflowSuggestionRecord } from './tools.ts'
@@ -71,6 +72,7 @@ export interface WorkflowHttpOptions {
   readonly getAgentDefaultModel?: () => AgentDefaultModelLike | undefined
   readonly getSessionModel?: ModelResolverContextLike['getSessionModel']
   readonly getTrustedRoots?: () => readonly string[]
+  readonly onStateChange?: () => void
   readonly protocol?: 'http:' | 'https:'
   readonly maxBodyBytes?: number
   readonly bodyTimeoutMs?: number
@@ -371,6 +373,25 @@ async function readJsonBody(
   })
 }
 
+function extractModelHint(body: Record<string, unknown>): Partial<WorkflowModelSelection> | undefined {
+  const src =
+    body.modelHint && typeof body.modelHint === 'object' && !Array.isArray(body.modelHint)
+      ? (body.modelHint as Record<string, unknown>)
+      : body
+  const provider = typeof src.provider === 'string' && src.provider.trim() ? src.provider.trim() : undefined
+  const model = typeof src.model === 'string' && src.model.trim() ? src.model.trim() : undefined
+  const reasoningEffort =
+    typeof src.reasoningEffort === 'string' && src.reasoningEffort.trim()
+      ? src.reasoningEffort.trim()
+      : undefined
+  if (!provider || !model) return undefined
+  return {
+    provider,
+    model,
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  }
+}
+
 export function createWorkflowHttpHandler(
   options: WorkflowHttpOptions,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
@@ -533,6 +554,7 @@ export function createWorkflowHttpHandler(
               return
             }
             const saved = options.store.saveTemplate({ ...validation.normalized, builtin: false })
+            options.onStateChange?.()
             sendJson(
               res,
               200,
@@ -545,6 +567,7 @@ export function createWorkflowHttpHandler(
             const id = typeof body.id === 'string' ? body.id.trim() : ''
             if (!id) throw new WorkflowError('INVALID_ID', 'id 不能为空', 400)
             const deleted = options.store.deleteTemplate(id)
+            if (deleted) options.onStateChange?.()
             sendJson(res, 200, { ok: true, deleted }, csrfHeaders)
             return
           }
@@ -612,6 +635,7 @@ export function createWorkflowHttpHandler(
           case '/runs/start': {
             const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
             const trustedCwd = assertTrustedWorkflowCwd(rawCwd, getRoots())
+            const modelHint = extractModelHint(body)
             const run = await options.engine.startRun({
               workflowId: typeof body.workflowId === 'string' ? body.workflowId : undefined,
               definition:
@@ -622,6 +646,7 @@ export function createWorkflowHttpHandler(
               cwd: trustedCwd,
               baseBranch: typeof body.baseBranch === 'string' && body.baseBranch.trim() ? body.baseBranch.trim() : undefined,
               sourceSessionId: typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined,
+              ...(modelHint ? { modelHint } : {}),
             })
             sendJson(res, 200, { ok: true, run, trayMetrics: options.engine.getTrayMetrics() }, csrfHeaders)
             return
@@ -697,6 +722,7 @@ export function createWorkflowHttpHandler(
               keep: Boolean(body.keep),
             })
             options.store.saveSuggestion(sug)
+            options.onStateChange?.()
             sendJson(res, 200, { ok: true, suggestion: sug }, csrfHeaders)
             return
           }
@@ -733,12 +759,14 @@ export function createWorkflowHttpHandler(
             try {
               const rawCwd = typeof body.cwd === 'string' ? body.cwd : ''
               const trustedCwd = assertTrustedWorkflowCwd(rawCwd, getRoots())
+              const modelHint = extractModelHint(body)
               const run = await options.engine.startRun({
                 definition: sug.definition,
                 task: typeof body.task === 'string' && body.task.trim() ? body.task.trim() : sug.task,
                 cwd: trustedCwd,
                 sourceSessionId: sug.sessionId,
                 suggestionId: sug.id,
+                ...(modelHint ? { modelHint } : {}),
               })
               const updatedSug = options.store.saveSuggestion({
                 ...sug,
@@ -784,6 +812,7 @@ export function createWorkflowHttpHandler(
             const sug = options.store.getSuggestion(suggestionId)
             if (!sug) throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
             const template = options.store.saveTemplate({ ...sug.definition, builtin: false })
+            options.onStateChange?.()
             sendJson(res, 200, { ok: true, template, suggestion: sug }, csrfHeaders)
             return
           }
@@ -796,6 +825,7 @@ export function createWorkflowHttpHandler(
               status: 'revoked',
               updatedAt: new Date().toISOString(),
             })
+            options.onStateChange?.()
             sendJson(res, 200, { ok: true, suggestion: updated }, csrfHeaders)
             return
           }
@@ -805,6 +835,7 @@ export function createWorkflowHttpHandler(
                 ? { autoSuggestInChat: body.autoSuggestInChat }
                 : {}),
             })
+            options.onStateChange?.()
             sendJson(res, 200, { ok: true, settings }, csrfHeaders)
             return
           }
@@ -812,6 +843,96 @@ export function createWorkflowHttpHandler(
             sendJson(res, 404, { ok: false, error: 'not_found' }, csrfHeaders)
             return
         }
+      }
+
+      if (method === 'PATCH') {
+        const body = await readJsonBody(req, maxBodyBytes, bodyTimeoutMs)
+        if (subPath.startsWith('/suggestions/')) {
+          const suggestionId = decodeURIComponent(subPath.slice('/suggestions/'.length)).trim()
+          if (!suggestionId) {
+            throw new WorkflowError('SUGGESTION_NOT_FOUND', 'suggestion id is required.', 400)
+          }
+          const existing = options.store.getSuggestion(suggestionId)
+          if (!existing) {
+            throw new WorkflowError('SUGGESTION_NOT_FOUND', `Suggestion '${suggestionId}' not found.`, 404)
+          }
+          // Strictly forbid mutating terminal or in-flight suggestions (`started` / `revoked` / `saved` / `starting`)
+          if (existing.status !== 'pending') {
+            throw new WorkflowError(
+              'SUGGESTION_NOT_PENDING',
+              '该工作流建议卡已启动或已作废，禁止回写修改。',
+              409,
+            )
+          }
+
+          const rawCandidate =
+            body.definition && typeof body.definition === 'object'
+              ? (body.definition as Record<string, unknown>)
+              : body.workflow && typeof body.workflow === 'object'
+                ? (body.workflow as Record<string, unknown>)
+                : existing.definition
+          const validation = validateWorkflowDefinition({
+            ...(rawCandidate as Record<string, unknown>),
+            format: (rawCandidate as Record<string, unknown>).format ?? WORKFLOW_DSL_FORMAT,
+          })
+          if (!validation.ok || !validation.normalized) {
+            sendJson(
+              res,
+              400,
+              {
+                ok: false,
+                code: 'INVALID_WORKFLOW',
+                error: '修改后的工作流未通过 5 重确定性校验',
+                issues: validation.issues,
+              },
+              csrfHeaders,
+            )
+            return
+          }
+
+          const def = validation.normalized
+          const now = new Date().toISOString()
+          const sendBackLimits = def.edges
+            .filter((e) => e.kind === 'send-back' && typeof e.limit === 'number')
+            .map((e) => e.limit as number)
+          const nextTitle =
+            typeof body.title === 'string' && body.title.trim()
+              ? body.title.trim()
+              : def.name || existing.title
+          const nextRationale =
+            typeof body.rationale === 'string' ? body.rationale.trim() : existing.rationale
+          const nextTask = typeof body.task === 'string' ? body.task.trim() : existing.task
+
+          const updated = options.store.saveSuggestion({
+            ...existing,
+            title: nextTitle,
+            rationale: nextRationale || existing.rationale,
+            task: nextTask,
+            definition: def,
+            yaml: serializeWorkflowToYaml(def),
+            guardrails: {
+              parallel: def.limits.parallel,
+              maxSendBack: sendBackLimits.length > 0 ? Math.max(...sendBackLimits) : def.limits.sendBack,
+              maxRounds: def.limits.maxRounds,
+              worktreeNodes: def.nodes.filter((n) => n.worktree === true).map((n) => n.label),
+              gateNodes: def.nodes.filter((n) => n.kind === 'gate').map((n) => n.label),
+            },
+            trace: [
+              ...existing.trace.slice(-9),
+              {
+                step: '画布微调回写',
+                ok: true,
+                detail: `已更新（${def.nodes.length} 节点 / ${def.edges.length} 连线，5 重校验通过）`,
+              },
+            ],
+            updatedAt: now,
+          })
+          options.onStateChange?.()
+          sendJson(res, 200, { ok: true, suggestion: updated }, csrfHeaders)
+          return
+        }
+        sendJson(res, 404, { ok: false, error: 'not_found' }, csrfHeaders)
+        return
       }
 
       sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, csrfHeaders)

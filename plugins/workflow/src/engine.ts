@@ -38,6 +38,7 @@ import {
   type WorkflowApprovalKind,
   type WorkflowDefinition,
   type WorkflowEdge,
+  type WorkflowModelSelection,
   type WorkflowNode,
   type WorkflowRun,
   type WorkflowRunEvent,
@@ -46,6 +47,7 @@ import {
   type WorkflowStepState,
   type WorkflowTrayMetrics,
 } from './schema.ts'
+import type { AgentDefaultModelLike, WorkflowLlmServiceLike } from './nl-authoring.ts'
 import type { WorkflowStore } from './store.ts'
 import { computeForwardAncestors, computeForwardDownstreamClosure, validateWorkflowDefinition } from './validator.ts'
 
@@ -102,6 +104,16 @@ export function resolveWorkflowStepPolicy(nodeMode: WorkflowNode['mode']): Workf
 export interface AgentSessionEventLike {
   readonly type: string
   readonly data?: {
+    readonly provider?: string
+    readonly model?: string
+    readonly reasoningEffort?: string
+    readonly header?: {
+      readonly config?: {
+        readonly provider?: string
+        readonly model?: string
+        readonly reasoningEffort?: string
+      }
+    }
     readonly message?: {
       readonly role?: string
       readonly content?: readonly { readonly type?: string; readonly text?: string }[]
@@ -123,6 +135,13 @@ export interface AgentSessionLike {
   snapshotEvents?(fromSeq?: number, toSeqExclusive?: number): readonly AgentSessionEventLike[]
   eventAt?(seq: number): AgentSessionEventLike | undefined
   deriveMessages?(): readonly DerivedMessageLike[]
+  requestHeader?(): {
+    readonly config?: {
+      readonly provider?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+    }
+  } | undefined
 }
 
 export interface AgentScopedContextLike {
@@ -138,6 +157,10 @@ export interface LiveAgentLike {
   readonly id: string
   readonly session?: AgentSessionLike
   readonly ctx?: AgentScopedContextLike
+  readonly model?: {
+    current?(): { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | undefined
+    select?(selection: WorkflowModelSelection): void
+  }
   followup?(message: {
     readonly id: string
     readonly role: 'user'
@@ -156,6 +179,7 @@ export interface AgentHandleLike {
 }
 
 export interface AgentRegistryLike {
+  get?(id: string): LiveAgentLike | undefined
   create(options: {
     readonly sessionId: string
     readonly meta?: {
@@ -166,6 +190,7 @@ export interface AgentRegistryLike {
     readonly agentOptions?: {
       readonly provider?: string
       readonly model?: string
+      readonly reasoningEffort?: string
     }
     readonly setup?: (agentCtx: AgentScopedContextLike, agent: LiveAgentLike) => void | Promise<void>
   }): Promise<AgentHandleLike>
@@ -192,6 +217,7 @@ export interface StartRunInput {
   readonly baseBranch?: string
   readonly sourceSessionId?: string
   readonly suggestionId?: string
+  readonly modelHint?: Partial<WorkflowModelSelection>
 }
 
 export interface ResolveApprovalInput {
@@ -204,6 +230,11 @@ export interface WorkflowEngineOptions {
   readonly store: WorkflowStore
   readonly getAgents?: () => AgentRegistryLike | undefined
   readonly getGitWorkbench?: () => GitWorkbenchServiceLike | undefined
+  readonly getLlm?: () => WorkflowLlmServiceLike | undefined
+  readonly getAgentDefaultModel?: () => AgentDefaultModelLike | undefined
+  readonly getSessionModel?: (
+    sessionId: string,
+  ) => { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | undefined
   readonly onMetricsChange?: (metrics: WorkflowTrayMetrics) => void
   readonly onStateChange?: () => void
   /**
@@ -360,6 +391,261 @@ export function applyWorkflowStepPolicy(
   return policy
 }
 
+function normalizeModelSelection(
+  raw: { readonly provider?: unknown; readonly model?: unknown; readonly reasoningEffort?: unknown } | null | undefined,
+): WorkflowModelSelection | null {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : ''
+  const model = typeof raw.model === 'string' ? raw.model.trim() : ''
+  if (!provider || !model) return null
+  const effort =
+    typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim().length > 0
+      ? raw.reasoningEffort.trim()
+      : undefined
+  return {
+    provider,
+    model,
+    ...(effort ? { reasoningEffort: effort } : {}),
+  }
+}
+
+/**
+ * Extract the latest recorded `(provider, model, reasoningEffort)` from a real
+ * upstream DSH v0.2.2-rc.5 `Session` via `model/selection` / `request/header`
+ * events and `session.requestHeader()`.
+ */
+export function extractModelSelectionFromSession(
+  session: AgentSessionLike | undefined,
+): WorkflowModelSelection | null {
+  if (!session) return null
+
+  let events: readonly AgentSessionEventLike[] | undefined
+  if (typeof session.snapshotEvents === 'function') {
+    events = session.snapshotEvents()
+  } else if (typeof session.ownEvents === 'function') {
+    events = session.ownEvents()
+  } else if (typeof session.seq === 'number' && typeof session.eventAt === 'function') {
+    const collected: AgentSessionEventLike[] = []
+    for (let i = 0; i < session.seq; i += 1) {
+      const ev = session.eventAt(i)
+      if (ev) collected.push(ev)
+    }
+    events = collected
+  }
+
+  if (Array.isArray(events)) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i]
+      if (!ev || typeof ev !== 'object') continue
+      if (ev.type === 'model/selection') {
+        const sel = normalizeModelSelection(ev.data)
+        if (sel) return sel
+      }
+      if (ev.type === 'request/header') {
+        const sel = normalizeModelSelection(ev.data?.header?.config)
+        if (sel) return sel
+      }
+    }
+  }
+
+  try {
+    const hdrCfg = session.requestHeader?.()?.config
+    const fromHeader = normalizeModelSelection(hdrCfg)
+    if (fromHeader) return fromHeader
+  } catch { /* ignore */ }
+
+  return null
+}
+
+async function listModelsForProvider(
+  llm: WorkflowLlmServiceLike,
+  providerEntry: { readonly id: string; readonly models?: readonly (string | { readonly id: string })[] },
+): Promise<readonly string[]> {
+  if (typeof llm.listModels === 'function') {
+    try {
+      const list = await llm.listModels(providerEntry.id)
+      if (Array.isArray(list)) {
+        return list
+          .map((m) => (m && typeof m.id === 'string' ? m.id.trim() : ''))
+          .filter((id) => id.length > 0)
+      }
+    } catch { /* fallback to inline models if any */ }
+  }
+  if (Array.isArray(providerEntry.models)) {
+    return providerEntry.models
+      .map((m) => (typeof m === 'string' ? m.trim() : typeof m?.id === 'string' ? m.id.trim() : ''))
+      .filter((id) => id.length > 0)
+  }
+  return []
+}
+
+/**
+ * Validate a client-supplied `{ provider, model, reasoningEffort? }` hint
+ * against the server's live `ctx.llm` provider/model catalog (fail-closed
+ * against spoofing).
+ */
+export async function validateModelHintAgainstLlm(
+  llm: WorkflowLlmServiceLike | undefined,
+  hint: Partial<WorkflowModelSelection> | undefined,
+): Promise<WorkflowModelSelection | null> {
+  const normalized = normalizeModelSelection(hint)
+  if (!normalized || !llm || typeof llm.listProviders !== 'function') return null
+  let providers: readonly { readonly id: string; readonly models?: readonly (string | { readonly id: string })[] }[]
+  try {
+    providers = llm.listProviders()
+  } catch {
+    return null
+  }
+  if (!Array.isArray(providers) || providers.length === 0) return null
+  const matchedProvider = providers.find((p) => p && typeof p.id === 'string' && p.id.trim() === normalized.provider)
+  if (!matchedProvider) return null
+  const models = await listModelsForProvider(llm, matchedProvider)
+  if (!models.includes(normalized.model)) return null
+  return normalized
+}
+
+/**
+ * Deterministic 4-level `(provider, model, reasoningEffort?)` resolution chain
+ * for workflow agent steps:
+ *   L1: Explicit node (`node.provider` + `node.model`, or `node.model` reverse-looked-up
+ *       across `ctx.llm.listProviders()` + `await ctx.llm.listModels(p.id)`);
+ *   L2: Trigger source session (`run.sourceSessionId`) model selection (or validated `run.modelSelection`);
+ *   L3: Global host default model (`ctx.agentDefaultModel.currentSelection()`);
+ *   L4: First available `(provider, model)` in `ctx.llm.listProviders()` + `await ctx.llm.listModels(p.id)`.
+ */
+export async function resolveStepModelSelection(params: {
+  readonly node: Pick<WorkflowNode, 'provider' | 'model'>
+  readonly sourceSessionId?: string
+  readonly runModelSelection?: WorkflowModelSelection
+  readonly llm?: WorkflowLlmServiceLike
+  readonly agentDefaultModel?: AgentDefaultModelLike
+  readonly getSessionModel?: (
+    sessionId: string,
+  ) => { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | undefined
+}): Promise<WorkflowModelSelection | null> {
+  const { node, sourceSessionId, runModelSelection, llm, agentDefaultModel, getSessionModel } = params
+
+  const readSourceSession = (): WorkflowModelSelection | null => {
+    if (sourceSessionId && typeof getSessionModel === 'function') {
+      try {
+        const fromSession = normalizeModelSelection(getSessionModel(sourceSessionId))
+        if (fromSession) return fromSession
+      } catch { /* ignore */ }
+    }
+    return normalizeModelSelection(runModelSelection)
+  }
+
+  const readDefaultSelection = (): WorkflowModelSelection | null => {
+    try {
+      const defSel = agentDefaultModel?.currentSelection?.() as
+        | { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string }
+        | undefined
+      return normalizeModelSelection(defSel)
+    } catch {
+      return null
+    }
+  }
+
+  // ── L1: Node explicit model / provider ────────────────────────────────────
+  const explicitNodeProvider = typeof node.provider === 'string' ? node.provider.trim() : ''
+  const explicitNodeModel = typeof node.model === 'string' ? node.model.trim() : ''
+  if (explicitNodeModel) {
+    if (explicitNodeProvider) {
+      return { provider: explicitNodeProvider, model: explicitNodeModel }
+    }
+
+    const providers =
+      llm && typeof llm.listProviders === 'function' ? llm.listProviders() : []
+
+    // Support `provider/model` shorthand when prefix matches a registered provider id
+    const slashIdx = explicitNodeModel.indexOf('/')
+    if (slashIdx > 0 && slashIdx < explicitNodeModel.length - 1 && Array.isArray(providers)) {
+      const prefix = explicitNodeModel.slice(0, slashIdx).trim()
+      const suffix = explicitNodeModel.slice(slashIdx + 1).trim()
+      if (providers.some((p) => p && typeof p.id === 'string' && p.id.trim() === prefix) && suffix) {
+        return { provider: prefix, model: suffix }
+      }
+    }
+
+    // Reverse-lookup owning provider for `node.model` via `llm.listProviders()` + `listModels(p.id)`
+    if (llm && Array.isArray(providers) && providers.length > 0) {
+      for (const p of providers) {
+        if (!p || typeof p.id !== 'string' || !p.id.trim()) continue
+        const models = await listModelsForProvider(llm, p)
+        if (models.includes(explicitNodeModel)) {
+          return { provider: p.id.trim(), model: explicitNodeModel }
+        }
+      }
+    }
+
+    // Fallback provider pairing for a custom model slug when catalog did not list it
+    const fallbackProvider =
+      readSourceSession()?.provider ||
+      readDefaultSelection()?.provider ||
+      (Array.isArray(providers) && typeof providers[0]?.id === 'string' ? providers[0].id.trim() : '')
+    if (fallbackProvider) {
+      return { provider: fallbackProvider, model: explicitNodeModel }
+    }
+    return null
+  }
+
+  // ── L2: Source session model selection (or validated run hint) ────────────
+  const fromSource = readSourceSession()
+  if (fromSource) return fromSource
+
+  // ── L3: Global default model (`ctx.agentDefaultModel.currentSelection()`) ─
+  const fromDefault = readDefaultSelection()
+  if (fromDefault) return fromDefault
+
+  // ── L4: Available catalog fallback ────────────────────────────────────────
+  if (llm && typeof llm.listProviders === 'function') {
+    let providers: readonly { readonly id: string; readonly models?: readonly (string | { readonly id: string })[] }[] = []
+    try {
+      providers = llm.listProviders()
+    } catch {
+      providers = []
+    }
+    if (Array.isArray(providers)) {
+      for (const p of providers) {
+        if (!p || typeof p.id !== 'string' || !p.id.trim()) continue
+        const models = await listModelsForProvider(llm, p)
+        if (models.length > 0) {
+          return { provider: p.id.trim(), model: models[0]! }
+        }
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Durably record the resolved model selection on a newly created workflow step
+ * agent so subsequent turns, send-back retries, and checkpoint resumes never
+ * lose `(provider, model, reasoningEffort)`.
+ */
+export function applyWorkflowStepModel(
+  agent: LiveAgentLike | undefined,
+  selection: WorkflowModelSelection,
+): void {
+  if (!agent) return
+  try {
+    if (typeof agent.model?.select === 'function') {
+      agent.model.select(selection)
+      return
+    }
+  } catch { /* fallback to direct session event append */ }
+  try {
+    if (typeof agent.session?.append === 'function') {
+      agent.session.append('model/selection', {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort ? { reasoningEffort: selection.reasoningEffort } : {}),
+      })
+    }
+  } catch { /* ignore */ }
+}
+
 export function parseStepHandoff(rawText: string, outgoingSendBackEdges: readonly WorkflowEdge[]): WorkflowStepHandoff {
   const cleaned = rawText.trim()
   const now = new Date().toISOString()
@@ -405,6 +691,9 @@ export class WorkflowEngine {
   private readonly store: WorkflowStore
   private readonly getAgents?: () => AgentRegistryLike | undefined
   private readonly getGitWorkbench?: () => GitWorkbenchServiceLike | undefined
+  private readonly getLlm?: () => WorkflowLlmServiceLike | undefined
+  private readonly getAgentDefaultModel?: () => AgentDefaultModelLike | undefined
+  private readonly getSessionModel?: WorkflowEngineOptions['getSessionModel']
   private readonly onMetricsChange?: (metrics: WorkflowTrayMetrics) => void
   private readonly onStateChange?: () => void
   private readonly customStepExecutor?: WorkflowEngineOptions['customStepExecutor']
@@ -420,6 +709,9 @@ export class WorkflowEngine {
     this.store = options.store
     this.getAgents = options.getAgents
     this.getGitWorkbench = options.getGitWorkbench
+    this.getLlm = options.getLlm
+    this.getAgentDefaultModel = options.getAgentDefaultModel
+    this.getSessionModel = options.getSessionModel
     this.onMetricsChange = options.onMetricsChange
     this.onStateChange = options.onStateChange
     this.customStepExecutor = options.customStepExecutor
@@ -589,6 +881,12 @@ export class WorkflowEngine {
       }
     }
 
+    const validatedHint = await validateModelHintAgainstLlm(this.getLlm?.(), input.modelHint)
+    const inheritedSelection =
+      (input.sourceSessionId ? normalizeModelSelection(this.getSessionModel?.(input.sourceSessionId)) : null) ??
+      validatedHint ??
+      undefined
+
     const run: WorkflowRun = {
       id: runId,
       workflowId: def.id,
@@ -599,6 +897,7 @@ export class WorkflowEngine {
       ...(input.baseBranch ? { baseBranch: input.baseBranch } : {}),
       ...(input.sourceSessionId ? { sourceSessionId: input.sourceSessionId } : {}),
       ...(input.suggestionId ? { suggestionId: input.suggestionId } : {}),
+      ...(inheritedSelection ? { modelSelection: inheritedSelection } : {}),
       status: 'running',
       roundCount: 0,
       edgeUsage: {},
@@ -1307,8 +1606,27 @@ export class WorkflowEngine {
           throw new WorkflowError('AGENTS_UNAVAILABLE', '当前环境未挂载 Agent 执行器（ctx.agents）。', 503)
         }
 
+        // Deterministic 4-level `(provider, model, reasoningEffort?)` resolution
+        // BEFORE calling `ctx.agents.create(...)` (fail-fast if zero models configured).
+        const resolvedModel = await resolveStepModelSelection({
+          node,
+          sourceSessionId: initialRun.sourceSessionId,
+          runModelSelection: initialRun.modelSelection,
+          llm: this.getLlm?.(),
+          agentDefaultModel: this.getAgentDefaultModel?.(),
+          getSessionModel: this.getSessionModel,
+        })
+        if (!resolvedModel) {
+          throw new WorkflowError(
+            'NO_MODEL_CONFIGURED',
+            '未检测到可用模型配置（provider/model），请先在对话右下角或「设置 › 模型」中选择一个可用模型后再重试。',
+            422,
+          )
+        }
+
         const liveFold = new WorkflowAssistantOutputFold()
         let policyApplied = false
+        let modelRecorded = false
         let unsubscribeSessionEvent: (() => void) | undefined
 
         const attachSessionObserver = (agentCtx: AgentScopedContextLike | undefined): void => {
@@ -1321,19 +1639,28 @@ export class WorkflowEngine {
 
         // CRITICAL:
         // 1. Root Session invariant — NEVER pass `origin: 'subagent'`.
-        // 2. Map `node.mode` onto real upstream `sandbox/mode` + `approval/policy`
+        // 2. Always supply complete `agentOptions: { provider, model, reasoningEffort? }`
+        //    AND record durable `model/selection` inside `setup` so upstream
+        //    `@deepseek-ai/dsh-agent-loop` never throws `has no provider/model`.
+        // 3. Map `node.mode` onto real upstream `sandbox/mode` + `approval/policy`
         //    inside `setup(agentCtx, agent)` (which runs AFTER `session/created`
         //    and BEFORE `agent/created`, overriding any host default preset).
-        // 3. Subscribe to live `session/event` inside `setup` before first turn.
+        // 4. Subscribe to live `session/event` inside `setup` before first turn.
         handle = await agents.create({
           sessionId,
           meta: {
             cwd: stepCwd,
           },
-          ...(node.model ? { agentOptions: { model: node.model } } : {}),
+          agentOptions: {
+            provider: resolvedModel.provider,
+            model: resolvedModel.model,
+            ...(resolvedModel.reasoningEffort ? { reasoningEffort: resolvedModel.reasoningEffort } : {}),
+          },
           setup: (agentCtx, agent) => {
             applyWorkflowStepPolicy(agentCtx, agent, node.mode)
             policyApplied = true
+            applyWorkflowStepModel(agent, resolvedModel)
+            modelRecorded = true
             attachSessionObserver(agentCtx)
           },
         })
@@ -1343,6 +1670,10 @@ export class WorkflowEngine {
         if (!policyApplied) {
           applyWorkflowStepPolicy(handle.agent.ctx, handle.agent, node.mode)
           policyApplied = true
+        }
+        if (!modelRecorded) {
+          applyWorkflowStepModel(handle.agent, resolvedModel)
+          modelRecorded = true
         }
         attachSessionObserver(handle.agent.ctx)
 

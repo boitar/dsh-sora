@@ -18,8 +18,10 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import {
+  extractModelSelectionFromSession,
   WorkflowEngine,
   type AgentRegistryLike,
+  type AgentSessionLike,
   type GitWorkbenchServiceLike,
 } from './engine.ts'
 import {
@@ -49,6 +51,7 @@ export * from './tools.ts'
 export * from './http.ts'
 
 export const name = 'dsh-sora-workflow'
+export const WORKFLOW_CHANGED_EVENT = 'dsh-sora/workflow-changed'
 
 export interface WorkflowPluginConfig {
   readonly storageDir?: string
@@ -66,11 +69,17 @@ export interface HostWorkspaceRegistryLike {
   list?(): readonly HostWorkspaceRecordLike[]
 }
 
-export interface HostSessionLike {
+export interface HostSessionLike extends AgentSessionLike {
   readonly id?: string
   readonly cwd?: string
   readonly header?: { readonly cwd?: string }
-  requestHeader?(): { readonly config?: { readonly provider?: string; readonly model?: string } } | undefined
+  requestHeader?(): {
+    readonly config?: {
+      readonly provider?: string
+      readonly model?: string
+      readonly reasoningEffort?: string
+    }
+  } | undefined
 }
 
 export interface HostSessionsServiceLike {
@@ -162,15 +171,41 @@ export function apply(ctx: WorkflowHostContext, config: WorkflowPluginConfig = {
   })
   const csrf = new WorkflowCsrfStore()
 
+  const emitWorkflowChanged = (): void => {
+    try {
+      ctx.emit?.(WORKFLOW_CHANGED_EVENT, { at: Date.now() })
+    } catch { /* ignore */ }
+  }
+
+  const readSessionModel = (
+    sid: string,
+    primaryCtx: WorkflowHostContext = ctx,
+  ): { readonly provider?: string; readonly model?: string; readonly reasoningEffort?: string } | undefined => {
+    const agentsSvc = resolveService('agents', primaryCtx, ctx) as AgentRegistryLike | undefined
+    const fromAgent = agentsSvc?.get?.(sid)?.model?.current?.()
+    if (fromAgent?.provider && fromAgent?.model) return fromAgent
+    const sessionsSvc = resolveService('sessions', primaryCtx, ctx) as HostSessionsServiceLike | undefined
+    const sess = sessionsSvc?.get?.(sid)
+    const fromSessionEvents = extractModelSelectionFromSession(sess)
+    if (fromSessionEvents) return fromSessionEvents
+    const fromHeader = sess?.requestHeader?.()?.config
+    if (fromHeader?.provider && fromHeader?.model) return fromHeader
+    return undefined
+  }
+
   const engine = new WorkflowEngine({
     store,
     getAgents: () => resolveService('agents', ctx) as AgentRegistryLike | undefined,
     getGitWorkbench: () => resolveService('gitWorkbench', ctx) as GitWorkbenchServiceLike | undefined,
+    getLlm: () => resolveService('llm', ctx) as WorkflowLlmServiceLike | undefined,
+    getAgentDefaultModel: () => resolveService('agentDefaultModel', ctx) as AgentDefaultModelLike | undefined,
+    getSessionModel: (sid) => readSessionModel(sid, ctx),
     onMetricsChange: (metrics) => {
       try {
         ctx.emit?.('dsh-sora/workflow-metrics', metrics)
       } catch { /* ignore */ }
     },
+    onStateChange: emitWorkflowChanged,
   })
 
   // Startup checkpoint recovery for any runs interrupted before restart
@@ -270,18 +305,9 @@ export function apply(ctx: WorkflowHostContext, config: WorkflowPluginConfig = {
       getLlm: () => resolveService('llm', wsCtx, ctx) as WorkflowLlmServiceLike | undefined,
       getAgentDefaultModel: () =>
         resolveService('agentDefaultModel', wsCtx, ctx) as AgentDefaultModelLike | undefined,
-      getSessionModel: (sid: string) => {
-        const agentsSvc = resolveService('agents', wsCtx, ctx) as
-          | { get?(id: string): { model?: { current?(): { provider?: string; model?: string } | undefined } } | undefined }
-          | undefined
-        const fromAgent = agentsSvc?.get?.(sid)?.model?.current?.()
-        if (fromAgent?.provider && fromAgent?.model) return fromAgent
-        const sessionsSvc = resolveService('sessions', wsCtx, ctx) as HostSessionsServiceLike | undefined
-        const fromHeader = sessionsSvc?.get?.(sid)?.requestHeader?.()?.config
-        if (fromHeader?.provider && fromHeader?.model) return fromHeader
-        return undefined
-      },
+      getSessionModel: (sid: string) => readSessionModel(sid, wsCtx),
       getTrustedRoots: () => collectTrustedRoots(wsCtx),
+      onStateChange: emitWorkflowChanged,
       protocol,
       maxBodyBytes: config.maxBodyBytes,
       bodyTimeoutMs: config.bodyTimeoutMs,
@@ -309,7 +335,10 @@ export function apply(ctx: WorkflowHostContext, config: WorkflowPluginConfig = {
   const mountTools = (toolCtx: WorkflowHostContext): void => {
     const toolsSvc = (toolCtx.tools ?? resolveService('tools', toolCtx, ctx)) as DshToolsRegistryLike | undefined
     if (!toolsSvc || typeof toolsSvc.register !== 'function') return
-    const off = registerWorkflowTools(toolsSvc, { store })
+    const off = registerWorkflowTools(toolsSvc, {
+      store,
+      onSuggestionChanged: emitWorkflowChanged,
+    })
     if (typeof toolCtx.effect === 'function') {
       toolCtx.effect(() => off, 'dsh-sora-workflow: native tools')
     } else {

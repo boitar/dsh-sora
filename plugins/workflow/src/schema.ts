@@ -45,11 +45,18 @@ export interface WorkflowNode {
   readonly label: string
   readonly kind: WorkflowNodeKind
   readonly role?: string
+  readonly provider?: string
   readonly model?: string
   readonly mode: WorkflowNodeMode
   readonly worktree?: boolean
   readonly branch?: string
   readonly prompt?: string
+}
+
+export interface WorkflowModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
 }
 
 export interface WorkflowEdge {
@@ -213,6 +220,7 @@ export interface WorkflowRun {
   readonly baseBranch?: string
   readonly sourceSessionId?: string
   readonly suggestionId?: string
+  readonly modelSelection?: WorkflowModelSelection
   readonly status: WorkflowRunStatus
   readonly roundCount: number
   readonly edgeUsage: Readonly<Record<string, number>>

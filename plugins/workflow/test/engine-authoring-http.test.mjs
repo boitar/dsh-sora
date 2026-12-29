@@ -12,9 +12,12 @@ import {
   createWorkflowHttpHandler,
   createWorkflowToolDefinitions,
   extractAssistantTextFromSession,
+  extractModelSelectionFromSession,
   registerWorkflowSystemPrompt,
   resolveLlmModelRoute,
+  resolveStepModelSelection,
   resolveWorkflowStepPolicy,
+  validateModelHintAgainstLlm,
   WORKFLOW_CSRF_HEADER,
   WORKFLOW_CUSTOM_HEADER,
   WorkflowCsrfStore,
@@ -162,6 +165,9 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
         store,
         getAgents: () => mockAgents,
         getGitWorkbench: () => mockGitWorkbench,
+        getAgentDefaultModel: () => ({
+          currentSelection: () => ({ provider: 'local-gateway', model: 'qwen4-35b', reasoningEffort: 'high' }),
+        }),
       })
 
       const run = await engine.startRun({
@@ -176,6 +182,11 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       assert.equal(worktreeCalls.length, 0, 'read-only workflow must create ZERO worktrees')
       assert.equal(disposedSessions.length, 5, 'every completed agent step must immediately call handle.dispose()')
       assert.equal(createdCalls.length, 5)
+      for (const call of createdCalls) {
+        assert.equal(call.agentOptions?.provider, 'local-gateway')
+        assert.equal(call.agentOptions?.model, 'qwen4-35b')
+        assert.equal(call.agentOptions?.reasoningEffort, 'high')
+      }
       await engine.dispose()
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
@@ -685,7 +696,13 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
         ],
       }
 
-      const engine = new WorkflowEngine({ store, getAgents: () => mockAgents })
+      const engine = new WorkflowEngine({
+        store,
+        getAgents: () => mockAgents,
+        getAgentDefaultModel: () => ({
+          currentSelection: () => ({ provider: 'local-gateway', model: 'qwen4-35b' }),
+        }),
+      })
       const run = await engine.startRun({ definition: def, task: 'Verify sandbox policies', cwd: tmpDir })
       const done = await engine.waitForIdle(run.id)
       assert.equal(done.status, 'completed')
@@ -828,7 +845,13 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
         ],
       }
 
-      const engine = new WorkflowEngine({ store, getAgents: () => mockAgents })
+      const engine = new WorkflowEngine({
+        store,
+        getAgents: () => mockAgents,
+        getAgentDefaultModel: () => ({
+          currentSelection: () => ({ provider: 'local-gateway', model: 'qwen4-35b' }),
+        }),
+      })
       const run = await engine.startRun({ definition: def, task: 'Implement parser', cwd: tmpDir })
       const done = await engine.waitForIdle(run.id)
 
@@ -1459,5 +1482,411 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
     assert.equal(res2.attempts, 1)
     assert.ok(res2.error.includes('upstream quota exhausted'))
     assert.equal(res2.error.includes('模型输出不是合法 JSON'), false)
+  })
+
+  it('[Bug #2 P0] resolves 4-level provider/model chain (L1 node reverse-lookup, L2 sourceSessionId & validated hint, L3 default, L4 catalog) and fails fast when empty', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-model-chain-'))
+    try {
+      const catalogLlm = {
+        listProviders: () => [
+          { id: 'corp-gw', name: 'Corp Gateway' },
+          { id: 'fast-gw', name: 'Fast Gateway' },
+        ],
+        listModels: async (providerId) => {
+          if (providerId === 'corp-gw') {
+            return [{ id: 'qwen4-35b', provider: 'corp-gw' }, { id: 'qwen-l', provider: 'corp-gw' }]
+          }
+          if (providerId === 'fast-gw') {
+            return [{ id: 'qwen3.8-flash', provider: 'fast-gw' }]
+          }
+          return []
+        },
+      }
+
+      // L1: node.model ONLY -> reverse-lookup owning provider via listProviders() + listModels(p.id)
+      const l1Reverse = await resolveStepModelSelection({
+        node: { model: 'qwen3.8-flash' },
+        llm: catalogLlm,
+      })
+      assert.deepEqual(l1Reverse, { provider: 'fast-gw', model: 'qwen3.8-flash' })
+
+      // L1: explicit provider + model wins
+      const l1Explicit = await resolveStepModelSelection({
+        node: { provider: 'corp-gw', model: 'qwen-l' },
+        llm: catalogLlm,
+      })
+      assert.deepEqual(l1Explicit, { provider: 'corp-gw', model: 'qwen-l' })
+
+      // L2: extractModelSelectionFromSession reads real upstream `model/selection` event (NO agentDefaultModel!)
+      const sourceSession = {
+        id: 'sess-main-1',
+        snapshotEvents: () => [
+          { type: 'session/created', data: {} },
+          {
+            type: 'model/selection',
+            data: { provider: 'corp-gw', model: 'qwen4-35b', reasoningEffort: 'xhigh' },
+          },
+        ],
+      }
+      const extracted = extractModelSelectionFromSession(sourceSession)
+      assert.deepEqual(extracted, { provider: 'corp-gw', model: 'qwen4-35b', reasoningEffort: 'xhigh' })
+
+      const l2FromSource = await resolveStepModelSelection({
+        node: {},
+        sourceSessionId: 'sess-main-1',
+        getSessionModel: (sid) => (sid === 'sess-main-1' ? extractModelSelectionFromSession(sourceSession) : undefined),
+        agentDefaultModel: undefined,
+        llm: catalogLlm,
+      })
+      assert.deepEqual(l2FromSource, { provider: 'corp-gw', model: 'qwen4-35b', reasoningEffort: 'xhigh' })
+
+      // Validated modelHint check: real pair accepted, spoofed pair rejected!
+      const validHint = await validateModelHintAgainstLlm(catalogLlm, {
+        provider: 'corp-gw',
+        model: 'qwen4-35b',
+        reasoningEffort: 'xhigh',
+      })
+      assert.deepEqual(validHint, { provider: 'corp-gw', model: 'qwen4-35b', reasoningEffort: 'xhigh' })
+      const spoofedHint = await validateModelHintAgainstLlm(catalogLlm, {
+        provider: 'evil-gw',
+        model: 'spoofed-model',
+      })
+      assert.equal(spoofedHint, null)
+
+      // L3: global agentDefaultModel fallback when source session has no selection
+      const l3Default = await resolveStepModelSelection({
+        node: {},
+        agentDefaultModel: {
+          currentSelection: () => ({ provider: 'corp-gw', model: 'qwen4-35b', reasoningEffort: 'low' }),
+        },
+        llm: catalogLlm,
+      })
+      assert.deepEqual(l3Default, { provider: 'corp-gw', model: 'qwen4-35b', reasoningEffort: 'low' })
+
+      // L4: catalog fallback when both source session & default are absent
+      const l4Catalog = await resolveStepModelSelection({
+        node: {},
+        llm: catalogLlm,
+      })
+      assert.deepEqual(l4Catalog, { provider: 'corp-gw', model: 'qwen4-35b' })
+
+      // Full engine integration: parallel branches (like `recon-queue`) inherit L2 source session
+      // AND pass exact `provider/model/reasoningEffort` into `agents.create` + record `model/selection`
+      const store = new WorkflowStore({ memoryOnly: true })
+      const createdAgentCalls = []
+      const recordedModelEvents = []
+
+      const strictAgents = {
+        async create(opts) {
+          createdAgentCalls.push(opts)
+          if (!opts.agentOptions?.provider || !opts.agentOptions?.model) {
+            throw new Error(
+              `agent "${opts.sessionId}" has no provider/model: set AgentOptions.provider and AgentOptions.model or record a model selection`,
+            )
+          }
+          const log = []
+          const session = {
+            id: opts.sessionId,
+            append(type, data) {
+              log.push({ type, data })
+              if (type === 'model/selection') {
+                recordedModelEvents.push({ sessionId: opts.sessionId, data })
+              }
+            },
+            ownEvents: () => [...log],
+            snapshotEvents: () => [...log],
+          }
+          let doneResolve
+          const idle = new Promise((r) => {
+            doneResolve = r
+          })
+          const agent = {
+            id: opts.sessionId,
+            session,
+            followup() {
+              session.append('assistant/message', {
+                message: { role: 'assistant', content: [{ type: 'text', text: 'OK' }] },
+              })
+              doneResolve()
+            },
+            whenIdle: () => idle,
+          }
+          await opts.setup({}, agent)
+          return { agent, dispose: async () => {} }
+        },
+      }
+
+      const parallelDef = {
+        format: 2,
+        id: 'wf-parallel-model-check',
+        name: '并行模型继承校验',
+        limits: { parallel: 2, sendBack: 1, maxRounds: 4 },
+        nodes: [
+          { id: 'recon-queue', label: '队列扫描', kind: 'agent', mode: 'read-only' },
+          { id: 'recon-fast', label: '快速核查', kind: 'agent', mode: 'read-only', model: 'qwen3.8-flash' },
+          { id: 'merge', label: '汇总', kind: 'agent', mode: 'read-only' },
+        ],
+        edges: [
+          { from: 'recon-queue', to: 'merge', kind: 'forward' },
+          { from: 'recon-fast', to: 'merge', kind: 'forward' },
+        ],
+      }
+
+      const engine = new WorkflowEngine({
+        store,
+        getAgents: () => strictAgents,
+        getLlm: () => catalogLlm,
+        // Intentionally NO agentDefaultModel to prove L2 sourceSessionId inheritance works!
+        getSessionModel: (sid) =>
+          sid === 'sess-main-1' ? extractModelSelectionFromSession(sourceSession) : undefined,
+      })
+
+      const run = await engine.startRun({
+        definition: parallelDef,
+        task: '并行对账',
+        cwd: tmpDir,
+        sourceSessionId: 'sess-main-1',
+      })
+      const finished = await engine.waitForIdle(run.id)
+      assert.equal(finished.status, 'completed')
+      assert.equal(createdAgentCalls.length, 3)
+
+      const queueCall = createdAgentCalls.find((c) => c.sessionId.includes('recon-queue'))
+      const fastCall = createdAgentCalls.find((c) => c.sessionId.includes('recon-fast'))
+      const mergeCall = createdAgentCalls.find((c) => c.sessionId.includes('merge'))
+      assert.deepEqual(queueCall.agentOptions, {
+        provider: 'corp-gw',
+        model: 'qwen4-35b',
+        reasoningEffort: 'xhigh',
+      })
+      assert.deepEqual(fastCall.agentOptions, {
+        provider: 'fast-gw',
+        model: 'qwen3.8-flash',
+      })
+      assert.deepEqual(mergeCall.agentOptions, {
+        provider: 'corp-gw',
+        model: 'qwen4-35b',
+        reasoningEffort: 'xhigh',
+      })
+      assert.equal(recordedModelEvents.length, 3, 'every step session must durably record model/selection in setup()')
+
+      // Fail-Fast when ZERO models exist anywhere -> NEVER calls agents.create!
+      let zeroCreateCalls = 0
+      const zeroEngine = new WorkflowEngine({
+        store: new WorkflowStore({ memoryOnly: true }),
+        getAgents: () => ({
+          async create() {
+            zeroCreateCalls += 1
+            throw new Error('should not be reached')
+          },
+        }),
+        getLlm: () => ({ listProviders: () => [], listModels: async () => [] }),
+      })
+      const failRun = await zeroEngine.startRun({
+        definition: {
+          format: 2,
+          id: 'wf-empty-model',
+          name: '无模型测试',
+          limits: { parallel: 1, sendBack: 1, maxRounds: 2 },
+          nodes: [{ id: 'step1', label: '步骤1', kind: 'agent', mode: 'read-only' }],
+          edges: [],
+        },
+        task: '测试无模型提示',
+        cwd: tmpDir,
+      })
+      const failedDone = await zeroEngine.waitForIdle(failRun.id)
+      assert.equal(failedDone.status, 'failed')
+      assert.equal(zeroCreateCalls, 0, 'Fail-Fast must reject BEFORE calling ctx.agents.create')
+      assert.ok(failedDone.error.includes('未检测到可用模型配置'))
+
+      await engine.dispose()
+      await zeroEngine.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('[Bug #4 & #5 P1] binds suggest_workflow unconditionally to exec.agent.id and enforces PATCH /suggestions/:id write-back & guards', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'dsh-wf-patch-sug-'))
+    try {
+      const store = new WorkflowStore({ storageDir: join(tmpDir, 'store') })
+      const engine = new WorkflowEngine({
+        store,
+        customStepExecutor: async () => 'DONE',
+      })
+      const csrf = new WorkflowCsrfStore()
+      const ownerPeer = { id: 'owner-patch-1', principal: { kind: 'owner' } }
+      const handler = createWorkflowHttpHandler({
+        store,
+        engine,
+        csrf,
+        getConnection: () => ({ admit: () => ({ peer: ownerPeer }) }),
+        getTrustedRoots: () => [tmpDir],
+      })
+
+      // 1. suggest_workflow: even if LLM hallucinates `args.sessionId: "current"`, real `exec.agent.id` MUST win!
+      const tools = createWorkflowToolDefinitions({ store })
+      const suggestTool = tools.find((t) => t.name === 'suggest_workflow')
+      const toolRes = await suggestTool.execute(
+        {
+          workflowId: 'wf-bugfix',
+          task: '修复账务对账超时',
+          rationale: '需多步定位与修复',
+          sessionId: 'current', // LLM hallucination!
+        },
+        { agent: { id: 'sess-real-88' } },
+      )
+      assert.equal(toolRes.ok, true)
+      assert.equal(toolRes.sessionId, 'sess-real-88', 'exec.agent.id MUST override hallucinated args.sessionId')
+      const sugId = toolRes.suggestionId
+
+      const invoke = async (opts) => {
+        const ctx = createMockReqRes(opts)
+        const p = handler(ctx.req, ctx.res)
+        if (opts.method && opts.method !== 'GET') ctx.pushBody()
+        await p
+        return ctx.result()
+      }
+
+      // Obtain CSRF token
+      const csrfRes = await invoke({
+        method: 'GET',
+        url: `${API_PREFIX_PATH}/csrf`,
+        headers: { [WORKFLOW_CUSTOM_HEADER]: '1' },
+      })
+      const token = csrfRes.json.csrfToken
+
+      // 2. PATCH /suggestions/:id without CSRF -> 403
+      const noCsrf = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { title: '未授权修改' },
+      })
+      assert.equal(noCsrf.status, 403)
+
+      // 3. PATCH /suggestions/:id with invalid workflow (privilege escalation) -> 400
+      const invalidPatch = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: {
+          definition: {
+            format: 2,
+            id: 'wf-bad-patch',
+            name: '非法工作流',
+            limits: { parallel: 2, sendBack: 1, maxRounds: 4 },
+            nodes: [{ id: 'n1', label: '提权节点', kind: 'agent', mode: 'full-access' }],
+            edges: [],
+          },
+        },
+      })
+      assert.equal(invalidPatch.status, 400)
+      assert.equal(invalidPatch.json.code, 'INVALID_WORKFLOW')
+
+      // 4. Valid PATCH /suggestions/:id on `pending` suggestion -> 200 & persisted!
+      const updatedDef = {
+        format: 2,
+        id: 'wf-bugfix-edited',
+        name: '微调后的缺陷修复流',
+        limits: { parallel: 3, sendBack: 2, maxRounds: 8 },
+        nodes: [
+          { id: 'repro', label: '复现定位', kind: 'agent', mode: 'read-only' },
+          { id: 'approval_gate', label: '人工审批门禁', kind: 'gate', mode: 'gate' },
+          { id: 'fix', label: '隔离分支修复', kind: 'agent', mode: 'workspace-write', worktree: true },
+        ],
+        edges: [
+          { from: 'repro', to: 'approval_gate', kind: 'forward' },
+          { from: 'approval_gate', to: 'fix', kind: 'forward' },
+        ],
+      }
+      const okPatch = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: {
+          title: '微调后的缺陷修复流',
+          task: '修复账务对账超时（补充回归测试）',
+          definition: updatedDef,
+        },
+      })
+      assert.equal(okPatch.status, 200)
+      const patchedSug = okPatch.json.suggestion
+      assert.equal(patchedSug.title, '微调后的缺陷修复流')
+      assert.equal(patchedSug.definition.nodes.length, 3)
+      assert.deepEqual(patchedSug.guardrails.gateNodes, ['人工审批门禁'])
+      assert.deepEqual(patchedSug.guardrails.worktreeNodes, ['隔离分支修复'])
+
+      // Start the edited suggestion -> executes the UPDATED definition!
+      const startEdited = await invoke({
+        method: 'POST',
+        url: `${API_PREFIX_PATH}/suggestions/start`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { suggestionId: sugId, cwd: tmpDir },
+      })
+      assert.equal(startEdited.status, 200)
+      assert.equal(startEdited.json.run.definition.nodes.length, 3)
+
+      // 5. PATCH on terminal `started` suggestion -> 409 SUGGESTION_NOT_PENDING
+      const terminalPatch = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${sugId}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { title: '试图篡改已启动卡片', definition: updatedDef },
+      })
+      assert.equal(terminalPatch.status, 409)
+      assert.equal(terminalPatch.json.code, 'SUGGESTION_NOT_PENDING')
+
+      // 6. PATCH on `revoked` suggestion -> 409 SUGGESTION_NOT_PENDING
+      const revokedSug = buildWorkflowSuggestionRecord({
+        sessionId: 'sess-real-88',
+        title: '已作废卡片',
+        rationale: '测试',
+        task: '测试',
+        definition: BUILTIN_WORKFLOW_TEMPLATES[0],
+      })
+      store.saveSuggestion({ ...revokedSug, status: 'revoked' })
+      const revokedPatch = await invoke({
+        method: 'PATCH',
+        url: `${API_PREFIX_PATH}/suggestions/${revokedSug.id}`,
+        headers: {
+          [WORKFLOW_CUSTOM_HEADER]: '1',
+          [WORKFLOW_CSRF_HEADER]: token,
+          origin: 'http://127.0.0.1:3000',
+          'content-type': 'application/json',
+        },
+        body: { title: '试图篡改已作废卡片', definition: updatedDef },
+      })
+      assert.equal(revokedPatch.status, 409)
+
+      await engine.dispose()
+      csrf.dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 })

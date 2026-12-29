@@ -5,11 +5,14 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   apply as applyClient,
+  computeWorkflowPopoverBox,
   createWorkflowClientHub,
   resolveDraggedEdgeKind,
   resolveSessionWorkingContext,
+  WORKFLOW_CHANGED_EVENT,
+  WORKFLOW_COMPOSER_PILL_ID,
   WORKFLOW_CSS,
-  WORKFLOW_OVERLAY_ID,
+  WORKFLOW_DOCK_ID,
   WORKFLOW_PANEL_ID,
   WORKFLOW_SETTING_ID,
   WORKFLOW_TURN_TAIL_ID,
@@ -101,9 +104,25 @@ function findInTree(node, predicate) {
 }
 
 describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2-rc.5 slot contracts', () => {
-  it('enforces zero backdrop-filter, zero html[data-platform], and zero node:* imports in client bundle', () => {
+  it('enforces zero backdrop-filter, zero html[data-platform], opaque HITL dock CSS, and zero node:* imports', () => {
     assert.equal(WORKFLOW_CSS.includes('backdrop-filter'), false, 'VDI redline: zero backdrop-filter')
     assert.equal(WORKFLOW_CSS.includes('data-platform'), false, 'zero html[data-platform]')
+
+    // Verify Bug #1 P0 CSS invariants: HITL card uses solid opaque background in light & dark themes,
+    // normal flow in `.dsh-wf-dock-stack` (NOT position: absolute over Composer!)
+    assert.ok(WORKFLOW_CSS.includes('.dsh-wf-dock-stack'), 'must define flow-layout .dsh-wf-dock-stack')
+    assert.ok(
+      WORKFLOW_CSS.includes('var(--dsh-raised, var(--dsw-alias-bg-overlay, #ffffff))'),
+      'light HITL card must use opaque DSH raised/overlay token with solid #ffffff fallback',
+    )
+    assert.ok(
+      WORKFLOW_CSS.includes('body[data-ds-dark-theme] .dsh-wf-hitl-card'),
+      'dark HITL card must define explicit opaque dark surface rule',
+    )
+    const hitlRuleMatch = /\.dsh-wf-hitl-card\s*\{([^}]+)\}/.exec(WORKFLOW_CSS)
+    assert.ok(hitlRuleMatch)
+    assert.equal(hitlRuleMatch[1].includes('position: absolute'), false, 'HITL card must NOT use position: absolute')
+    assert.equal(hitlRuleMatch[1].includes('transparent'), false, 'HITL card background must NOT be transparent')
 
     for (const file of readdirSync(CLIENT_DIR)) {
       if (!file.endsWith('.ts')) continue
@@ -114,7 +133,7 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
     }
   })
 
-  it('invokes browser Window.fetch without Illegal invocation this-binding errors in WorkflowClientHub', async () => {
+  it('invokes browser Window.fetch without Illegal invocation this-binding errors on GET, POST, and PATCH', async () => {
     const seen = []
     function strictWindowFetch(input, init) {
       if (this !== undefined && this !== globalThis) {
@@ -145,6 +164,27 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
           ),
         )
       }
+      if (init?.method === 'PATCH') {
+        const parsedBody = JSON.parse(String(init.body))
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              suggestion: {
+                ...buildWorkflowSuggestionRecord({
+                  sessionId: 'sess-1',
+                  title: parsedBody.title ?? 'Updated',
+                  rationale: 'Updated',
+                  task: 'Updated',
+                  definition: parsedBody.definition,
+                }),
+                id: 'wfsug_strict_1',
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        )
+      }
       return Promise.resolve(
         new Response(JSON.stringify({ ok: true, settings: { autoSuggestInChat: false } }), {
           status: 200,
@@ -160,22 +200,49 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       const st = await defaultHub.refreshState()
       assert.equal(st.templates.length, 4)
       await defaultHub.updateSettings({ autoSuggestInChat: false })
+      const patched = await defaultHub.updateSuggestion('wfsug_strict_1', {
+        title: 'Strict PATCH Title',
+        definition: BUILTIN_WORKFLOW_TEMPLATES[0],
+      })
+      assert.equal(patched.title, 'Strict PATCH Title')
 
       const explicitHub = createWorkflowClientHub(strictWindowFetch)
       await explicitHub.refreshState()
 
-      assert.equal(seen.filter((s) => s.url.includes('/state')).length, 2)
+      assert.ok(seen.some((s) => s.method === 'PATCH' && s.url.includes('/suggestions/wfsug_strict_1')))
       assert.equal(seen.filter((s) => s.url.includes('/settings')).length, 1)
     } finally {
       globalThis.fetch = origFetch
     }
   })
 
-  it('resolves sessionId & cwd with real DSH v0.2.2-rc.5 SessionSnapshot (NO .cwd) and renders all UI surfaces', async () => {
+  it('computes viewport-clamped auto-flip geometry for the portaled Composer Workflow quick menu', () => {
+    // Centered Hero welcome screen: ample room below -> flips below so it never blocks Hero composer
+    const heroBox = computeWorkflowPopoverBox(
+      { left: 320, top: 380, bottom: 408, width: 76, height: 28 },
+      { width: 1280, height: 800 },
+      { preferBelow: true },
+    )
+    assert.ok(heroBox)
+    assert.equal(heroBox.placement, 'bottom')
+    assert.equal(heroBox.top, 416)
+
+    // Bottom chat composer: flips above trigger and clamps horizontally inside narrow VDI screen
+    const bottomBox = computeWorkflowPopoverBox(
+      { left: 900, top: 730, bottom: 758, width: 76, height: 28 },
+      { width: 1024, height: 780 },
+      { preferBelow: false },
+    )
+    assert.ok(bottomBox)
+    assert.equal(bottomBox.placement, 'top')
+    assert.ok(bottomBox.left + bottomBox.width <= 1024 - 12, 'must never clip off right edge')
+  })
+
+  it('mounts non-overlapping dock, proactive composer entry, multi-turn dedup, reactive sync, canvas PATCH round-trip, and template library launch', async () => {
     // 1. Direct contract test: SessionSnapshot has NO `.cwd`, fallback to useSessions & useWorkspaces
     const r1 = resolveSessionWorkingContext({
       injectedSessionId: 'sess-1',
-      sessionSnap: { sessionId: 'sess-1', blank: false }, // NO cwd!
+      sessionSnap: { sessionId: 'sess-1', blank: false },
       sessionsSnap: { byId: { 'sess-1': { id: 'sess-1', cwd: '/repo/from-sessions' } } },
       workspacesSnap: { items: [] },
     })
@@ -184,8 +251,8 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
 
     const r2 = resolveSessionWorkingContext({
       injectedSessionId: 'sess-2',
-      sessionSnap: { sessionId: 'sess-2', blank: false }, // NO cwd!
-      sessionsSnap: { byId: { 'sess-2': { id: 'sess-2' } } }, // NO cwd!
+      sessionSnap: { sessionId: 'sess-2', blank: false },
+      sessionsSnap: { byId: { 'sess-2': { id: 'sess-2' } } },
       workspacesSnap: { items: [{ workspaceId: 'w1', path: '/repo/from-workspaces', sessionIds: ['sess-2'] }] },
     })
     assert.equal(r2.cwd, '/repo/from-workspaces')
@@ -195,8 +262,14 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
     assert.equal(resolveDraggedEdgeKind(featureDef, 'security_review', 'implement'), 'send-back')
     assert.equal(resolveDraggedEdgeKind(featureDef, 'research', 'final_gate'), 'forward')
 
-    // 3. Full client plugin mount + React 18 surface render & interactions
-    const suggestion = buildWorkflowSuggestionRecord({
+    // 3. Full client plugin mount + React 18 end-to-end interactions across all 5 fixes
+    const customTemplate = {
+      ...BUILTIN_WORKFLOW_TEMPLATES[1],
+      id: 'wf-my-saved-1',
+      name: '我的自定义对账模板',
+      builtin: false,
+    }
+    let currentSuggestion = buildWorkflowSuggestionRecord({
       sessionId: 'sess-ui-1',
       title: '功能交付建议',
       rationale: '包含多阶段与人工门禁',
@@ -245,24 +318,71 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       updatedAt: new Date().toISOString(),
     }
 
-    const postedCalls = []
+    const apiCalls = []
+    let stateFetchCount = 0
     const origFetch = globalThis.fetch
     globalThis.fetch = (input, init) => {
       const url = String(input)
-      if ((init?.method ?? 'GET') === 'POST') {
-        postedCalls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null })
-      }
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const parsedBody = init?.body ? JSON.parse(String(init.body)) : null
+      apiCalls.push({ method, url, body: parsedBody })
+
       if (url.includes('/state')) {
+        stateFetchCount += 1
         return Promise.resolve(
           new Response(
             JSON.stringify({
               ok: true,
               csrfToken: 'tok-ui',
-              templates: BUILTIN_WORKFLOW_TEMPLATES,
+              templates: [...BUILTIN_WORKFLOW_TEMPLATES, customTemplate],
               runs: [activeRun],
-              suggestions: [suggestion],
+              suggestions: [currentSuggestion],
               settings: { autoSuggestInChat: true },
               trayMetrics: { activeWorkflows: 1, pendingApprovals: 1 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        )
+      }
+      if (method === 'PATCH' && url.includes('/suggestions/')) {
+        currentSuggestion = {
+          ...currentSuggestion,
+          title: parsedBody.title || currentSuggestion.title,
+          definition: parsedBody.definition || currentSuggestion.definition,
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ ok: true, csrfToken: 'tok-ui', suggestion: currentSuggestion }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        )
+      }
+      if (url.includes('/suggestions/create')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              csrfToken: 'tok-ui',
+              suggestion: buildWorkflowSuggestionRecord({
+                sessionId: parsedBody.sessionId,
+                title: parsedBody.title,
+                rationale: parsedBody.rationale ?? '',
+                task: parsedBody.task ?? '',
+                definition: parsedBody.workflow ?? customTemplate,
+              }),
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        )
+      }
+      if (url.includes('/templates/save')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              csrfToken: 'tok-ui',
+              template: { ...parsedBody.workflow, builtin: false },
+              yaml: 'format: 2\n',
             }),
             { status: 200, headers: { 'content-type': 'application/json' } },
           ),
@@ -279,9 +399,25 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
     const registeredSlots = []
     const registeredCommands = []
     const selectedPanels = []
+    const openedSessions = []
+    const remoteListeners = new Map()
     const ctx = {
       locale: { getSnapshot: () => ({ active: 'zh' }), register: () => () => {} },
       layout: { selectPanel: (id) => selectedPanels.push(id) },
+      uiWorkspace: { openSession: (sid) => openedSessions.push(sid) },
+      workspaces: {
+        list: {
+          getSnapshot: () => ({
+            items: [{ workspaceId: 'ws-1', title: 'ui-ws', path: '/repo/ui-ws', sessionIds: ['sess-ui-1'] }],
+          }),
+        },
+      },
+      remote: {
+        $on(event, fn) {
+          remoteListeners.set(event, fn)
+          return () => remoteListeners.delete(event)
+        },
+      },
       commandUi: { register: (c) => { registeredCommands.push(c); return () => {} } },
       slots: {
         inject(_slot, fn) {
@@ -295,82 +431,165 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
     }
 
     const pageHarness = createHookHarness()
-    const tailHarness = createHookHarness()
-    const overlayHarness = createHookHarness()
+    const tail1Harness = createHookHarness()
+    const tail2Harness = createHookHarness()
+    const dockHarness = createHookHarness()
+    const entryHarness = createHookHarness()
     const settingHarness = createHookHarness()
     let dispose
     try {
       dispose = applyClient(ctx)
       await new Promise((r) => setTimeout(r, 15))
 
-      // Verify exact slot registrations & zero sidebar pollution (only 1 sidebar.panellist entry)
-      const panelEntries = registeredSlots.filter((s) => s.spec.name === 'sidebar.panellist')
-      assert.equal(panelEntries.length, 1)
-      assert.equal(panelEntries[0].spec.id, WORKFLOW_PANEL_ID)
+      // Verify exact slot registrations:
+      // - 1 sidebar.panellist entry
+      // - HITL dock uses `conversation.input.dock` (NEVER overlapping `conversation.input.overlay`!)
+      // - Proactive Composer entry mounted at `conversation.input.left`
+      assert.equal(registeredSlots.filter((s) => s.spec.name === 'sidebar.panellist').length, 1)
+      assert.equal(
+        registeredSlots.filter((s) => s.spec.name === 'conversation.input.overlay').length,
+        0,
+        'HITL card MUST NOT mount in overlapping conversation.input.overlay',
+      )
 
       const mainEntry = registeredSlots.find((s) => s.spec.name === 'main' && s.spec.key === WORKFLOW_PANEL_ID)
       const tailEntry = registeredSlots.find((s) => s.spec.name === 'conversation.chat.turnTail' && s.spec.id === WORKFLOW_TURN_TAIL_ID)
-      const overlayEntry = registeredSlots.find((s) => s.spec.name === 'conversation.input.overlay' && s.spec.id === WORKFLOW_OVERLAY_ID)
+      const dockEntry = registeredSlots.find((s) => s.spec.name === 'conversation.input.dock' && s.spec.id === WORKFLOW_DOCK_ID)
+      const pillEntry = registeredSlots.find((s) => s.spec.name === 'conversation.input.left' && s.spec.id === WORKFLOW_COMPOSER_PILL_ID)
       const settingEntry = registeredSlots.find((s) => s.spec.name === 'settings.general.item' && s.spec.id === WORKFLOW_SETTING_ID)
 
       assert.ok(mainEntry)
-      assert.ok(tailEntry && typeof tailEntry.spec.inject === 'function', 'turnTail slot must declare inject(sessionId)')
-      assert.ok(overlayEntry && typeof overlayEntry.spec.inject === 'function', 'input.overlay slot must declare inject(sessionId)')
+      assert.ok(tailEntry && typeof tailEntry.spec.inject === 'function')
+      assert.ok(dockEntry && typeof dockEntry.spec.inject === 'function', 'dock slot must declare inject(sessionId)')
+      assert.ok(pillEntry && typeof pillEntry.spec.inject === 'function', 'composer left workflow pill must declare inject(sessionId)')
       assert.ok(settingEntry)
       assert.equal(registeredCommands.length, 1)
-      assert.equal(registeredCommands[0].name, 'workflow')
 
-      // Render top-level Workflow main page
-      const pageTree = pageHarness.render(mainEntry.component)
-      const pageJson = JSON.stringify(pageTree)
-      assert.ok(pageJson.includes('data-dsh-sora-workflow-page'))
-      assert.ok(pageJson.includes('data-ai-author-bar'))
-      assert.ok(pageJson.includes('标准功能交付流'))
+      // ── Test Bug #4: Reactive refresh on remote `api-session/status` & `dsh-sora/workflow-changed` ──
+      const beforeEvents = stateFetchCount
+      remoteListeners.get(WORKFLOW_CHANGED_EVENT)?.({ at: Date.now() })
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(stateFetchCount > beforeEvents, 'workflow-changed remote event must trigger immediate refresh')
 
-      // Render TurnTail Suggestion Card + Inline Run Card using real SessionSnapshot (NO .cwd!)
-      const sessionProps = {
-        ...tailEntry.spec.inject('sess-ui-1'),
-        turn: { isLast: true },
-        useSession: (sel) => sel({ sessionId: 'sess-ui-1', blank: false }), // NO cwd!
+      const beforeStatus = stateFetchCount
+      remoteListeners.get('api-session/status')?.('sess-ui-1', false)
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(stateFetchCount > beforeStatus, 'api-session/status turn finish must trigger immediate refresh')
+
+      // ── Test Bug #1 & #4: Blank session (0 turnTails) shows BOTH HITL approval card AND fallback suggestion in `conversation.input.dock` ──
+      const baseSessionProps = {
+        ...dockEntry.spec.inject('sess-ui-1'),
+        useSession: (sel) => sel({ sessionId: 'sess-ui-1', blank: false }),
         useSessions: (sel) => sel({ byId: { 'sess-ui-1': { id: 'sess-ui-1', cwd: '/repo/ui-ws' } } }),
         useWorkspaces: (sel) => sel({ items: [] }),
       }
-      const tailTree = tailHarness.render(tailEntry.component, sessionProps)
-      const tailJson = JSON.stringify(tailTree)
-      assert.ok(tailJson.includes('data-workflow-suggestion-card'))
-      assert.ok(tailJson.includes('data-workflow-run-card'))
-      assert.ok(tailJson.includes('data-compact-workflow-svg'))
+      const dockBlankTree = dockHarness.render(dockEntry.component, baseSessionProps)
+      const dockBlankJson = JSON.stringify(dockBlankTree)
+      assert.ok(dockBlankJson.includes('data-dsh-sora-workflow-dock'), 'dock container must render')
+      assert.ok(dockBlankJson.includes('data-workflow-dock-layout'), 'HITL card must declare flow dock layout')
+      assert.ok(dockBlankJson.includes('data-dsh-sora-workflow-dock-cards'), 'blank session with 0 turnTails must show fallback cards in dock')
 
-      // Click "在画布中微调" -> switches main panel to workflow canvas!
-      const editBtn = findInTree(tailTree, (n) => n.props?.['data-action'] === 'edit-in-canvas')
+      // ── Test Bug #4: Multi-turn numeric `turn: 1` & `turn: 2` deduplicates so ONLY latest turn renders cards ──
+      tail1Harness.render(tailEntry.component, { ...baseSessionProps, turn: 1 })
+      tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: 2 })
+      const turn1ReRender = tail1Harness.render(tailEntry.component, { ...baseSessionProps, turn: 1 })
+      const turn2ReRender = tail2Harness.render(tailEntry.component, { ...baseSessionProps, turn: 2 })
+      assert.equal(turn1ReRender, null, 'older turn 1 MUST NOT duplicate workflow cards')
+      assert.ok(JSON.stringify(turn2ReRender).includes('data-workflow-suggestion-card'), 'latest turn 2 MUST render suggestion card')
+      assert.ok(JSON.stringify(turn2ReRender).includes('data-workflow-run-card'), 'latest turn 2 MUST render run card')
+
+      // Once turnTail is mounted, dock no longer duplicates suggestion cards while keeping HITL card!
+      const dockWithTailTree = dockHarness.render(dockEntry.component, baseSessionProps)
+      const dockWithTailJson = JSON.stringify(dockWithTailTree)
+      assert.equal(dockWithTailJson.includes('data-dsh-sora-workflow-dock-cards'), false)
+      assert.ok(dockWithTailJson.includes('data-workflow-hitl-card'))
+
+      // Click "批准继续" in HITL dock card
+      const approveBtn = findInTree(dockWithTailTree, (n) => n.props?.['data-hitl-action'] === 'approve')
+      assert.ok(approveBtn)
+      approveBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(apiCalls.some((c) => c.method === 'POST' && c.url.includes('/runs/approve') && c.body?.decision === 'approve'))
+
+      // ── Test Bug #3: Proactive Composer "工作流" button + quick menu (My Templates + Built-in + Preview) ──
+      const pillTree1 = entryHarness.render(pillEntry.component, baseSessionProps)
+      const entryBtn = findInTree(pillTree1, (n) => n.props?.['data-workflow-entry-btn'] === '1')
+      assert.ok(entryBtn, 'proactive Composer Workflow button must render')
+      entryBtn.props.onClick()
+      const pillTreeOpen = entryHarness.render(pillEntry.component, baseSessionProps)
+      const pillOpenJson = JSON.stringify(pillTreeOpen)
+      assert.ok(pillOpenJson.includes('data-workflow-quick-menu'))
+      assert.ok(pillOpenJson.includes('我的自定义对账模板'), 'My Templates must appear in quick menu')
+      assert.ok(pillOpenJson.includes('标准功能交付流'), 'Built-in Templates must appear in quick menu')
+
+      const previewMyBtn = findInTree(
+        findInTree(pillTreeOpen, (n) => n.props?.['data-workflow-menu-template'] === 'wf-my-saved-1'),
+        (n) => n.props?.['data-menu-action'] === 'preview',
+      )
+      assert.ok(previewMyBtn)
+      previewMyBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      assert.ok(
+        apiCalls.some((c) => c.method === 'POST' && c.url.includes('/suggestions/create') && c.body?.workflowId === 'wf-my-saved-1'),
+        'clicking Preview in quick menu must post /suggestions/create for current session',
+      )
+
+      // ── Test Bug #5A: Suggestion Card -> "在画布中微调" -> Banner -> "保存并应用到原卡片（返回会话）" -> PATCH + navigate back ──
+      const editBtn = findInTree(turn2ReRender, (n) => n.props?.['data-action'] === 'edit-in-canvas')
       assert.ok(editBtn)
       editBtn.props.onClick()
       assert.deepEqual(selectedPanels, [WORKFLOW_PANEL_ID])
 
-      // Render Bottom HITL Approval Overlay & click "批准继续"
-      const overlayTree = overlayHarness.render(overlayEntry.component, {
-        ...overlayEntry.spec.inject('sess-ui-1'),
-        useSession: (sel) => sel({ sessionId: 'sess-ui-1', blank: false }),
-        useSessions: (sel) => sel({ byId: { 'sess-ui-1': { id: 'sess-ui-1', cwd: '/repo/ui-ws' } } }),
-        useWorkspaces: (sel) => sel({ items: [] }),
-      })
-      const approveBtn = findInTree(overlayTree, (n) => n.props?.['data-hitl-action'] === 'approve')
-      assert.ok(approveBtn, 'HITL overlay must render Approve button')
-      approveBtn.props.onClick()
-      await new Promise((r) => setTimeout(r, 15))
-      assert.ok(postedCalls.some((c) => c.url.includes('/runs/approve') && c.body?.decision === 'approve'))
+      const pageEditingTree = pageHarness.render(mainEntry.component)
+      const pageEditingJson = JSON.stringify(pageEditingTree)
+      assert.ok(pageEditingJson.includes('data-workflow-editing-suggestion'), 'Canvas must display editing-suggestion context banner')
+      assert.ok(pageEditingJson.includes('data-workflow-template-library'), 'Canvas must render left Template Library sidebar')
+      assert.ok(pageEditingJson.includes('data-template-group'), 'Template library must partition My Templates vs Built-in Templates')
 
-      // Render Settings › General auto-suggest switch & toggle it
+      const applyBackBtn = findInTree(pageEditingTree, (n) => n.props?.['data-action'] === 'apply-to-suggestion')
+      assert.ok(applyBackBtn)
+      applyBackBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 20))
+      assert.ok(
+        apiCalls.some((c) => c.method === 'PATCH' && c.url.includes(`/suggestions/${currentSuggestion.id}`)),
+        'Apply to Original Card must call PATCH /suggestions/:id',
+      )
+      assert.ok(openedSessions.includes('sess-ui-1'), 'must navigate back to original session via uiWorkspace.openSession')
+      assert.equal(selectedPanels[selectedPanels.length - 1], null, 'must close top-level canvas panel to return to chat')
+
+      // ── Test Bug #5B: Save template guidance toast + One-click "在会话中使用" Launch Modal ──
+      const pageAfterTree = pageHarness.render(mainEntry.component)
+      const saveBtn = findInTree(pageAfterTree, (n) => n.props?.['data-action'] === 'save-template')
+      assert.ok(saveBtn)
+      saveBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      const pageWithToast = pageHarness.render(mainEntry.component)
+      assert.ok(JSON.stringify(pageWithToast).includes('已保存到左侧「我的模板」'), 'saving template must display clear placement & usage guidance')
+
+      const launchOpenBtn = findInTree(pageWithToast, (n) => n.props?.['data-action'] === 'open-launch-modal')
+      assert.ok(launchOpenBtn)
+      launchOpenBtn.props.onClick()
+      const pageWithModal = pageHarness.render(mainEntry.component)
+      assert.ok(JSON.stringify(pageWithModal).includes('data-workflow-launch-modal'), 'Launch modal must open')
+      const confirmLaunchBtn = findInTree(pageWithModal, (n) => n.props?.['data-launch-action'] === 'confirm')
+      assert.ok(confirmLaunchBtn)
+      confirmLaunchBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 20))
+      assert.ok(apiCalls.filter((c) => c.url.includes('/suggestions/create')).length >= 2)
+
+      // Settings toggle still works cleanly
       const settingTree = settingHarness.render(settingEntry.component)
       const switchBtn = findInTree(settingTree, (n) => n.props?.role === 'switch')
       assert.ok(switchBtn)
       switchBtn.props.onClick()
       await new Promise((r) => setTimeout(r, 15))
-      assert.ok(postedCalls.some((c) => c.url.includes('/settings') && c.body?.autoSuggestInChat === false))
+      assert.ok(apiCalls.some((c) => c.url.includes('/settings') && c.body?.autoSuggestInChat === false))
     } finally {
       pageHarness.unmount()
-      tailHarness.unmount()
-      overlayHarness.unmount()
+      tail1Harness.unmount()
+      tail2Harness.unmount()
+      dockHarness.unmount()
+      entryHarness.unmount()
       settingHarness.unmount()
       if (dispose) dispose()
       globalThis.fetch = origFetch
