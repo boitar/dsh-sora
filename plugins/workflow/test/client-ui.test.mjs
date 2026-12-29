@@ -782,4 +782,118 @@ describe('@dsh-sora/dsh-workflow — Client UI, Window.fetch safety & DSH v0.2.2
       delete globalThis.__DSH_TEST_REACT__
     }
   })
+
+  it('v0.3.3: renders neutral non-Git fallback pill in run card & SVG canvas while hiding inapplicable Merge/Diff worktree actions', async () => {
+    const {
+      createWorkflowTurnTailCards,
+      renderInteractiveWorkflowCanvas,
+      WorkflowClientHub,
+    } = await import('../src/client/index.ts')
+
+    const nonGitDef = {
+      format: 2,
+      id: 'wf-ui-nongit',
+      name: '非 Git 展示测试',
+      limits: { parallel: 2, sendBack: 2, maxRounds: 6 },
+      nodes: [
+        { id: 'code_a', label: '模块 A', kind: 'agent', mode: 'workspace-write', worktree: true },
+        { id: 'summary', label: '汇总', kind: 'agent', mode: 'read-only' },
+      ],
+      edges: [{ from: 'code_a', to: 'summary', kind: 'forward' }],
+    }
+    const nonGitRun = {
+      id: 'run-nongit-ui-1',
+      workflowId: 'wf-ui-nongit',
+      workflowName: '非 Git 展示测试',
+      definition: nonGitDef,
+      task: '执行非 Git 任务',
+      cwd: '/tmp/plain-folder',
+      sourceSessionId: 'sess-ng-1',
+      status: 'completed',
+      roundCount: 0,
+      edgeUsage: {},
+      steps: {
+        code_a: {
+          nodeId: 'code_a',
+          status: 'completed',
+          attempts: 1,
+          worktreeFallbackReason: 'NOT_A_GIT_REPO',
+        },
+        summary: {
+          nodeId: 'summary',
+          status: 'completed',
+          attempts: 1,
+        },
+      },
+      approvals: [],
+      events: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:01:00.000Z',
+    }
+
+    const hub = new WorkflowClientHub(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          templates: [nonGitDef],
+          runs: [nonGitRun],
+          suggestions: [],
+          settings: { autoSuggestInChat: true },
+          csrfToken: 'tok-ng',
+        }),
+        { status: 200 },
+      ),
+    )
+    await hub.refreshState('sess-ng-1')
+
+    const harness = createHookHarness()
+    const svgHarness = createHookHarness()
+    try {
+      const TurnTailCard = createWorkflowTurnTailCards({
+        getReact: () => globalThis.__DSH_TEST_REACT__,
+        readLocale: () => 'zh',
+        subscribeLocale: () => () => {},
+        hub,
+        onOpenWorkflowCanvas: () => {},
+      })
+      const cardTree = harness.render(TurnTailCard, {
+        sessionId: 'sess-ng-1',
+        turn: { turn: 0, start: { seq: 1 }, end: { seq: 2 }, status: 'completed', steps: [], data: new Map() },
+        useSession: (sel) => sel({ sessionId: 'sess-ng-1', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-ng-1': { id: 'sess-ng-1', cwd: '/tmp/plain-folder' } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      })
+      const cardJson = JSON.stringify(cardTree)
+      assert.ok(cardJson.includes('data-workflow-run-non-git-fallback'), 'run card MUST show non-Git fallback pill')
+      assert.ok(cardJson.includes('非 Git 目录 · 已在原目录执行'), 'run card MUST render localized Chinese fallback copy')
+      assert.equal(cardJson.includes('merge-run-worktree'), false, 'Merge & Clean Worktree button MUST be hidden when no worktree exists')
+      assert.equal(cardJson.includes('inspect-run-diff'), false, 'Inspect Diff button MUST be hidden when no worktree exists')
+
+      const svgTree = svgHarness.render(
+        () =>
+          renderInteractiveWorkflowCanvas({
+            React: globalThis.__DSH_TEST_REACT__,
+            locale: 'zh',
+            definition: nonGitDef,
+            mode: 'run',
+            run: nonGitRun,
+            selectedNodeId: null,
+            selectedEdgeKey: null,
+            coordOverrides: {},
+            onSelectNode: () => {},
+            onSelectEdge: () => {},
+            onMoveNode: () => {},
+            onCreateEdge: () => {},
+          }),
+        {},
+      )
+      const svgJson = JSON.stringify(svgTree)
+      assert.ok(svgJson.includes('data-node-worktree-fallback'), 'SVG canvas node MUST show neutral fallback badge')
+      assert.ok(svgJson.includes('原目录执行'), 'SVG canvas node MUST show 原目录执行 badge')
+    } finally {
+      harness.unmount()
+      svgHarness.unmount()
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
 })

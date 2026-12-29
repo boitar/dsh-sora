@@ -221,6 +221,7 @@ export interface GitWorkbenchServiceOptions {
   readonly getLlm?: () => LlmServiceLike | undefined
   readonly probeGh?: () => Promise<boolean>
   readonly onGitExec?: (cwd: string, args: readonly string[]) => void
+  readonly beforeGitExec?: (cwd: string, args: readonly string[]) => Promise<void> | void
 }
 
 interface ExecResult {
@@ -853,51 +854,99 @@ export class GitWorkbenchService {
   private readonly getLlm?: () => LlmServiceLike | undefined
   private readonly probeGhOverride?: () => Promise<boolean>
   private readonly onGitExec?: (cwd: string, args: readonly string[]) => void
+  private readonly beforeGitExec?: (cwd: string, args: readonly string[]) => Promise<void> | void
   private ghCache: { readonly value: boolean; readonly checkedAt: number } | null = null
   private readonly inspectCache = new Map<string, { readonly data: GitInspectResult; readonly at: number }>()
   private readonly inspectInFlight = new Map<string, Promise<GitInspectResult>>()
+  private readonly inspectGenByCwd = new Map<string, number>()
+  private readonly inspectMainRepoGen = new Map<string, number>()
+  private inspectGlobalGen = 0
+  private nextInspectGen = 1
   private readonly worktreeRootsCache = new Map<string, { readonly roots: readonly string[]; readonly at: number }>()
   private readonly worktreeRootsInFlight = new Map<string, Promise<readonly string[]>>()
+  private worktreeCacheGen = 0
 
   constructor(options: GitWorkbenchServiceOptions = {}) {
     this.getLlm = options.getLlm
     this.probeGhOverride = options.probeGh
     this.onGitExec = options.onGitExec
+    this.beforeGitExec = options.beforeGitExec
   }
 
-  private execGit(
+  private async execGit(
     cwd: string,
     args: readonly string[],
     options?: { readonly allowFailure?: boolean; readonly timeoutMs?: number },
   ): Promise<ExecResult> {
     this.onGitExec?.(cwd, args)
+    if (this.beforeGitExec) {
+      await this.beforeGitExec(cwd, args)
+    }
     return runGit(cwd, args, options)
+  }
+
+  private currentInspectGen(cwd: string): number {
+    return Math.max(this.inspectGlobalGen, this.inspectGenByCwd.get(cwd) ?? 0)
+  }
+
+  private normalizeCacheKey(raw: string): string {
+    try {
+      return realpathSync(raw)
+    } catch {
+      return raw
+    }
   }
 
   invalidateInspectCache(cwd?: string, mainRepoRoot?: string): void {
     if (!cwd && !mainRepoRoot) {
+      this.inspectGlobalGen = this.nextInspectGen++
       this.inspectCache.clear()
+      this.inspectInFlight.clear()
       return
     }
+    const gen = this.nextInspectGen++
     if (cwd) {
-      this.inspectCache.delete(cwd)
+      const normCwd = this.normalizeCacheKey(cwd)
+      this.inspectGenByCwd.set(normCwd, gen)
+      this.inspectCache.delete(normCwd)
+      this.inspectInFlight.delete(normCwd)
     }
     if (mainRepoRoot) {
+      const normMain = this.normalizeCacheKey(mainRepoRoot)
+      this.inspectMainRepoGen.set(normMain, gen)
+      this.inspectGenByCwd.set(normMain, gen)
+      this.inspectCache.delete(normMain)
+      this.inspectInFlight.delete(normMain)
       for (const [key, entry] of this.inspectCache.entries()) {
         if (
-          key === mainRepoRoot ||
-          entry.data.mainRepoRoot === mainRepoRoot ||
-          entry.data.repoRoot === mainRepoRoot ||
-          isPathInsideRoot(key, mainRepoRoot)
+          key === normMain ||
+          entry.data.mainRepoRoot === normMain ||
+          entry.data.repoRoot === normMain ||
+          isPathInsideRoot(key, normMain)
         ) {
+          this.inspectGenByCwd.set(key, gen)
           this.inspectCache.delete(key)
+        }
+      }
+      for (const key of this.inspectInFlight.keys()) {
+        if (key === normMain || isPathInsideRoot(key, normMain)) {
+          this.inspectGenByCwd.set(key, gen)
+          this.inspectInFlight.delete(key)
+        } else {
+          const meta = resolveGitMetadataFast(key)
+          if (meta && meta.mainRepoRoot === normMain) {
+            this.inspectGenByCwd.set(key, gen)
+            this.inspectInFlight.delete(key)
+          }
         }
       }
     }
   }
 
   invalidateWorktreeRootsCache(): void {
+    this.worktreeCacheGen += 1
     this.worktreeRootsCache.clear()
+    this.worktreeRootsInFlight.clear()
   }
 
   private async probeGhAvailable(): Promise<boolean> {
@@ -975,13 +1024,16 @@ export class GitWorkbenchService {
     const existing = this.worktreeRootsInFlight.get(root)
     if (existing) return existing
 
+    const reqGen = this.worktreeCacheGen
     const req = (async (): Promise<readonly string[]> => {
       // Only query `git worktree list` if `root` itself contains its `.git` root
       // (never allow a trusted subdirectory inside an untrusted parent repo to
       // walk up and whitelist the untrusted parent repo!).
       const rootMeta = resolveGitMetadataFast(root)
       if (!rootMeta || !isPathInsideRoot(rootMeta.repoRoot, root)) {
-        this.worktreeRootsCache.set(root, { roots: [], at: Date.now() })
+        if (this.worktreeCacheGen === reqGen) {
+          this.worktreeRootsCache.set(root, { roots: [], at: Date.now() })
+        }
         return []
       }
       const wtRes = await this.execGit(root, ['worktree', 'list', '--porcelain'], { allowFailure: true })
@@ -996,7 +1048,9 @@ export class GitWorkbenchService {
           }
         }
       }
-      this.worktreeRootsCache.set(root, { roots, at: Date.now() })
+      if (this.worktreeCacheGen === reqGen) {
+        this.worktreeRootsCache.set(root, { roots, at: Date.now() })
+      }
       return roots
     })().finally(() => {
       if (this.worktreeRootsInFlight.get(root) === req) {
@@ -1206,11 +1260,24 @@ export class GitWorkbenchService {
       }
       const existing = this.inspectInFlight.get(cwd)
       if (existing) return existing
+    } else {
+      // Force refresh bumps the generation for `cwd` so any older slow in-flight
+      // inspect cannot later overwrite this fresher refresh in `inspectCache`.
+      const forceGen = this.nextInspectGen++
+      this.inspectGenByCwd.set(cwd, forceGen)
+      this.inspectCache.delete(cwd)
+      this.inspectInFlight.delete(cwd)
     }
+
+    const reqGen = this.currentInspectGen(cwd)
+    const startWatermark = this.nextInspectGen
 
     const req = this.computeInspect(cwd)
       .then((result) => {
-        this.inspectCache.set(cwd, { data: result, at: Date.now() })
+        const mainGen = result.mainRepoRoot ? (this.inspectMainRepoGen.get(result.mainRepoRoot) ?? 0) : 0
+        if (this.currentInspectGen(cwd) === reqGen && mainGen < startWatermark) {
+          this.inspectCache.set(cwd, { data: result, at: Date.now() })
+        }
         return result
       })
       .finally(() => {
@@ -1219,9 +1286,7 @@ export class GitWorkbenchService {
         }
       })
 
-    if (!options?.force) {
-      this.inspectInFlight.set(cwd, req)
-    }
+    this.inspectInFlight.set(cwd, req)
     return req
   }
 

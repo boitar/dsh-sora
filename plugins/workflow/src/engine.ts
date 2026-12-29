@@ -29,6 +29,8 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import {
   edgeStableKey,
   renderBranchTemplate,
@@ -43,6 +45,7 @@ import {
   type WorkflowRun,
   type WorkflowRunEvent,
   type WorkflowRunStatus,
+  type WorktreeFallbackReason,
   type WorkflowStepHandoff,
   type WorkflowStepState,
   type WorkflowTrayMetrics,
@@ -197,6 +200,21 @@ export interface AgentRegistryLike {
 }
 
 export interface GitWorkbenchServiceLike {
+  inspectHeadFast?(
+    cwd: string,
+    trustedRoots?: readonly string[],
+  ): {
+    readonly isGitRepo: boolean
+    readonly cwd: string
+    readonly repoRoot?: string
+    readonly currentBranch?: string
+    readonly isWorktree?: boolean
+  }
+  inspect?(cwd: string): Promise<{
+    readonly isGitRepo: boolean
+    readonly cwd: string
+    readonly repoRoot?: string
+  }>
   createWorktree(
     cwd: string,
     options: { readonly branch: string; readonly baseBranch?: string; readonly ownerRef?: string },
@@ -207,6 +225,52 @@ export interface GitWorkbenchServiceLike {
     readonly unstaged: readonly { readonly path: string; readonly code: string }[]
     readonly untracked: readonly { readonly path: string; readonly code: string }[]
   }>
+}
+
+const NON_GIT_WORKTREE_FALLBACK_NOTICE =
+  '\n\n[工作区提示] 当前工作区不是 Git 仓库，已自动跳过隔离工作树并在原工作区目录执行。请仅修改本步骤职责范围内的文件，避免与并行步骤同时修改同一文件。'
+
+const NON_GIT_DIFF_FALLBACK_TEXT =
+  '（当前工作区不是 Git 仓库，暂无 Git Diff；请直接查看工作区文件或参考上游步骤摘要）'
+
+function isNotAGitRepoError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  return (err as { readonly code?: unknown }).code === 'NOT_A_GIT_REPO'
+}
+
+function hasGitMarkerInAncestors(dir: string): boolean {
+  let cursor = dir
+  while (true) {
+    if (existsSync(join(cursor, '.git'))) return true
+    const parent = dirname(cursor)
+    if (parent === cursor) return false
+    cursor = parent
+  }
+}
+
+async function detectIsGitRepo(
+  gitSvc: GitWorkbenchServiceLike | undefined,
+  cwd: string,
+): Promise<boolean | null> {
+  if (gitSvc && typeof gitSvc.inspectHeadFast === 'function') {
+    try {
+      return gitSvc.inspectHeadFast(cwd).isGitRepo === true
+    } catch {
+      // Fall through to inspect() / createWorktree() error path
+    }
+  }
+  if (gitSvc && typeof gitSvc.inspect === 'function') {
+    try {
+      const res = await gitSvc.inspect(cwd)
+      return res.isGitRepo === true
+    } catch {
+      // Fall through
+    }
+  }
+  if (!gitSvc && cwd && existsSync(cwd)) {
+    return hasGitMarkerInAncestors(cwd)
+  }
+  return null
 }
 
 export interface StartRunInput {
@@ -1510,26 +1574,48 @@ export class WorkflowEngine {
       let stepCwd = initialRun.cwd
       let worktreePath = existingStep?.worktreePath
       let branch = existingStep?.branch
+      let worktreeFallbackReason: WorktreeFallbackReason | undefined = existingStep?.worktreeFallbackReason
 
       // On-demand Worktree isolation: ONLY for write-capable agent nodes with `worktree: true`.
       // Read-only nodes & gates NEVER invoke `createWorktree`.
+      // In non-Git directories (`!isGitRepo` or `NOT_A_GIT_REPO`), gracefully fall back to executing
+      // directly in `initialRun.cwd` instead of failing the step; real Git failures (permissions,
+      // invalid branch, disk full, security blocks) are NEVER swallowed.
       if (node.kind === 'agent' && node.worktree === true && node.mode === 'workspace-write') {
         if (worktreePath) {
           stepCwd = worktreePath
+        } else if (worktreeFallbackReason === 'NOT_A_GIT_REPO') {
+          stepCwd = initialRun.cwd
         } else {
           const gitSvc = this.getGitWorkbench?.()
-          if (!gitSvc) {
-            throw new WorkflowError('GIT_WORKBENCH_UNAVAILABLE', 'Git 工作台服务不可用，无法创建隔离工作树。', 503)
+          const isGitRepo = await detectIsGitRepo(gitSvc, initialRun.cwd)
+          if (isGitRepo === false) {
+            worktreeFallbackReason = 'NOT_A_GIT_REPO'
+            stepCwd = initialRun.cwd
+          } else {
+            if (!gitSvc) {
+              throw new WorkflowError('GIT_WORKBENCH_UNAVAILABLE', 'Git 工作台服务不可用，无法创建隔离工作树。', 503)
+            }
+            const branchName = renderBranchTemplate(node.branch, { runId, stepId: node.id })
+            try {
+              const created = await gitSvc.createWorktree(initialRun.cwd, {
+                branch: branchName,
+                ...(initialRun.baseBranch ? { baseBranch: initialRun.baseBranch } : {}),
+                ownerRef: `${runId}:${node.id}`,
+              })
+              worktreePath = created.path
+              branch = created.branch
+              stepCwd = created.path
+              worktreeFallbackReason = undefined
+            } catch (err) {
+              if (isNotAGitRepoError(err)) {
+                worktreeFallbackReason = 'NOT_A_GIT_REPO'
+                stepCwd = initialRun.cwd
+              } else {
+                throw err
+              }
+            }
           }
-          const branchName = renderBranchTemplate(node.branch, { runId, stepId: node.id })
-          const created = await gitSvc.createWorktree(initialRun.cwd, {
-            branch: branchName,
-            ...(initialRun.baseBranch ? { baseBranch: initialRun.baseBranch } : {}),
-            ownerRef: `${runId}:${node.id}`,
-          })
-          worktreePath = created.path
-          branch = created.branch
-          stepCwd = created.path
         }
       }
 
@@ -1541,7 +1627,10 @@ export class WorkflowEngine {
           [...Object.values(initialRun.steps)].reverse().find((s) => s.worktreePath)?.worktreePath ||
           initialRun.cwd
         const gitSvc = this.getGitWorkbench?.()
-        if (gitSvc?.status && gitSvc?.diff) {
+        const diffIsGitRepo = await detectIsGitRepo(gitSvc, diffTargetCwd)
+        if (diffIsGitRepo === false) {
+          gitDiffText = NON_GIT_DIFF_FALLBACK_TEXT
+        } else if (gitSvc?.status && gitSvc?.diff) {
           try {
             const st = await gitSvc.status(diffTargetCwd)
             const changedFiles = [...st.staged, ...st.unstaged].slice(0, 8)
@@ -1551,7 +1640,9 @@ export class WorkflowEngine {
               if (d.diff) parts.push(`--- ${f.path} ---\n${d.diff.slice(0, 2000)}`)
             }
             gitDiffText = parts.join('\n').slice(0, 12_000)
-          } catch { /* non-fatal */ }
+          } catch (err) {
+            gitDiffText = isNotAGitRepoError(err) ? NON_GIT_DIFF_FALLBACK_TEXT : ''
+          }
         }
       }
 
@@ -1560,9 +1651,13 @@ export class WorkflowEngine {
       createdSessionId = sessionId
 
       const promptVars = this.collectPromptVariables(initialRun, node.id, gitDiffText)
-      const renderedPrompt = node.prompt
+      const basePrompt = node.prompt
         ? renderPromptTemplate(node.prompt, promptVars)
         : `执行步骤「${node.label}」：\n任务：${initialRun.task}`
+      const renderedPrompt =
+        worktreeFallbackReason === 'NOT_A_GIT_REPO'
+          ? `${basePrompt}${NON_GIT_WORKTREE_FALLBACK_NOTICE}`
+          : basePrompt
 
       this.updateRun(runId, (r) => ({
         ...r,
@@ -1576,6 +1671,7 @@ export class WorkflowEngine {
             sessionId,
             ...(worktreePath ? { worktreePath } : {}),
             ...(branch ? { branch } : {}),
+            ...(worktreeFallbackReason ? { worktreeFallbackReason } : {}),
             startedAt: now,
             error: undefined,
           },
@@ -1584,7 +1680,9 @@ export class WorkflowEngine {
         events: this.appendEvent(
           r,
           'step/started',
-          `步骤「${node.label}」开始执行${branch ? `（分支 ${branch}）` : ''}。`,
+          worktreeFallbackReason === 'NOT_A_GIT_REPO'
+            ? `步骤「${node.label}」开始执行（非 Git 目录，已自动跳过隔离工作树并在原工作区执行）。`
+            : `步骤「${node.label}」开始执行${branch ? `（分支 ${branch}）` : ''}。`,
           node.id,
         ),
       }))

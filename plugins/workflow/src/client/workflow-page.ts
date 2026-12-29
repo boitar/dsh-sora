@@ -1322,6 +1322,21 @@ export function createWorkflowMainPage(deps: WorkflowPageDeps): () => unknown {
                             `${t(locale, 'run.openWorktree')} · ${st.branch ?? st.nodeId}`,
                           ),
                         ),
+                      ...Object.values(activeRun.steps)
+                        .filter((st) => !st.worktreePath && st.worktreeFallbackReason === 'NOT_A_GIT_REPO')
+                        .map((st) => {
+                          const nodeLabel =
+                            activeRun.definition.nodes.find((n) => n.id === st.nodeId)?.label ?? st.nodeId
+                          return h(
+                            'div',
+                            {
+                              key: `wt-fb-${st.nodeId}`,
+                              className: 'dsh-wf-pill',
+                              'data-workflow-step-non-git-fallback': st.nodeId,
+                            },
+                            t(locale, 'run.nonGitStepFallback', { label: nodeLabel }),
+                          )
+                        }),
                       h('strong', { style: { fontSize: '12px' } }, t(locale, 'run.eventsTitle')),
                       h(
                         'div',

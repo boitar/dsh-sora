@@ -115,6 +115,8 @@ export const WORKFLOW_MESSAGES = {
     'canvas.sendBackBadge': '≤{limit}次',
     'canvas.sendBackUsedBadge': '{used}/{limit}次',
     'canvas.worktreeBadge': '隔离工作树',
+    'canvas.worktreeFallbackBadge': '原目录执行',
+    'canvas.worktreeFallbackTitle': '非 Git 目录 · 已在原目录执行',
     'canvas.focusGitTitle': '点击在右侧 Git 工作台查看此隔离工作树',
 
     'node.kind.agent': '执行步骤',
@@ -172,6 +174,7 @@ export const WORKFLOW_MESSAGES = {
     'run.roundInfo': '打回轮次 {used}/{max}',
     'run.eventsTitle': '执行轨迹',
     'run.openWorktree': '右侧看 Diff',
+    'run.nonGitStepFallback': '步骤「{label}」：非 Git 目录 · 已在原目录执行',
     'run.triggerSendBack': '模拟打回',
 
     'yaml.modalTitle': '声明式定义（format: 2 · 零坐标）',
@@ -203,6 +206,7 @@ export const WORKFLOW_MESSAGES = {
     'card.run.errorPrefix': '执行失败：{msg}',
     'card.run.retryBtn': '一键重试',
     'card.run.mergeCleanup': '合入并清理工作树',
+    'card.run.nonGitFallbackNotice': '非 Git 目录 · 已在原目录执行',
 
     'hitl.badge': '工作流人工审批',
     'hitl.kind.gate': '人工门禁',
@@ -322,6 +326,8 @@ export const WORKFLOW_MESSAGES = {
     'canvas.sendBackBadge': '≤{limit}x',
     'canvas.sendBackUsedBadge': '{used}/{limit}x',
     'canvas.worktreeBadge': 'Worktree',
+    'canvas.worktreeFallbackBadge': 'Direct Dir',
+    'canvas.worktreeFallbackTitle': 'Non-Git folder · running directly in workspace dir',
     'canvas.focusGitTitle': 'Click to inspect this isolated worktree in the Git Workbench sidebar',
 
     'node.kind.agent': 'Agent Step',
@@ -379,6 +385,7 @@ export const WORKFLOW_MESSAGES = {
     'run.roundInfo': 'Send-back rounds {used}/{max}',
     'run.eventsTitle': 'Execution Trace',
     'run.openWorktree': 'Inspect Diff',
+    'run.nonGitStepFallback': 'Step "{label}": Non-Git folder · running directly in workspace dir',
     'run.triggerSendBack': 'Send Back',
 
     'yaml.modalTitle': 'Declarative DSL (format: 2 · zero coordinates)',
@@ -410,6 +417,7 @@ export const WORKFLOW_MESSAGES = {
     'card.run.errorPrefix': 'Run failed: {msg}',
     'card.run.retryBtn': 'Retry',
     'card.run.mergeCleanup': 'Merge & Clean Worktree',
+    'card.run.nonGitFallbackNotice': 'Non-Git folder · executed directly in workspace',
 
     'hitl.badge': 'Workflow HITL Approval',
     'hitl.kind.gate': 'Approval Gate',

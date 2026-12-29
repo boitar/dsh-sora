@@ -300,7 +300,9 @@ export function renderInteractiveWorkflowCanvas(props: InteractiveCanvasProps): 
         ? t(locale, statusLabelKey(step.status))
         : t(locale, modeLabelKey(node.mode))
 
-    const hasWorktree = Boolean(step?.worktreePath || node.worktree)
+    const hasNonGitFallback =
+      mode === 'run' && !step?.worktreePath && step?.worktreeFallbackReason === 'NOT_A_GIT_REPO'
+    const hasWorktree = !hasNonGitFallback && Boolean(step?.worktreePath || node.worktree)
 
     return h(
       'g',
@@ -419,7 +421,38 @@ export function renderInteractiveWorkflowCanvas(props: InteractiveCanvasProps): 
               t(locale, 'canvas.worktreeBadge'),
             ),
           )
-        : null,
+        : hasNonGitFallback
+          ? h(
+              'g',
+              {
+                transform: `translate(${pos.width - 78}, 50)`,
+                'data-node-worktree-fallback': node.id,
+              },
+              h('title', null, t(locale, 'canvas.worktreeFallbackTitle')),
+              h('rect', {
+                x: 0,
+                y: 0,
+                width: 68,
+                height: 18,
+                rx: 9,
+                fill: 'rgba(113, 113, 122, 0.12)',
+                stroke: 'rgba(113, 113, 122, 0.35)',
+                strokeWidth: 1,
+              }),
+              h(
+                'text',
+                {
+                  x: 34,
+                  y: 12,
+                  textAnchor: 'middle',
+                  fontSize: 9,
+                  fontWeight: 600,
+                  fill: 'var(--fg, #52525b)',
+                },
+                t(locale, 'canvas.worktreeFallbackBadge'),
+              ),
+            )
+          : null,
       // Input port (left)
       mode === 'edit'
         ? h(

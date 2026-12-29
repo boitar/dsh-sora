@@ -2709,4 +2709,127 @@ describe('@dsh-sora/dsh-git-workbench v0.3.3: 0-git pure FS fast path, bidirecti
       delete globalThis.__DSH_TEST_REACT__
     }
   })
+
+  it('prevents slow in-flight inspect() or worktreeRoots queries from overwriting fresher cache after write invalidation or force refresh (Codex cache-gen guard)', async () => {
+    const repo = createTempRepo()
+    const outsideDir = mkdtempSync(join(tmpdir(), 'dsh-gw-race-outside-'))
+    try {
+      // Deterministic pause latch on `git status` and `git worktree list`
+      let pauseNextStatus = false
+      let releaseSlowStatus = null
+      let slowStatusPausedResolve = null
+      let slowStatusPaused = new Promise((r) => { slowStatusPausedResolve = r })
+
+      let pauseNextWorktreeList = false
+      let releaseSlowWorktreeList = null
+      let slowWtPausedResolve = null
+      const slowWtPaused = new Promise((r) => { slowWtPausedResolve = r })
+
+      let statusExecCount = 0
+      let wtListExecCount = 0
+      const svc = createGitWorkbenchService({
+        probeGh: async () => false,
+        beforeGitExec: async (_cwd, args) => {
+          if (args[0] === 'status') {
+            statusExecCount += 1
+            if (pauseNextStatus) {
+              pauseNextStatus = false
+              slowStatusPausedResolve()
+              await new Promise((resolve) => { releaseSlowStatus = resolve })
+            }
+          }
+          if (args[0] === 'worktree' && args[1] === 'list') {
+            wtListExecCount += 1
+            if (pauseNextWorktreeList) {
+              pauseNextWorktreeList = false
+              slowWtPausedResolve()
+              await new Promise((resolve) => { releaseSlowWorktreeList = resolve })
+            }
+          }
+        },
+      })
+
+      // ── Case A: slow inspect(repo) paused BEFORE write -> write + invalidate + fast inspect -> slow inspect finishes last ──
+      // First run status BEFORE pausing? No: pause right inside `status`, wait until paused, THEN write file & stage!
+      // Wait: if we pause BEFORE `git status` runs, it would see the new file when released.
+      // Instead: pause on `remote get-url` (which runs in parallel with `git status`, so `git status` ALREADY captured clean=true / totalChanged=0!)
+      const svcRace = createGitWorkbenchService({
+        probeGh: async () => false,
+        beforeGitExec: async (_cwd, args) => {
+          if (args[0] === 'remote' && pauseNextStatus) {
+            pauseNextStatus = false
+            // Give parallel `git status` a moment to finish reading the pre-write clean state
+            await new Promise((r) => setTimeout(r, 40))
+            slowStatusPausedResolve()
+            await new Promise((resolve) => { releaseSlowStatus = resolve })
+          }
+        },
+      })
+
+      pauseNextStatus = true
+      const slowInspectP = svcRace.inspect(repo)
+      await slowStatusPaused
+
+      // Repo is mutated while slowInspectP is still in flight (having already read totalChanged=0)!
+      writeFileSync(join(repo, 'race-a.txt'), 'first mutation\n', 'utf8')
+      await svcRace.stage(repo, ['race-a.txt']) // calls invalidateInspectCache(cwd, mainRepoRoot)
+
+      // Fresh inspect runs and populates cache with totalChanged=1
+      const freshAfterStage = await svcRace.inspect(repo)
+      assert.equal(freshAfterStage.totalChanged, 1)
+      assert.equal(freshAfterStage.isClean, false)
+
+      // Now let the older slow inspect resolve AFTER stage + fresh inspect!
+      releaseSlowStatus()
+      const slowResultA = await slowInspectP
+      assert.equal(slowResultA.totalChanged, 0, 'slow inspect must genuinely carry stale pre-write snapshot (no fake green)')
+
+      // Subsequent cached inspect MUST still return totalChanged=1 (stale slow inspect did NOT overwrite cache!)
+      const cachedAfterRaceA = await svcRace.inspect(repo)
+      assert.equal(cachedAfterRaceA.totalChanged, 1, 'stale slow inspect MUST NOT overwrite newer post-write inspectCache')
+      assert.equal(cachedAfterRaceA.isClean, false)
+
+      // ── Case B: slow inspect(repo) paused -> faster inspect(repo, { force: true }) finishes first -> slow resolves last ──
+      svcRace.invalidateInspectCache()
+      slowStatusPaused = new Promise((r) => { slowStatusPausedResolve = r })
+      pauseNextStatus = true
+      const slowInspectB = svcRace.inspect(repo)
+      await slowStatusPaused
+
+      // Add a second untracked file on disk (without calling a service write method!) and trigger force refresh
+      writeFileSync(join(repo, 'race-b.txt'), 'second untracked\n', 'utf8')
+      const forcedFresh = await svcRace.inspect(repo, { force: true })
+      assert.equal(forcedFresh.totalChanged, 2)
+
+      // Release slowInspectB (which captured totalChanged=1)
+      releaseSlowStatus()
+      const slowResultB = await slowInspectB
+      assert.equal(slowResultB.totalChanged, 1, 'slow inspect B must genuinely carry older totalChanged=1 snapshot')
+
+      // Cached inspect MUST still return totalChanged=2!
+      const cachedAfterRaceB = await svcRace.inspect(repo)
+      assert.equal(cachedAfterRaceB.totalChanged, 2, 'stale slow inspect MUST NOT overwrite newer force:true inspectCache')
+
+      // ── Case C: worktreeCacheGen invalidation prevents slow fallback worktree list from poisoning cache ──
+      pauseNextWorktreeList = true
+      const slowUntrustedP = svc.assertTrustedCwd(outsideDir, [repo]).catch((err) => err)
+      await slowWtPaused
+      // Invalidate worktreeRootsCache while slow worktree list is in flight
+      svc.invalidateWorktreeRootsCache()
+      releaseSlowWorktreeList()
+      const errC = await slowUntrustedP
+      assert.equal(errC?.code, 'UNTRUSTED_CWD')
+      const countBeforeNextFallback = wtListExecCount
+      // Next fallback call MUST NOT hit a poisoned stale cache entry from the pre-invalidation query!
+      await assert.rejects(() => svc.assertTrustedCwd(outsideDir, [repo]), (e) => e?.code === 'UNTRUSTED_CWD')
+      assert.equal(
+        wtListExecCount,
+        countBeforeNextFallback + 1,
+        'invalidated in-flight worktree list MUST NOT populate worktreeRootsCache',
+      )
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+      rmSync(outsideDir, { recursive: true, force: true })
+    }
+  })
 })

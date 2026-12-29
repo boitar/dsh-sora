@@ -2007,4 +2007,187 @@ describe('@dsh-sora/dsh-workflow — Engine, NL self-healing, Native Tools & Fai
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('v0.3.3: gracefully falls back to original cwd in non-Git directory for parallel worktree:true steps + {{git.diff}} + gate, while still failing on real Git errors', async () => {
+    const { execFileSync } = await import('node:child_process')
+    const { realpathSync, writeFileSync } = await import('node:fs')
+    const { createGitWorkbenchService } = await import('../../git-workbench/src/git-service.ts')
+
+    const waitUntil = async (getter, pred, timeoutMs = 4000) => {
+      const deadline = Date.now() + timeoutMs
+      while (Date.now() < deadline) {
+        const val = getter()
+        if (pred(val)) return val
+        await new Promise((r) => setTimeout(r, 15))
+      }
+      return getter()
+    }
+
+    const nonGitWorkspace = mkdtempSync(join(tmpdir(), 'dsh-wf-nongit-ws-'))
+    const storeDir = mkdtempSync(join(tmpdir(), 'dsh-wf-nongit-store-'))
+    const realGitRepo = mkdtempSync(join(tmpdir(), 'dsh-wf-realgit-err-'))
+    try {
+      const store = new WorkflowStore({ storageDir: storeDir })
+      const realGitSvc = createGitWorkbenchService({ probeGh: async () => false })
+      const executedSteps = []
+
+      const nonGitDef = {
+        format: 2,
+        id: 'wf-nongit-parallel',
+        name: '非 Git 并行降级流',
+        limits: { parallel: 2, sendBack: 2, maxRounds: 6 },
+        nodes: [
+          {
+            id: 'code_a',
+            label: '并行模块 A',
+            kind: 'agent',
+            mode: 'workspace-write',
+            worktree: true,
+            branch: 'wf/{{run.shortId}}/a',
+            prompt: '实现模块 A：{{task}}',
+          },
+          {
+            id: 'code_b',
+            label: '并行模块 B',
+            kind: 'agent',
+            mode: 'workspace-write',
+            worktree: true,
+            branch: 'wf/{{run.shortId}}/b',
+            prompt: '实现模块 B：{{task}}',
+          },
+          {
+            id: 'summary',
+            label: '汇总与 Diff 检查',
+            kind: 'agent',
+            mode: 'read-only',
+            prompt: '检查变更：\n{{git.diff}}\nA={{code_a.summary}}\nB={{code_b.summary}}',
+          },
+          {
+            id: 'gate',
+            label: '最终人工确认',
+            kind: 'gate',
+            mode: 'gate',
+          },
+        ],
+        edges: [
+          { from: 'code_a', to: 'summary', kind: 'forward' },
+          { from: 'code_b', to: 'summary', kind: 'forward' },
+          { from: 'summary', to: 'gate', kind: 'forward' },
+        ],
+      }
+
+      const engine = new WorkflowEngine({
+        store,
+        getGitWorkbench: () => realGitSvc,
+        customStepExecutor: async ({ node, prompt, cwd }) => {
+          executedSteps.push({ nodeId: node.id, cwd, prompt })
+          return `[SUMMARY]${node.id} done[/SUMMARY]`
+        },
+      })
+
+      const run = await engine.startRun({
+        definition: nonGitDef,
+        task: '完成非 Git 目录下的双模块改造',
+        cwd: nonGitWorkspace,
+      })
+
+      // Wait until the workflow pauses at the final approval gate
+      const waiting = await waitUntil(
+        () => store.getRun(run.id),
+        (r) => r && r.status === 'waiting_approval' && r.approvals.some((a) => a.status === 'pending'),
+      )
+      assert.equal(waiting.status, 'waiting_approval')
+      assert.equal(waiting.error, undefined)
+
+      // Approve the gate and wait for completion
+      const pendingApproval = waiting.approvals.find((a) => a.status === 'pending')
+      assert.ok(pendingApproval)
+      await engine.resolveApproval(run.id, pendingApproval.id, { decision: 'approve', feedback: 'LGTM' })
+
+      const completed = await waitUntil(
+        () => store.getRun(run.id),
+        (r) => r && r.status === 'completed',
+      )
+      assert.equal(completed.status, 'completed')
+      assert.equal(completed.error, undefined)
+
+      // All 4 nodes MUST be completed with ZERO "当前目录不是 Git 仓库" errors!
+      for (const nodeId of ['code_a', 'code_b', 'summary', 'gate']) {
+        assert.equal(completed.steps[nodeId]?.status, 'completed', `step ${nodeId} must complete cleanly`)
+        assert.equal(completed.steps[nodeId]?.error, undefined)
+      }
+
+      // Both parallel worktree:true steps fell back to original cwd with structured worktreeFallbackReason + prompt reminder
+      for (const wtId of ['code_a', 'code_b']) {
+        assert.equal(completed.steps[wtId]?.worktreePath, undefined)
+        assert.equal(completed.steps[wtId]?.worktreeFallbackReason, 'NOT_A_GIT_REPO')
+        const execRec = executedSteps.find((e) => e.nodeId === wtId)
+        assert.ok(execRec)
+        assert.equal(realpathSync(execRec.cwd), realpathSync(nonGitWorkspace))
+        assert.match(execRec.prompt, /不是 Git 仓库/, 'child step prompt must include non-Git scope reminder')
+        assert.match(execRec.prompt, /职责范围/, 'child step prompt must remind parallel steps to avoid editing same files')
+      }
+
+      // Summary step using {{git.diff}} received friendly non-Git notice instead of crashing
+      const summaryRec = executedSteps.find((e) => e.nodeId === 'summary')
+      assert.ok(summaryRec)
+      assert.match(summaryRec.prompt, /暂无 Git Diff/, '{{git.diff}} in non-Git dir must degrade gracefully')
+      assert.ok(summaryRec.prompt.includes('code_a done'))
+      assert.ok(summaryRec.prompt.includes('code_b done'))
+      assert.equal(JSON.stringify(completed).includes('当前目录不是 Git 仓库'), false)
+
+      await engine.dispose()
+
+      // ── Counterexample: in a REAL Git repo, non-NOT_A_GIT_REPO createWorktree failures (e.g. EACCES) MUST fail & surface error! ──
+      execFileSync('git', ['init', '-b', 'main'], { cwd: realGitRepo, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: realGitRepo, stdio: 'ignore' })
+      execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: realGitRepo, stdio: 'ignore' })
+      writeFileSync(join(realGitRepo, 'README.md'), '# real git repo\n', 'utf8')
+      execFileSync('git', ['add', '.'], { cwd: realGitRepo, stdio: 'ignore' })
+      execFileSync('git', ['commit', '-m', 'init'], { cwd: realGitRepo, stdio: 'ignore' })
+
+      const failingGitSvc = {
+        inspectHeadFast: (cwd) => realGitSvc.inspectHeadFast(cwd),
+        createWorktree: async () => {
+          const err = new Error('EACCES: permission denied creating worktree directory')
+          err.code = 'EACCES'
+          throw err
+        },
+      }
+      const errEngine = new WorkflowEngine({
+        store,
+        getGitWorkbench: () => failingGitSvc,
+        customStepExecutor: async () => '[SUMMARY]should not run[/SUMMARY]',
+      })
+      const singleWtDef = {
+        format: 2,
+        id: 'wf-realgit-eacces',
+        name: '真实 Git 异常透传测试',
+        limits: { parallel: 1, sendBack: 1, maxRounds: 3 },
+        nodes: [
+          { id: 'code', label: '编码', kind: 'agent', mode: 'workspace-write', worktree: true, prompt: '{{task}}' },
+        ],
+        edges: [],
+      }
+      const errRun = await errEngine.startRun({
+        definition: singleWtDef,
+        task: '测试真实 Git 错误不得吞错',
+        cwd: realGitRepo,
+      })
+      const failedRun = await waitUntil(
+        () => store.getRun(errRun.id),
+        (r) => r && r.status === 'failed',
+      )
+      assert.equal(failedRun.status, 'failed')
+      assert.equal(failedRun.steps.code?.status, 'failed')
+      assert.equal(failedRun.steps.code?.worktreeFallbackReason, undefined, 'real Git error MUST NOT set NOT_A_GIT_REPO fallback')
+      assert.match(failedRun.steps.code?.error ?? '', /EACCES|permission denied/i, 'real Git error MUST surface to caller')
+
+      await errEngine.dispose()
+    } finally {
+      rmSync(nonGitWorkspace, { recursive: true, force: true })
+      rmSync(storeDir, { recursive: true, force: true })
+      rmSync(realGitRepo, { recursive: true, force: true })
+    }
+  })
 })

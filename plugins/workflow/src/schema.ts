@@ -169,6 +169,8 @@ export interface WorkflowStepHandoff {
   readonly updatedAt: string
 }
 
+export type WorktreeFallbackReason = 'NOT_A_GIT_REPO'
+
 export interface WorkflowStepState {
   readonly nodeId: string
   readonly status: WorkflowStepStatus
@@ -176,6 +178,7 @@ export interface WorkflowStepState {
   readonly sessionId?: string
   readonly worktreePath?: string
   readonly branch?: string
+  readonly worktreeFallbackReason?: WorktreeFallbackReason
   readonly startedAt?: string
   readonly finishedAt?: string
   readonly handoff?: WorkflowStepHandoff

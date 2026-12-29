@@ -282,6 +282,9 @@ function renderSessionWorkflowCardsBlock(params: {
     const doneCount = Object.values(run.steps).filter((s) => s.status === 'completed').length
     const totalCount = run.definition.nodes.length
     const worktreeStep = Object.values(run.steps).find((s) => Boolean(s.worktreePath))
+    const hasNonGitFallback =
+      !worktreeStep?.worktreePath &&
+      Object.values(run.steps).some((s) => !s.worktreePath && s.worktreeFallbackReason === 'NOT_A_GIT_REPO')
     const failedStep = Object.values(run.steps).find((s) => s.status === 'failed' && s.error)
     const runErrorText = run.error || failedStep?.error || ''
 
@@ -359,7 +362,16 @@ function renderSessionWorkflowCardsBlock(params: {
                 )
               : null,
           )
-        : null,
+        : hasNonGitFallback
+          ? h(
+              'div',
+              {
+                style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' },
+                'data-workflow-run-non-git-fallback': 'true',
+              },
+              h('span', { className: 'dsh-wf-pill' }, t(locale, 'card.run.nonGitFallbackNotice')),
+            )
+          : null,
       h(
         'div',
         { className: 'dsh-wf-chat-actions' },
