@@ -1009,6 +1009,7 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
       assert.ok(changesTree.includes('提交暂存区'))
 
       // Render Non-Git directory -> clean empty state
+      stateValues[1] = '/tmp/plain'
       stateValues[4] = { isGitRepo: false, cwd: '/tmp/plain', conflictKind: 'none', conflictFiles: [], remoteType: 'local', ghAvailable: false, totalChanged: 0, isClean: true }
       stateIdx = 0
       const nonGitTree = JSON.stringify(paneEntry.component())
@@ -1781,6 +1782,275 @@ describe('@dsh-sora/dsh-git-workbench: client UI slots, Chinese UX copy & VDI CS
       assert.equal(paneJson.includes('feat/stale-repo-a'), false, 'stale /repo-a response must NOT overwrite pane')
       assert.ok(pillJson.includes('feat/fresh-repo-b'), 'composer pill must keep /repo-b branch')
       assert.equal(pillJson.includes('feat/stale-repo-a'), false, 'stale /repo-a response must NOT overwrite composer pill')
+    } finally {
+      paneHarness.unmount()
+      pillHarness.unmount()
+      if (dispose) dispose()
+      globalThis.fetch = origFetch
+      delete globalThis.__DSH_TEST_REACT__
+    }
+  })
+
+  it('clears stale cwd-bound snapshots immediately on cwd switch and blocks stale callbacks before new inspect resolves', async () => {
+    const {
+      apply: applyClient,
+      COMPOSER_BRANCH_PILL_ID,
+      COMPOSER_LEFT_SLOT,
+      GIT_TAB_ID,
+      RIGHTBAR_TAB_SLOT,
+    } = await import('../src/client/index.ts')
+
+    const findNode = (node, predicate) => {
+      if (!node || typeof node !== 'object') return null
+      if (predicate(node)) return node
+      if (Array.isArray(node.children)) {
+        for (const c of node.children) {
+          const hit = findNode(c, predicate)
+          if (hit) return hit
+        }
+      }
+      return null
+    }
+
+    const makeHarness = () => {
+      const states = []
+      const refs = []
+      const effects = []
+      let si = 0
+      let ri = 0
+      let ei = 0
+      const react = {
+        createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
+        useState: (init) => {
+          const idx = si++
+          if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init
+          return [states[idx], (n) => { states[idx] = typeof n === 'function' ? n(states[idx]) : n }]
+        },
+        useEffect: (fn, deps) => {
+          const idx = ei++
+          const prev = effects[idx]
+          const changed =
+            !prev ||
+            !deps ||
+            !prev.deps ||
+            deps.length !== prev.deps.length ||
+            deps.some((d, i) => !Object.is(d, prev.deps[i]))
+          if (changed) effects[idx] = { fn, deps, pending: true, cleanup: prev?.cleanup }
+        },
+        useMemo: (fn) => fn(),
+        useCallback: (fn) => fn,
+        useRef: (init) => {
+          const idx = ri++
+          if (!(idx in refs)) refs[idx] = { current: init }
+          return refs[idx]
+        },
+      }
+      return {
+        render(comp, props) {
+          globalThis.__DSH_TEST_REACT__ = react
+          si = 0; ri = 0; ei = 0
+          const tree = comp(props)
+          for (const eff of effects) {
+            if (eff?.pending) {
+              eff.pending = false
+              if (typeof eff.cleanup === 'function') eff.cleanup()
+              eff.cleanup = eff.fn()
+            }
+          }
+          return tree
+        },
+        unmount() {
+          for (const eff of effects) if (typeof eff?.cleanup === 'function') eff.cleanup()
+        },
+      }
+    }
+
+    const pendingRepoB = []
+    const mutationCalls = []
+    const origFetch = globalThis.fetch
+    globalThis.fetch = function gatedSwitchFetch(input, init) {
+      const u = new URL(String(input), 'http://127.0.0.1:41234')
+      const method = (init?.method ?? 'GET').toUpperCase()
+      const cwd = u.searchParams.get('cwd') || ''
+      if (method !== 'GET') {
+        mutationCalls.push({ method, url: u.pathname, body: init?.body ? JSON.parse(String(init.body)) : null })
+        return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+      }
+      if (cwd === '/repo-pending-b') {
+        return new Promise((resolve) => {
+          pendingRepoB.push(() =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  ok: true,
+                  isGitRepo: true,
+                  cwd: '/repo-pending-b',
+                  repoRoot: '/repo-pending-b',
+                  mainRepoRoot: '/repo-pending-b',
+                  currentBranch: 'main-b',
+                  detached: false,
+                  baseBranch: 'main-b',
+                  ahead: 0,
+                  behind: 0,
+                  isWorktree: false,
+                  conflictKind: 'none',
+                  conflictFiles: [],
+                  remoteType: 'local',
+                  ghAvailable: false,
+                  totalChanged: 0,
+                  isClean: true,
+                }),
+                { status: 200 },
+              ),
+            ),
+          )
+        })
+      }
+      if (u.pathname.endsWith('/inspect')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              isGitRepo: true,
+              cwd: '/repo-old-a',
+              repoRoot: '/repo-old-a',
+              mainRepoRoot: '/repo-old-a',
+              currentBranch: 'feat/old-a',
+              detached: false,
+              baseBranch: 'main',
+              ahead: 0,
+              behind: 0,
+              isWorktree: false,
+              conflictKind: 'none',
+              conflictFiles: [],
+              remoteType: 'local',
+              ghAvailable: false,
+              totalChanged: 1,
+              isClean: false,
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (u.pathname.endsWith('/status')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              repoRoot: '/repo-old-a',
+              staged: [],
+              unstaged: [{ path: 'old-a-file.ts', code: ' M', indexStatus: ' ', worktreeStatus: 'M' }],
+              untracked: [],
+              conflicts: [],
+              totalChanged: 1,
+              isClean: false,
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (u.pathname.endsWith('/branches')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              currentBranch: 'feat/old-a',
+              branches: [
+                { name: 'feat/old-a', current: true, headSha: '111', subject: 'a' },
+                { name: 'main', current: false, headSha: '000', subject: 'init' },
+              ],
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (u.pathname.endsWith('/commits')) {
+        return Promise.resolve(JSON.stringify({ baseBranch: 'main', commits: [] }))
+          .then((body) => new Response(body, { status: 200 }))
+      }
+      if (u.pathname.endsWith('/worktrees')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ mainRepoRoot: '/repo-old-a', baseBranch: 'main', items: [], totalCount: 1, totalEstimatedBytes: 0, safeReclaimableCount: 0 }),
+            { status: 200 },
+          ),
+        )
+      }
+      return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+    }
+
+    const slots = []
+    const ctx = {
+      locale: { getSnapshot: () => ({ active: 'zh' }), register: () => () => {} },
+      sidebarRightTabs: { register: () => () => {} },
+      sidebarRight: { openTab: () => {} },
+      slots: {
+        inject: (_s, fn) => fn(),
+        register: (spec, component) => {
+          slots.push({ spec, component })
+          return () => {}
+        },
+      },
+    }
+
+    const paneHarness = makeHarness()
+    const pillHarness = makeHarness()
+    let dispose
+    try {
+      dispose = applyClient(ctx)
+      const paneEntry = slots.find((s) => s.spec.name === RIGHTBAR_TAB_SLOT && s.spec.key === GIT_TAB_ID)
+      const pillEntry = slots.find((s) => s.spec.name === COMPOSER_LEFT_SLOT && s.spec.id === COMPOSER_BRANCH_PILL_ID)
+
+      const propsOldA = {
+        ...paneEntry.spec.inject('sess-old-a'),
+        useSession: (sel) => sel({ sessionId: 'sess-old-a', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-old-a': { id: 'sess-old-a', cwd: '/repo-old-a' } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+      const propsPendingB = {
+        ...paneEntry.spec.inject('sess-pending-b'),
+        useSession: (sel) => sel({ sessionId: 'sess-pending-b', blank: false }),
+        useSessions: (sel) => sel({ byId: { 'sess-pending-b': { id: 'sess-pending-b', cwd: '/repo-pending-b' } } }),
+        useWorkspaces: (sel) => sel({ items: [] }),
+      }
+
+      // 1. Load /repo-old-a completely and open the composer branch popover
+      paneHarness.render(paneEntry.component, propsOldA)
+      pillHarness.render(pillEntry.component, propsOldA)
+      await new Promise((r) => setTimeout(r, 20))
+      const oldPaneTree = paneHarness.render(paneEntry.component, propsOldA)
+      const oldPillTree = pillHarness.render(pillEntry.component, propsOldA)
+      assert.ok(JSON.stringify(oldPaneTree).includes('old-a-file.ts'))
+      const oldPillBtn = findNode(oldPillTree, (n) => n.props?.['data-gw-composer-pill'] === 'true')
+      assert.ok(oldPillBtn)
+      oldPillBtn.props.onClick()
+      pillHarness.render(pillEntry.component, propsOldA)
+      await new Promise((r) => setTimeout(r, 20))
+      const oldOpenPillTree = pillHarness.render(pillEntry.component, propsOldA)
+      const oldSwitchMainBtn = findNode(oldOpenPillTree, (n) => n.props?.['data-gw-switch-branch'] === 'main')
+      const oldStageAllBtn = findNode(oldPaneTree, (n) => n.type === 'button' && JSON.stringify(n.children).includes('全部暂存'))
+      assert.ok(oldSwitchMainBtn, 'old-a popover switch-branch button captured')
+      assert.ok(oldStageAllBtn, 'old-a pane stage-all button captured')
+
+      // 2. Switch to /repo-pending-b while /repo-pending-b inspect has NOT resolved yet!
+      const switchingPaneTree1 = paneHarness.render(paneEntry.component, propsPendingB)
+      const switchingPillTree1 = pillHarness.render(pillEntry.component, propsPendingB)
+      // Even on the transition frame (before effect clears), stale old-a controls MUST NOT render!
+      assert.equal(JSON.stringify(switchingPaneTree1).includes('old-a-file.ts'), false)
+      assert.equal(switchingPillTree1, null)
+
+      // After effect flushed (still pending /repo-pending-b inspect):
+      const switchingPaneTree2 = paneHarness.render(paneEntry.component, propsPendingB)
+      const switchingPillTree2 = pillHarness.render(pillEntry.component, propsPendingB)
+      assert.equal(switchingPaneTree2.props?.['data-git-workbench-pane'], 'loading')
+      assert.equal(JSON.stringify(switchingPaneTree2).includes('old-a-file.ts'), false)
+      assert.equal(JSON.stringify(switchingPaneTree2).includes('feat/old-a'), false)
+      assert.equal(switchingPillTree2, null, 'composer pill & popover must clear immediately while switching cwd')
+
+      // 3. Even if a fast click fires a captured callback from /repo-old-a after switching, it MUST be blocked!
+      oldSwitchMainBtn.props.onClick()
+      oldStageAllBtn.props.onClick()
+      await new Promise((r) => setTimeout(r, 15))
+      assert.equal(mutationCalls.length, 0, 'stale /repo-old-a callbacks MUST NOT fire any mutations after cwd switch')
+      assert.ok(pendingRepoB.length >= 1, '/repo-pending-b inspect should remain in-flight')
     } finally {
       paneHarness.unmount()
       pillHarness.unmount()

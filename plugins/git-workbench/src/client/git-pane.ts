@@ -269,31 +269,46 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }, [])
 
     React.useEffect(() => {
-      activeSessionIdRef.current = sessionId
+      const clearCwdBoundState = () => {
+        setInspect(null)
+        setStatus(null)
+        setBranches([])
+        setCommits([])
+        setWorktrees(null)
+        setPrState(null)
+        setExpandedDiffKey(null)
+        setDiffMap({})
+        setConfirmDiscard(null)
+        setCommitMsg('')
+        setAmend(false)
+        setMergeSource('')
+        setMergeTarget('')
+        setConflictState(null)
+        setPrTitle('')
+        setPrBody('')
+        setNewWtBranch('')
+        setConfirmForceWt(null)
+        setErrorMsg(null)
+        setToastMsg(null)
+      }
       const syncFromHub = () => {
         if (!mountedRef.current) return
         const requestedTab = deps.hub.consumeRequestedSubTab()
         if (requestedTab) setSubTab(requestedTab)
         const nextCwd = deps.hub.getEffectiveCwd() || sessionCwd
         const cwdChanged = nextCwd !== activeCwdRef.current
-        if (cwdChanged) {
+        const sessionChanged = sessionId !== activeSessionIdRef.current
+        if (cwdChanged || sessionChanged) {
           activeCwdRef.current = nextCwd
+          activeSessionIdRef.current = sessionId
           requestGenRef.current += 1
-          setExpandedDiffKey(null)
-          setDiffMap({})
-          setConfirmDiscard(null)
-          setConflictState(null)
+          clearCwdBoundState()
         }
         setCwd(nextCwd)
         if (nextCwd) {
           void refreshAll(nextCwd)
         } else {
-          setInspect(null)
-          setStatus(null)
-          setBranches([])
-          setCommits([])
-          setWorktrees(null)
-          setPrState(null)
+          clearCwdBoundState()
         }
       }
       const unsubHub = deps.hub.subscribe(syncFromHub)
@@ -310,13 +325,22 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
       }
     }, [sessionId, sessionCwd, refreshAll])
 
+    const resolveGuardedOpCwd = (): string | null => {
+      const opCwd = activeCwdRef.current
+      if (!opCwd) return null
+      if (activeSessionIdRef.current !== sessionId) return null
+      if (inspect && inspect.cwd && inspect.cwd !== opCwd) return null
+      return opCwd
+    }
+
     const handleToggleDiff = async (filePath: string, staged: boolean): Promise<void> => {
       const key = `${staged ? 's' : 'u'}:${filePath}`
       if (expandedDiffKey === key) {
         setExpandedDiffKey(null)
         return
       }
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       const opGen = requestGenRef.current
       setExpandedDiffKey(key)
       setDiffMap((prev) => ({ ...prev, [key]: 'loading' }))
@@ -333,7 +357,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }
 
     const handleStage = async (files: readonly string[] | 'all'): Promise<void> => {
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setErrorMsg(null)
       try {
         const next = await deps.hub.stage(opCwd, files)
@@ -348,7 +373,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }
 
     const handleUnstage = async (files: readonly string[] | 'all'): Promise<void> => {
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setErrorMsg(null)
       try {
         const next = await deps.hub.unstage(opCwd, files)
@@ -363,11 +389,12 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }
 
     const handleDiscard = async (filePath: string): Promise<void> => {
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       if (confirmDiscard !== filePath) {
         setConfirmDiscard(filePath)
         return
       }
-      const opCwd = activeCwdRef.current || cwd
       setConfirmDiscard(null)
       setErrorMsg(null)
       try {
@@ -384,7 +411,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleAiGenerate = async (): Promise<void> => {
       if (aiGenerating) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       const opGen = requestGenRef.current
       setAiGenerating(true)
       setErrorMsg(null)
@@ -407,7 +435,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleCommit = async (): Promise<void> => {
       if (committing || !commitMsg.trim()) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setCommitting(true)
       setErrorMsg(null)
       setToastMsg(null)
@@ -429,7 +458,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleSwitchBranch = async (branch: string): Promise<void> => {
       if (!branch || branch === inspect?.currentBranch) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setErrorMsg(null)
       setToastMsg(null)
       try {
@@ -446,7 +476,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleMergeLocal = async (): Promise<void> => {
       if (merging || !mergeSource || !mergeTarget) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setMerging(true)
       setErrorMsg(null)
       setToastMsg(null)
@@ -482,13 +513,14 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }
 
     const handleAskAiConflict = (): void => {
-      if (!conflictState) return
+      if (!conflictState || !resolveGuardedOpCwd()) return
       deps.hub.injectPromptToComposer(conflictState.aiPrompt)
       setToastMsg(tr('conflict.aiSent'))
     }
 
     const handleAbortConflict = async (): Promise<void> => {
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setErrorMsg(null)
       try {
         const target = conflictState?.cwd || opCwd
@@ -506,7 +538,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleCreatePr = async (): Promise<void> => {
       if (creatingPr || !prTitle.trim()) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setCreatingPr(true)
       setErrorMsg(null)
       try {
@@ -532,7 +565,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handleCreateWorktree = async (): Promise<void> => {
       if (creatingWt || !newWtBranch.trim()) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setCreatingWt(true)
       setErrorMsg(null)
       try {
@@ -551,7 +585,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
 
     const handlePruneWorktrees = async (): Promise<void> => {
       if (pruningWt) return
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setPruningWt(true)
       setErrorMsg(null)
       try {
@@ -569,7 +604,8 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
     }
 
     const handleRemoveWorktree = async (item: ClientWorktreeEntry, force: boolean): Promise<void> => {
-      const opCwd = activeCwdRef.current || cwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd) return
       setErrorMsg(null)
       setConfirmForceWt(null)
       try {
@@ -583,7 +619,7 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
       }
     }
 
-    // ── Empty States (No CWD or Non-Git Directory) ──────────────────────────
+    // ── Empty / Switching Loading States (Never render stale workspace controls) ──
     if (!cwd) {
       return h(
         'div',
@@ -594,6 +630,25 @@ export function createGitWorkbenchPane(deps: GitPaneDeps): (props?: SessionScope
           GitBranchIcon(React, 22),
           h('strong', null, tr('pane.emptyNoCwdTitle')),
           h('span', { className: 'dsh-gw-muted' }, tr('pane.emptyNoCwdDesc')),
+        ),
+      )
+    }
+
+    const activeTargetCwd = activeCwdRef.current || cwd
+    const snapshotBelongsToActiveCwd = Boolean(
+      inspect &&
+        activeSessionIdRef.current === sessionId &&
+        (!inspect.cwd || !activeTargetCwd || inspect.cwd === activeTargetCwd),
+    )
+    if (!snapshotBelongsToActiveCwd) {
+      return h(
+        'div',
+        { className: 'dsh-gw-pane', 'data-git-workbench-pane': 'loading' },
+        h(
+          'div',
+          { className: 'dsh-gw-empty' },
+          GitBranchIcon(React, 22),
+          h('span', { className: 'dsh-gw-muted' }, tr('pane.loading')),
         ),
       )
     }

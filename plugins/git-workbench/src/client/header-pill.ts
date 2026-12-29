@@ -80,11 +80,16 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
 
     React.useEffect(() => {
       let cancelled = false
-      activeSessionIdRef.current = sessionId
       const run = () => {
         const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
+        const cwdChanged = activeCwdRef.current !== effectiveCwd
+        const sessionChanged = activeSessionIdRef.current !== sessionId
         activeCwdRef.current = effectiveCwd
+        activeSessionIdRef.current = sessionId
         const reqGen = ++requestGenRef.current
+        if (cwdChanged || sessionChanged) {
+          setInspect(null)
+        }
         if (!effectiveCwd) {
           if (!cancelled && mountedRef.current) setInspect(null)
           return
@@ -129,13 +134,21 @@ export function createGitHeaderBranchPill(deps: HeaderPillDeps): (props?: Header
       }
     }, [sessionId, sessionCwd])
 
+    const targetCwd = activeCwdRef.current || deps.hub.getEffectiveCwd() || sessionCwd
+    const snapshotMatchesCwd = Boolean(
+      inspect &&
+        activeSessionIdRef.current === sessionId &&
+        (!targetCwd || !inspect.cwd || inspect.cwd === targetCwd),
+    )
+
     if (
       props?.hideChrome === true ||
       (panelInfo?.activePanelId !== undefined && panelInfo.activePanelId !== null) ||
       !sessionId ||
       resolved.blank === true ||
       !inspect ||
-      !inspect.isGitRepo
+      !inspect.isGitRepo ||
+      !snapshotMatchesCwd
     ) {
       return null
     }

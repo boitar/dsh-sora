@@ -179,16 +179,27 @@ export function createGitComposerBranchPill(
 
     React.useEffect(() => {
       let cancelled = false
-      activeSessionIdRef.current = sessionId
+      const resetCwdBoundState = () => {
+        setInspect(null)
+        setBranches([])
+        setBranchQuery('')
+        setOpen(false)
+        setSwitchingBranch(null)
+        setNewWtBranch('')
+        setCreatingWt(false)
+        setCreatedWt(null)
+        setCopiedPath(false)
+        setPopError(null)
+      }
       const run = () => {
         const effectiveCwd = deps.hub.getEffectiveCwd() || sessionCwd
         const cwdChanged = activeCwdRef.current !== effectiveCwd
+        const sessionChanged = activeSessionIdRef.current !== sessionId
         activeCwdRef.current = effectiveCwd
+        activeSessionIdRef.current = sessionId
         const reqGen = ++requestGenRef.current
-        if (cwdChanged) {
-          setBranches([])
-          setPopError(null)
-          setCreatedWt(null)
+        if (cwdChanged || sessionChanged) {
+          resetCwdBoundState()
         }
         if (!effectiveCwd) {
           if (!cancelled && mountedRef.current) setInspect(null)
@@ -303,12 +314,22 @@ export function createGitComposerBranchPill(
       }
     }, [open, measure, sessionId, sessionCwd])
 
-    // Render on BOTH blank Hero welcome sessions and active sessions whenever bound to a Git repo
-    if (!inspect || !inspect.isGitRepo) {
+    // Render on BOTH blank Hero welcome sessions and active sessions whenever bound to a Git repo,
+    // NEVER rendering a stale snapshot belonging to a previous cwd/session while switching.
+    const targetCwd = activeCwdRef.current || deps.hub.getEffectiveCwd() || sessionCwd
+    const switchingContext =
+      activeSessionIdRef.current !== sessionId ||
+      (Boolean(sessionCwd) && Boolean(activeCwdRef.current) && activeCwdRef.current !== sessionCwd && deps.hub.getEffectiveCwd() === activeCwdRef.current)
+    const snapshotMatchesCwd = Boolean(
+      inspect &&
+        (!targetCwd || !inspect.cwd || inspect.cwd === targetCwd) &&
+        (!sessionCwd || !inspect.cwd || inspect.cwd === sessionCwd || deps.hub.getEffectiveCwd() === inspect.cwd),
+    )
+    if (switchingContext || !inspect || !inspect.isGitRepo || !snapshotMatchesCwd) {
       return null
     }
 
-    const effectiveCwd = inspect.cwd || deps.hub.getEffectiveCwd() || sessionCwd
+    const effectiveCwd = targetCwd || inspect.cwd
     const isWorktree = inspect.isWorktree === true
     const envShort = t(locale, isWorktree ? 'composer.envWorktree' : 'composer.envLocal')
     const envFull = t(locale, isWorktree ? 'composer.envWorktreeFull' : 'composer.envLocalFull')
@@ -325,9 +346,17 @@ export function createGitComposerBranchPill(
       return !q || b.name.toLowerCase().includes(q)
     })
 
+    const resolveGuardedOpCwd = (): string | null => {
+      const opCwd = activeCwdRef.current
+      if (!opCwd) return null
+      if (activeSessionIdRef.current !== sessionId) return null
+      if (inspect.cwd && inspect.cwd !== opCwd) return null
+      return opCwd
+    }
+
     const handleSwitchBranch = async (targetBranch: string): Promise<void> => {
-      if (!effectiveCwd || switchingBranch || targetBranch === inspect.currentBranch) return
-      const opCwd = effectiveCwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd || switchingBranch || targetBranch === inspect.currentBranch) return
       const opSessionId = sessionId
       setSwitchingBranch(targetBranch)
       setPopError(null)
@@ -352,8 +381,8 @@ export function createGitComposerBranchPill(
     }
 
     const handleCreateWorktree = async (): Promise<void> => {
-      if (!effectiveCwd || creatingWt) return
-      const opCwd = effectiveCwd
+      const opCwd = resolveGuardedOpCwd()
+      if (!opCwd || creatingWt) return
       const opSessionId = sessionId
       const candidate =
         newWtBranch.trim() || `feat/wt-${Date.now().toString(36).slice(-4)}`
